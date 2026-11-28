@@ -10371,3 +10371,19 @@ fn live_transition_refuses_a_changed_twitch_track_set() {
     assert_eq!(check(Vec::new()), mutates, "a running track dropped");
     assert_eq!(check(vec![(1280, 720, 3_000), (852, 480, 1_500)]), mutates, "a track added");
 }
+
+/// Regression: after Go live stopped, ⌘Q asked "You're live" because the platforms' own "live"
+/// flag (their stream-offline event comes late) was read as "Ferrocast is sending". Quitting ends
+/// only what Ferrocast sends, so that flag must not count.
+#[tokio::test]
+async fn a_platform_still_saying_live_is_not_a_stream_ferrocast_sends() {
+    use ferrocast_core::event::Platform;
+    let (e, _dir) = engine().await;
+    assert!(!e.is_sending());
+    e.state_mut().live.insert(Platform::Twitch, true);
+    assert!(e.is_live(), "the platform's flag is still set");
+    assert!(!e.is_sending(), "nothing is being sent, so quitting ends no stream");
+    // The Go live hub on air is what counts.
+    e.golive().main_hub().start();
+    assert!(e.is_sending());
+}

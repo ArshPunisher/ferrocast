@@ -69,7 +69,7 @@ fn request_inner(app: &AppHandle, mode: Mode) {
                     .await
                     .ok()
                     .and_then(Result::ok);
-                Active::from(r.engine.is_live(), stats.as_ref())
+                Active::from(r.engine.is_sending(), stats.as_ref())
             }
             None => Active::default(),
         };
@@ -172,7 +172,7 @@ pub(crate) struct Active {
 }
 
 impl Active {
-    /// From Go live's "live on any platform" and the Studio's stats (`stream`, `record` and
+    /// From whether Go live is sending (not what the platforms report: that lags) and the Studio's stats (`stream`, `record` and
     /// `replay` each `{ active }`, or null).
     pub(crate) fn from(live: bool, stats: Option<&Value>) -> Active {
         let on = |k: &str| stats.is_some_and(|s| s[k]["active"] == true);

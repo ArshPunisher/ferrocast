@@ -390,9 +390,18 @@ impl Engine {
 
     // ---- the dashboard's side ----
 
-    /// Live on any platform right now.
+    /// Live on any platform right now, as the platforms themselves report it. That flag follows
+    /// the platform's own stream-offline event, which can come minutes after Ferrocast stopped
+    /// sending (Twitch holds a stream open for its reconnect grace), so it says nothing about
+    /// whether quitting would end a stream: use [`Engine::is_sending`] for that.
     pub fn is_live(&self) -> bool {
         self.status()["live"].as_object().is_some_and(|m| m.values().any(|v| v == true))
+    }
+
+    /// Ferrocast is sending a stream out right now (a Go live destination on air, either canvas).
+    /// The platforms' own "live" flag is not part of it: quitting ends only what Ferrocast sends.
+    pub fn is_sending(&self) -> bool {
+        self.golive_stream_running()
     }
 
     fn update_block_reason(&self) -> Option<UpdateBlockReason> {
