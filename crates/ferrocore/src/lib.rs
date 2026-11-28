@@ -56,6 +56,7 @@ pub mod ffenc;
 pub mod ffsrc;
 pub mod flv;
 pub mod fonts;
+pub mod frame_stages;
 pub mod level;
 pub mod lut;
 pub mod miss_window;

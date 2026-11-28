@@ -450,8 +450,10 @@ fn copy(img: &NSImage, shared: &Shared) {
 /// writes our engine's order itself: no pass swapping every pixel), premultiplied as WebKit
 /// gives it, and handed to the feed. Ends when the page goes.
 fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) {
+    let mut said = false;
     while let Ok(snap) = rx.recv() {
         let Some(shared) = shared.upgrade() else { break };
+        let copying = std::time::Instant::now();
         if !shared.alive.load(Ordering::Acquire) {
             break;
         }
@@ -477,10 +479,17 @@ fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) 
             }
             cg::CGColorSpaceRelease(cs);
         }
+        if !said {
+            said = true;
+            // SAFETY: the CGImage is held by `snap`.
+            let (iw, ih) = unsafe { (cg::CGImageGetWidth(snap.0), cg::CGImageGetHeight(snap.0)) };
+            tracing::info!(page_w = w, page_h = h, snapshot_w = iw, snapshot_h = ih, "a web page's snapshot size");
+        }
         drop(snap);
         if let Some(out) = shared.out.lock().ok().and_then(|o| o.clone()) {
             out.picture(ferrocore::Picture { width: w, height: h, rgba: buf, premultiplied: true });
         }
+        ferrocore::frame_stages::sample(ferrocore::frame_stages::Stage::WebCopy, copying.elapsed());
     }
 }
 
@@ -513,6 +522,7 @@ fn shoot(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>) {
             // SAFETY: WebKit hands a live NSImage for the length of this callback.
             copy(unsafe { &*img }, &s2);
         }
+        ferrocore::frame_stages::sample(ferrocore::frame_stages::Stage::WebSnapshot, started.elapsed());
         let spent = started.elapsed().as_millis() as u64;
         let frame = 1000 / u64::from(fps);
         again(p2.clone(), s2.clone(), frame.saturating_sub(spent).max(1));
@@ -674,6 +684,8 @@ mod cg {
         pub fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: *mut c_void);
         pub fn CGContextRelease(c: *mut c_void);
         pub fn CGImageRetain(image: *mut c_void) -> *mut c_void;
+        pub fn CGImageGetWidth(image: *mut c_void) -> usize;
+        pub fn CGImageGetHeight(image: *mut c_void) -> usize;
         pub fn CGImageRelease(image: *mut c_void);
     }
 }

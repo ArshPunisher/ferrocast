@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::AudioConfig;
 use crate::audio_thread::{AudioCmd, AudioHandle, ToneSpec};
+use crate::frame_stages::{Stage, Timer};
 use crate::mix::{Block, SourceSettings};
 use crate::pipeline::{Pipeline, Tag};
 use crate::rt::{AtomicLevels, AudioProducer, SpscAudioRing};
@@ -4589,9 +4590,12 @@ fn preview_loop(
                 continue;
             }
             gpu.apply_pending_resize(&mut s);
+            let present = Timer::start();
             if let Err(e) = gpu.present(&mut s, shown, &look) {
                 tracing::warn!("the preview couldn't be drawn: {e}");
             }
+            present.sample(Stage::PreviewPresent);
+            crate::frame_stages::sample(Stage::Preview, started.elapsed());
         }
         std::thread::sleep(preview_wait(paused, every, started.elapsed()));
     }
@@ -5436,6 +5440,39 @@ fn remap_ducking(
     (!d.voices.is_empty() && !d.music.is_empty()).then_some(d)
 }
 
+/// Every few seconds, the stage numbers of the frame loop (`frame_stages`): logged when the
+/// frames took longer than their time (the 99th percentile of a whole frame), or always with
+/// `FERROCAST_FRAME_STAGES=1`, then started afresh.
+struct StagesLog {
+    budget_ms: f32,
+    every: bool,
+    last_ns: u64,
+}
+
+impl StagesLog {
+    const PERIOD_NS: u64 = 5_000_000_000;
+
+    fn new(frame_ns: u64) -> Self {
+        Self {
+            budget_ms: frame_ns as f32 / 1_000_000.0,
+            every: std::env::var_os("FERROCAST_FRAME_STAGES").is_some_and(|v| v != "0"),
+            last_ns: now_ns(),
+        }
+    }
+
+    fn tick(&mut self, now: u64) {
+        if now.saturating_sub(self.last_ns) < Self::PERIOD_NS {
+            return;
+        }
+        self.last_ns = now;
+        let (stats, forced) = crate::frame_stages::take_report();
+        let slow = stats.iter().any(|s| s.name == "total" && s.p99_ms > self.budget_ms);
+        if slow || self.every {
+            tracing::info!(stages = crate::frame_stages::summary(&stats, forced), "frame stages (mean/p99/max ms)");
+        }
+    }
+}
+
 /// The frame loop.
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -5454,6 +5491,7 @@ fn run(
     let frame_ns = config.frame_ns();
     let mut next = now_ns();
     let mut faults = 0u64;
+    let mut stages = StagesLog::new(frame_ns);
     while !stop.load(Ordering::Acquire) {
         let now = now_ns();
         if now < next {
@@ -5472,10 +5510,14 @@ fn run(
             // Pictures uploaded this frame are sent even when nothing drew (no preview, no
             // output), and what the card finished with is let go: without this, Direct3D and
             // Vulkan keep it all and run out of memory in minutes.
+            let tail = Timer::start();
             gpu.submit(std::iter::empty());
             let _ = gpu.device.poll(wgpu::PollType::Poll);
+            tail.sample_into_frame(Stage::Tail);
             ticket
         }));
+        crate::frame_stages::end_frame();
+        stages.tick(now_ns());
         if let Ok(Some((epoch, want))) = ok {
             sleep.apply(epoch, want);
         }
@@ -6344,7 +6386,9 @@ fn heal_outputs(st: &mut State) {
 }
 
 fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::SyncSender<Block>) {
+    let mut clock = Timer::start();
     let _ = gpu.device.poll(wgpu::PollType::Poll);
+    clock.lap(Stage::Poll);
     heal_outputs(st);
     if st.outputs.is_empty() {
         // Nothing encodes: the next output's time starts afresh.
@@ -6355,15 +6399,21 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
         if !(ready || flush || st.in_flight.len() > IN_FLIGHT) {
             break;
         }
+        if !ready && !flush {
+            // The card is behind by more than the frames allowed in flight: the loop waits for it below.
+            crate::frame_stages::note_forced_wait();
+        }
         let Some(e) = st.in_flight.pop_front() else { break };
         let InFlight { ts, blocks, outputs, taps, drawn, sides } = e;
         let sides_of = |id: u64| sides.iter().find(|(i, _)| *i == id).map_or(Sides::default(), |s| s.1);
         // A frame the card drew into a pooled surface stays one (no copy): the encoders share it,
         // and a tap that needs host bytes makes them once.
+        clock = Timer::start();
         let drawn: Vec<(Canvas, Result<crate::Drawn, String>)> = drawn
             .into_iter()
             .map(|(c, f)| (c, f.and_then(|p| gpu.finish_drawn(p).map_err(|e| e.to_string()))))
             .collect();
+        clock.lap(Stage::GpuWait);
         let mut failures: Vec<(u64, String)> = Vec::new();
         // Given up on (an error stays) or waiting to be made again: not fed meanwhile.
         let dead: Vec<u64> = st
@@ -6404,6 +6454,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let dt = t0.elapsed();
                         out_encoding += dt;
                         encoding += dt;
+                        crate::frame_stages::add(Stage::Encode, dt);
                     }
                     Err(e) => failed = Some(e.clone()),
                 }
@@ -6419,6 +6470,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let dt = t0.elapsed();
                         out_encoding += dt;
                         encoding += dt;
+                        crate::frame_stages::add(Stage::Encode, dt);
                     }
                 }
             }
@@ -6503,6 +6555,8 @@ fn frame(
 ) -> Option<(u64, bool)> {
     let rate = config.sample_rate;
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    crate::frame_stages::add(Stage::Lock, started.elapsed());
+    let mut clock = Timer::start();
     st.stats.skipped += behind;
     // Only what's on air is heard (and monitored), as libobs mixes its program's tree; the
     // rest still has its sound taken, so it doesn't pile up.
@@ -6800,6 +6854,7 @@ fn frame(
             }
         }
     }
+    clock.lap(Stage::Gather);
     let frozen = frozen(&st);
     for (id, f) in uploads {
         let Some(s) = st.sources.get_mut(&id) else { continue };
@@ -6849,6 +6904,7 @@ fn frame(
             unpin_stale_pending(s, now);
         }
     }
+    clock.lap(Stage::Upload);
     visualize(&mut st, &seen, gpu, audio_cmd, rate);
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -6879,6 +6935,7 @@ fn frame(
     while let Ok(b) = bridge_rx.try_recv() {
         blocks.push(b);
     }
+    clock.lap(Stage::Misc);
     if !st.outputs.is_empty() || !st.taps.is_empty() {
         // Each distinct canvas drawn once this frame (if it takes this one). The card reads them
         // back while the next frames are drawn (`deliver`): waiting for it here stalled the loop
@@ -6942,6 +6999,7 @@ fn frame(
             }
         }
         drawn.extend(extra);
+        clock.lap(Stage::Draw);
         let blocks = if st.outputs.is_empty() {
             for b in blocks {
                 let _ = recycle_tx.try_send(b);
@@ -6966,6 +7024,7 @@ fn frame(
     }
     deliver(&mut st, gpu, false, recycle_tx);
     let ms = started.elapsed().as_secs_f32() * 1000.0;
+    crate::frame_stages::add(Stage::Total, started.elapsed());
     st.stats.frames += 1;
     st.stats.frame_ms = ms;
     st.stats.worst_ms = st.stats.worst_ms.max(ms);
