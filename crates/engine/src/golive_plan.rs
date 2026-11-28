@@ -294,6 +294,9 @@ pub(crate) fn select_eb_extra_tracks(plan: &ferrocast_golive::twitch_eb::Plan, o
 pub struct TwitchEbSpec {
     pub top_key: EncodeKey,
     pub extra_tracks: Vec<(u32, u32, u32)>,
+    /// True when the set comes from Twitch's own answer (or is already running). Such a set is never
+    /// trimmed or extended by the planner: only an estimate made before asking Twitch may be.
+    pub issued: bool,
 }
 
 impl TwitchEbSpec {
@@ -326,7 +329,12 @@ impl TwitchEbSpec {
             audio_kbps: main.audio_kbps,
         };
         let extra_tracks = select_eb_extra_tracks(plan, enc0.height);
-        Some(Self { top_key, extra_tracks })
+        Some(Self { top_key, extra_tracks, issued: true })
+    }
+
+    /// The set a Twitch stream is already running with (kept as it is until the next stream).
+    pub fn running(top_key: EncodeKey, extra_tracks: Vec<(u32, u32, u32)>) -> Self {
+        Self { top_key, extra_tracks, issued: true }
     }
 
     /// Pre-stream estimate before `GetClientConfiguration` has been fetched.
@@ -335,8 +343,37 @@ impl TwitchEbSpec {
         let top_key = fitted.map_or_else(|_| main.as_key(), |f| f.key);
         let extra_tracks =
             [(1280, 720, 3_000), (852, 480, 1_500)].into_iter().filter(|&(_, h, _)| h < top_key.height).collect();
-        Self { top_key, extra_tracks }
+        Self { top_key, extra_tracks, issued: false }
     }
+}
+
+/// How many Twitch Enhanced Broadcasting tracks (the top picture included) this PC can run next to the
+/// other encodes, to ask Twitch for in its configuration request (`maximum_video_tracks`) so that
+/// Twitch itself hands out a set that fits. `None` when Twitch's destination is not part of the plan.
+pub fn eb_track_allowance(input: &PlannerInput) -> Option<u32> {
+    let base = input.twitch_eb.clone().filter(|s| !s.issued).unwrap_or_else(|| TwitchEbSpec::estimated(&input.main));
+    let top_h = base.top_key.height;
+    let spec = TwitchEbSpec {
+        extra_tracks: [(1280, 720, 3_000), (852, 480, 1_500), (640, 360, 800), (426, 240, 400)]
+            .into_iter()
+            .filter(|&(_, h, _)| h < top_h)
+            .collect(),
+        issued: false,
+        ..base
+    };
+    let plan = plan_encodes(&PlannerInput { twitch_eb: Some(spec), ..input.clone() });
+    let eb = plan.groups.iter().find(|g| g.is_twitch_eb)?;
+    u32::try_from(1 + eb.extra_tracks.len()).ok()
+}
+
+/// True when the set Twitch handed out can run on this PC: the plan with it is not over budget (a set
+/// with no extra tracks costs nothing beyond a plain Twitch stream, so it always fits). A set that does
+/// not fit is not trimmed (it is not ours to change): the stream goes out without it instead, which needs
+/// fewer encodes than any part of it would.
+pub fn eb_issued_set_fits(input: &PlannerInput, issued: &TwitchEbSpec) -> bool {
+    issued.extra_tracks.is_empty()
+        || plan_encodes(&PlannerInput { twitch_eb: Some(issued.clone()), ..input.clone() }).budget.status
+            != BudgetStatus::Over
 }
 
 fn codec_from_encoder_name(kind: &str) -> Option<VideoCodec> {
@@ -1460,7 +1497,9 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
         coalesce_pass(&mut working, &mut groups, &main_eff, &vertical_base, &eb_extra, input, true);
     }
     let mut dropped_eb_tracks: Vec<(u32, u32, u32)> = Vec::new();
-    while is_over(&groups) && !eb_extra.is_empty() {
+    // Only an estimate may be trimmed: a set Twitch handed out (or one already running) is sent whole or not at all.
+    let eb_trimmable = eb_spec.as_ref().is_some_and(|s| !s.issued);
+    while eb_trimmable && is_over(&groups) && !eb_extra.is_empty() {
         if let Some(t) = eb_extra.pop() {
             dropped_eb_tracks.push(t);
         }
@@ -1764,6 +1803,63 @@ mod tests {
         assert_eq!(twitch.shared_with, vec!["Kick"]);
         assert!(kick.coalesced && twitch.coalesced);
         assert!(plan.destinations["youtube_vertical"].shared_with.is_empty());
+    }
+
+    #[test]
+    fn eb_track_allowance_is_what_the_trimmed_plan_keeps_and_is_asked_of_twitch() {
+        // 4 encodes: main, Kick, vertical, Twitch's top picture -> only the top track fits.
+        assert_eq!(eb_track_allowance(&owner_382_input(5)), Some(1));
+        // 5 encodes: one more version fits.
+        assert_eq!(eb_track_allowance(&owner_382_input(6)), Some(2));
+        // Plenty of room: everything Ferrocast would ask for.
+        assert_eq!(eb_track_allowance(&owner_382_input(16)), Some(5));
+        // No Twitch Enhanced Broadcasting in the plan: nothing to ask.
+        let mut none = owner_382_input(5);
+        none.destinations.retain(|d| d.id != "twitch");
+        assert_eq!(eb_track_allowance(&none), None);
+    }
+
+    #[test]
+    fn a_set_twitch_handed_out_is_never_trimmed_by_the_planner() {
+        let mut input = owner_382_input(5);
+        let issued = TwitchEbSpec {
+            top_key: TwitchEbSpec::estimated(&input.main).top_key,
+            extra_tracks: vec![(1280, 720, 3_000), (852, 480, 1_500)],
+            issued: true,
+        };
+        input.twitch_eb = Some(issued.clone());
+        let plan = plan_encodes(&input);
+        let eb = plan.groups.iter().find(|g| g.is_twitch_eb).unwrap();
+        assert_eq!(eb.extra_tracks, issued.extra_tracks, "sent whole or not at all");
+        assert!(plan.destinations["twitch"].note.is_none());
+        // It does not fit this PC (6 of 4): the engine then
+        // goes out without Enhanced Broadcasting instead of sending a set Twitch did not assign.
+        assert!(!eb_issued_set_fits(&input, &issued));
+        assert!(eb_issued_set_fits(&owner_382_input(16), &issued));
+        // Over budget even without its extras: sending any of them only makes it worse, so it is refused too.
+        assert!(!eb_issued_set_fits(&owner_382_input(3), &issued));
+        // A set with no extra tracks is a plain Twitch stream: nothing to refuse.
+        let bare = TwitchEbSpec { extra_tracks: Vec::new(), ..issued.clone() };
+        assert!(eb_issued_set_fits(&owner_382_input(3), &bare));
+    }
+
+    #[test]
+    fn a_replan_on_a_running_twitch_stream_keeps_its_tracks() {
+        // The stream started with 720p only. Re-planning (a platform added, a budget change) must neither
+        // add 480p back nor drop 720p, however tight or roomy the budget is.
+        let running_top = TwitchEbSpec::estimated(&owner_382_input(5).main).top_key;
+        for sessions in [3, 5, 6, 16] {
+            let mut input = owner_382_input(sessions);
+            input.twitch_eb = Some(TwitchEbSpec::running(running_top.clone(), vec![(1280, 720, 3_000)]));
+            let plan = plan_encodes(&input);
+            let eb = plan.groups.iter().find(|g| g.is_twitch_eb).unwrap();
+            assert_eq!(eb.extra_tracks, vec![(1280, 720, 3_000)], "{sessions} sessions");
+        }
+        // A stream running without Enhanced Broadcasting's extras stays plain on a roomy PC.
+        let mut input = owner_382_input(16);
+        input.twitch_eb = Some(TwitchEbSpec::running(running_top, Vec::new()));
+        let plan = plan_encodes(&input);
+        assert!(plan.groups.iter().find(|g| g.is_twitch_eb).unwrap().extra_tracks.is_empty());
     }
 
     #[test]
@@ -2274,7 +2370,11 @@ mod tests {
             vertical_cut: false,
             destinations: vec![tw],
             ignore_service_limits: false,
-            twitch_eb: Some(TwitchEbSpec { top_key: main.as_key(), extra_tracks: vec![(1280, 720, 3_000)] }),
+            twitch_eb: Some(TwitchEbSpec {
+                top_key: main.as_key(),
+                extra_tracks: vec![(1280, 720, 3_000)],
+                issued: true,
+            }),
             whip_simulcast: false,
             budget: PcBudget::apple_silicon(2),
         });
@@ -2351,7 +2451,11 @@ mod tests {
             vertical_cut: false,
             destinations: vec![tw_eb],
             ignore_service_limits: false,
-            twitch_eb: Some(TwitchEbSpec { top_key: main.as_key(), extra_tracks: vec![(1280, 720, 3_000)] }),
+            twitch_eb: Some(TwitchEbSpec {
+                top_key: main.as_key(),
+                extra_tracks: vec![(1280, 720, 3_000)],
+                issued: true,
+            }),
             whip_simulcast: false,
             budget,
         });

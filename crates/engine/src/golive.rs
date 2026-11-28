@@ -1517,7 +1517,17 @@ impl Engine {
                 )
             })
             .collect();
-        let twitch_eb = enhanced_plan.as_ref().and_then(|p| TwitchEbSpec::from_plan(p, &main));
+        let twitch_eb = enhanced_plan.as_ref().and_then(|p| TwitchEbSpec::from_plan(p, &main)).or_else(|| {
+            // While streaming, Twitch's tracks stay exactly as the stream started with them: a re-plan
+            // never adds or removes one on a running stream (a change waits for the next stream).
+            g.studio_live.load(std::sync::atomic::Ordering::Acquire).then(|| {
+                let running_eb = lock(&g.active_groups).values().find(|s| s.is_twitch_eb).cloned();
+                match running_eb {
+                    Some(s) => TwitchEbSpec::running(s.key, s.extra_tracks),
+                    None => TwitchEbSpec::running(TwitchEbSpec::estimated(&main).top_key, Vec::new()),
+                }
+            })
+        });
         let host_info = g.cached_host_budget.read().unwrap_or_else(|p| p.into_inner()).clone();
         let vertical_wanted = host_info.as_ref().is_some_and(|i| i.vertical_on)
             || (cfg.vertical_source == VerticalSource::Canvas
@@ -4323,6 +4333,12 @@ impl Engine {
             Err(e) => return off(format!("Twitch's stream key couldn't be read ({e}).")),
         };
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        // Tell Twitch how many tracks this PC can run next to its other encodes (`maximum_video_tracks`),
+        // so Twitch hands out a set that fits. The set it hands out is then sent whole or not at all.
+        let budget = self.refresh_pc_budget().await;
+        let studio = self.current_studio_cap_config().await;
+        let planner_in = self.planner_input_for(&self.golive_config(), &studio, budget);
+        let allowance = crate::golive_plan::eb_track_allowance(&planner_in);
         let ask = twitch_eb::Ask {
             stream_key: key,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -4334,7 +4350,7 @@ impl Engine {
             fps: (fps.max(1), 1),
             vod_track_audio: vod,
             max_bitrate_kbps: None,
-            max_tracks: Some(twitch_eb::MAX_TRACKS),
+            max_tracks: Some(allowance.map_or(twitch_eb::MAX_TRACKS, |a| a.clamp(1, twitch_eb::MAX_TRACKS))),
             audio_rate: 48_000,
             audio_channels: 2,
             capabilities: serde_json::json!({
@@ -4345,6 +4361,13 @@ impl Engine {
         let client = reqwest::Client::new();
         match twitch_eb::fetch(&client, &ask).await {
             Ok(plan) => {
+                let fits = TwitchEbSpec::from_plan(&plan, &planner_in.main)
+                    .is_none_or(|spec| crate::golive_plan::eb_issued_set_fits(&planner_in, &spec));
+                if !fits {
+                    // Twitch gave more than this PC can run, and a smaller set is not one Twitch handed
+                    // out: go out as one plain Twitch stream instead.
+                    return off("this PC can't run all the versions Twitch asked for at once.".into());
+                }
                 // The main picture is track 0; Twitch's smaller ones follow (even sides, a few).
                 let tracks = crate::golive_plan::select_eb_extra_tracks(&plan, out.1);
                 tracing::info!(config = %plan.config_id, qualities = tracks.len() + 1, "Twitch Enhanced Broadcasting");
@@ -7040,7 +7063,8 @@ fn legacy_light_equiv_quality(
         })
 }
 
-enum LiveTransitionReject {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LiveTransitionReject {
     PeerDisrupted,
     MutatesLiveGroup(GroupId),
     SharedCapFallback(Canvas),
@@ -7048,7 +7072,7 @@ enum LiveTransitionReject {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_live_plan_transition(
+pub(crate) fn check_live_plan_transition(
     candidate_id: Option<&str>,
     changed_ids: &[&str],
     plan: &EncodePlan,
@@ -7075,7 +7099,7 @@ fn check_live_plan_transition(
     }
     for pg in &plan.groups {
         if let Some(live) = active_groups.iter().find(|s| s.id == pg.id)
-            && live.key != pg.key
+            && (live.key != pg.key || live.extra_tracks != pg.extra_tracks)
         {
             return Err(LiveTransitionReject::MutatesLiveGroup(pg.id.clone()));
         }

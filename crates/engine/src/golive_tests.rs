@@ -10247,3 +10247,127 @@ async fn viewers_stay_steady_during_quality_switch_drain_and_wake_on_midstream_t
     e.studio_stream(false).await.unwrap();
     let _ = Canvas::Main;
 }
+
+/// A re-plan while the Studio streams keeps Twitch Enhanced Broadcasting's tracks as the stream started
+/// with them (also with none), and the live-transition check refuses a plan that would change them.
+#[tokio::test]
+async fn a_replan_while_live_keeps_the_running_twitch_enhanced_tracks() {
+    use crate::golive_plan::{PcBudget, TwitchEbSpec};
+    let (e, _dir) = engine().await;
+    let eb_key = ferrocast_golive::probe::EncodeKey {
+        canvas: crate::golive::Canvas::Main,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        fps_ntsc: false,
+        kbps: 6_000,
+        codec: ferrocast_golive::flv::VideoCodec::H264,
+        keyframe_s: 2,
+        strict_cbr: true,
+        no_bframes: false,
+        audio_kbps: 160,
+    };
+    // Live, the stream started with Twitch's top picture and one smaller version.
+    e.set_studio_live(true);
+    e.set_active_group_for_test(crate::studio_host::EncodeGroupSpec {
+        id: "twitch_eb".into(),
+        key: eb_key.clone(),
+        extra_tracks: vec![(1280, 720, 3_000)],
+        vod_track: false,
+        is_light: false,
+        is_twitch_eb: true,
+        cap_kbps: None,
+    });
+    let input = e.golive_planner_input(PcBudget::unknown());
+    assert_eq!(input.twitch_eb, Some(TwitchEbSpec::running(eb_key, vec![(1280, 720, 3_000)])));
+
+    // Live with no Enhanced Broadcasting running (it was off at start): nothing is added mid-stream.
+    let (e2, _dir2) = engine().await;
+    e2.set_studio_live(true);
+    let input = e2.golive_planner_input(PcBudget::unknown());
+    let spec = input.twitch_eb.expect("pinned while live");
+    assert!(spec.issued && spec.extra_tracks.is_empty(), "{spec:?}");
+
+    // Not live: the estimate is used (and may be trimmed to the PC).
+    let (e3, _dir3) = engine().await;
+    assert!(e3.golive_planner_input(PcBudget::unknown()).twitch_eb.is_none());
+}
+
+/// The live-transition check refuses any plan whose Twitch track set differs from the running one.
+#[test]
+fn live_transition_refuses_a_changed_twitch_track_set() {
+    use crate::golive::{LiveTransitionReject, check_live_plan_transition};
+    use crate::golive_plan::{
+        BudgetCheck, BudgetSource, BudgetStatus, EncodeGroup, EncodePlan, GROUP_TWITCH_EB, PcBudget,
+    };
+    let key = ferrocast_golive::probe::EncodeKey {
+        canvas: crate::golive::Canvas::Main,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        fps_ntsc: false,
+        kbps: 6_000,
+        codec: ferrocast_golive::flv::VideoCodec::H264,
+        keyframe_s: 2,
+        strict_cbr: true,
+        no_bframes: false,
+        audio_kbps: 160,
+    };
+    let live = crate::studio_host::EncodeGroupSpec {
+        id: GROUP_TWITCH_EB.into(),
+        key: key.clone(),
+        extra_tracks: vec![(1280, 720, 3_000)],
+        vod_track: false,
+        is_light: false,
+        is_twitch_eb: true,
+        cap_kbps: None,
+    };
+    let plan_with = |extra: Vec<(u32, u32, u32)>| EncodePlan {
+        main: key.clone(),
+        vertical: None,
+        groups: vec![EncodeGroup {
+            id: GROUP_TWITCH_EB.into(),
+            key: key.clone(),
+            members: vec!["twitch".into()],
+            extra_tracks: extra,
+            vod_track: false,
+            is_light: false,
+            is_twitch_eb: true,
+            cap_kbps: None,
+        }],
+        destinations: Default::default(),
+        budget: BudgetCheck {
+            status: BudgetStatus::Ok,
+            source: BudgetSource::Unknown,
+            used_mpx_s: 0.0,
+            limit_mpx_s: None,
+            used_sessions: 0,
+            max_sessions: None,
+            note: None,
+        },
+    };
+    let main = ferrocast_golive::probe::MainEncode::from_canvas(
+        crate::golive::Canvas::Main,
+        1920,
+        1080,
+        60,
+        6_000,
+        ferrocast_golive::flv::VideoCodec::H264,
+    );
+    let check = |extra| {
+        check_live_plan_transition(
+            None,
+            &[],
+            &plan_with(extra),
+            None,
+            std::slice::from_ref(&live),
+            &[],
+            &main,
+            &PcBudget::unknown(),
+        )
+    };
+    assert_eq!(check(vec![(1280, 720, 3_000)]), Ok(()));
+    let mutates = Err(LiveTransitionReject::MutatesLiveGroup(GROUP_TWITCH_EB.into()));
+    assert_eq!(check(Vec::new()), mutates, "a running track dropped");
+    assert_eq!(check(vec![(1280, 720, 3_000), (852, 480, 1_500)]), mutates, "a track added");
+}
