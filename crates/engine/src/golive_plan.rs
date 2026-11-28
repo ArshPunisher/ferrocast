@@ -877,15 +877,28 @@ fn join_names(names: &[String]) -> String {
     }
 }
 
+/// True when `a` and `b` carry the same picture quality (size, frame rate, bitrate, codec), ignoring
+/// container-level details such as audio bitrate, keyframe interval or CBR flags.
+fn same_picture_quality(a: &EncodeKey, b: &EncodeKey) -> bool {
+    (a.canvas, a.width, a.height, a.fps, a.kbps, a.codec) == (b.canvas, b.width, b.height, b.fps, b.kbps, b.codec)
+}
+
+/// True for a "Match main" destination whose encode carries the full main picture quality: the main
+/// stream is within the platform's limits, so only container details (audio, keyframes) may differ.
+fn keeps_full_quality(d: &WorkingDest, base: &MainEncode) -> bool {
+    d.is_same_as_main && !d.is_eb && !d.is_manual_light && same_picture_quality(&d.key, &base.as_key())
+}
+
 fn coalesce_pass(
     dests: &mut [WorkingDest],
     groups: &mut Vec<WorkingGroup>,
     main: &MainEncode,
     vertical: &MainEncode,
     eb_extra: &[(u32, u32, u32)],
-    ignore_service_limits: bool,
-    budget: &PcBudget,
+    input: &PlannerInput,
+    protect_full_quality: bool,
 ) {
+    let (ignore_service_limits, budget) = (input.ignore_service_limits, &input.budget);
     while evaluate_budget(groups, main, budget).status == BudgetStatus::Over {
         let mut best: Option<(bool, u32, usize, usize, EncodeKey)> = None;
         for (di, donor) in groups.iter().enumerate() {
@@ -932,6 +945,16 @@ fn coalesce_pass(
                     .chain(target.members.iter())
                     .all(|&idx| key_satisfies_member(&merged, &dests[idx], ignore_service_limits));
                 if !ok_all {
+                    continue;
+                }
+                if protect_full_quality
+                    && donor.members.iter().chain(target.members.iter()).any(|&idx| {
+                        let base = if dests[idx].input.canvas == Canvas::Vertical { vertical } else { main };
+                        keeps_full_quality(&dests[idx], base) && !same_picture_quality(&merged, &dests[idx].key)
+                    })
+                {
+                    // A destination on "Match main" that can take the main picture as it is must not be
+                    // pulled down to another platform's cap while a cheaper way to fit the budget exists.
                     continue;
                 }
                 let kbps_loss = donor.key.kbps.max(target.key.kbps).saturating_sub(merged.kbps);
@@ -1098,6 +1121,14 @@ fn shared_cap_detail(budget: &PcBudget) -> String {
     }
 }
 
+/// Explains why Twitch Enhanced Broadcasting is sending fewer smaller versions than Twitch asked for.
+fn eb_trim_note(dropped: &[(u32, u32, u32)]) -> String {
+    let mut heights: Vec<u32> = dropped.iter().map(|&(_, h, _)| h).collect();
+    heights.sort_unstable_by(|a, b| b.cmp(a));
+    let list = heights.iter().map(|h| format!("{h}p")).collect::<Vec<_>>().join(", ");
+    format!("Twitch's smaller versions ({list}) are off so everything fits your PC's encoder.")
+}
+
 fn shared_cap_pass(
     dests: &mut [WorkingDest],
     groups: &mut Vec<WorkingGroup>,
@@ -1151,13 +1182,34 @@ fn shared_cap_pass(
         let rate = probe::bitrate_chip(shared_key.kbps);
         let detail = shared_cap_detail(&input.budget);
         for &idx in &same_indices {
+            // Only a destination the budget actually changes is "capped by the budget": its picture
+            // changes, or it was already merged down to fit. One that already matched the shared encode
+            // because of its own platform limit keeps its own notes and gets no budget warning.
+            let affected = changed && (dests[idx].key != shared_key || dests[idx].coalesced);
+            let unchanged_capped = dests[idx].capped.clone();
+            let unchanged_auto_fitted = dests[idx].auto_fitted;
             dests[idx].group_id = target_group_id.to_string();
             dests[idx].key = shared_key.clone();
             dests[idx].separate_encode = false;
             dests[idx].coalesced = false;
-            dests[idx].shared_cap_fallback = changed;
-            dests[idx].auto_fitted = changed;
-            dests[idx].capped = changed.then(|| CappedInfo {
+            if !changed {
+                dests[idx].shared_cap_fallback = false;
+                dests[idx].auto_fitted = false;
+                dests[idx].capped = None;
+                continue;
+            }
+            if !affected {
+                dests[idx].shared_cap_fallback = false;
+                dests[idx].auto_fitted = unchanged_auto_fitted;
+                dests[idx].capped = unchanged_capped.map(|mut c| {
+                    c.separate_encode = false;
+                    c
+                });
+                continue;
+            }
+            dests[idx].shared_cap_fallback = true;
+            dests[idx].auto_fitted = true;
+            dests[idx].capped = Some(CappedInfo {
                 kbps: shared_key.kbps,
                 resolution: Some((shared_key.width, shared_key.height)),
                 fps: Some(shared_key.fps),
@@ -1328,7 +1380,7 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
             && !d.wants_light_flag()
     });
     let eb_spec = has_active_eb.then(|| input.twitch_eb.clone().unwrap_or_else(|| TwitchEbSpec::estimated(&main_eff)));
-    let eb_extra: Vec<(u32, u32, u32)> = eb_spec.as_ref().map_or_else(Vec::new, |s| s.extra_tracks.clone());
+    let mut eb_extra: Vec<(u32, u32, u32)> = eb_spec.as_ref().map_or_else(Vec::new, |s| s.extra_tracks.clone());
 
     let mut working: Vec<WorkingDest> = Vec::new();
     for d in &input.destinations {
@@ -1397,16 +1449,25 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
     }
 
     let mut groups = rebuild_groups(&working, &eb_extra);
-    if evaluate_budget(&groups, &main_eff, &input.budget).status == BudgetStatus::Over {
-        coalesce_pass(
-            &mut working,
-            &mut groups,
-            &main_eff,
-            &vertical_base,
-            &eb_extra,
-            input.ignore_service_limits,
-            &input.budget,
-        );
+    let is_over =
+        |groups: &[WorkingGroup]| evaluate_budget(groups, &main_eff, &input.budget).status == BudgetStatus::Over;
+    // When the PC budget is short, give up things in this order, so the main picture is touched last:
+    //   1. merge capped platforms with each other (a destination that carries the full main picture stays put),
+    //   2. drop Twitch Enhanced Broadcasting's smaller versions, lowest first,
+    //   3. merge into groups that carry the full main picture (Pass 1 proper),
+    //   4. shared-cap fallback: everything on "Match main" shares one lowered encode.
+    if is_over(&groups) {
+        coalesce_pass(&mut working, &mut groups, &main_eff, &vertical_base, &eb_extra, input, true);
+    }
+    let mut dropped_eb_tracks: Vec<(u32, u32, u32)> = Vec::new();
+    while is_over(&groups) && !eb_extra.is_empty() {
+        if let Some(t) = eb_extra.pop() {
+            dropped_eb_tracks.push(t);
+        }
+        groups = rebuild_groups(&working, &eb_extra);
+    }
+    if is_over(&groups) {
+        coalesce_pass(&mut working, &mut groups, &main_eff, &vertical_base, &eb_extra, input, false);
     }
     if evaluate_budget(&groups, &main_eff, &input.budget).status == BudgetStatus::Over {
         let mut eff_input = input.clone();
@@ -1433,6 +1494,7 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
             .then(|| d.limit.as_ref().and_then(|lim| lim.recommendation_note(d.key.width, d.key.height, d.key.fps)))
             .flatten()
             .or_else(|| d.note.clone().filter(|_| d.limit.is_none()));
+        let note = if d.is_eb && !dropped_eb_tracks.is_empty() { Some(eb_trim_note(&dropped_eb_tracks)) } else { note };
         dest_map.insert(
             d.input.id.clone(),
             PlannedDestination {
@@ -1562,6 +1624,146 @@ mod tests {
         );
         assert!(twitch.separate_encode);
         assert_eq!(twitch.note.as_deref(), Some("Above Twitch's recommended 1080p"));
+    }
+
+    /// The owner's 3.8.1 setup: 1440p60 at 15 Mbps, Twitch Enhanced Broadcasting, YouTube and Kick on
+    /// "Match main", YouTube Shorts live on the vertical canvas, a PC that runs 4 stream encodes at once.
+    fn owner_382_input(max_sessions: u32) -> PlannerInput {
+        let main = MainEncode::from_canvas(Canvas::Main, 2560, 1440, 60, 15_000, VideoCodec::H264);
+        let vertical = MainEncode::from_canvas(Canvas::Vertical, 1080, 1920, 60, 15_000, VideoCodec::H264);
+        let mut twitch = dest("twitch", "Twitch", Service::Twitch, Canvas::Main);
+        twitch.enhanced = true;
+        PlannerInput {
+            main,
+            vertical: Some(vertical),
+            vertical_cut: false,
+            destinations: vec![
+                dest("youtube", "YouTube", Service::Youtube, Canvas::Main),
+                dest("kick", "Kick", Service::Kick, Canvas::Main),
+                twitch,
+                dest("youtube_vertical", "YouTube Shorts live", Service::Youtube, Canvas::Vertical),
+            ],
+            ignore_service_limits: false,
+            // Before going live the engine only has the estimate: top 1440p60 at 6 Mbps + 720p + 480p.
+            twitch_eb: None,
+            whip_simulcast: false,
+            budget: PcBudget {
+                source: BudgetSource::NvencDefault,
+                limit_mpx_s: Some(2_000.0),
+                max_sessions: Some(max_sessions),
+                reserve_spare_session: true,
+                ..PcBudget::unknown()
+            },
+        }
+    }
+
+    #[test]
+    fn owner_setup_keeps_match_main_youtube_at_full_quality_and_trims_twitch_eb_first() {
+        // 5 sessions - 1 spare = 4. Needed: main + vertical + Kick + Twitch top = 4, plus 2 EB versions = 6.
+        // Before 3.8.2 the planner pulled YouTube and Kick down to a shared 1080p60 8 Mbps and the plan was
+        // STILL over budget (5 of 4), because the EB versions kept their sessions.
+        let plan = plan_encodes(&owner_382_input(5));
+        assert_eq!(plan.budget.status, BudgetStatus::Ok, "{:?}", plan.budget);
+        assert_eq!((plan.budget.used_sessions, plan.budget.max_sessions), (4, Some(4)));
+
+        let yt = &plan.destinations["youtube"];
+        assert_eq!(yt.group_id, GROUP_MAIN);
+        assert_eq!((yt.key.width, yt.key.height, yt.key.fps, yt.key.kbps), (2560, 1440, 60, 15_000));
+        assert!(!yt.shared_cap_fallback && !yt.auto_fitted && yt.capped.is_none() && yt.shared_with.is_empty());
+
+        let kick = &plan.destinations["kick"];
+        assert_ne!(kick.group_id, GROUP_MAIN);
+        assert_eq!((kick.key.width, kick.key.height, kick.key.kbps), (1920, 1080, 8_000));
+        assert!(kick.shared_with.is_empty() && !kick.shared_cap_fallback && !kick.coalesced);
+
+        let eb = plan.groups.iter().find(|g| g.id == GROUP_TWITCH_EB).unwrap();
+        assert_eq!((eb.key.width, eb.key.height, eb.key.kbps), (2560, 1440, 6_000));
+        assert!(eb.extra_tracks.is_empty(), "both smaller versions are off: {:?}", eb.extra_tracks);
+        let note = plan.destinations["twitch"].note.as_deref().unwrap_or_default();
+        assert!(note.contains("720p, 480p") && note.contains("fits your PC"), "{note}");
+
+        let vertical = &plan.destinations["youtube_vertical"];
+        assert_eq!(vertical.group_id, GROUP_VERTICAL);
+        assert!(!vertical.shared_cap_fallback);
+        assert!(plan.destinations.values().all(|d| !d.shared_cap_fallback));
+    }
+
+    #[test]
+    fn owner_setup_with_one_spare_session_keeps_the_highest_twitch_eb_version() {
+        // 6 sessions - 1 spare = 5: one EB version fits, the lowest one goes first.
+        let plan = plan_encodes(&owner_382_input(6));
+        assert_eq!(plan.budget.status, BudgetStatus::Ok, "{:?}", plan.budget);
+        assert_eq!(plan.budget.used_sessions, 5);
+        let eb = plan.groups.iter().find(|g| g.id == GROUP_TWITCH_EB).unwrap();
+        assert_eq!(eb.extra_tracks, vec![(1280, 720, 3_000)]);
+        assert!(plan.destinations["twitch"].note.as_deref().is_some_and(|n| n.contains("(480p)")));
+        assert!(plan.destinations.values().all(|d| !d.shared_cap_fallback));
+        assert_eq!(plan.destinations["youtube"].key.kbps, 15_000);
+    }
+
+    #[test]
+    fn owner_setup_on_a_three_encode_pc_caps_only_the_destinations_the_cap_changes() {
+        // 4 sessions - 1 spare = 3: with the EB versions off there is still no way to keep main, Kick,
+        // Twitch and the vertical picture apart, so the shared-cap fallback is the last resort. YouTube is
+        // the one that is lowered (to Kick's 1080p60); Kick already runs that picture and gets no warning.
+        let plan = plan_encodes(&owner_382_input(4));
+        assert_eq!(plan.budget.status, BudgetStatus::Ok, "{:?}", plan.budget);
+        let yt = &plan.destinations["youtube"];
+        let kick = &plan.destinations["kick"];
+        assert_eq!(yt.group_id, kick.group_id);
+        assert_eq!((yt.key.width, yt.key.height, yt.key.kbps), (1920, 1080, 8_000));
+        assert!(yt.shared_cap_fallback && yt.capped.as_ref().is_some_and(|c| c.summary.starts_with("Shared cap:")));
+        assert_eq!(yt.shared_with, vec!["Kick"]);
+        assert!(!kick.shared_cap_fallback, "Kick's picture did not change, so it is not budget-capped");
+        assert_eq!(kick.shared_with, vec!["YouTube"]);
+        assert!(!plan.destinations["twitch"].shared_cap_fallback);
+        assert!(!plan.destinations["youtube_vertical"].shared_cap_fallback);
+    }
+
+    #[test]
+    fn match_main_destination_that_only_differs_in_audio_is_not_merged_down_to_twitch() {
+        // The main stream carries 192 kbps audio, YouTube takes 160, so YouTube's encode is "auto-fitted"
+        // although its picture is exactly the main one. With a recording taking a session the budget is
+        // short by one: merging YouTube into Twitch's 1440p60 6 Mbps used to win (nothing changed in size)
+        // and cost YouTube 9 Mbps. Kick and Twitch share 1080p60 6 Mbps instead.
+        let mut main = MainEncode::from_canvas(Canvas::Main, 2560, 1440, 60, 15_000, VideoCodec::H264);
+        main.audio_kbps = 192;
+        let mut vertical = MainEncode::from_canvas(Canvas::Vertical, 1080, 1920, 60, 15_000, VideoCodec::H264);
+        vertical.audio_kbps = 192;
+        let plan = plan_encodes(&PlannerInput {
+            main,
+            vertical: Some(vertical),
+            vertical_cut: false,
+            destinations: vec![
+                dest("youtube", "YouTube", Service::Youtube, Canvas::Main),
+                dest("kick", "Kick", Service::Kick, Canvas::Main),
+                dest("twitch", "Twitch", Service::Twitch, Canvas::Main),
+                dest("youtube_vertical", "YouTube Shorts live", Service::Youtube, Canvas::Vertical),
+            ],
+            ignore_service_limits: false,
+            twitch_eb: None,
+            whip_simulcast: false,
+            budget: PcBudget {
+                source: BudgetSource::NvencDefault,
+                limit_mpx_s: Some(2_000.0),
+                max_sessions: Some(5),
+                reserve_spare_session: true,
+                extra_sessions: 1,
+                ..PcBudget::unknown()
+            },
+        });
+        assert_eq!(plan.budget.status, BudgetStatus::Ok, "{:?}", plan.budget);
+        let yt = &plan.destinations["youtube"];
+        assert_eq!((yt.key.width, yt.key.height, yt.key.fps, yt.key.kbps), (2560, 1440, 60, 15_000));
+        assert!(yt.shared_with.is_empty() && !yt.coalesced && !yt.shared_cap_fallback);
+        let kick = &plan.destinations["kick"];
+        let twitch = &plan.destinations["twitch"];
+        assert_eq!(kick.group_id, twitch.group_id);
+        assert_eq!((kick.key.width, kick.key.height, kick.key.fps, kick.key.kbps), (1920, 1080, 60, 6_000));
+        assert_eq!(kick.shared_with, vec!["Twitch"]);
+        assert_eq!(twitch.shared_with, vec!["Kick"]);
+        assert!(kick.coalesced && twitch.coalesced);
+        assert!(plan.destinations["youtube_vertical"].shared_with.is_empty());
     }
 
     #[test]
