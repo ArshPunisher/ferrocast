@@ -475,18 +475,12 @@ fn write_everywhere(src: &mut Value, main: bool, vertical: bool) {
     }
 }
 
-/// The scenes and groups that belong to the vertical picture: its scenes, and the groups and
-/// scenes they show.
-fn vertical_homes(d: &Value) -> std::collections::HashSet<String> {
-    let mut homes: std::collections::HashSet<String> = d
-        .pointer("/ferrocast/vertical/scene_order")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|o| o.get("name").and_then(Value::as_str).map(String::from))
-        .collect();
+/// The scenes and groups a picture reaches: its scenes (`roots`) and, down through them, the
+/// groups and scenes they show.
+fn homes_from(d: &Value, roots: Vec<String>) -> std::collections::HashSet<String> {
+    let mut homes: std::collections::HashSet<String> = roots.iter().cloned().collect();
     let sources = d.get("sources").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut todo: Vec<String> = homes.iter().cloned().collect();
+    let mut todo = roots;
     while let Some(h) = todo.pop() {
         let Some(home) = sources.iter().find(|s| is_scene(s) && name_of(s) == h) else { continue };
         for it in home.pointer("/settings/items").and_then(Value::as_array).into_iter().flatten() {
@@ -499,13 +493,35 @@ fn vertical_homes(d: &Value) -> std::collections::HashSet<String> {
     homes
 }
 
+/// What the scenes and groups of one picture (`vertical`, else main) reach.
+fn picture_homes(d: &Value, vertical: bool) -> std::collections::HashSet<String> {
+    let roots = if vertical {
+        d.pointer("/ferrocast/vertical/scene_order")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.get("name").and_then(Value::as_str).map(String::from))
+            .collect()
+    } else {
+        main_scenes(d)
+    };
+    homes_from(d, roots)
+}
+
 /// Takes every scene item showing the source `name` out of the scenes (and groups) of one
-/// picture (`Some(true)` vertical, `Some(false)` main) or of both (None).
+/// picture (`Some(true)` vertical, `Some(false)` main) or of both (None). A scene or group the
+/// other picture reaches too (a vertical scene that shows a main scene) is left as it is: that
+/// picture still shows it there.
 fn remove_items_named(d: &mut Value, name: &str, only: Option<bool>) {
-    let tall = vertical_homes(d);
+    let (mine, other) = match only {
+        Some(tall) => (Some(picture_homes(d, tall)), picture_homes(d, !tall)),
+        None => (None, std::collections::HashSet::new()),
+    };
     let Some(list) = d.get_mut("sources").and_then(Value::as_array_mut) else { return };
     for home in list.iter_mut().filter(|s| is_scene(s)) {
-        if only.is_some_and(|v| v != tall.contains(name_of(home))) {
+        if let Some(mine) = &mine
+            && (!mine.contains(name_of(home)) || other.contains(name_of(home)))
+        {
             continue;
         }
         if let Some(items) = home.pointer_mut("/settings/items").and_then(Value::as_array_mut) {
@@ -514,11 +530,18 @@ fn remove_items_named(d: &mut Value, name: &str, only: Option<bool>) {
     }
 }
 
-/// Whether any scene or group still shows the source `name`.
+/// Whether any scene or group still shows the source `name`, or Studio Mode's copy of what is on
+/// air does (it keeps what it shows until the next transition).
 fn shown_by_a_scene(d: &Value, name: &str) -> bool {
-    d.get("sources").and_then(Value::as_array).into_iter().flatten().filter(|s| is_scene(s)).any(|s| {
-        s.pointer("/settings/items").and_then(Value::as_array).is_some_and(|i| i.iter().any(|i| name_of(i) == name))
-    })
+    let has =
+        |items: Option<&Value>| items.and_then(Value::as_array).is_some_and(|i| i.iter().any(|i| name_of(i) == name));
+    d.get("sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| is_scene(s))
+        .any(|s| has(s.pointer("/settings/items")))
+        || ["program_copy", "program_prev"].iter().any(|k| has(d.pointer(&format!("/ferrocast/{k}/items"))))
 }
 
 /// A global channel's new switches, once set: on one picture or both it stays where it is; on
@@ -4943,7 +4966,15 @@ impl Stage {
                     "enabled": true, "muted": false, "monitoring_type": 0, "filters": [],
                 });
                 write_everywhere(&mut src, main, vertical);
-                self.edit(|d| d[key] = src);
+                self.edit(|d| {
+                    // Another sound put on the spot: the one it replaces is gone, its scene items too.
+                    if let Some(old) = d.get(key).map(|s| name_of(s).to_string())
+                        && old != name
+                    {
+                        remove_items_named(d, &old, None);
+                    }
+                    d[key] = src;
+                });
             }
         }
         Ok(())
@@ -10982,6 +11013,38 @@ mod tests {
         ok(s.set_channel(3, None));
         assert!(s.audio_of("Mic2").is_err());
         assert!(ok(s.items("Tall")).iter().all(|i| i.name != "Mic2"), "no item of a deleted sound is left");
+    }
+
+    /// Taking a sound off one picture leaves what the other picture still shows: a scene both
+    /// reach (a vertical scene that shows a main scene) keeps its item, and Studio Mode's copy of
+    /// what is on air keeps the source until it goes.
+    #[test]
+    fn taking_a_sound_off_one_picture_keeps_what_the_other_still_shows() {
+        let s = stage();
+        ok(s.start_vertical("Tall"));
+        ok(s.set_channel_on(3, Some(("coreaudio_input_capture", "Mic", &json!({}))), false, true));
+        ok(s.add_existing("Main", "Mic"));
+        // The vertical scene shows the main one: the main picture's item is reached from both.
+        ok(s.add_existing("Tall", "Main"));
+        ok(s.remove_channel_from(3, true));
+        assert_eq!(ok(s.items("Main")).iter().filter(|i| i.name == "Mic").count(), 1, "main still shows it");
+        let a = ok(s.audio_of("Mic"));
+        assert_eq!((a.channel, a.global_main, a.global_vertical), (None, false, false), "a plain source now");
+
+        // Studio Mode's on-air copy still shows it: it is demoted, not deleted, when its last scene item goes.
+        let s = stage();
+        ok(s.start_vertical("Tall"));
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Mic", &json!({})))));
+        ok(s.add_existing("Main", "Mic"));
+        s.edit(|d| d["ferrocast"]["program_copy"] = json!({ "items": [{ "name": "Mic" }] }));
+        ok(s.set_everywhere("Mic", Some(false), Some(false)));
+        assert!(s.source("Mic").is_ok(), "the on-air copy and Main still show it");
+        // A sound put on a spot another one held takes the old one's scene items with it.
+        let s = stage();
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Old", &json!({})))));
+        ok(s.add_existing("Main", "Old"));
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "New", &json!({})))));
+        assert!(ok(s.items("Main")).iter().all(|i| i.name != "Old"), "nothing points at the replaced sound");
     }
 
     /// A channel Everywhere on the main picture only can still play in some scenes of the vertical
