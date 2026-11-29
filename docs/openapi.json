@@ -27708,7 +27708,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Sample live peak audio levels (`canvas: \"vertical\"`: as the vertical canvas's mix hears them).",
+        "summary": "Sample live peak audio levels (`canvas: \"vertical\"`: as the vertical canvas's mix would hear them, whether or not a vertical stream is live).",
         "tags": [
           "Studio Engine"
         ],
@@ -33763,7 +33763,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain and mute of the vertical canvas's mix only).",
+        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain, mute and `vertical_linked` of the vertical canvas's mix only).",
         "tags": [
           "Studio Engine"
         ],
