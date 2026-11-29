@@ -689,6 +689,8 @@ struct Shown {
     /// Captures shown with no picture, not opening: name, whether it's the screen, and since
     /// when it's had none (`Engine::quiet_captures`).
     quiet: Vec<(String, bool, u64)>,
+    /// Which sources the watchdog started again, and how many times each.
+    restarted: Vec<(String, u32)>,
     /// Camera sources currently waiting to reconnect while shown or on air.
     waiting_cameras: Vec<String>,
     /// Snapshot of every camera source's availability status for nonblocking polling.
@@ -705,6 +707,7 @@ impl Shown {
             errors: st.errors.iter().map(|(id, e)| (*id, e.clone())).collect(),
             outputs: st.outputs.iter().map(|(id, pipe, ..)| (*id, record_state(pipe), pipe.encoder())).collect(),
             output_encode_ms: st.encode_ms.iter().map(|(&id, &ms)| (id, ms)).collect(),
+            restarted: st.restarted.clone(),
             loads: loads_of(st),
             quiet: quiet_of(st),
             waiting_cameras: waiting_cameras_of(st),
@@ -1641,6 +1644,8 @@ struct State {
     vertical_scene: Option<String>,
     /// The same for the sources the vertical meters read (`SetVerticalMeter` dedup).
     last_vertical_meter: Vec<u64>,
+    /// Sources the watchdog started again, by name and how many times (the last few kept).
+    restarted: Vec<(String, u32)>,
     stats: Stats,
     miss_monitor: FrameMissMonitor,
     /// Why an output failed, by id, until it stops (`deliver`).
@@ -2223,6 +2228,7 @@ impl Engine {
             last_vertical: Vec::new(),
             vertical_scene: None,
             last_vertical_meter: Vec::new(),
+            restarted: Vec::new(),
             stats: Stats::default(),
             miss_monitor: FrameMissMonitor::with_enc_skipped(crate::video::dropped_frames()),
             errors: HashMap::new(),
@@ -4162,6 +4168,12 @@ impl Engine {
     /// As of the loop's last frame (it never waits for the frame being made).
     pub fn stats(&self) -> Stats {
         self.seen.lock().unwrap_or_else(|p| p.into_inner()).stats
+    }
+
+    /// Which sources the watchdog started again (a camera or microphone that stopped sending),
+    /// each with how many times, oldest first (as of the loop's last frame).
+    pub fn restarted_sources(&self) -> Vec<(String, u32)> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).restarted.clone()
     }
 
     /// The last 60 s of missed frames by cause (drawing, encoder held the loop back, encoder
@@ -6668,6 +6680,7 @@ fn watchdog_step(
                                 src.watch.next_try = finished_at + src.watch.backoff(prev_tries);
                             }
                             st.stats.restarts += 1;
+                            note_restart(&mut st.restarted, &name_w);
                             let _ = audio_w.send(AudioCmd::SetOutputCapture { id, capture: oc });
                         }
                         Some(Err(e)) => {
@@ -6777,6 +6790,19 @@ fn watchdog(
         last_step = Instant::now();
         due = soonest_quick_retry(&state);
     }
+}
+
+/// How many different sources `State::restarted` remembers.
+const RESTARTED_KEPT: usize = 8;
+
+/// Notes that the watchdog started source `name` again: its count goes up and it moves to the
+/// end (the most recent), and the oldest are forgotten past a handful.
+fn note_restart(list: &mut Vec<(String, u32)>, name: &str) {
+    let name = if name.is_empty() { "a source" } else { name };
+    let count = list.iter().position(|(n, _)| n == name).map_or(0, |i| list.remove(i).1);
+    list.push((name.to_string(), count.saturating_add(1)));
+    let extra = list.len().saturating_sub(RESTARTED_KEPT);
+    list.drain(..extra);
 }
 
 /// When the soonest microphone (or card) that has worked and has gone is due its next try.
@@ -11716,6 +11742,22 @@ mod tests {
         assert_eq!(soonest_quick_retry(&e.state), Some(5_000));
         e.lock().sources.remove(&901);
         assert_eq!(soonest_quick_retry(&e.state), None);
+    }
+
+    /// The Stats line names the sources the watchdog started again, each with its count, the
+    /// latest last, and keeps only a handful.
+    #[test]
+    fn restarted_sources_are_kept_by_name_with_counts() {
+        let mut l = Vec::new();
+        for n in ["Mic", "Cam", "Mic", "", "Mic"] {
+            note_restart(&mut l, n);
+        }
+        assert_eq!(l, vec![("Cam".to_string(), 1), ("a source".to_string(), 1), ("Mic".to_string(), 3)]);
+        for i in 0..20 {
+            note_restart(&mut l, &format!("s{i}"));
+        }
+        assert_eq!(l.len(), RESTARTED_KEPT);
+        assert_eq!(l.last().map(|(n, _)| n.as_str()), Some("s19"));
     }
 
     /// The device came back while the open that failed was looking: that is noted, so the retry

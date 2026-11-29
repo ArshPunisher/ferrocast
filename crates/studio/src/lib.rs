@@ -895,6 +895,13 @@ pub struct StreamSettings {
 }
 
 /// The engine's own load.
+/// A source the watchdog started again, and how many times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RestartedSource {
+    pub name: String,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineStats {
     /// Ferrocast's CPU use, % of one machine.
@@ -913,6 +920,10 @@ pub struct EngineStats {
     /// Faults the engine caught and carried on from, and sources its watchdog started again.
     pub recovered: u32,
     pub restarts: u32,
+    /// Which sources those were (a camera or microphone that stopped sending and was started
+    /// again), each with how many times, the latest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restarted: Vec<RestartedSource>,
     /// Time the encoders take for one frame, all outputs together (smoothed), in ms.
     pub encode_ms: f64,
     /// All the time the encoders took since the engine started, in ms.
