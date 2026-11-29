@@ -575,6 +575,17 @@ struct AddItemBody {
     fit: bool,
 }
 
+/// A sound for a global channel: its source and the pictures it plays Everywhere on.
+#[derive(Deserialize)]
+struct NewChannel {
+    #[serde(flatten)]
+    source: NewSource,
+    #[serde(default)]
+    global_main: Option<bool>,
+    #[serde(default)]
+    global_vertical: Option<bool>,
+}
+
 #[derive(Deserialize)]
 struct LevelsBody {
     names: Vec<String>,
@@ -1833,17 +1844,41 @@ async fn engine_update_item_filter(
     .await
 }
 
-/// A global sound device (every scene) on channel 1 to 6.
+/// `PUT /studio/engine/channels/{channel}`: a global sound device (every scene) on channel 1 to
+/// 6. `global_main` and `global_vertical` (both default true) say which pictures it plays
+/// Everywhere on.
 async fn engine_set_channel(
     State(app): State<AppState>,
     Path(channel): Path<u32>,
-    Body(device): Body<NewSource>,
+    Body(device): Body<NewChannel>,
 ) -> ApiResult<StatusCode> {
-    act_done(&app, StudioAct::SetChannel { channel, device: Some(device) }).await
+    act_done(
+        &app,
+        StudioAct::SetChannel {
+            channel,
+            device: Some(device.source),
+            global_main: device.global_main,
+            global_vertical: device.global_vertical,
+            canvas: None,
+        },
+    )
+    .await
 }
 
-async fn engine_clear_channel(State(app): State<AppState>, Path(channel): Path<u32>) -> ApiResult<StatusCode> {
-    act_done(&app, StudioAct::SetChannel { channel, device: None }).await
+/// `DELETE /studio/engine/channels/{channel}`: takes the sound off every scene of both
+/// pictures. `?canvas=main|vertical`: off that picture only (the other keeps it; a sound on
+/// neither picture any more is deleted).
+async fn engine_clear_channel(
+    State(app): State<AppState>,
+    Path(channel): Path<u32>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<StatusCode> {
+    let canvas = match q.get("canvas") {
+        None => None,
+        Some(_) => Some(audio_canvas(&q)?),
+    };
+    act_done(&app, StudioAct::SetChannel { channel, device: None, global_main: None, global_vertical: None, canvas })
+        .await
 }
 
 async fn engine_settings(State(app): State<AppState>) -> ApiResult<Json<Value>> {

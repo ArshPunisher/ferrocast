@@ -3387,6 +3387,9 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
                 }
                 return Ok(Value::Null);
             }
+            if change.global_main.is_some() || change.global_vertical.is_some() {
+                c.set_everywhere(&name, change.global_main, change.global_vertical)?;
+            }
             if let Some(d) = change.volume_db {
                 c.set_volume(&name, d)?;
             }
@@ -3428,9 +3431,16 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
             }
             Ok(Value::Null)
         }
-        A::SetChannel { channel, device } => {
-            done(c.set_channel(channel, device.as_ref().map(|d| (d.kind.as_str(), d.name.as_str(), &d.settings))))
-        }
+        A::SetChannel { channel, device, global_main, global_vertical, canvas } => match (device, canvas) {
+            // Taken off one picture: the other keeps it, a sound on neither is deleted.
+            (None, Some(canvas)) => done(c.remove_channel_from(channel, canvas == AudioCanvas::Vertical)),
+            (device, _) => done(c.set_channel_on(
+                channel,
+                device.as_ref().map(|d| (d.kind.as_str(), d.name.as_str(), &d.settings)),
+                global_main.unwrap_or(true),
+                global_vertical.unwrap_or(true),
+            )),
+        },
         A::Levels { names, canvas } => v(to_json!(c.levels_on(&names, canvas == AudioCanvas::Vertical))),
         A::PushKey { name, talk, down, .. } => v(Ok(json!(c.push_key(&name, talk, down)?))),
         A::Look { names } => v(to_json!(c.look(&names)?)),
@@ -10911,6 +10921,64 @@ mod collection_profile_tests {
         // Linking again: the main values are the vertical ones.
         set(tall(AudioChange { vertical_linked: Some(true), ..Default::default() }));
         assert_eq!(row(AudioCanvas::Vertical), (false, true));
+    }
+
+    /// "Everywhere" per picture through the act handler: a channel added for the main picture is
+    /// not in the vertical list, switching the vertical one on puts it there, and taking it off
+    /// one picture leaves the other with it.
+    #[test]
+    fn the_act_handler_keeps_everywhere_per_picture() {
+        use ferrocast_engine::studio_host::{AudioCanvas, AudioChange, NewSource};
+        let col = Collection::new(Canvas { width: 640, height: 360, fps: 30 }, FIRST_SCENE).unwrap();
+        let listed = |canvas: AudioCanvas| -> Vec<(String, bool, bool)> {
+            let list = run(&col, StudioAct::Audio { scene: FIRST_SCENE.into(), canvas }).unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    (
+                        a["name"].as_str().unwrap().to_string(),
+                        a["global_main"].as_bool().unwrap(),
+                        a["global_vertical"].as_bool().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let channel = |canvas: Option<AudioCanvas>, device: bool, main: Option<bool>, vertical: Option<bool>| {
+            run(
+                &col,
+                StudioAct::SetChannel {
+                    channel: 3,
+                    device: device.then(|| NewSource {
+                        kind: "coreaudio_input_capture".into(),
+                        name: "Mic".into(),
+                        settings: json!({}),
+                    }),
+                    global_main: main,
+                    global_vertical: vertical,
+                    canvas,
+                },
+            )
+            .unwrap()
+        };
+        channel(None, true, Some(true), Some(false));
+        assert_eq!(listed(AudioCanvas::Main), [("Mic".to_string(), true, false)]);
+        assert!(listed(AudioCanvas::Vertical).is_empty(), "added for the main picture: not on the vertical one");
+        run(
+            &col,
+            StudioAct::SetAudio {
+                name: "Mic".into(),
+                change: AudioChange { global_vertical: Some(true), ..Default::default() },
+            },
+        )
+        .unwrap();
+        assert_eq!(listed(AudioCanvas::Vertical), [("Mic".to_string(), true, true)]);
+        // Off the vertical picture: main keeps it. Off main as well: gone.
+        channel(Some(AudioCanvas::Vertical), false, None, None);
+        assert_eq!(listed(AudioCanvas::Main), [("Mic".to_string(), true, false)]);
+        assert!(listed(AudioCanvas::Vertical).is_empty());
+        channel(Some(AudioCanvas::Main), false, None, None);
+        assert!(listed(AudioCanvas::Main).is_empty() && listed(AudioCanvas::Vertical).is_empty());
     }
 
     #[test]

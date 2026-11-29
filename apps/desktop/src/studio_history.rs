@@ -282,6 +282,9 @@ impl History {
                     return Some(joined(false));
                 }
                 let label = match (change.muted, change.mono) {
+                    _ if change.global_main.is_some() || change.global_vertical.is_some() => {
+                        format!("Change where {name} plays everywhere")
+                    }
                     _ if change.vertical_linked == Some(true) => format!("Link {name} to the main mix"),
                     _ if change.vertical_linked == Some(false)
                         && change.volume_db.is_none()
@@ -301,11 +304,20 @@ impl History {
                 let label = if tall { format!("{label} (vertical)") } else { label };
                 Some(fresh(label, slide.then_some(key), false))
             }
-            StudioAct::SetChannel { channel, device } => match device {
+            StudioAct::SetChannel { channel, device, canvas, .. } => match device {
                 Some(dev) => Some(fresh(format!("Set {}", dev.name), None, false)),
                 None => {
                     let name = c.channels().into_iter().find(|a| a.channel == Some(*channel))?.name;
-                    Some(fresh(format!("Remove {name}"), None, false))
+                    let label = match canvas {
+                        Some(ferrocast_engine::studio_host::AudioCanvas::Vertical) => {
+                            format!("Remove {name} from the vertical picture")
+                        }
+                        Some(ferrocast_engine::studio_host::AudioCanvas::Main) => {
+                            format!("Remove {name} from the main picture")
+                        }
+                        None => format!("Remove {name}"),
+                    };
+                    Some(fresh(label, None, false))
                 }
             },
             StudioAct::AddFilter { filter, .. } => Some(fresh(format!("Add filter {}", filter.name), None, false)),
@@ -1056,7 +1068,19 @@ mod tests {
         };
 
         // Removing an already-empty channel must not push a spurious undo step.
-        assert!(h.before(&c, &StudioAct::SetChannel { channel: 3, device: None }).is_none());
+        assert!(
+            h.before(
+                &c,
+                &StudioAct::SetChannel {
+                    channel: 3,
+                    device: None,
+                    global_main: None,
+                    global_vertical: None,
+                    canvas: None
+                }
+            )
+            .is_none()
+        );
 
         // Set global Mic on channel 3, adjust volume, and add an audio filter.
         let dev = NewSource {
@@ -1064,10 +1088,23 @@ mod tests {
             name: "Mic".into(),
             settings: serde_json::json!({ "device_id": "default" }),
         };
-        step(&mut h, StudioAct::SetChannel { channel: 3, device: Some(dev) }, &|| {
-            c.set_channel(3, Some(("coreaudio_input_capture", "Mic", &serde_json::json!({ "device_id": "default" }))))
+        step(
+            &mut h,
+            StudioAct::SetChannel {
+                channel: 3,
+                device: Some(dev),
+                global_main: None,
+                global_vertical: None,
+                canvas: None,
+            },
+            &|| {
+                c.set_channel(
+                    3,
+                    Some(("coreaudio_input_capture", "Mic", &serde_json::json!({ "device_id": "default" }))),
+                )
                 .map_err(|e| e.to_string())
-        });
+            },
+        );
         step(
             &mut h,
             StudioAct::SetAudio {
@@ -1103,9 +1140,11 @@ mod tests {
         assert!((c.audio_of("Mic").unwrap().volume_db - (-6.0)).abs() < 0.01);
 
         // Remove the global Mic via SetChannel { channel: 3, device: None }.
-        step(&mut h, StudioAct::SetChannel { channel: 3, device: None }, &|| {
-            c.set_channel(3, None).map_err(|e| e.to_string())
-        });
+        step(
+            &mut h,
+            StudioAct::SetChannel { channel: 3, device: None, global_main: None, global_vertical: None, canvas: None },
+            &|| c.set_channel(3, None).map_err(|e| e.to_string()),
+        );
         assert!(c.channels().is_empty());
         assert_eq!(h.labels().0, Some("Remove Mic"));
 

@@ -1601,6 +1601,15 @@ pub struct AudioChange {
     /// canvas unlinks them by itself.
     #[serde(default)]
     pub vertical_linked: Option<bool>,
+    /// A global sound (one on a channel): whether it plays in every scene of the main picture,
+    /// and of the vertical picture; each on its own (the main canvas's PUT only). Switching one
+    /// on drops the scene items that showed the sound on that picture. Both off takes the sound
+    /// off the channel (it stays as a plain source in the scenes that show it, or is deleted).
+    /// 400 for a sound that is not a global one.
+    #[serde(default)]
+    pub global_main: Option<bool>,
+    #[serde(default)]
+    pub global_vertical: Option<bool>,
     pub monitor: Option<Monitor>,
     /// Left to right, 0 to 1.
     pub balance: Option<f32>,
@@ -1822,9 +1831,20 @@ pub enum StudioAct {
         change: AudioChange,
     },
     /// A global device on channel 1 to 6 (1, 2 desktop sound; 3 to 6 mics), or none.
+    /// `global_main` and `global_vertical` say which pictures it plays Everywhere on (a PUT that
+    /// leaves both out is both, as before; one switched off keeps it off that picture, and both
+    /// off is refused). With no device and a `canvas`, the sound is taken off that picture only
+    /// (the other keeps it; a sound on neither is deleted); with no device and no `canvas`, off
+    /// both.
     SetChannel {
         channel: u32,
         device: Option<NewSource>,
+        #[serde(default)]
+        global_main: Option<bool>,
+        #[serde(default)]
+        global_vertical: Option<bool>,
+        #[serde(default)]
+        canvas: Option<AudioCanvas>,
     },
     /// Levels now, dBFS, for these sounds.
     Levels {
@@ -2366,7 +2386,9 @@ impl StudioAct {
                     ));
                 }
                 if c.canvas == AudioCanvas::Vertical
-                    && (c.monitor.is_some()
+                    && (c.global_main.is_some()
+                        || c.global_vertical.is_some()
+                        || c.monitor.is_some()
                         || c.balance.is_some()
                         || c.sync_ms.is_some()
                         || c.mono.is_some()
@@ -2407,9 +2429,18 @@ impl StudioAct {
                 }
                 Ok(())
             }
-            A::SetChannel { channel, device } => {
+            A::SetChannel { channel, device, global_main, global_vertical, canvas } => {
                 if !(1..=6).contains(channel) {
                     return Err(EngineError::Invalid("channel: 1 to 6.".into()));
+                }
+                if device.is_some() && canvas.is_some() {
+                    return Err(EngineError::Invalid("canvas: only when taking a sound off a channel.".into()));
+                }
+                if device.is_none() && (global_main.is_some() || global_vertical.is_some()) {
+                    return Err(EngineError::Invalid("global_main, global_vertical: only with a device.".into()));
+                }
+                if *global_main == Some(false) && *global_vertical == Some(false) {
+                    return Err(EngineError::Invalid("global_main, global_vertical: at least one picture.".into()));
                 }
                 device.as_mut().map(new).transpose().map(|_| ())
             }
@@ -5557,7 +5588,46 @@ mod tests {
                 },
                 "volume_db",
             ),
-            (StudioAct::SetChannel { channel: 7, device: None }, "channel"),
+            (
+                StudioAct::SetChannel {
+                    channel: 7,
+                    device: None,
+                    global_main: None,
+                    global_vertical: None,
+                    canvas: None,
+                },
+                "channel",
+            ),
+            (
+                StudioAct::SetChannel {
+                    channel: 3,
+                    device: Some(src("coreaudio_input_capture", "Mic", Value::Null)),
+                    global_main: Some(false),
+                    global_vertical: Some(false),
+                    canvas: None,
+                },
+                "global_main",
+            ),
+            (
+                StudioAct::SetChannel {
+                    channel: 3,
+                    device: None,
+                    global_main: Some(true),
+                    global_vertical: None,
+                    canvas: None,
+                },
+                "global_main",
+            ),
+            (
+                StudioAct::SetChannel {
+                    channel: 3,
+                    device: Some(src("coreaudio_input_capture", "Mic", Value::Null)),
+                    global_main: None,
+                    global_vertical: None,
+                    canvas: Some(AudioCanvas::Vertical),
+                },
+                "canvas",
+            ),
             (StudioAct::Levels { names: vec!["x".into(); 65], canvas: AudioCanvas::Main }, "names"),
             (StudioAct::Items { scene: "a\nb".into() }, "name"),
             (
@@ -5572,6 +5642,9 @@ mod tests {
         e.studio_act(StudioAct::SetChannel {
             channel: 3,
             device: Some(src("coreaudio_input_capture", "Mic", Value::Null)),
+            global_main: Some(true),
+            global_vertical: Some(false),
+            canvas: None,
         })
         .await
         .unwrap();

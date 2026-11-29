@@ -1092,6 +1092,63 @@ async fn the_mixer_routes_carry_the_vertical_link() {
     );
 }
 
+/// "Everywhere" is per picture (3.8.3): the channel PUT takes a switch for each picture (both on
+/// when left out), the audio PUT changes them, and DELETE can take a sound off one picture.
+#[tokio::test]
+async fn the_channel_routes_carry_the_pictures_a_sound_plays_everywhere_on() {
+    use ferrocast_engine::studio_host::{AudioCanvas, StudioAct};
+    let r = start().await;
+    let host = Arc::new(ItemFilterHost::default());
+    r.engine.set_studio_host(host.clone());
+    let dev = |extra: Value| {
+        let mut b = json!({ "kind": "coreaudio_input_capture", "name": "Mic" });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    assert_eq!(r.put("/studio/engine/channels/3", dev(json!({}))).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        r.put("/studio/engine/channels/4", dev(json!({ "global_main": true, "global_vertical": false })))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(r.delete("/studio/engine/channels/4?canvas=vertical").await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(r.delete("/studio/engine/channels/4").await.status(), StatusCode::NO_CONTENT);
+    for bad in [
+        r.put("/studio/engine/channels/3", dev(json!({ "global_main": false, "global_vertical": false }))).await,
+        r.put("/studio/engine/channels/3", dev(json!({ "global_main": "yes" }))).await,
+        r.delete("/studio/engine/channels/3?canvas=sideways").await,
+    ] {
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+    let put = |b: Value| r.put("/studio/engine/sources/Mic/audio", b);
+    assert_eq!(put(json!({ "global_vertical": true })).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(put(json!({ "canvas": "vertical", "global_main": true })).await.status(), StatusCode::BAD_REQUEST);
+    let acts = host.acts.lock().unwrap().clone();
+    let channels: Vec<_> = acts
+        .iter()
+        .filter_map(|a| match a {
+            StudioAct::SetChannel { channel, device, global_main, global_vertical, canvas } => {
+                Some((*channel, device.is_some(), *global_main, *global_vertical, *canvas))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        channels,
+        [
+            (3, true, None, None, None),
+            (4, true, Some(true), Some(false), None),
+            (4, false, None, None, Some(AudioCanvas::Vertical)),
+            (4, false, None, None, None),
+        ],
+        "both pictures when nothing is said; refused asks never reach the Studio"
+    );
+    assert!(
+        acts.iter().any(|a| matches!(a, StudioAct::SetAudio { change, .. } if change.global_vertical == Some(true)))
+    );
+}
+
 #[derive(Debug, Default)]
 struct ItemFilterHost {
     acts: std::sync::Mutex<Vec<ferrocast_engine::studio_host::StudioAct>>,

@@ -26632,7 +26632,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Unbind a global audio channel slot.",
+        "summary": "Unbind a global audio channel slot (`?canvas=main|vertical`: off that picture only; a sound on neither is deleted).",
         "tags": [
           "Studio Engine"
         ],
@@ -26710,7 +26710,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Bind a source to a global audio channel slot.",
+        "summary": "Bind a source to a global audio channel slot (`global_main`, `global_vertical`: the pictures it plays Everywhere on, both by default).",
         "tags": [
           "Studio Engine"
         ],
@@ -33763,7 +33763,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain, mute and `vertical_linked` of the vertical canvas's mix only).",
+        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain, mute and `vertical_linked` of the vertical canvas's mix only; `global_main` / `global_vertical`: where a global sound plays Everywhere).",
         "tags": [
           "Studio Engine"
         ],
