@@ -522,9 +522,9 @@ struct Source {
     settings: SourceSettings,
     output_capture: Option<OutputCapture>,
     active: bool,
-    /// Heard on the main canvas's air (the engine's heard list). A sound taken in only for the
-    /// vertical meters is not: it is measured there and kept out of the main mix, meters,
-    /// monitor and sidechain. Every source is until the engine says otherwise.
+    /// Heard on the main canvas's air (the engine's heard list). A sound the vertical canvas alone
+    /// has on air is not: it is measured or mixed there, heard in the headphones, and kept out of
+    /// the main tracks and main meters. Every source is until the engine says otherwise.
     on_main: bool,
     /// Sound waiting, interleaved stereo at the mixer's rate, starting at `start_ns`.
     queue: VecDeque<f32>,
@@ -2366,7 +2366,7 @@ impl Mixer {
             l.push(f[0]);
             r.push(if channels > 1 { f[1] } else { f[0] });
         }
-        if !self.taps.is_empty() && !src.settings.muted && !src.gated && src.on_main {
+        if !self.taps.is_empty() && !src.settings.muted && !src.gated {
             feed_taps(&mut self.taps, id, (&l[gap..], &r[gap..]), rate, out_rate);
         }
         if let Some(t) = at {
@@ -2608,8 +2608,9 @@ impl Mixer {
         {
             for (id, s) in sources.iter() {
                 let (volume, muted) = s.settings.vertical();
-                if s.active
-                    && !muted
+                // In the vertical scene is what counts here: a capture only that scene shows is
+                // not on air on the main canvas (`active`), but it is in this mix.
+                if !muted
                     && !s.gated
                     && volume > 0.0001
                     && s.settings.monitoring != Monitoring::Only
@@ -2811,7 +2812,7 @@ impl Mixer {
             // writes silence when muted. Sample-aligned within this block; zero allocations.
             if let Some(slot) = src.key_slot {
                 let (kl, kr) = &mut *key_bufs[slot];
-                if s.muted || gated || !src.on_main {
+                if s.muted || gated {
                     kl.fill(0.0);
                     kr.fill(0.0);
                 } else {
