@@ -381,6 +381,12 @@ const REBUILD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 // sessions may be used from any thread, and the sink is behind a mutex.
 unsafe impl Send for Encoder {}
 
+/// What a platform's limit leaves the video once the sound (up to ~160 kbps) and the container
+/// (~1.5%) are counted: the most the capped rate control lets the video average and burst to.
+pub(crate) fn capped_video_kbps(kbps: u32) -> u32 {
+    kbps - (kbps / 10).min(200)
+}
+
 /// The bitrate, as OBS's own VideoToolbox encoder sets it; also on a running session (a new
 /// bitrate while live, as OBS's dynamic bitrate does).
 fn set_rate(session: &Owned, kbps: u32, rate: RateControl) -> Result<(), AvError> {
@@ -399,7 +405,7 @@ fn set_rate(session: &Owned, kbps: u32, rate: RateControl) -> Result<(), AvError
             kVTCompressionPropertyKey_Quality,
         )
     };
-    let limit = || -> OSStatus {
+    let limit = |kbps: u32| -> OSStatus {
         // At most a second's worth of bits in any second.
         let (Some(bytes), Some(secs)) = (float(f64::from(kbps) * 125.0), float(1.0)) else { return -1 };
         array(&[&bytes, &secs]).map_or(-1, |a| set(limits, a.0))
@@ -415,18 +421,23 @@ fn set_rate(session: &Owned, kbps: u32, rate: RateControl) -> Result<(), AvError
                 if s != 0 {
                     return Err(fail("set the bitrate", s));
                 }
-                limit();
+                limit(kbps);
             }
         }
         RateControl::CappedCbr => {
             // Setting DataRateLimits alongside ConstantBitRate disables filler padding anyway on
             // Apple Silicon, so strict platform caps use AverageBitRate + a 1 s byte ceiling
             // (measured <= 5,930 kbps 2 s peak on 6,000 kbps target across hard noise cuts).
-            let s = set(avg, bits.0);
+            // A platform's rate counts the sound and the container too: the video is held that much
+            // under, so the stream as measured stays under the platform's limit (29 Nov: a "6,000"
+            // encode plus 160 kbps of sound read over Twitch's 6,400 in busy scenes).
+            let held = capped_video_kbps(kbps);
+            let held_bits = int(i32::try_from(u64::from(held) * 1000).unwrap_or(i32::MAX)).ok_or_else(none)?;
+            let s = set(avg, held_bits.0);
             if s != 0 {
                 return Err(fail("set the bitrate", s));
             }
-            limit();
+            limit(held);
         }
         // x264's rate factor never reaches here (VideoEncoder refuses it); an average if it did.
         RateControl::Average | RateControl::Crf(_) => {
@@ -1040,6 +1051,20 @@ extern "C" fn output(refcon: *mut c_void, frame: *mut c_void, status: OSStatus, 
 
 #[cfg(test)]
 mod tests {
+    /// A strictly capped stream holds its video under the platform's rate by what the sound and the
+    /// container take, so the stream as measured stays under it.
+    #[test]
+    fn a_capped_stream_leaves_room_for_the_sound_and_the_container() {
+        assert_eq!(capped_video_kbps(6_000), 5_800);
+        assert_eq!(capped_video_kbps(8_000), 7_800, "never more than 200 kbps held back");
+        assert_eq!(capped_video_kbps(2_000), 1_800);
+        assert_eq!(capped_video_kbps(1_000), 900, "a tenth at most on a small rate");
+        assert_eq!(capped_video_kbps(0), 0);
+        for k in [3_000, 6_000, 9_000] {
+            assert!(capped_video_kbps(k) + 160 <= k, "{k}: the sound still fits");
+        }
+    }
+
     use super::*;
 
     fn config() -> VideoConfig {
