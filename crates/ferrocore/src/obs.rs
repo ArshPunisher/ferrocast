@@ -58,6 +58,11 @@ pub struct Imported {
     pub sidechain_cycles: Vec<(String, String)>,
 }
 
+/// A source's own fader (a linear multiplier, as OBS's `volume`) and mute on the vertical
+/// canvas's mix. Ferrocast's keys: missing means the main `volume` and `muted` apply.
+pub const VERTICAL_VOLUME_KEY: &str = "ferrocast_vertical_volume";
+pub const VERTICAL_MUTED_KEY: &str = "ferrocast_vertical_muted";
+
 fn f(v: &Value, k: &str, d: f64) -> f32 {
     let x = v.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
     if x.is_finite() { x } else { d as f32 }
@@ -1349,6 +1354,12 @@ pub fn import_with(doc: &Value, canvas: (u32, u32), before: &dyn Fn(&str) -> Opt
                     // OBS's per-source push-to-talk / push-to-mute, with their release delays (ms).
                     push_to_talk: push_gate(s, "push-to-talk"),
                     push_to_mute: push_gate(s, "push-to-mute"),
+                    vertical_volume: s
+                        .get(VERTICAL_VOLUME_KEY)
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .map(|v| v as f32),
+                    vertical_muted: s.get(VERTICAL_MUTED_KEY).and_then(Value::as_bool),
                 });
                 if sound.is_some()
                     && let Some(u) = s.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty())
@@ -2284,6 +2295,35 @@ mod tests {
         assert!(!source_has_sound(&page(json!({ "url": "http://x" })), (1920, 1080)));
         assert!(!source_has_sound(&page(json!({ "reroute_audio": false })), (1920, 1080)));
         assert!(source_has_sound(&page(json!({ "reroute_audio": true })), (1920, 1080)));
+    }
+
+    /// A source's own fader and mute on the vertical canvas's mix come over from Ferrocast's keys;
+    /// without them it follows the main ones.
+    #[test]
+    fn the_vertical_fader_and_mute_come_over_or_follow_the_main_ones() {
+        let clip = |name: &str, extra: Value| {
+            let mut s = json!({ "id": "ffmpeg_source", "name": name, "volume": 0.5, "muted": true,
+                "settings": { "local_file": "/no/such.mp4" } });
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                s[k] = v;
+            }
+            s
+        };
+        let doc = json!({ "sources": [
+            clip("Own", json!({ VERTICAL_VOLUME_KEY: 0.25, VERTICAL_MUTED_KEY: false })),
+            clip("Follows", json!({})),
+            clip("Bad", json!({ VERTICAL_VOLUME_KEY: "loud", VERTICAL_MUTED_KEY: 1 })),
+        ] });
+        let got = import(&doc, (64, 64));
+        let sound = |n: &str| got.sources.iter().find(|s| s.name == n).and_then(|s| s.sound);
+        let own = sound("Own").unwrap_or_else(|| panic!("{:?}", got.sources));
+        assert_eq!((own.vertical_volume, own.vertical_muted), (Some(0.25), Some(false)));
+        assert_eq!(own.vertical(), (0.25, false), "its own, though main is 0.5 and muted");
+        let follows = sound("Follows").unwrap_or_else(|| panic!("no sound"));
+        assert_eq!((follows.vertical_volume, follows.vertical_muted), (None, None));
+        assert_eq!(follows.vertical(), (0.5, true), "the main fader and mute");
+        let bad = sound("Bad").unwrap_or_else(|| panic!("no sound"));
+        assert_eq!(bad.vertical(), (0.5, true), "a value that isn't one is not taken");
     }
 
     /// OBS's per-source push-to-talk and push-to-mute, with their release delays, come over: on

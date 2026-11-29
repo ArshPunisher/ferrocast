@@ -100,6 +100,11 @@ fn a_steady_mix_allocates_nothing() {
         ],
     );
     m.set_true_peak(true);
+    // The vertical canvas's mix hears sources 1 and 3 (the list is swapped in below, steady-state
+    // moves of its faders and scene included).
+    let _ = m.set_vertical(std::sync::Arc::from([1u64, 3]));
+    let both: std::sync::Arc<[u64]> = std::sync::Arc::from([1u64, 2, 3]);
+    let some: std::sync::Arc<[u64]> = std::sync::Arc::from([1u64, 3]);
     let mic = vec![0.2f32; 960 * 2];
     let card = vec![0.1f32; 882 * 2];
     let mut out: Vec<Block> = Vec::with_capacity(8);
@@ -111,6 +116,18 @@ fn a_steady_mix_allocates_nothing() {
         if k.is_multiple_of(25) {
             m.push_key(3, true, (k / 25).is_multiple_of(2));
             m.push_key(2, false, (k / 25).is_multiple_of(3));
+            // The vertical fader and mute move, and a source enters and leaves its scene.
+            let v = if (k / 25).is_multiple_of(2) { 0.3 } else { 0.9 };
+            m.set(
+                1,
+                SourceSettings {
+                    vertical_volume: Some(v),
+                    vertical_muted: Some((k / 25).is_multiple_of(3)),
+                    ..SourceSettings::default()
+                },
+            );
+            let list = if (k / 25).is_multiple_of(2) { &both } else { &some };
+            let _ = m.set_vertical(std::sync::Arc::clone(list));
         }
         m.push(1, &mic, 2, 48_000, at);
         m.push(2, &card, 2, 44_100, at);

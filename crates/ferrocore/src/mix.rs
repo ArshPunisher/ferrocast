@@ -19,6 +19,12 @@ pub const BLOCK: usize = 1024;
 const GAIN_RAMP_S: f32 = 0.008;
 /// Tracks (libobs's `MAX_AUDIO_MIXES`).
 pub const TRACKS: usize = 6;
+/// The vertical canvas's own mix: the sources its scene shows and the global ones, each at its
+/// vertical fader. It rides in a block after the six tracks (`Block::tracks[VERTICAL_BUS]`), and
+/// an output sends it by naming it as its track. It is only ever made while an output sends it.
+pub const VERTICAL_BUS: usize = TRACKS;
+/// What a block carries: OBS's six tracks and the vertical mix.
+pub const BUSES: usize = TRACKS + 1;
 /// Timestamps closer than this to where a source's sound would continue are taken as continuing
 /// (libobs's `TS_SMOOTHING_THRESHOLD`).
 const SMOOTHING_NS: u64 = 70_000_000;
@@ -98,6 +104,19 @@ pub struct SourceSettings {
     pub push_to_talk: Option<u32>,
     /// Push-to-mute (OBS): the sound is muted while the key is held, and for this many ms after.
     pub push_to_mute: Option<u32>,
+    /// The fader on the vertical canvas's mix (linear, as `volume`). None follows `volume`, so a
+    /// setup that never touched it sounds the same on both canvases.
+    pub vertical_volume: Option<f32>,
+    /// The mute on the vertical canvas's mix. None follows `muted`.
+    pub vertical_muted: Option<bool>,
+}
+
+impl SourceSettings {
+    /// The fader and mute on the vertical canvas's mix: its own where set, else the main ones.
+    #[must_use]
+    pub fn vertical(&self) -> (f32, bool) {
+        (self.vertical_volume.unwrap_or(self.volume), self.vertical_muted.unwrap_or(self.muted))
+    }
 }
 
 impl Default for SourceSettings {
@@ -112,6 +131,8 @@ impl Default for SourceSettings {
             monitoring: Monitoring::Off,
             push_to_talk: None,
             push_to_mute: None,
+            vertical_volume: None,
+            vertical_muted: None,
         }
     }
 }
@@ -179,6 +200,7 @@ struct Measured {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub ts_ns: u64,
+    /// OBS's six tracks, then the vertical mix at [`VERTICAL_BUS`] (each interleaved stereo).
     pub tracks: Vec<Vec<f32>>,
     /// What's heard here: the monitored sources mixed (interleaved stereo).
     pub monitor: Vec<f32>,
@@ -535,6 +557,12 @@ struct Source {
     levels: Levels,
     /// The last [`METER_BLOCKS`] blocks' measures, newest last.
     recent: VecDeque<Measured>,
+    /// The same as the vertical mix hears it (its own fader and mute, silent when the source
+    /// isn't in the vertical scene).
+    levels_v: Levels,
+    recent_v: VecDeque<Measured>,
+    /// The vertical gain the last block ended on (see `gain_applied`); None until it is used.
+    vgain_applied: Option<f32>,
     /// True peak's oversampling memory (the last samples of each side).
     tp: [[f32; TP_TAPS]; 2],
     /// Added to its times: a source whose sound came later than [`RETIME_NS`] is timed by when
@@ -659,6 +687,9 @@ pub struct Mixer {
     retired: Vec<Box<Source>>,
     /// The next block's start; set by the first `mix_until`.
     next_ns: Option<u64>,
+    /// The sources the vertical canvas's mix hears (sorted ids): the ones its scene shows and the
+    /// global ones. Empty while no output sends that mix, which keeps it from being made at all.
+    vertical: std::sync::Arc<[u64]>,
     /// Listeners to one source's sound (captions), by source; gone when their tap is dropped.
     taps: Vec<(u64, std::sync::Weak<std::sync::Mutex<std::collections::VecDeque<f32>>>)>,
     /// Music quieter while the voices talk, and each track steered to a loudness.
@@ -887,6 +918,8 @@ struct Scratch {
     fr: Vec<f32>,
     /// The dry bypass's block while a source's filter is priming (see `Source::bypass`).
     bbuf: Vec<f32>,
+    /// One source's block before its fader, for the vertical mix's own fader.
+    vbuf: Vec<f32>,
 }
 
 /// How many given-back blocks are kept (the most a mix ahead of its reader needs, a second's).
@@ -1067,6 +1100,7 @@ impl Mixer {
             rs_retired: Vec::with_capacity(RS_RETIRED_ROOM),
             retired: Vec::with_capacity(RETIRED_ROOM),
             next_ns: None,
+            vertical: std::sync::Arc::from([]),
             taps: Vec::new(),
             ducker: None,
             loudness: None,
@@ -1083,6 +1117,7 @@ impl Mixer {
                 fl: Vec::with_capacity(BLOCK),
                 fr: Vec::with_capacity(BLOCK),
                 bbuf: Vec::with_capacity(BLOCK * 2),
+                vbuf: Vec::with_capacity(BLOCK * 2),
             },
             mix_order: Vec::with_capacity(crate::rt::PreMap::<Box<Source>>::ROOM),
             key_bufs: {
@@ -1187,7 +1222,7 @@ impl Mixer {
     /// another shape, and those beyond [`MAX_POOL`], are simply dropped.
     pub fn recycle(&mut self, b: Block) {
         let whole =
-            b.tracks.len() == TRACKS && b.tracks.iter().all(|t| t.len() == BLOCK * 2) && b.monitor.len() == BLOCK * 2;
+            b.tracks.len() == BUSES && b.tracks.iter().all(|t| t.len() == BLOCK * 2) && b.monitor.len() == BLOCK * 2;
         if whole && self.pool.len() < MAX_POOL {
             self.pool.push(b);
         }
@@ -1225,7 +1260,7 @@ impl Mixer {
     }
 
     fn new_block(ts_ns: u64) -> Block {
-        Block { ts_ns, tracks: vec![vec![0f32; BLOCK * 2]; TRACKS], monitor: vec![0f32; BLOCK * 2] }
+        Block { ts_ns, tracks: vec![vec![0f32; BLOCK * 2]; BUSES], monitor: vec![0f32; BLOCK * 2] }
     }
 
     /// Tells the mixer which output device monitoring currently plays on (`None` when off or
@@ -1273,6 +1308,13 @@ impl Mixer {
         for (id, s) in &mut self.sources {
             s.active = active.binary_search(id).is_ok();
         }
+    }
+
+    /// Which sources the vertical canvas's mix hears: `ids` sorted. Returns the list it had, to be
+    /// dropped off the audio thread. An empty list means no output sends that mix.
+    pub fn set_vertical(&mut self, ids: std::sync::Arc<[u64]>) -> std::sync::Arc<[u64]> {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]), "the vertical list is sorted");
+        std::mem::replace(&mut self.vertical, ids)
     }
 
     /// Whether any active, unmuted source is routed to monitoring.
@@ -1386,6 +1428,9 @@ impl Mixer {
             raw_floor_db: RAW_FLOOR_DEFAULT_DB,
             levels: Levels::default(),
             recent: VecDeque::with_capacity(METER_BLOCKS + 1),
+            levels_v: Levels::default(),
+            recent_v: VecDeque::with_capacity(METER_BLOCKS + 1),
+            vgain_applied: None,
             tp: [[0.0; TP_TAPS]; 2],
             adjust_ns: 0,
             offset_ns: None,
@@ -2022,7 +2067,7 @@ impl Mixer {
             return;
         }
         self.loudness_target = target_lufs;
-        self.loudness = target_lufs.map(|t| (0..TRACKS).map(|_| crate::level::Loudness::new(t, self.rate)).collect());
+        self.loudness = target_lufs.map(|t| (0..BUSES).map(|_| crate::level::Loudness::new(t, self.rate)).collect());
     }
 
     /// A source's levels for a meter: the highest peak and the RMS over the last
@@ -2034,13 +2079,37 @@ impl Mixer {
     /// Like [`Mixer::levels`] over only the newest `blocks` blocks (allocation-free).
     pub fn levels_over(&self, id: u64, blocks: usize) -> Option<Levels> {
         let s = self.sources.get(&id)?;
-        if s.recent.is_empty() {
-            return Some(s.levels);
+        Some(Self::read_levels(s, &s.recent, s.levels, s.settings.muted, s.settings.volume, blocks))
+    }
+
+    /// A source's levels as the vertical canvas's mix hears it: after its own fader and mute, and
+    /// silent while its scene doesn't show it. Over [`METER_BLOCKS`].
+    pub fn levels_vertical(&self, id: u64) -> Option<Levels> {
+        self.levels_vertical_over(id, METER_BLOCKS)
+    }
+
+    /// [`Mixer::levels_vertical`] over only the newest `blocks` blocks (allocation-free).
+    pub fn levels_vertical_over(&self, id: u64, blocks: usize) -> Option<Levels> {
+        let s = self.sources.get(&id)?;
+        let (volume, muted) = s.settings.vertical();
+        Some(Self::read_levels(s, &s.recent_v, s.levels_v, muted, volume, blocks))
+    }
+
+    fn read_levels(
+        s: &Source,
+        recent: &VecDeque<Measured>,
+        last: Levels,
+        muted: bool,
+        volume: f32,
+        blocks: usize,
+    ) -> Levels {
+        if recent.is_empty() {
+            return last;
         }
-        let take = blocks.min(s.recent.len());
+        let take = blocks.min(recent.len());
         let n = take as f32 * BLOCK as f32;
         let mut m = Measured::default();
-        for r in s.recent.iter().rev().take(take) {
+        for r in recent.iter().rev().take(take) {
             for c in 0..2 {
                 m.peak[c] = m.peak[c].max(r.peak[c]);
                 m.input[c] = m.input[c].max(r.input[c]);
@@ -2053,18 +2122,15 @@ impl Mixer {
         } else {
             s.filters.iter().any(AudioFilter::gate_closed)
         };
-        let speech = !s.gated
-            && !s.settings.muted
-            && s.settings.volume > 1e-4
-            && !gate_closed
-            && s.recent.iter().rev().take(take).any(|r| r.speech);
-        Some(Levels {
+        let speech =
+            !s.gated && !muted && volume > 1e-4 && !gate_closed && recent.iter().rev().take(take).any(|r| r.speech);
+        Levels {
             peak: m.peak.map(db),
             rms: [db((m.sq[0] / n).sqrt()), db((m.sq[1] / n).sqrt())],
             input_peak: m.input.map(db),
             gated: s.gated,
             speech,
-        })
+        }
     }
 
     /// A source's sound: `channels` interleaved (1 or 2; more are folded to their first two) at
@@ -2477,6 +2543,7 @@ impl Mixer {
         let mut buf = std::mem::take(&mut self.scratch.buf);
         let (mut fl, mut fr) = (std::mem::take(&mut self.scratch.fl), std::mem::take(&mut self.scratch.fr));
         let mut bbuf = std::mem::take(&mut self.scratch.bbuf);
+        let mut vbuf = std::mem::take(&mut self.scratch.vbuf);
         // Talking, from the voices' last block (a block late: about 20 ms, nothing to hear).
         let duck = self.ducker.as_mut().map(|d| {
             let talking = d.cfg.voices.iter().any(|v| {
@@ -2485,7 +2552,7 @@ impl Mixer {
             d.step(talking, BLOCK as f32 / rate as f32)
         });
         let true_peak = self.true_peak;
-        let Mixer { sources, ducker, mix_order, key_bufs, monitor_device, .. } = self;
+        let Mixer { sources, ducker, mix_order, key_bufs, monitor_device, vertical, .. } = self;
         let mon_dev = monitor_device.as_deref();
         // OBS `should_silence_monitored_source`: when an active, unmuted non-self-excluding output
         // capture shares the monitoring device, suppress direct track output of other monitored
@@ -2705,6 +2772,31 @@ impl Mixer {
                     }
                 }
             }
+            // OBS `OBS_SOURCE_DO_NOT_SELF_MONITOR`: an output capture sharing the monitoring device
+            // that doesn't exclude our own playback must not feed into monitoring (feedback howl).
+            let suppress_self =
+                src.output_capture.as_ref().is_some_and(|oc| !oc.excludes_self && mon_dev == Some(oc.device.as_str()));
+            let effective_tracks =
+                if s.monitoring != Monitoring::Off && !suppress_self { s.tracks & !dup_tracks_mask } else { s.tracks };
+            // The vertical canvas's mix hears this source when its scene shows it and it is in
+            // track 1 and not monitored alone, exactly as the first track hears it. Its fader and
+            // mute are its own (they follow the main ones until set). Leaving the scene (or the
+            // list) ramps down, entering ramps up: no click.
+            let vsend = !vertical.is_empty()
+                && s.monitoring != Monitoring::Only
+                && effective_tracks & 1 != 0
+                && vertical.binary_search(&id).is_ok();
+            let (vvol, vmuted) = s.vertical();
+            let vvol = if vmuted || gated { 0.0 } else { vvol.max(0.0) };
+            let vvol = if vvol.is_finite() { vvol } else { 0.0 };
+            let vtarget = if vsend { vvol } else { 0.0 };
+            let vfrom = src.vgain_applied.unwrap_or(vtarget);
+            src.vgain_applied = Some(vtarget);
+            let vwork = vfrom != 0.0 || vtarget != 0.0;
+            if vwork {
+                vbuf.clear();
+                vbuf.extend_from_slice(&buf);
+            }
             let (mut peak, mut sq) = ([0f32; 2], [0f32; 2]);
             // A volume that isn't a number (a bad saved setting) is silence, not NaN.
             let vol = if vol.is_finite() { vol } else { 0.0 };
@@ -2796,18 +2888,45 @@ impl Mixer {
             if src.recent.len() > METER_BLOCKS {
                 src.recent.pop_front();
             }
-            // OBS `OBS_SOURCE_DO_NOT_SELF_MONITOR`: an output capture sharing the monitoring device
-            // that doesn't exclude our own playback must not feed into monitoring (feedback howl).
-            let suppress_self =
-                src.output_capture.as_ref().is_some_and(|oc| !oc.excludes_self && mon_dev == Some(oc.device.as_str()));
+            // The vertical mix: the sound from before the main fader, at the vertical one.
+            let mut vm = Measured { input, ..Measured::default() };
+            if vwork {
+                let ramp = if (vfrom - vtarget).abs() > f32::EPSILON {
+                    ((rate as f32 * GAIN_RAMP_S) as usize).clamp(1, BLOCK)
+                } else {
+                    0
+                };
+                let slope = if ramp > 0 { (vtarget - vfrom) / ramp as f32 } else { 0.0 };
+                let bus = tracks[VERTICAL_BUS].as_chunks_mut::<2>().0;
+                for (i, (f, o)) in vbuf.as_chunks_mut::<2>().0.iter_mut().zip(bus).enumerate() {
+                    let g = if i < ramp { vfrom + slope * (i + 1) as f32 } else { vtarget };
+                    f[0] = clip_wide(f[0] * g);
+                    f[1] = clip_wide(f[1] * g);
+                    for c in 0..2 {
+                        vm.peak[c] = vm.peak[c].max(f[c].abs());
+                        vm.sq[c] += f[c] * f[c];
+                        o[c] += f[c];
+                    }
+                }
+                vm.speech = speech && vtarget > 1e-4;
+            }
+            src.levels_v = Levels {
+                peak: vm.peak.map(db),
+                rms: [db((vm.sq[0] / BLOCK as f32).sqrt()), db((vm.sq[1] / BLOCK as f32).sqrt())],
+                input_peak: input.map(db),
+                gated,
+                speech: vm.speech,
+            };
+            src.recent_v.push_back(vm);
+            if src.recent_v.len() > METER_BLOCKS {
+                src.recent_v.pop_front();
+            }
             if s.monitoring != Monitoring::Off && !suppress_self {
                 for (o, v) in monitor.iter_mut().zip(&buf) {
                     *o += v;
                 }
             }
-            let effective_tracks =
-                if s.monitoring != Monitoring::Off && !suppress_self { s.tracks & !dup_tracks_mask } else { s.tracks };
-            for (t, track) in tracks.iter_mut().enumerate() {
+            for (t, track) in tracks.iter_mut().take(TRACKS).enumerate() {
                 if s.monitoring != Monitoring::Only && effective_tracks & (1 << t) != 0 {
                     for (o, v) in track.iter_mut().zip(&buf) {
                         *o += v;
@@ -2815,8 +2934,12 @@ impl Mixer {
                 }
             }
         }
+        let vertical_on = !self.vertical.is_empty();
         if let Some(loud) = self.loudness.as_mut() {
-            for (track, l) in tracks.iter_mut().zip(loud.iter_mut()) {
+            for (t, (track, l)) in tracks.iter_mut().zip(loud.iter_mut()).enumerate() {
+                if t == VERTICAL_BUS && !vertical_on {
+                    continue;
+                }
                 // A sum that overflowed (huge gains) mustn't reach the loudness filters' state.
                 finite(track);
                 l.process(track);
@@ -2832,6 +2955,7 @@ impl Mixer {
         }
         self.scratch.buf = buf;
         self.scratch.bbuf = bbuf;
+        self.scratch.vbuf = vbuf;
         self.scratch.fl = fl;
         self.scratch.fr = fr;
         Block { ts_ns: start, tracks, monitor }
@@ -5446,5 +5570,198 @@ mod steady_state_tests {
             !m.levels_over(2, 2).unwrap().speech,
             "stationary fan/AC noise on raw mic must settle to speech == false"
         );
+    }
+}
+
+/// The vertical canvas's own mix: its scene's sources and the global ones, each at its vertical
+/// fader. The main tracks never change for it.
+#[cfg(test)]
+mod vertical_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const RATE: u32 = 48_000;
+    const T0: u64 = 5_000_000_000;
+
+    fn ids(v: &[u64]) -> Arc<[u64]> {
+        Arc::from(v)
+    }
+
+    /// Blocks of `blocks` x 1024 frames with every source at a steady level, as (track 1, vertical).
+    fn steady(m: &mut Mixer, sources: &[(u64, f32)], blocks: usize) -> Vec<Block> {
+        m.mix_until(T0);
+        for &(id, v) in sources {
+            m.push(id, &vec![v; (blocks + 4) * BLOCK * 2], 2, RATE, T0);
+        }
+        m.mix_until(T0 + (blocks as u64) * block_ns(RATE))
+    }
+
+    fn first(b: &Block, bus: usize) -> f32 {
+        b.tracks[bus][BLOCK] // mid-block, left
+    }
+
+    #[test]
+    fn the_vertical_mix_hears_the_sources_its_scene_shows_and_the_main_track_everything() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings::default());
+        m.set(2, SourceSettings::default());
+        m.set_vertical(ids(&[1]));
+        let out = steady(&mut m, &[(1, 0.3), (2, 0.2)], 6);
+        let b = &out[4];
+        assert!((first(b, 0) - 0.5).abs() < 1e-5, "main track: both, {}", first(b, 0));
+        assert!(
+            (first(b, VERTICAL_BUS) - 0.3).abs() < 1e-5,
+            "vertical: the one in its scene, {}",
+            first(b, VERTICAL_BUS)
+        );
+    }
+
+    #[test]
+    fn without_a_list_nothing_is_made_for_the_vertical_mix() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings::default());
+        m.set_loudness(Some(-14.0));
+        let out = steady(&mut m, &[(1, 0.3)], 6);
+        assert!(out.iter().all(|b| b.tracks[VERTICAL_BUS].iter().all(|v| *v == 0.0)), "silent");
+        assert_eq!(m.levels_vertical(1).map(|l| l.peak[0]), Some(f32::NEG_INFINITY));
+        assert!(out[4].tracks[0].iter().any(|v| *v > 0.1), "the main track still has it");
+    }
+
+    #[test]
+    fn its_fader_and_mute_are_its_own_and_follow_the_main_ones_until_set() {
+        let mut m = Mixer::new(RATE, 0);
+        // 1: a fader of its own. 2: muted on vertical only. 3: muted on main only, but not on
+        // vertical. 4: nothing set.
+        m.set(1, SourceSettings { vertical_volume: Some(0.5), ..Default::default() });
+        m.set(2, SourceSettings { vertical_muted: Some(true), ..Default::default() });
+        m.set(3, SourceSettings { muted: true, vertical_muted: Some(false), ..Default::default() });
+        m.set(4, SourceSettings { volume: 0.5, ..Default::default() });
+        m.set_vertical(ids(&[1, 2, 3, 4]));
+        let out = steady(&mut m, &[(1, 0.2), (2, 0.2), (3, 0.2), (4, 0.2)], 8);
+        let b = &out[6];
+        // Main: 1 at 1.0 (0.2) + 2 at 1.0 (0.2) + 3 muted + 4 at 0.5 (0.1).
+        assert!((first(b, 0) - 0.5).abs() < 1e-5, "main: {}", first(b, 0));
+        // Vertical: 1 at 0.5 (0.1) + 2 muted + 3 heard at its volume 1.0 (0.2) + 4 at 0.5 (0.1).
+        assert!((first(b, VERTICAL_BUS) - 0.4).abs() < 1e-5, "vertical: {}", first(b, VERTICAL_BUS));
+    }
+
+    #[test]
+    fn with_nothing_set_the_vertical_mix_is_the_first_track_sample_for_sample() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings { volume: 0.7, balance: 0.2, ..Default::default() });
+        m.set(2, SourceSettings { mono: true, ..Default::default() });
+        m.set(3, SourceSettings { muted: true, ..Default::default() });
+        m.set_effects(2, &[AudioEffect::Gain { db: -3.0 }]);
+        m.set_ducking(Some(crate::level::Ducking {
+            voices: vec![1],
+            music: vec![2],
+            threshold_db: -40.0,
+            depth_db: -12.0,
+        }));
+        m.set_vertical(ids(&[1, 2, 3]));
+        m.mix_until(T0);
+        let tone = |hz: f32, amp: f32| -> Vec<f32> {
+            (0..20 * BLOCK)
+                .flat_map(|i| {
+                    let v = (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * amp;
+                    [v, v * 0.5]
+                })
+                .collect()
+        };
+        m.push(1, &tone(300.0, 0.4), 2, RATE, T0);
+        m.push(2, &tone(500.0, 0.3), 2, RATE, T0);
+        m.push(3, &tone(700.0, 0.3), 2, RATE, T0);
+        let out = m.mix_until(T0 + 18 * block_ns(RATE));
+        assert!(out.len() >= 16);
+        for (n, b) in out.iter().enumerate() {
+            assert_eq!(b.tracks[VERTICAL_BUS], b.tracks[0], "block {n}");
+        }
+        assert!(out[8].tracks[0].iter().any(|v| v.abs() > 0.05), "something was heard");
+    }
+
+    #[test]
+    fn it_follows_the_tracks_a_source_is_in_and_monitoring() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings { tracks: 0b10, ..Default::default() });
+        m.set(2, SourceSettings { monitoring: Monitoring::Only, ..Default::default() });
+        m.set(3, SourceSettings { tracks: 0b11, monitoring: Monitoring::AndOutput, ..Default::default() });
+        m.set_vertical(ids(&[1, 2, 3]));
+        let out = steady(&mut m, &[(1, 0.1), (2, 0.2), (3, 0.3)], 6);
+        let b = &out[4];
+        assert!((first(b, 0) - 0.3).abs() < 1e-5, "track 1: {}", first(b, 0));
+        assert!((first(b, VERTICAL_BUS) - 0.3).abs() < 1e-5, "like track 1: {}", first(b, VERTICAL_BUS));
+    }
+
+    #[test]
+    fn a_source_leaving_or_entering_the_scene_fades_over_8_ms_without_a_step() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings::default());
+        m.set_vertical(ids(&[1]));
+        m.mix_until(T0);
+        m.push(1, &vec![0.4; 40 * BLOCK * 2], 2, RATE, T0);
+        let mut out = m.mix_until(T0 + 6 * block_ns(RATE));
+        m.set_vertical(ids(&[]));
+        out.extend(m.mix_until(T0 + 8 * block_ns(RATE)));
+        m.set_vertical(ids(&[1]));
+        out.extend(m.mix_until(T0 + 12 * block_ns(RATE)));
+        let all: Vec<f32> = out.iter().flat_map(|b| b.tracks[VERTICAL_BUS].iter().step_by(2).copied()).collect();
+        let max_step = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(max_step < 0.4 / 300.0, "no step: {max_step}");
+        assert!((all[5 * BLOCK] - 0.4).abs() < 1e-5, "heard");
+        // Gone a block after leaving (6), back after entering again (8).
+        assert!(all[7 * BLOCK..8 * BLOCK].iter().all(|v| *v == 0.0), "silent while out");
+        assert!((all[11 * BLOCK] - 0.4).abs() < 1e-5, "heard again");
+        // The main track never moved.
+        assert!(out.iter().skip(2).all(|b| (b.tracks[0][BLOCK] - 0.4).abs() < 1e-5), "main untouched");
+    }
+
+    #[test]
+    fn its_meters_read_after_its_own_fader_and_stay_silent_outside_its_scene() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings { vertical_volume: Some(0.25), ..Default::default() });
+        m.set(2, SourceSettings::default());
+        m.set(3, SourceSettings { muted: true, vertical_muted: Some(false), ..Default::default() });
+        m.set_vertical(ids(&[1, 3]));
+        steady(&mut m, &[(1, 0.4), (2, 0.4), (3, 0.4)], 20);
+        let main = m.levels(1).unwrap_or_default();
+        let vert = m.levels_vertical(1).unwrap_or_default();
+        assert!((main.peak[0] - db(0.4)).abs() < 0.05, "main {}", main.peak[0]);
+        assert!((vert.peak[0] - db(0.1)).abs() < 0.05, "vertical {}", vert.peak[0]);
+        assert_eq!(m.levels_vertical(2).map(|l| l.peak[0]), Some(f32::NEG_INFINITY), "not in its scene");
+        assert_eq!(m.levels(3).map(|l| l.peak[0]), Some(f32::NEG_INFINITY), "muted on main");
+        assert!(
+            (m.levels_vertical(3).map_or(f32::NEG_INFINITY, |l| l.peak[0]) - db(0.4)).abs() < 0.05,
+            "not on vertical"
+        );
+        let fast = m.levels_vertical_over(1, METER_FAST_BLOCKS).unwrap_or_default();
+        assert!((fast.peak[0] - db(0.1)).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_source_listed_before_it_exists_is_heard_once_it_does() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set_vertical(ids(&[7]));
+        m.mix_until(T0);
+        m.set(7, SourceSettings::default());
+        let out = steady(&mut m, &[(7, 0.25)], 6);
+        assert!((first(&out[4], VERTICAL_BUS) - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_recycled_block_has_the_vertical_mix_too_and_is_made_silent_again() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings::default());
+        m.set_vertical(ids(&[1]));
+        let out = steady(&mut m, &[(1, 0.3)], 4);
+        let allocated = m.blocks_allocated();
+        for b in out {
+            assert_eq!(b.tracks.len(), BUSES);
+            m.recycle(b);
+        }
+        m.set_vertical(ids(&[]));
+        let again = m.mix_until(T0 + 30 * block_ns(RATE));
+        assert_eq!(m.blocks_allocated(), allocated, "pooled blocks are used");
+        // Long after the fade: the vertical mix of a reused block holds nothing from before.
+        assert!(again.iter().skip(3).all(|b| b.tracks[VERTICAL_BUS].iter().all(|v| *v == 0.0)));
     }
 }

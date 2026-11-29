@@ -293,6 +293,14 @@ pub struct AtomicLevels {
     gated: std::sync::atomic::AtomicBool,
     speech: std::sync::atomic::AtomicBool,
     fast_speech: std::sync::atomic::AtomicBool,
+    /// The same as the vertical canvas's mix hears the source (its own fader and mute): peak and
+    /// RMS over the long and the short window, and speech.
+    v_peak: AtomicU64,
+    v_rms: AtomicU64,
+    v_fast_peak: AtomicU64,
+    v_fast_rms: AtomicU64,
+    v_speech: std::sync::atomic::AtomicBool,
+    v_fast_speech: std::sync::atomic::AtomicBool,
     /// When the mixing thread last looked at this source (host clock, ns; 0: never).
     seen_ns: AtomicU64,
 }
@@ -321,6 +329,12 @@ impl Default for AtomicLevels {
             gated: std::sync::atomic::AtomicBool::new(false),
             speech: std::sync::atomic::AtomicBool::new(false),
             fast_speech: std::sync::atomic::AtomicBool::new(false),
+            v_peak: AtomicU64::new(pair(silent.peak)),
+            v_rms: AtomicU64::new(pair(silent.rms)),
+            v_fast_peak: AtomicU64::new(pair(silent.peak)),
+            v_fast_rms: AtomicU64::new(pair(silent.rms)),
+            v_speech: std::sync::atomic::AtomicBool::new(false),
+            v_fast_speech: std::sync::atomic::AtomicBool::new(false),
             seen_ns: AtomicU64::new(0),
         }
     }
@@ -348,6 +362,44 @@ impl AtomicLevels {
         self.fast_rms.store(pair(l.rms), Ordering::Relaxed);
         self.fast_input_peak.store(pair(l.input_peak), Ordering::Relaxed);
         self.fast_speech.store(l.speech, Ordering::Relaxed);
+    }
+
+    /// Publishes the vertical mix's levels of the block just mixed (`fast`: the few-block ones).
+    pub fn store_vertical(&self, l: &Levels, fast: bool) {
+        if fast {
+            self.v_fast_peak.store(pair(l.peak), Ordering::Relaxed);
+            self.v_fast_rms.store(pair(l.rms), Ordering::Relaxed);
+            self.v_fast_speech.store(l.speech, Ordering::Relaxed);
+        } else {
+            self.v_peak.store(pair(l.peak), Ordering::Relaxed);
+            self.v_rms.store(pair(l.rms), Ordering::Relaxed);
+            self.v_speech.store(l.speech, Ordering::Relaxed);
+        }
+    }
+
+    /// The vertical mix's levels, as [`AtomicLevels::load_fresh`] (or the fast ones). The level
+    /// before the filters (`input_peak`) is the source's own, the same for both canvases.
+    #[must_use]
+    pub fn load_vertical_fresh(&self, now_ns: u64, fast: bool) -> Levels {
+        if !self.is_fresh(now_ns) {
+            return Levels::default();
+        }
+        let main = if fast { self.load_fast() } else { self.load() };
+        if fast {
+            Levels {
+                peak: unpair(self.v_fast_peak.load(Ordering::Relaxed)),
+                rms: unpair(self.v_fast_rms.load(Ordering::Relaxed)),
+                speech: self.v_fast_speech.load(Ordering::Relaxed),
+                ..main
+            }
+        } else {
+            Levels {
+                peak: unpair(self.v_peak.load(Ordering::Relaxed)),
+                rms: unpair(self.v_rms.load(Ordering::Relaxed)),
+                speech: self.v_speech.load(Ordering::Relaxed),
+                ..main
+            }
+        }
     }
 
     /// The fast levels last published: three atomic loads.

@@ -98,6 +98,8 @@ pub enum AudioCmd {
         built: Vec<(u64, AudioEffect, Box<dyn SoundPlugin>)>,
     },
     SetHeard(Arc<[u64]>),
+    /// The sources the vertical canvas's mix hears, sorted; empty when no output sends it.
+    SetVertical(Arc<[u64]>),
     SetLowLatency(bool),
     SetTruePeak(bool),
     SetDucking(Option<Ducking>),
@@ -151,6 +153,7 @@ impl std::fmt::Debug for AudioCmd {
                 f.debug_struct("AttachPlugins").field("id", id).field("count", &built.len()).finish()
             }
             Self::SetHeard(h) => f.debug_tuple("SetHeard").field(&h.len()).finish(),
+            Self::SetVertical(h) => f.debug_tuple("SetVertical").field(&h.len()).finish(),
             Self::SetLowLatency(on) => f.debug_tuple("SetLowLatency").field(on).finish(),
             Self::SetTruePeak(on) => f.debug_tuple("SetTruePeak").field(on).finish(),
             Self::SetDucking(d) => f.debug_tuple("SetDucking").field(d).finish(),
@@ -453,11 +456,19 @@ impl<C: AudioClock> AudioRunner<C> {
                     if let Some(fast) = self.mixer.levels_over(*id, crate::mix::METER_FAST_BLOCKS) {
                         atom.store_fast(&fast);
                     }
+                    if let Some(v) = self.mixer.levels_vertical(*id) {
+                        atom.store_vertical(&v, false);
+                    }
+                    if let Some(v) = self.mixer.levels_vertical_over(*id, crate::mix::METER_FAST_BLOCKS) {
+                        atom.store_vertical(&v, true);
+                    }
                 }
                 Some(_) => {}
                 None => {
                     atom.store(&Levels::default());
                     atom.store_fast(&Levels::default());
+                    atom.store_vertical(&Levels::default(), false);
+                    atom.store_vertical(&Levels::default(), true);
                 }
             }
         }
@@ -640,6 +651,11 @@ impl<C: AudioClock> AudioRunner<C> {
                 // The list it had is freed on the background thread, not here (a scene switch
                 // must not free memory on the real-time thread).
                 let old = std::mem::replace(&mut self.heard, heard);
+                self.send_afx(AfxJob::DropHeard(old));
+            }
+            AudioCmd::SetVertical(ids) => {
+                // The list it had is freed on the background thread, as `SetHeard`'s.
+                let old = self.mixer.set_vertical(ids);
                 self.send_afx(AfxJob::DropHeard(old));
             }
             AudioCmd::SetLowLatency(on) => self.mixer.set_low_latency(on),
@@ -1130,6 +1146,75 @@ mod tests {
             let (short, played) = mon.stats();
             assert_eq!(short, 0, "0 monitor underruns during 250 ms video stall");
             assert!(played > 0, "monitor kept playing through video stall");
+        }
+    }
+
+    /// The vertical canvas's list reaches the mixer through `SetVertical`: the block's vertical
+    /// mix has the listed source at its own fader, the main track is as it was, and the source's
+    /// meters (wait-free atomics) read both ways.
+    #[test]
+    fn the_vertical_list_and_fader_reach_the_mix_and_the_meters() {
+        let t0 = 10_000_000_000u64;
+        let clock = SimClock::at(t0);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(RECYCLE_CAP);
+        let (bridge_tx, bridge_rx) = mpsc::sync_channel(BRIDGE_CAP);
+        let mut runner = AudioRunner::new(
+            clock.clone(),
+            RATE,
+            40_000_000,
+            cmd_rx,
+            recycle_rx,
+            Some(bridge_tx),
+            None,
+            AudioFilter::effect_needs_plugin,
+        );
+        let send = |c: AudioCmd| cmd_tx.send(c).unwrap_or_else(|e| panic!("{e}"));
+        let (voice, music) = (AtomicLevels::shared(), AtomicLevels::shared());
+        let (mut prod_v, cons_v) = SpscAudioRing::for_seconds(3, RATE, 2, 480);
+        let (mut prod_m, cons_m) = SpscAudioRing::for_seconds(3, RATE, 2, 480);
+        send(AudioCmd::EnsureSource { id: 1, levels: voice.clone() });
+        send(AudioCmd::EnsureSource { id: 2, levels: music.clone() });
+        // The voice: quieter on the vertical canvas. The music is not in its scene.
+        send(AudioCmd::SetSettings {
+            id: 1,
+            settings: SourceSettings { vertical_volume: Some(0.5), ..Default::default() },
+            levels: voice.clone(),
+        });
+        send(AudioCmd::AttachRing { id: 1, consumer: cons_v });
+        send(AudioCmd::AttachRing { id: 2, consumer: cons_m });
+        send(AudioCmd::SetHeard(Arc::from([1, 2])));
+        send(AudioCmd::SetVertical(Arc::from([1])));
+        let piece = [0.4f32; 960 * 2];
+        let mut next_piece = t0;
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            while next_piece <= clock.now_ns() {
+                prod_v.push(&piece, 2, RATE, next_piece).unwrap_or_else(|e| panic!("{e:?}"));
+                prod_m.push(&piece, 2, RATE, next_piece).unwrap_or_else(|e| panic!("{e:?}"));
+                next_piece += 20_000_000;
+            }
+            runner.tick();
+            while let Ok(b) = bridge_rx.try_recv() {
+                seen.push(b);
+            }
+        }
+        let b = seen.last().unwrap_or_else(|| panic!("blocks came"));
+        assert!((b.tracks[0][BLOCK] - 0.8).abs() < 1e-4, "main track: both sources, {}", b.tracks[0][BLOCK]);
+        assert!(
+            (b.tracks[crate::mix::VERTICAL_BUS][BLOCK] - 0.2).abs() < 1e-4,
+            "vertical: the voice at half, {}",
+            b.tracks[crate::mix::VERTICAL_BUS][BLOCK]
+        );
+        let now = clock.now_ns();
+        let db = |v: f32| 20.0 * v.log10();
+        assert!((voice.load_fresh(now).peak[0] - db(0.4)).abs() < 0.1);
+        assert!((voice.load_vertical_fresh(now, false).peak[0] - db(0.2)).abs() < 0.1);
+        assert!((voice.load_vertical_fresh(now, true).peak[0] - db(0.2)).abs() < 0.1);
+        assert_eq!(music.load_vertical_fresh(now, false).peak[0], f32::NEG_INFINITY, "not in its scene");
+        assert!((music.load_fresh(now).peak[0] - db(0.4)).abs() < 0.1, "but on the main track");
+        for b in seen {
+            let _ = recycle_tx.try_send(b);
         }
     }
 
