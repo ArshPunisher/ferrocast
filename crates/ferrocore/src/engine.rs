@@ -5320,19 +5320,42 @@ fn send_pending(st: &mut State, gpu: &Compositor) {
     }
 }
 
-/// Asks each of `ids` that nothing draws and that is made by someone outside (a web page) for one
-/// fresh picture: a thumbnail or screenshot is about to show it. Returns the feeds asked.
-fn owe_pictures(st: &State, ids: &std::collections::HashSet<u64>) -> Vec<Feed> {
+/// A picture asked for, and from whom.
+enum Owed {
+    /// A web page (or other outside source) that makes pictures only while they are wanted.
+    Feed(Feed),
+    /// A clip AVFoundation plays that nothing draws (its pictures are held, not copied).
+    #[cfg(target_os = "macos")]
+    Clip(Arc<crate::media::Media>),
+}
+
+impl Owed {
+    fn owes_picture(&self) -> bool {
+        match self {
+            Self::Feed(f) => f.owes_picture(),
+            #[cfg(target_os = "macos")]
+            Self::Clip(m) => m.owes_picture(),
+        }
+    }
+}
+
+/// Asks each of `ids` that nothing draws and that is made by someone outside (a web page), or is
+/// a clip whose pictures aren't being made, for one fresh picture: a thumbnail or screenshot is
+/// about to show it. Returns who was asked.
+fn owe_pictures(st: &State, ids: &std::collections::HashSet<u64>) -> Vec<Owed> {
     let shown = seen(st).0;
     ids.iter()
         .filter(|id| !shown.contains(id))
         .filter_map(|id| match st.sources.get(id).map(|s| &s.live) {
             // Not a slideshow or playlist: they make pictures on their own timeline and ignore
             // `wanted`, so a picture asked of one could be seconds away.
-            Some(Live::Fed(f)) => Some(f.clone()),
+            Some(Live::Fed(f)) => Some(f).filter(|f| f.owe_picture()).map(|f| Owed::Feed(f.clone())),
+            #[cfg(target_os = "macos")]
+            Some(Live::Media(slot)) => {
+                slot.player.as_ref().filter(|m| m.owe_picture()).map(|m| Owed::Clip(Arc::clone(m)))
+            }
             _ => None,
         })
-        .filter(Feed::owe_picture)
         .collect()
 }
 
@@ -5379,12 +5402,12 @@ fn on_main_thread() -> bool {
 }
 
 /// Waits for the pictures asked for in `owed` (at most [`FRESH_WAIT`]).
-fn await_pictures(owed: &[Feed]) {
+fn await_pictures(owed: &[Owed]) {
     if on_main_thread() {
         return;
     }
     let until = Instant::now() + FRESH_WAIT;
-    while owed.iter().any(Feed::owes_picture) && Instant::now() < until {
+    while owed.iter().any(Owed::owes_picture) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -7064,6 +7087,10 @@ fn frame(
                 }
 
                 if let Some(m) = &slot.player {
+                    // A clip nothing draws isn't copied to pictures (a Mac's own decoder); it plays
+                    // on, and is made the moment it is drawn again.
+                    #[cfg(target_os = "macos")]
+                    m.set_drawn(seen.contains(id));
                     // NV12 for opaque FFmpeg-decoded clips (Windows/Linux, and macOS MKV fallback),
                     // RGBA for AVFoundation clips and alpha sources (WebM VP9 stingers, ProRes 4444).
                     let fresh = m.frame_nv12().map(Fresh::Yuv).or_else(|| m.frame_at(ts).map(Fresh::Pic));
@@ -11655,6 +11682,71 @@ mod tests {
         drop(e);
         let _ = std::fs::remove_file(&clip);
         assert!(px.get(mid + 1).copied().unwrap_or(0) > 180, "clear_on_media_end=false must hold last frame");
+    }
+
+    /// A clip a Mac's own decoder plays that nothing draws (restart on activate off, so it plays on
+    /// off air) is not copied to pictures: it keeps its place, and the moment a scene shows it
+    /// the picture is there and the copies are back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clip_nothing_draws_is_not_copied_until_a_scene_shows_it() {
+        let Some(ff) = test_ffmpeg() else { return };
+        let Some(e) = engine() else { return };
+        let clip = std::env::temp_dir().join(format!("ferrocore-undrawn-clip-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=6"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg made the clip");
+        let opts = crate::ffsrc::MediaOptions {
+            looping: true,
+            restart_on_activate: false,
+            close_when_inactive: false,
+            clear_on_media_end: false,
+            speed_percent: 100,
+            hw_decode: true,
+        };
+        e.set_source(1, SourceKind::Media { path: clip.clone(), options: opts }).unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Off", vec![]);
+        e.set_scene("On", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Off").unwrap_or_else(|x| panic!("{x}"));
+        let made = || {
+            let st = e.lock();
+            match st.sources.get(&1).map(|s| &s.live) {
+                Some(Live::Media(slot)) => slot.player.as_ref().map_or(0, |m| m.pictures_made()),
+                _ => 0,
+            }
+        };
+        let place = || e.media_state(1).map_or(0, |s| s.1);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < until, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Off air it plays on (its place moves)…
+        wait("it plays off air", &|| place() > 600_000_000 && made() >= 1);
+        // …after what the reader had ahead when it was first told, it copies nothing.
+        std::thread::sleep(Duration::from_millis(500));
+        let (m0, p0) = (made(), place());
+        std::thread::sleep(Duration::from_millis(1200));
+        let (m1, p1) = (made(), place());
+        assert!(m1 <= m0 + 1, "not copied while nothing draws it: {m0} -> {m1}");
+        let moved = (p1 + 6_000_000_000 - p0) % 6_000_000_000;
+        assert!(moved > 800_000_000, "it kept its place: moved {moved} ns in 1.2 s");
+
+        // A scene shows it: the picture is there at once, and the copies are back.
+        e.go("On").unwrap_or_else(|x| panic!("{x}"));
+        let mid = (40 * 640 + 40) * 4;
+        wait("its picture shows", &|| e.snapshot().is_ok_and(|px| px.get(mid).copied().unwrap_or(0) > 200));
+        let m2 = made();
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(made() >= m2 + 10, "copying again: {m2} -> {}", made());
+        drop(e);
+        let _ = std::fs::remove_file(&clip);
     }
 
     /// `speed_percent: 200` finishes a 2 s clip in ~1 s, and `hw_decode: false` decodes on CPU (M8-02).

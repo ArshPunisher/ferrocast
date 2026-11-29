@@ -17,7 +17,9 @@ use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderOutput, AVAssetReaderStatus, AVAssetReaderTrackOutput, AVMediaTypeAudio,
     AVMediaTypeVideo, AVURLAsset,
 };
+use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeRange, kCMTimePositiveInfinity};
+use objc2_core_video::CVImageBuffer;
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 use super::host_ns;
@@ -32,6 +34,11 @@ const MAX_FRAMES: usize = 12;
 /// Byte budget for buffered CPU BGRA frames (~64 MB caps 4K to 2 frames instead of ~400 MB).
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SOUND: usize = 400;
+/// While nothing draws the clip, its pictures wait uncopied (the decoder's own buffers, held):
+/// the reader goes only this far ahead with them, so few are held at once (the decoder's pool is
+/// not starved), and at most [`MAX_HELD`].
+const IDLE_AHEAD_NS: u64 = 100_000_000;
+const MAX_HELD: usize = 8;
 /// Sound is handed to the mixer when it is this close to playing, not 300 ms before: what the
 /// mixer already holds still plays after a pause, a seek or a cut to another scene (it can't be
 /// taken back), so anything held here is what a pause can still stop.
@@ -47,10 +54,49 @@ struct CmdState {
     ended: bool,
 }
 
+/// A decoded picture kept as the decoder gave it, not copied (nothing draws the clip).
+#[derive(Debug)]
+struct Held(CFRetained<CVImageBuffer>);
+
+// SAFETY: a retained CoreVideo pixel buffer. Retain and release are thread safe, and it is only
+// ever read (locked read-only to copy it) by one thread at a time.
+unsafe impl Send for Held {}
+
+impl Held {
+    /// The picture, as the reader makes it for a clip that is drawn.
+    fn picture(&self) -> Option<Picture> {
+        let mut p = super::screen::copy_bgra(&self.0)?;
+        p.premultiplied = false;
+        Some(p)
+    }
+}
+
+/// A frame waiting to be shown.
+#[derive(Debug)]
+enum Frame {
+    Pic(Picture),
+    /// Not copied: the clip was not drawn when it was decoded (see `Shared::idle`).
+    Held(Held),
+}
+
+type Waiting = (Frame, u64, u64);
+
 #[derive(Debug, Default)]
 struct Shared {
     /// Frames waiting: the picture, the host time it shows at, and its place in the file (ns).
-    frames: Mutex<VecDeque<(Picture, u64, u64)>>,
+    frames: Mutex<VecDeque<Waiting>>,
+    /// Nothing draws this clip (the engine says so every frame): its pictures are not copied
+    /// (8 MB of swizzling a frame at 1080p), only held, and made when it is drawn again. The
+    /// decoding, the sound and the place in the file go on as before.
+    idle: AtomicBool,
+    /// Pictures copied so far: the first is always made (the source's size is known from it).
+    made: AtomicU64,
+    /// The picture the clip was on when it was last shown held, not copied: a clip drawn again
+    /// (or a thumbnail of it) has this at once, even if it has stopped or is paused and makes no
+    /// more.
+    latest: Mutex<Option<(Held, u64)>>,
+    /// A picture was asked for while idle (a thumbnail): made, and the flag clears when shown.
+    owed: AtomicBool,
     sound: Mutex<VecDeque<(Vec<f32>, u64)>>,
     error: Mutex<Option<String>>,
     cmd: Mutex<CmdState>,
@@ -205,14 +251,72 @@ fn take_due(q: &mut VecDeque<(Vec<f32>, u64)>, now: u64, hold: u64) -> Vec<(Vec<
     out
 }
 
-fn frame_queue_has_room(q: &VecDeque<(Picture, u64, u64)>) -> bool {
+fn frame_queue_has_room(q: &VecDeque<Waiting>) -> bool {
     if q.len() >= MAX_FRAMES {
         return false;
     }
     if q.len() < 2 {
         return true;
     }
-    q.iter().map(|(p, ..)| p.rgba.len()).sum::<usize>() < MAX_FRAME_BYTES
+    let held = q.iter().filter(|(f, ..)| matches!(f, Frame::Held(_))).count();
+    if held >= MAX_HELD {
+        return false;
+    }
+    q.iter()
+        .map(|(f, ..)| match f {
+            Frame::Pic(p) => p.rgba.len(),
+            Frame::Held(_) => 0,
+        })
+        .sum::<usize>()
+        < MAX_FRAME_BYTES
+}
+
+/// Makes the pictures of what was held when the clip is drawn again (or a picture of it is asked
+/// for): the picture it was on, to show at once, and the frames waiting (all of them when drawn;
+/// only the next when a picture is asked for). Reader thread, and the only one that pushes frames.
+fn revive(shared: &Shared) {
+    let drawn = !shared.idle.load(Ordering::Acquire);
+    let owed = shared.owed.load(Ordering::Acquire);
+    if !drawn && !owed {
+        return;
+    }
+    let make = |h: &Held| {
+        let p = h.picture()?;
+        shared.made.fetch_add(1, Ordering::Relaxed);
+        Some(Frame::Pic(p))
+    };
+    let on = shared.latest.lock().ok().and_then(|mut l| l.take()).and_then(|(h, pos)| make(&h).map(|f| (f, 0u64, pos)));
+    let mut on_its_way = on.is_some();
+    let mut waiting = match shared.frames.lock() {
+        Ok(mut q) => {
+            on_its_way |= q.iter().any(|(f, ..)| matches!(f, Frame::Pic(_)));
+            if q.iter().any(|(f, ..)| matches!(f, Frame::Held(_))) { std::mem::take(&mut *q) } else { VecDeque::new() }
+        }
+        Err(_) => return,
+    };
+    // A picture asked for is made once: not again while it waits to be shown.
+    let mut asked = owed && !on_its_way;
+    for (frame, ..) in waiting.iter_mut() {
+        if let Frame::Held(h) = frame
+            && (drawn || asked)
+        {
+            asked = false;
+            if let Some(f) = make(h) {
+                *frame = f;
+            }
+        }
+    }
+    if let Ok(mut q) = shared.frames.lock() {
+        waiting.extend(q.drain(..));
+        if let Some(on) = on {
+            waiting.push_front(on);
+        }
+        // Asked for, and nothing is on its way to be shown: nobody waits for it.
+        if owed && !waiting.iter().any(|(f, ..)| matches!(f, Frame::Pic(_))) {
+            shared.owed.store(false, Ordering::Release);
+        }
+        *q = waiting;
+    }
 }
 
 impl Shared {
@@ -389,6 +493,49 @@ impl Media {
         }
     }
 
+    /// Says whether anything draws this clip (every frame). While not, its pictures are not
+    /// copied: decoding, sound and its place in the file go on, and the picture it is on is
+    /// made the moment it is drawn again, even a paused one's. FFmpeg's decode is unchanged.
+    pub fn set_drawn(&self, drawn: bool) {
+        if let Backend::Apple { shared, .. } = &self.backend
+            && shared.idle.swap(!drawn, Ordering::AcqRel) == drawn
+            && drawn
+        {
+            // Drawn again: the reader makes what it held.
+            if let Ok(_st) = shared.cmd.lock() {
+                shared.wake.notify_all();
+            }
+        }
+    }
+
+    /// Asks for one picture of the clip as it is now though nothing draws it (a thumbnail): it
+    /// comes with the next [`Media::frame_at`], and [`Media::owes_picture`] is true until then.
+    /// False when it isn't needed (the clip is drawn: pictures come anyway) or isn't ours.
+    pub fn owe_picture(&self) -> bool {
+        let Backend::Apple { shared, .. } = &self.backend else { return false };
+        if !shared.idle.load(Ordering::Acquire) {
+            return false;
+        }
+        shared.owed.store(true, Ordering::Release);
+        if let Ok(_st) = shared.cmd.lock() {
+            shared.wake.notify_all();
+        }
+        true
+    }
+
+    /// Whether a picture asked for with [`Media::owe_picture`] has not been shown yet.
+    pub fn owes_picture(&self) -> bool {
+        matches!(&self.backend, Backend::Apple { shared, .. } if shared.owed.load(Ordering::Acquire))
+    }
+
+    /// How many pictures the reader has copied so far (AVFoundation clips; 0 for FFmpeg's).
+    pub fn pictures_made(&self) -> u64 {
+        match &self.backend {
+            Backend::Apple { shared, .. } => shared.made.load(Ordering::Relaxed),
+            Backend::Ffmpeg(_) => 0,
+        }
+    }
+
     /// The frame to show at `now_ns` (the newest whose time has come; older ones are dropped).
     pub fn frame_at(&self, now_ns: u64) -> Option<Picture> {
         match &self.backend {
@@ -396,10 +543,24 @@ impl Media {
                 let mut q = shared.frames.lock().ok()?;
                 let mut chosen = None;
                 while q.front().is_some_and(|(_, t, _)| *t <= now_ns) {
-                    chosen = q.pop_front().map(|(p, _, pts)| {
-                        shared.position.store(pts, Ordering::Relaxed);
-                        p
-                    });
+                    let Some((f, _, pts)) = q.pop_front() else { break };
+                    shared.position.store(pts, Ordering::Relaxed);
+                    match f {
+                        Frame::Pic(p) => {
+                            chosen = Some(p);
+                            // A real picture is what the clip is on now.
+                            if let Ok(mut l) = shared.latest.lock() {
+                                *l = None;
+                            }
+                            shared.owed.store(false, Ordering::Release);
+                        }
+                        // Not copied: the place is kept, and the buffer, for when it is drawn.
+                        Frame::Held(h) => {
+                            if let Ok(mut l) = shared.latest.lock() {
+                                *l = Some((h, pts));
+                            }
+                        }
+                    }
                 }
                 chosen
             }
@@ -532,12 +693,17 @@ fn read(
     let asset = objc2::rc::autoreleasepool(|_| unsafe {
         AVURLAsset::URLAssetWithURL_options(&NSURL::fileURLWithPath(&NSString::from_str(url_text)), None)
     });
-    let clear = || {
+    // The waiting frames and sound go; the picture the clip is on goes too unless it stays where it
+    // is (a pause), which a clip drawn again later still has to show.
+    let clear = |keep_picture: bool| {
         if let Ok(mut q) = shared.frames.lock() {
             q.clear();
         }
         if let Ok(mut q) = shared.sound.lock() {
             q.clear();
+        }
+        if !keep_picture && let Ok(mut l) = shared.latest.lock() {
+            *l = None;
         }
     };
     let clamp = |n: u64| if duration_ns > 0 { n.min(duration_ns) } else { n };
@@ -558,6 +724,14 @@ fn read(
                 while st.queue.is_empty() && !stop.load(Ordering::Acquire) {
                     let Ok((guard, _)) = shared.wake.wait_timeout(st, Duration::from_millis(50)) else { return };
                     st = guard;
+                    // Drawn again (or a picture asked for) while paused, ended or stopped: what
+                    // it was on is made now, without taking the lock of the controls meanwhile.
+                    if shared.owed.load(Ordering::Acquire) || !shared.idle.load(Ordering::Acquire) {
+                        drop(st);
+                        revive(shared);
+                        let Ok(again) = shared.cmd.lock() else { return };
+                        st = again;
+                    }
                 }
                 st.queue.pop_front()
             };
@@ -576,7 +750,7 @@ fn read(
                 Some(Control::Stop) => {
                     from = 0;
                     shared.position.store(0, Ordering::Relaxed);
-                    clear();
+                    clear(false);
                     reader_state = MediaState::Stopped;
                 }
                 Some(Control::Pause) => {
@@ -587,7 +761,7 @@ fn read(
                 Some(Control::Seek(n)) => {
                     from = clamp(n);
                     shared.position.store(from, Ordering::Relaxed);
-                    clear();
+                    clear(false);
                     if matches!(reader_state, MediaState::Ended | MediaState::Stopped) {
                         reader_state = MediaState::Paused;
                     }
@@ -650,29 +824,44 @@ fn read(
                     }
                 }
                 if c != Control::Play {
-                    clear();
+                    clear(c == Control::Pause);
                     // SAFETY: the reader belongs to this thread.
                     unsafe { pass.reader.cancelReading() };
                     follows = None;
                     continue 'passes;
                 }
             }
-            let horizon = host_ns() + AHEAD_NS;
+            // Drawn again, or a picture asked for: what was held is made first.
+            revive(shared);
+            let now = host_ns();
+            let horizon = now + AHEAD_NS;
+            // Pictures nothing draws wait only a little ahead, held, not copied.
+            let idle = shared.idle.load(Ordering::Acquire);
+            let v_horizon = if idle { now + IDLE_AHEAD_NS } else { horizon };
             let moved = objc2::rc::autoreleasepool(|_| {
                 let mut moved = false;
                 if let Some(s) = &v_next {
                     let pts = pts_signed_ns(s);
                     let at = schedule_at(base_host_ns, base_pts_ns, pts, speed_percent);
                     let room = shared.frames.lock().map(|q| frame_queue_has_room(&q)).unwrap_or(false);
-                    if at <= horizon && room {
+                    if at <= v_horizon && room {
                         // SAFETY: the decoded frame's pixel buffer is live with its sample buffer.
-                        if let Some(img) = unsafe { s.image_buffer() }
-                            && let Some(mut p) = super::screen::copy_bgra(&img)
-                            && let Ok(mut q) = shared.frames.lock()
-                        {
-                            let pos_ns = pts.max(0) as u64;
-                            p.premultiplied = false;
-                            q.push_back((p, at, pos_ns));
+                        if let Some(img) = unsafe { s.image_buffer() } {
+                            // The first picture is always made (its size is known from it); the
+                            // rest only while something draws the clip.
+                            let frame = if idle && shared.made.load(Ordering::Relaxed) > 0 {
+                                Some(Frame::Held(Held(img)))
+                            } else {
+                                Held(img).picture().map(|p| {
+                                    shared.made.fetch_add(1, Ordering::Relaxed);
+                                    Frame::Pic(p)
+                                })
+                            };
+                            if let Some(frame) = frame
+                                && let Ok(mut q) = shared.frames.lock()
+                            {
+                                q.push_back((frame, at, pts.max(0) as u64));
+                            }
                         }
                         last_end = last_end.max(pts);
                         v_next = pass.video.as_ref().and_then(|o| next(o));
@@ -792,6 +981,154 @@ mod tests {
             let _ = m.frame_at(host_ns());
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Takes pictures as the engine does, every 5 ms for `ms` of wall time → how many came.
+    fn show_for(m: &Media, ms: u64) -> usize {
+        let started = std::time::Instant::now();
+        let mut shown = 0;
+        while started.elapsed() < Duration::from_millis(ms) {
+            shown += usize::from(m.frame_at(host_ns()).is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shown
+    }
+
+    /// A clip nothing draws plays on (its place in the file moves with the clock) but makes no
+    /// pictures: the 8 MB-a-frame copy is the reader's biggest cost. Drawn again, the picture it
+    /// is on comes within a frame or two, copies resume, and its place never jumped.
+    #[test]
+    fn a_clip_nothing_draws_keeps_its_place_without_copying_and_shows_at_once_when_drawn() {
+        let Some(f) = clip() else { return };
+        let m = Media::open(&f, true).unwrap_or_else(|e| panic!("{e}"));
+        wait_for(&m, "the first picture", |m| m.pictures_made() >= 1);
+        // Drawn: about a copy for every frame (30 a second).
+        let before = m.pictures_made();
+        show_for(&m, 1000);
+        let drawn_rate = m.pictures_made() - before;
+        assert!(drawn_rate >= 20, "a drawn clip is copied as before: {drawn_rate} in a second");
+
+        m.set_drawn(false);
+        // What the reader had in flight when it was told is allowed (it was ahead).
+        show_for(&m, 300);
+        let (made, place) = (m.pictures_made(), m.state().1);
+        let started = std::time::Instant::now();
+        let seen_idle = show_for(&m, 1500);
+        let elapsed = started.elapsed().as_nanos() as u64;
+        assert_eq!(seen_idle, 0, "no pictures come for a clip nothing draws");
+        assert!(m.pictures_made() <= made + 1, "not copied: {} -> {}", made, m.pictures_made());
+        // Its place moved with the clock (the clip loops, so allow a wrap).
+        let moved = (m.state().1 + m.duration_ns - place) % m.duration_ns.max(1);
+        assert!(moved + 400_000_000 >= elapsed, "it kept playing: {moved} ns of {elapsed} ns");
+        assert!(moved <= elapsed + 400_000_000, "and not faster: {moved} ns of {elapsed} ns");
+        assert_eq!(m.state().0, MediaState::Playing);
+
+        // Drawn again: the picture it is on comes at once, and the copies are back.
+        m.set_drawn(true);
+        let asked = std::time::Instant::now();
+        let mut first = None;
+        while first.is_none() && asked.elapsed() < Duration::from_secs(2) {
+            first = m.frame_at(host_ns());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = first.unwrap_or_else(|| panic!("no picture within 2 s of being drawn again"));
+        assert_eq!((first.width, first.height), (160, 90));
+        assert!(asked.elapsed() < Duration::from_millis(300), "within a few frames: {:?}", asked.elapsed());
+        let again = m.pictures_made();
+        show_for(&m, 700);
+        assert!(m.pictures_made() >= again + 10, "copying again: {} -> {}", again, m.pictures_made());
+    }
+
+    /// A paused clip makes no more pictures, yet one drawn again (a scene brought on air) must
+    /// show where it is paused: the held picture is made then, not waited for.
+    #[test]
+    fn a_paused_clip_nothing_draws_has_its_picture_when_drawn_again() {
+        let Some(f) = clip() else { return };
+        let m = Media::open(&f, false).unwrap_or_else(|e| panic!("{e}"));
+        wait_for(&m, "the first picture", |m| m.pictures_made() >= 1);
+        m.set_drawn(false);
+        show_for(&m, 400);
+        m.control(Control::Pause);
+        wait_for(&m, "pause", |m| m.state().0 == MediaState::Paused);
+        // Whatever was queued is shown or dropped; nothing more comes.
+        show_for(&m, 400);
+        let place = m.state().1;
+        m.set_drawn(true);
+        let asked = std::time::Instant::now();
+        let mut got = None;
+        while got.is_none() && asked.elapsed() < Duration::from_secs(2) {
+            got = m.frame_at(host_ns());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got.is_some(), "the paused picture is made when it is drawn again");
+        assert!(asked.elapsed() < Duration::from_millis(500), "at once: {:?}", asked.elapsed());
+        assert_eq!(m.state().0, MediaState::Paused, "still paused");
+        assert_eq!(m.state().1, place, "at the same place");
+    }
+
+    /// The buffers a clip nothing draws holds (the decoder's own, not copied) must not starve the
+    /// decoder: at 1080p it plays on for seconds, at the clock, and then shows when drawn.
+    #[test]
+    fn a_1080p_clip_nothing_draws_is_not_stalled_by_the_buffers_it_holds() {
+        let part = std::env::temp_dir().join(format!("ferrocore-media-1080-{}.part.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=6"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-shortest", "-c:v", "libx264", "-c:a", "aac"])
+            .args(["-pix_fmt", "yuv420p", "-preset", "ultrafast"])
+            .arg(&part)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_file(&part);
+            return;
+        }
+        let m = Media::open(&part, false).unwrap_or_else(|e| panic!("{e}"));
+        wait_for(&m, "the first picture", |m| m.pictures_made() >= 1);
+        m.set_drawn(false);
+        show_for(&m, 200);
+        let (made, place) = (m.pictures_made(), m.state().1);
+        let started = std::time::Instant::now();
+        show_for(&m, 3000);
+        let elapsed = started.elapsed().as_nanos() as u64;
+        let moved = m.state().1 - place;
+        assert!(moved + 500_000_000 >= elapsed, "the decoder kept up at 1080p: {moved} ns of {elapsed} ns");
+        assert!(m.pictures_made() <= made + 1, "not copied: {} -> {}", made, m.pictures_made());
+        m.set_drawn(true);
+        let asked = std::time::Instant::now();
+        let mut first = None;
+        while first.is_none() && asked.elapsed() < Duration::from_secs(2) {
+            first = m.frame_at(host_ns());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(first.map(|p| (p.width, p.height)), Some((1920, 1080)));
+        drop(m);
+        let _ = std::fs::remove_file(&part);
+    }
+
+    /// A thumbnail of a clip nothing draws asks for one picture: it comes, as the clip is now.
+    #[test]
+    fn a_picture_asked_of_a_clip_nothing_draws_comes() {
+        let Some(f) = clip() else { return };
+        let m = Media::open(&f, true).unwrap_or_else(|e| panic!("{e}"));
+        wait_for(&m, "the first picture", |m| m.pictures_made() >= 1);
+        assert!(!m.owe_picture(), "drawn: pictures come anyway, nothing to ask");
+        m.set_drawn(false);
+        show_for(&m, 300);
+        assert!(m.owe_picture());
+        assert!(m.owes_picture());
+        let asked = std::time::Instant::now();
+        let mut got = None;
+        while got.is_none() && asked.elapsed() < Duration::from_secs(2) {
+            got = m.frame_at(host_ns());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(got.is_some(), "a picture came");
+        assert!(!m.owes_picture(), "and the ask is over");
+        assert!(asked.elapsed() < Duration::from_millis(250), "within a thumbnail's wait: {:?}", asked.elapsed());
+        // Still not drawn: no run of copies follows.
+        let made = m.pictures_made();
+        assert_eq!(show_for(&m, 600), 0);
+        assert!(m.pictures_made() <= made + 1);
     }
 
     /// Seeking past system uptime (`from > host_ns`) must schedule frames at `host_ns + 100 ms`,
@@ -1004,7 +1341,11 @@ mod tests {
     #[test]
     fn a_file_that_cant_be_opened_is_over_and_says_why() {
         let sh = Shared::default();
-        sh.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back((Picture::solid(2, 2, [0, 0, 0, 255]), 1, 1));
+        sh.frames.lock().unwrap_or_else(|e| e.into_inner()).push_back((
+            Frame::Pic(Picture::solid(2, 2, [0, 0, 0, 255])),
+            1,
+            1,
+        ));
         sh.sound.lock().unwrap_or_else(|e| e.into_inner()).push_back(piece(1));
         sh.give_up("it couldn't be read");
         assert!(sh.finished(), "over, with nothing waiting");
