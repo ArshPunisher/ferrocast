@@ -5,6 +5,28 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 3.8.3
+
+Sound on the vertical picture works the way you expect, steadier mics, and no false red errors
+while you're live.
+
+- **Vertical sound**: a sound you add on the vertical picture plays there only, its meter moves
+  even before you go live, and its volume and mute can follow the main ones (the link button) or be
+  its own. "Every scene" is per picture now, and removing a sound from one picture keeps it on the
+  other. The mute shortcut mutes a sound everywhere it plays. New sounds start in the scene you add
+  them to.
+- **Steadier mics**: if a camera or USB device drops, your mics come back within a fraction of a
+  second instead of two, and Stats says which devices reconnected.
+- **No false red errors**: Twitch's bitrate stays under its limit (audio included), so "Over
+  Twitch's 6,000 kbps limit" no longer flickers. Advice shows in amber; red is only for a real
+  problem with a platform.
+- **Capture cards**: a card that comes back at a tiny size after a reconnect is moved to its best
+  picture again.
+- **Smoother**: the picture keeps one more frame ready, so a busy graphics card no longer makes
+  frames drop.
+- **Fixes**: the source drawer keeps all its tabs when a sound leaves the current scene (and says
+  where it plays), and has a border along its top.
+
 ## 3.8.2
 
 A much smoother stream, separate vertical sound, one Apply for your platforms, and the filter
