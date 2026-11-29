@@ -605,7 +605,7 @@ async fn run_with_epoch(
                 if !epoch_is_current(epoch) {
                     return Ok(());
                 }
-                engine.studio_act(audio(name, !muted)).await?;
+                engine.studio_act(mute_act(name, !muted, key_epoch)).await?;
             } else if let Some(name) = a.strip_prefix("push_to_talk:") {
                 let gated = engine
                     .studio_act(StudioAct::PushKey {
@@ -643,8 +643,30 @@ async fn start_vertical_with_fallback(engine: &Engine) -> Result<(), EngineError
     Ok(())
 }
 
-/// Whether a sound in the scene on air (or a global device) is muted now.
+/// What the mute shortcut asks: the sound muted (or heard) everywhere, the main mix and the
+/// vertical one, and not an undo step (a shortcut is not, as in OBS).
+fn mute_act(name: &str, muted: bool, key_epoch: Option<u64>) -> StudioAct {
+    StudioAct::SetAudio {
+        name: name.to_string(),
+        change: AudioChange {
+            muted: Some(muted),
+            by_shortcut: true,
+            shortcut_epoch: key_epoch,
+            everywhere: true,
+            ..Default::default()
+        },
+    }
+}
+
+/// Whether a sound is muted now (the main mix's mute, which the shortcut toggles everywhere).
+/// Found by name in the whole collection: a sound only the vertical picture shows is in no wide
+/// scene's list, and reading it as unmuted would make the key only ever mute it.
 async fn muted(engine: &Engine, name: &str) -> Result<bool, EngineError> {
+    if let Ok(row) = engine.studio_act(StudioAct::AudioByName { name: name.to_string() }).await
+        && let Some(m) = row["muted"].as_bool()
+    {
+        return Ok(m);
+    }
     let scenes = engine.studio_act(StudioAct::Scenes).await?;
     let scene = scenes["current"].as_str().unwrap_or_default().to_string();
     let list = engine.studio_act(StudioAct::Audio { scene, canvas: Default::default() }).await?;
@@ -1223,5 +1245,19 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), (1, RELEASE_HOLDS.to_string(), false));
         assert_eq!(rx.try_recv().unwrap(), (1, "push_to_talk:Mic".to_string(), false));
         assert_eq!(sk.current_epoch(), 1, "clear/capture must not bump collection-switch epoch");
+    }
+
+    /// Rule 8: the mute shortcut is for the sound everywhere (main and vertical), is no undo
+    /// step, and carries the key's epoch.
+    #[test]
+    fn the_mute_shortcut_mutes_the_sound_everywhere() {
+        let StudioAct::SetAudio { name, change } = mute_act("Mic", true, Some(3)) else { panic!("a SetAudio") };
+        assert_eq!(name, "Mic");
+        assert_eq!(change.muted, Some(true));
+        assert!(change.everywhere && change.by_shortcut);
+        assert_eq!(change.shortcut_epoch, Some(3));
+        assert_eq!(change.canvas, ferrocast_engine::studio_host::AudioCanvas::Main);
+        let StudioAct::SetAudio { change, .. } = mute_act("Mic", false, None) else { panic!("a SetAudio") };
+        assert_eq!((change.muted, change.everywhere), (Some(false), true), "unmute likewise");
     }
 }

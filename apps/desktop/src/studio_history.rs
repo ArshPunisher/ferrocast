@@ -282,6 +282,13 @@ impl History {
                     return Some(joined(false));
                 }
                 let label = match (change.muted, change.mono) {
+                    _ if change.vertical_linked == Some(true) => format!("Link {name} to the main mix"),
+                    _ if change.vertical_linked == Some(false)
+                        && change.volume_db.is_none()
+                        && change.muted.is_none() =>
+                    {
+                        format!("Unlink {name} from the main mix")
+                    }
                     (Some(true), _) => format!("Mute {name}"),
                     (Some(false), _) => format!("Unmute {name}"),
                     (_, Some(_)) => format!("Change mono of {name}"),

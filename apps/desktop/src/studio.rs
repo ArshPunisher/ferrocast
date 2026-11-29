@@ -3374,6 +3374,11 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
             if change.canvas == AudioCanvas::Vertical {
                 // Only the fader and the mute differ on the vertical canvas's mix (the rest is
                 // refused when the act is checked).
+                // Linked again (`true`) or kept where the main ones are (`false`) first: a
+                // value sent with it unlinks, as it does alone.
+                if let Some(linked) = change.vertical_linked {
+                    c.set_vertical_linked(&name, linked)?;
+                }
                 if let Some(d) = change.volume_db {
                     c.set_volume_vertical(&name, d)?;
                 }
@@ -3386,7 +3391,11 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
                 c.set_volume(&name, d)?;
             }
             if let Some(m) = change.muted {
-                c.set_muted(&name, m)?;
+                if change.everywhere {
+                    c.set_muted_everywhere(&name, m)?;
+                } else {
+                    c.set_muted(&name, m)?;
+                }
             }
             if let Some(b) = change.balance {
                 c.set_balance(&name, b)?;
@@ -10869,6 +10878,39 @@ mod collection_profile_tests {
         assert!(!h.collection.as_ref().unwrap().audio_of("Mic").unwrap().muted);
 
         ferrocast_store::durable::flush_saves(std::time::Duration::from_secs(10));
+    }
+
+    /// Rules 7 and 8 through the act handler: a vertical value unlinks the sound, `vertical_linked`
+    /// links it again (main values back), and a mute asked for everywhere reaches both mixes
+    /// without touching the link.
+    #[test]
+    fn the_act_handler_links_the_vertical_side_and_mutes_everywhere() {
+        use ferrocast_engine::studio_host::{AudioCanvas, AudioChange};
+        let col = Collection::new(Canvas { width: 640, height: 360, fps: 30 }, FIRST_SCENE).unwrap();
+        col.add_source(FIRST_SCENE, "coreaudio_input_capture", "Mic", &json!({}), false).unwrap();
+        let row = |canvas: AudioCanvas| {
+            let list = run(&col, StudioAct::Audio { scene: FIRST_SCENE.into(), canvas }).unwrap();
+            let r = list.as_array().unwrap().iter().find(|a| a["name"] == "Mic").unwrap().clone();
+            (r["muted"].as_bool().unwrap(), r["vertical_linked"].as_bool().unwrap())
+        };
+        let set = |change: AudioChange| run(&col, StudioAct::SetAudio { name: "Mic".into(), change }).unwrap();
+        let tall = |change: AudioChange| AudioChange { canvas: AudioCanvas::Vertical, ..change };
+        assert_eq!((row(AudioCanvas::Main), row(AudioCanvas::Vertical)), ((false, true), (false, true)));
+        // A mute everywhere on a linked sound: both mixes, still linked.
+        set(AudioChange { muted: Some(true), everywhere: true, ..Default::default() });
+        assert_eq!((row(AudioCanvas::Main), row(AudioCanvas::Vertical)), ((true, true), (true, true)));
+        // A vertical value unlinks it; the main mute alone no longer reaches the vertical side.
+        set(tall(AudioChange { volume_db: Some(-9.0), ..Default::default() }));
+        assert_eq!(row(AudioCanvas::Vertical), (true, false));
+        set(AudioChange { muted: Some(false), ..Default::default() });
+        assert_eq!((row(AudioCanvas::Main).0, row(AudioCanvas::Vertical).0), (false, true));
+        // Everywhere reaches the unlinked one too, and keeps it unlinked.
+        set(AudioChange { muted: Some(true), everywhere: true, ..Default::default() });
+        set(AudioChange { muted: Some(false), everywhere: true, ..Default::default() });
+        assert_eq!((row(AudioCanvas::Main), row(AudioCanvas::Vertical)), ((false, false), (false, false)));
+        // Linking again: the main values are the vertical ones.
+        set(tall(AudioChange { vertical_linked: Some(true), ..Default::default() }));
+        assert_eq!(row(AudioCanvas::Vertical), (false, true));
     }
 
     #[test]
