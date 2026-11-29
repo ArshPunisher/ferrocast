@@ -1047,6 +1047,51 @@ async fn the_mixer_routes_carry_the_canvas() {
     );
 }
 
+/// `vertical_linked` rides on the vertical canvas's PUT: refused on the main one and with a value
+/// when it links, and the audio list's rows say it. The shortcut-only `everywhere` is never taken.
+#[tokio::test]
+async fn the_mixer_routes_carry_the_vertical_link() {
+    use ferrocast_engine::studio_host::{AudioCanvas, StudioAct};
+    let r = start().await;
+    let host = Arc::new(ItemFilterHost::default());
+    r.engine.set_studio_host(host.clone());
+    let put = |b: Value| r.put("/studio/engine/sources/Mic/audio", b);
+    assert_eq!(put(json!({ "canvas": "vertical", "vertical_linked": true })).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(put(json!({ "canvas": "vertical", "vertical_linked": false })).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        put(json!({ "canvas": "vertical", "vertical_linked": false, "volume_db": -9.0 })).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for bad in [
+        json!({ "vertical_linked": true }),
+        json!({ "canvas": "main", "vertical_linked": false }),
+        json!({ "canvas": "vertical", "vertical_linked": true, "muted": true }),
+        json!({ "canvas": "vertical", "vertical_linked": "yes" }),
+    ] {
+        let (s, v) = body(put(bad.clone()).await).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert_eq!(put(json!({ "muted": true, "everywhere": true })).await.status(), StatusCode::NO_CONTENT);
+    let acts = host.acts.lock().unwrap().clone();
+    let links: Vec<(AudioCanvas, Option<bool>, bool)> = acts
+        .iter()
+        .filter_map(|a| match a {
+            StudioAct::SetAudio { change, .. } => Some((change.canvas, change.vertical_linked, change.everywhere)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (AudioCanvas::Vertical, Some(true), false),
+            (AudioCanvas::Vertical, Some(false), false),
+            (AudioCanvas::Vertical, Some(false), false),
+            (AudioCanvas::Main, None, false),
+        ],
+        "refused asks never reach the Studio, and a body can't ask for everywhere"
+    );
+}
+
 #[derive(Debug, Default)]
 struct ItemFilterHost {
     acts: std::sync::Mutex<Vec<ferrocast_engine::studio_host::StudioAct>>,

@@ -1589,12 +1589,18 @@ impl AudioCanvas {
 /// What to change in a sound's mixer settings (anything left out stays).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct AudioChange {
-    /// The canvas the change is for (main when left out). On the vertical one only `volume_db`
-    /// and `muted` differ; the rest is the sound's own and is refused (400).
+    /// The canvas the change is for (main when left out). On the vertical one only `volume_db`,
+    /// `muted` and `vertical_linked` differ; the rest is the sound's own and is refused (400).
     #[serde(default)]
     pub canvas: AudioCanvas,
     pub volume_db: Option<f32>,
     pub muted: Option<bool>,
+    /// Canvas `"vertical"` only: whether the sound's vertical fader and mute follow the main
+    /// ones. `true` links them again (the main values are then the vertical ones); `false` keeps
+    /// the vertical ones where the main ones are now. A `volume_db` or `muted` on the vertical
+    /// canvas unlinks them by itself.
+    #[serde(default)]
+    pub vertical_linked: Option<bool>,
     pub monitor: Option<Monitor>,
     /// Left to right, 0 to 1.
     pub balance: Option<f32>,
@@ -1613,6 +1619,10 @@ pub struct AudioChange {
     /// Sent by a shortcut (mute, push-to-talk): not an undo step, as in OBS. Never from the API.
     #[serde(skip)]
     pub by_shortcut: bool,
+    /// A `muted` that is for the sound everywhere, the main mix and the vertical one (the mute
+    /// shortcut, OBS's mute requests). Never from the API: its own `muted` is the main mix's.
+    #[serde(skip)]
+    pub everywhere: bool,
     /// Shortcut epoch captured when the key event was queued; stale dispatches are dropped after
     /// a collection switch. Never from the API.
     #[serde(skip)]
@@ -2346,6 +2356,15 @@ impl StudioAct {
             }
             A::SetAudio { name, change: c } => {
                 check_source_name(name)?;
+                if c.vertical_linked.is_some() && c.canvas != AudioCanvas::Vertical {
+                    return Err(EngineError::Invalid("vertical_linked: only with canvas \"vertical\".".into()));
+                }
+                if c.vertical_linked == Some(true) && (c.volume_db.is_some() || c.muted.is_some()) {
+                    return Err(EngineError::Invalid(
+                        "vertical_linked true links to the main fader and mute: send no volume_db or muted with it."
+                            .into(),
+                    ));
+                }
                 if c.canvas == AudioCanvas::Vertical
                     && (c.monitor.is_some()
                         || c.balance.is_some()
@@ -2359,7 +2378,8 @@ impl StudioAct {
                         || c.push_to_mute_ms.is_some())
                 {
                     return Err(EngineError::Invalid(
-                        "canvas \"vertical\": only volume_db and muted can differ from the main mix.".into(),
+                        "canvas \"vertical\": only volume_db, muted and vertical_linked can differ from the main mix."
+                            .into(),
                     ));
                 }
                 if let Some(v) = c.volume_db
@@ -5714,6 +5734,47 @@ mod tests {
         assert_eq!(AudioCanvas::parse("Main "), None);
         let none: AudioChange = serde_json::from_str("{}").unwrap();
         assert_eq!(none.canvas, AudioCanvas::Main, "left out: main");
+    }
+
+    /// Rule 7 on the API: `vertical_linked` is the vertical mix's own; with `true` it links the
+    /// sound to the main fader and mute, so no value comes with it; `false` may come with one.
+    #[test]
+    fn vertical_linked_is_for_the_vertical_mix_alone() {
+        let set = |change: AudioChange| StudioAct::SetAudio { name: "Mic".into(), change };
+        let tall = |change: AudioChange| AudioChange { canvas: AudioCanvas::Vertical, ..change };
+        for change in [
+            tall(AudioChange { vertical_linked: Some(true), ..Default::default() }),
+            tall(AudioChange { vertical_linked: Some(false), ..Default::default() }),
+            tall(AudioChange { vertical_linked: Some(false), volume_db: Some(-9.0), ..Default::default() }),
+        ] {
+            let mut a = set(change.clone());
+            assert!(a.check().is_ok(), "{change:?}");
+            assert!(a.changes(), "it is a change to the collection");
+        }
+        let Err(EngineError::Invalid(why)) =
+            set(AudioChange { vertical_linked: Some(true), ..Default::default() }).check()
+        else {
+            panic!("the main mix has no link")
+        };
+        assert!(why.contains("vertical_linked") && why.contains("vertical"), "{why}");
+        for change in [
+            tall(AudioChange { vertical_linked: Some(true), volume_db: Some(-9.0), ..Default::default() }),
+            tall(AudioChange { vertical_linked: Some(true), muted: Some(true), ..Default::default() }),
+        ] {
+            let Err(EngineError::Invalid(why)) = set(change.clone()).check() else { panic!("{change:?} is refused") };
+            assert!(why.contains("vertical_linked"), "{why}");
+        }
+        // Nothing else rides along on the vertical mix, link or not.
+        assert!(
+            set(tall(AudioChange { vertical_linked: Some(true), balance: Some(0.1), ..Default::default() }))
+                .check()
+                .is_err()
+        );
+        // The API never sets "everywhere": that is for the shortcut and OBS's mute.
+        let from_api: AudioChange = serde_json::from_str(r#"{"muted": true, "everywhere": true}"#).unwrap();
+        assert!(!from_api.everywhere);
+        let linked: AudioChange = serde_json::from_str(r#"{"canvas": "vertical", "vertical_linked": true}"#).unwrap();
+        assert_eq!(linked.vertical_linked, Some(true));
     }
 
     #[test]

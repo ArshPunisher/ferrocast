@@ -1429,7 +1429,8 @@ impl Engine {
                 let row = self.ows_audio(&name).await?;
                 let now = row["muted"].as_bool().unwrap_or(false);
                 let muted = if kind == "SetInputMute" { bool_field(d, "inputMuted")? } else { !now };
-                let change = AudioChange { muted: Some(muted), ..Default::default() };
+                // OBS has one mute: the sound's, everywhere (the main mix and the vertical one).
+                let change = AudioChange { muted: Some(muted), everywhere: true, ..Default::default() };
                 self.studio_act(StudioAct::SetAudio { name, change }).await.map_err(obs_error)?;
                 Ok(if kind == "ToggleInputMute" { json!({ "inputMuted": muted }) } else { Value::Null })
             }
@@ -2926,6 +2927,8 @@ mod tests {
         extra_scenes: Vec<String>,
         stats_calls: usize,
         acts: Vec<&'static str>,
+        /// The `muted` of every SetAudio that was for the sound everywhere (main and vertical).
+        mutes_everywhere: Vec<bool>,
         /// Every SetTransform: (scene, item).
         set_transforms: Vec<(String, i64)>,
         /// Screenshots the Studio was asked to take.
@@ -2999,6 +3002,7 @@ mod tests {
                 extra_scenes: Vec::new(),
                 stats_calls: 0,
                 acts: Vec::new(),
+                mutes_everywhere: Vec::new(),
                 set_transforms: Vec::new(),
                 shots: 0,
                 drain: None,
@@ -3375,6 +3379,9 @@ mod tests {
                         let target = if is_aux { &mut s.aux } else { &mut s.mic };
                         if let Some(m) = change.muted {
                             target.0 = m;
+                            if change.everywhere {
+                                s.mutes_everywhere.push(m);
+                            }
                         }
                         if let Some(v) = change.volume_db {
                             target.1 = f64::from(v);
@@ -3664,6 +3671,8 @@ mod tests {
         assert_eq!(t["responseData"]["inputMuted"], true);
         assert_eq!(c.event("InputMuteStateChanged").await["inputMuted"], true);
         c.req("SetInputMute", json!({ "inputName": "Mic", "inputMuted": false })).await;
+        // OBS has one mute per input: both requests mute and unmute it everywhere (rule 8).
+        assert_eq!(fake.with(|s| s.mutes_everywhere.clone()), vec![true, false]);
         c.req("SetInputVolume", json!({ "inputName": "Mic", "inputVolumeDb": -12.0 })).await;
         let vol = c.req("GetInputVolume", json!({ "inputName": "Mic" })).await;
         assert!((vol["responseData"]["inputVolumeDb"].as_f64().unwrap() + 12.0).abs() < 1e-6);
