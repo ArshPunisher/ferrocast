@@ -4,7 +4,7 @@
 //! Browser source keys (url, width, height, css, fps), so a collection moves over.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,10 +26,14 @@ use objc2_web_kit::{
 
 /// What every thread may touch.
 struct Shared {
-    /// The source is visible somewhere (preview or program): snapshots only then.
-    shown: AtomicBool,
     /// The source still exists; the snapshot loop stops when it doesn't.
     alive: AtomicBool,
+    /// The snapshot loop is resting: the engine wants no pictures of this page (nothing shows
+    /// it), and it waits to be woken (`wake`) instead of looking every few milliseconds.
+    parked: AtomicBool,
+    /// Which snapshot loop is the live one: a woken loop replaces the resting one (whose slow
+    /// look-in timer then finds itself out of date and ends).
+    generation: AtomicU64,
     w: AtomicU32,
     h: AtomicU32,
     fps: AtomicU32,
@@ -493,27 +497,73 @@ fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) 
     }
 }
 
-/// Takes a snapshot when the source shows, then again after one frame's time; stops when
-/// the source goes. Main thread.
-fn shoot(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>) {
-    if !shared.alive.load(Ordering::Acquire) {
+/// How long a page nothing shows waits before it looks again whether it's wanted. The engine
+/// wakes it the moment it is (`wake`): this is only the safety net behind a missed wake.
+const IDLE_LOOK_MS: u64 = 1000;
+
+/// Whether the engine wants a picture of the page now (something draws it, or a thumbnail asked).
+fn wanted(shared: &Shared) -> bool {
+    shared.out.lock().ok().and_then(|o| o.as_ref().map(ferrocore::engine::Feed::wanted)).unwrap_or(true)
+}
+
+/// Runs `shoot` for loop `generation` after `ms`. Main queue.
+fn later(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>, ms: u64, generation: u64) {
+    let when = DispatchTime::try_from(Duration::from_millis(ms)).unwrap_or(DispatchTime::NOW);
+    let job = OnMain((page, shared));
+    let _ = DispatchQueue::main().after(when, move || {
+        let OnMain((page, shared)) = job;
+        shoot(page, shared, generation);
+    });
+}
+
+/// The engine wants pictures of this page again: starts the resting snapshot loop at once (any
+/// thread). Does nothing when the loop isn't resting.
+fn wake(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>) {
+    if !shared.parked.swap(false, Ordering::SeqCst) {
         return;
     }
-    let again = |page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>, ms: u64| {
-        let when = DispatchTime::try_from(Duration::from_millis(ms)).unwrap_or(DispatchTime::NOW);
-        let job = OnMain((page, shared));
-        let _ = DispatchQueue::main().after(when, move || {
-            let OnMain((page, shared)) = job;
-            shoot(page, shared);
-        });
-    };
+    let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let job = OnMain((page, shared));
+    DispatchQueue::main().exec_async(move || {
+        let OnMain((page, shared)) = job;
+        shoot(page, shared, generation);
+    });
+}
+
+/// Has the engine call `wake` when it wants this page's pictures after not wanting them.
+fn wake_on_wanted(feed: &ferrocore::engine::Feed, page: &PageSlot, shared: &Arc<Shared>) {
+    let (page, shared) = (Arc::downgrade(page), Arc::downgrade(shared));
+    feed.on_wanted(move || {
+        if let (Some(page), Some(shared)) = (page.upgrade(), shared.upgrade()) {
+            wake(page, shared);
+        }
+    });
+}
+
+/// Takes a snapshot when something shows the page, then again after one frame's time; a page
+/// nothing shows is left running but not photographed (each snapshot costs the web engine's
+/// graphics process a frame of the page's size, `fps` times a second, for every page in the
+/// collection) until the engine wakes it. Stops when the source goes. Main thread.
+fn shoot(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>, generation: u64) {
+    if !shared.alive.load(Ordering::Acquire) || shared.generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
     let fps = shared.fps.load(Ordering::Relaxed).max(1);
-    if !shared.shown.load(Ordering::Acquire) {
-        return again(page, shared, 250);
+    if !wanted(&shared) {
+        // Rest. Said before looking once more, so a wake in between isn't lost: either this sees
+        // the page wanted (and takes the flag back) or the wake finds it set and starts a loop.
+        shared.parked.store(true, Ordering::SeqCst);
+        if !wanted(&shared) {
+            return later(page, shared, IDLE_LOOK_MS, generation);
+        }
+        if !shared.parked.swap(false, Ordering::SeqCst) {
+            // The wake took it back and started a new loop: this one is over.
+            return;
+        }
     }
     let view = match page.lock().ok().and_then(|p| p.as_ref().map(|p| p.0.view.clone())) {
         Some(v) => v,
-        None => return again(page, shared, 250),
+        None => return later(page, shared, 250, generation),
     };
     let started = std::time::Instant::now();
     let (p2, s2) = (page.clone(), shared.clone());
@@ -525,7 +575,7 @@ fn shoot(page: Arc<Mutex<Option<OnMain<Page>>>>, shared: Arc<Shared>) {
         ferrocore::frame_stages::sample(ferrocore::frame_stages::Stage::WebSnapshot, started.elapsed());
         let spent = started.elapsed().as_millis() as u64;
         let frame = 1000 / u64::from(fps);
-        again(p2.clone(), s2.clone(), frame.saturating_sub(spent).max(1));
+        later(p2.clone(), s2.clone(), frame.saturating_sub(spent).max(1), generation);
     });
     let mtm = MainThreadMarker::new();
     let Some(mtm) = mtm else { return };
@@ -561,9 +611,9 @@ impl FedPage {
     pub(crate) fn open(url: &str, w: u32, h: u32, css: &str, fps: u32, feed: ferrocore::engine::Feed) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let shared = Arc::new(Shared {
-            // Always shown: our engine draws it only where it's on air or in a preview.
-            shown: AtomicBool::new(true),
             alive: AtomicBool::new(true),
+            parked: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             w: AtomicU32::new(w.max(1)),
             h: AtomicU32::new(h.max(1)),
             fps: AtomicU32::new(fps.clamp(1, 60)),
@@ -581,15 +631,27 @@ impl FedPage {
         if let Ok(mut slot) = page.lock() {
             *slot = Some(OnMain(p));
         }
-        shoot(page.clone(), shared.clone());
+        if let Ok(o) = shared.out.lock()
+            && let Some(feed) = o.as_ref()
+        {
+            wake_on_wanted(feed, &page, &shared);
+        }
+        shoot(page.clone(), shared.clone(), 0);
         Some(Self { shared, page })
     }
 
     /// Our engine's source changed (the collection was opened again): its new feed.
     pub(crate) fn set_feed(&self, feed: ferrocore::engine::Feed) {
+        let same = self.shared.out.lock().ok().and_then(|o| o.as_ref().map(|f| f.is_same(&feed))).unwrap_or(false);
+        if same {
+            return;
+        }
+        wake_on_wanted(&feed, &self.page, &self.shared);
         if let Ok(mut o) = self.shared.out.lock() {
             *o = Some(feed);
         }
+        // A resting loop looks at the new feed now.
+        wake(self.page.clone(), self.shared.clone());
     }
 
     /// A new address, size or CSS (the source's settings changed).
@@ -607,6 +669,11 @@ impl FedPage {
                 load(p, url, css);
             }
         }
+        // A page nothing shows keeps a picture of its old size: one new picture, for the size
+        // and the look it has now.
+        if let Some(feed) = self.shared.out.lock().ok().and_then(|o| o.clone()) {
+            let _ = feed.owe_picture();
+        }
     }
 
     /// Clicks, stops clicking or reloads the page.
@@ -620,6 +687,9 @@ impl FedPage {
                 // SAFETY: reload of the live view on the main thread.
                 unsafe {
                     let _ = p.view.reload();
+                }
+                if let Some(feed) = self.shared.out.lock().ok().and_then(|o| o.clone()) {
+                    let _ = feed.owe_picture();
                 }
             }
         }

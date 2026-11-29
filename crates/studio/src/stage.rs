@@ -3740,6 +3740,8 @@ impl Stage {
         }
         let (w, h) = (w as u32, h as u32);
         Ok(Some(move || {
+            // A web page nothing draws isn't photographed: it's asked for one now.
+            e.engine.refresh_source(id);
             let px = if filters {
                 match &item {
                     Some((home, item_id)) => e.engine.snapshot_item_filtered(home, *item_id, id, (w, h)),
@@ -3833,6 +3835,7 @@ impl Stage {
         let e = self.engine()?;
         let scene = scene.to_string();
         Ok(move || {
+            e.engine.refresh_scene(&scene);
             let px = e
                 .engine
                 .snapshot_scene_at(&scene, (cw, ch), (w, h))
@@ -4844,6 +4847,7 @@ impl Stage {
         let e = self.engine()?;
         let scene = scene.to_string();
         Ok(move || {
+            e.engine.refresh_item(&scene, id);
             let started = std::time::Instant::now();
             while e.engine.item_picture_ready(&scene, id) == Some(false)
                 && should_wait_for_item_picture(&e.engine, &src)
@@ -4873,6 +4877,7 @@ impl Stage {
             let e = self.engine()?;
             let name = name.to_string();
             return Ok(Box::new(move || {
+                e.engine.refresh_scene(&name);
                 let px = e.engine.snapshot_scene_at(&name, size, size).map_err(|x| fail(x.to_string()))?;
                 Ok((px, size))
             }) as Box<dyn FnOnce() -> Result<(Vec<u8>, (u32, u32)), StudioError> + Send>);
@@ -4882,6 +4887,7 @@ impl Stage {
             let e = self.engine()?;
             let name = name.to_string();
             return Ok(Box::new(move || {
+                e.engine.refresh_scene(&name);
                 let px = e.engine.snapshot_scene_at(&name, size, size).map_err(|x| fail(x.to_string()))?;
                 Ok((px, size))
             }));
@@ -4896,6 +4902,7 @@ impl Stage {
         let alone = AloneGuard { engine: e.clone(), name: src_name };
         Ok(Box::new(move || {
             let _release = alone;
+            e.engine.refresh_scene(&scene);
             let px = e.engine.snapshot_scene_at(&scene, (w, h), (w, h)).map_err(|x| fail(x.to_string()))?;
             Ok((px, (w, h)))
         }))
