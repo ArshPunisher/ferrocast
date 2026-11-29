@@ -158,6 +158,27 @@ struct FeedSlot {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     yuv: Mutex<Option<crate::ffsrc::Nv12Picture>>,
     sound: Mutex<std::collections::VecDeque<(Vec<f32>, u32, u64)>>,
+    /// A picture was handed in at least once.
+    given: AtomicBool,
+    /// Set by the engine, every frame: nothing draws this source and it has had a picture, so
+    /// the one handing pictures in can stop making them (a web page snapshotted 30 times a second
+    /// for nothing). Never set for a source that has been given none yet.
+    idle: AtomicBool,
+    /// A picture was asked for while `idle` (a thumbnail, a changed page): wanted until one comes.
+    owed: AtomicBool,
+    /// What the producer wants called when the engine starts wanting pictures again.
+    wake: Mutex<Option<Waker>>,
+}
+
+/// What a producer leaves with its [`Feed`] to be called, from any thread, when pictures are
+/// wanted again after a spell of not being.
+#[derive(Clone)]
+struct Waker(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waker").finish_non_exhaustive()
+    }
 }
 
 impl Feed {
@@ -168,6 +189,74 @@ impl Feed {
 
     pub fn picture(&self, p: Picture) {
         *self.0.picture.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        self.handed_in();
+    }
+
+    fn handed_in(&self) {
+        self.0.given.store(true, Ordering::Release);
+        self.0.owed.store(false, Ordering::Release);
+    }
+
+    /// Whether the engine wants new pictures now: something draws the source (or a thumbnail of
+    /// it was asked for), or it has been given none yet. A producer that can skip making them (a
+    /// web page's snapshot) checks this before each one; the page itself keeps running either way.
+    pub fn wanted(&self) -> bool {
+        !self.0.idle.load(Ordering::Acquire) || self.0.owed.load(Ordering::Acquire)
+    }
+
+    /// Asks for one fresh picture even though nothing draws the source (a thumbnail of it, a
+    /// changed address or size): it's wanted until one arrives. False when that isn't needed
+    /// (pictures are wanted anyway, and come).
+    pub fn owe_picture(&self) -> bool {
+        if !self.0.idle.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.0.owed.swap(true, Ordering::AcqRel) {
+            self.wake();
+        }
+        true
+    }
+
+    /// Whether a picture asked for with [`Self::owe_picture`] has not come yet.
+    pub fn owes_picture(&self) -> bool {
+        self.0.owed.load(Ordering::Acquire)
+    }
+
+    /// `wake` is called (from any thread, so it must only hand the work on) each time pictures
+    /// are wanted again after the engine had stopped wanting them. Replaces the earlier one.
+    pub fn on_wanted(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.0.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Waker(Arc::new(wake)));
+    }
+
+    /// Whether both are the same feed.
+    pub fn is_same(&self, other: &Feed) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The engine's word on it, each frame: nothing draws this source (`idle`). Taken only once a
+    /// picture has been handed in.
+    pub(crate) fn set_idle(&self, idle: bool) {
+        let idle = idle && self.0.given.load(Ordering::Acquire);
+        if self.0.idle.swap(idle, Ordering::AcqRel) && !idle {
+            self.wake();
+        }
+    }
+
+    /// The newest picture handed in, taken, as the engine keeps pictures (a picture of ours, or
+    /// the card's NV12).
+    fn take_fresh(&self) -> Option<Fresh> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(p) = self.0.yuv.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Some(Fresh::Yuv(p));
+        }
+        self.take_picture().map(Fresh::Pic)
+    }
+
+    fn wake(&self) {
+        let wake = self.0.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(Waker(f)) = wake {
+            f();
+        }
     }
 
     #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
@@ -186,6 +275,7 @@ impl Feed {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn yuv(&self, p: crate::ffsrc::Nv12Picture) {
         *self.0.yuv.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        self.handed_in();
     }
 
     /// Stereo, interleaved, at `rate` Hz; its first sample at `ts_ns` (`now_ns`'s clock). At
@@ -3950,6 +4040,36 @@ impl Engine {
         own.or_else(|| self.gpu.gpu_error.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 
+    /// Before a thumbnail or screenshot of scene `name`: asks each web page in it that nothing is
+    /// drawing for a fresh picture (it isn't photographed otherwise) and waits for them, 250 ms at
+    /// most. On the thread that runs the pages (a Mac's main thread) it only asks: they couldn't
+    /// answer while it waits, so the next thumbnail has the picture.
+    pub fn refresh_scene(&self, name: &str) {
+        let owed = {
+            let st = self.lock();
+            owe_pictures(&st, &scene_sources(&st, name))
+        };
+        await_pictures(&owed);
+    }
+
+    /// As [`Self::refresh_scene`], for what one scene item (or the group it is) draws.
+    pub fn refresh_item(&self, scene: &str, item_id: i64) {
+        let owed = {
+            let st = self.lock();
+            find_scene_item(&st, scene, item_id).map(|(it, _)| owe_pictures(&st, &item_sources(&st, it)))
+        };
+        await_pictures(&owed.unwrap_or_default());
+    }
+
+    /// As [`Self::refresh_scene`], for one source's picture.
+    pub fn refresh_source(&self, id: u64) {
+        let owed = {
+            let st = self.lock();
+            owe_pictures(&st, &std::iter::once(id).collect())
+        };
+        await_pictures(&owed);
+    }
+
     /// Any scene drawn now at the engine's size, RGBA: Studio Mode's preview, the Scenes grid.
     pub fn snapshot_scene(&self, name: &str) -> Result<Vec<u8>, AvError> {
         let scene = {
@@ -3994,7 +4114,10 @@ impl Engine {
             let held = frozen(&st).contains(&id);
             if let Some(src) = st.sources.get_mut(&id)
                 && !(held && src.sent > 0)
-                && let Some(f) = src.pending.take()
+                && let Some(f) = src.pending.take().or_else(|| match &src.live {
+                    Live::Fed(feed) | Live::Series { feed, .. } => feed.take_fresh(),
+                    _ => None,
+                })
             {
                 src.pending_since = 0;
                 if f.send(&self.gpu, id) {
@@ -4990,39 +5113,44 @@ fn frozen(st: &State) -> std::collections::HashSet<u64> {
         .collect()
 }
 
+/// A source's Video Delay: (ms, whether its sound goes with it).
+type Delays = HashMap<u64, (u32, bool)>;
+
+/// Adds to `out` what scene `scene` draws (its visible items' sources and mask pictures, down
+/// through scenes inside scenes and groups) and to `dl` the Video Delay filters of those items.
+fn walk(st: &State, scene: &str, depth: u32, out: &mut std::collections::HashSet<u64>, dl: &mut Delays) {
+    let Some(items) = st.scenes.get(scene) else { return };
+    for it in items.iter().filter(|i| i.visible) {
+        for e in &it.effects {
+            if let Effect::Mask { image, .. } | Effect::Cutout { mask: image, .. } = e {
+                out.insert(*image);
+            }
+        }
+        match &it.scene {
+            Some(inner) if depth < MAX_NESTING => walk(st, inner, depth + 1, out, dl),
+            Some(_) => {}
+            None => {
+                out.insert(it.source);
+                for e in &it.effects {
+                    if let Effect::Delay { ms, audio } = e
+                        && *ms > 0
+                    {
+                        let cur = dl.entry(it.source).or_insert((0, false));
+                        cur.0 = cur.0.max(*ms);
+                        cur.1 |= *audio;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What is drawn (sources and mask pictures), and the Video Delay filters of the items that
 /// show: (a source's delay in ms, whether its sound goes with it). The items that show decide,
 /// so a delay on a source in a scene that's off air (or an item that's hidden) holds nothing
 /// and doesn't delay the source where it's shown without one; where several show it with
 /// different delays, the longest wins (a source has one queue).
 fn seen(st: &State) -> (std::collections::HashSet<u64>, HashMap<u64, (u32, bool)>) {
-    type Delays = HashMap<u64, (u32, bool)>;
-    fn walk(st: &State, scene: &str, depth: u32, out: &mut std::collections::HashSet<u64>, dl: &mut Delays) {
-        let Some(items) = st.scenes.get(scene) else { return };
-        for it in items.iter().filter(|i| i.visible) {
-            for e in &it.effects {
-                if let Effect::Mask { image, .. } | Effect::Cutout { mask: image, .. } = e {
-                    out.insert(*image);
-                }
-            }
-            match &it.scene {
-                Some(inner) if depth < MAX_NESTING => walk(st, inner, depth + 1, out, dl),
-                Some(_) => {}
-                None => {
-                    out.insert(it.source);
-                    for e in &it.effects {
-                        if let Effect::Delay { ms, audio } = e
-                            && *ms > 0
-                        {
-                            let cur = dl.entry(it.source).or_insert((0, false));
-                            cur.0 = cur.0.max(*ms);
-                            cur.1 |= *audio;
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut out = std::collections::HashSet::new();
     let mut dl = Delays::new();
     let mut roots: Vec<&str> = Vec::new();
@@ -5060,12 +5188,78 @@ fn send_pending(st: &mut State, gpu: &Compositor) {
             src.pending_since = 0;
             continue;
         }
+        // What an outside source (a web page) handed in since the loop last looked is newer.
+        if let Live::Fed(feed) | Live::Series { feed, .. } = &src.live
+            && let Some(fresh) = feed.take_fresh()
+        {
+            src.pending = Some(fresh);
+        }
         if let Some(f) = src.pending.take() {
             src.pending_since = 0;
             if f.send(gpu, *id) {
                 src.size = Some(f.info());
             }
         }
+    }
+}
+
+/// Asks each of `ids` that nothing draws and that is made by someone outside (a web page) for one
+/// fresh picture: a thumbnail or screenshot is about to show it. Returns the feeds asked.
+fn owe_pictures(st: &State, ids: &std::collections::HashSet<u64>) -> Vec<Feed> {
+    let shown = seen(st).0;
+    ids.iter()
+        .filter(|id| !shown.contains(id))
+        .filter_map(|id| match st.sources.get(id).map(|s| &s.live) {
+            Some(Live::Fed(f) | Live::Series { feed: f, .. }) => Some(f.clone()),
+            _ => None,
+        })
+        .filter(Feed::owe_picture)
+        .collect()
+}
+
+/// What scene `name` draws (nothing for a scene that isn't there).
+fn scene_sources(st: &State, name: &str) -> std::collections::HashSet<u64> {
+    let (mut out, mut dl) = (std::collections::HashSet::new(), Delays::new());
+    walk(st, name, 0, &mut out, &mut dl);
+    out
+}
+
+/// What one scene item draws: its source, or what a group (a scene inside) holds.
+fn item_sources(st: &State, it: &SceneItem) -> std::collections::HashSet<u64> {
+    match &it.scene {
+        Some(inner) => scene_sources(st, inner),
+        None => std::iter::once(it.source).collect(),
+    }
+}
+
+/// How long a thumbnail waits for the fresh picture it asked a web page for (a snapshot of a page
+/// takes 10 to 60 ms; a page that doesn't answer shows what it last had).
+const FRESH_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether this is the thread the system runs its main loop on (a Mac's web pages are snapshotted
+/// there: waiting for one on it would only wait out the time).
+#[allow(unsafe_code)]
+fn on_main_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_main_np() -> i32;
+        }
+        // SAFETY: a libSystem call with no arguments that only reads the thread's identity.
+        unsafe { pthread_main_np() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Waits for the pictures asked for in `owed` (at most [`FRESH_WAIT`]).
+fn await_pictures(owed: &[Feed]) {
+    if on_main_thread() {
+        return;
+    }
+    let until = Instant::now() + FRESH_WAIT;
+    while owed.iter().any(Feed::owes_picture) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -6772,6 +6966,8 @@ fn frame(
                 }
             }
             Live::Fed(feed) | Live::Series { feed, .. } => {
+                // A source nothing draws, with a picture already, isn't made new ones for.
+                feed.set_idle(!seen.contains(id));
                 // The newest of the two kinds handed in (a playlist moves between them only at
                 // a file's start, so one is always empty then).
                 let fed_surface = {
@@ -10116,6 +10312,188 @@ mod tests {
         one.effects = effects;
         let two = SceneItem::new(2, Placement { x: 320.0, ..Placement::default() });
         e.set_scene("Main", vec![one, two]);
+    }
+
+    /// Waits (5 s at most) for `cond`, looking every few milliseconds, instead of sleeping a
+    /// fixed time that a busy machine can outlast.
+    fn eventually(what: &str, cond: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < until, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn fed_sources(e: &Engine, ids: std::ops::RangeInclusive<u64>) {
+        for id in ids {
+            e.set_source(id, SourceKind::Fed { width: 64, height: 36 }).unwrap_or_else(|x| panic!("{x}"));
+        }
+    }
+
+    fn preview(e: &Engine, id: u64, scene: Option<&str>) {
+        e.lock().previews.insert(
+            id,
+            Preview {
+                look: Default::default(),
+                scene: scene.map(str::to_string),
+                size: (640, 360),
+                multiview: None,
+                paused: false,
+            },
+        );
+    }
+
+    fn drawn(e: &Engine) -> std::collections::BTreeSet<u64> {
+        seen(&e.lock()).0.into_iter().filter(|id| *id < 1000).collect()
+    }
+
+    /// What decides that a web page is photographed (the engine draws a source only where it is
+    /// shown): on air in program, a scene inside a scene, a group, a hidden item, the vertical
+    /// canvas's scene (an output or a frame tap draws it the same way), a preview (Studio Mode's
+    /// scene, paused by Performance mode), a projector (a multiview's boxes).
+    #[test]
+    fn only_sources_something_draws_are_wanted() {
+        let Some(e) = engine() else { return };
+        fed_sources(&e, 1..=12);
+        let item = |src: u64| SceneItem::new(src, Placement::default());
+        let inside = |scene: &str| {
+            let mut it = SceneItem::new(0, Placement::default());
+            it.scene = Some(scene.to_string());
+            it
+        };
+        let group = |scene: &str| {
+            let mut it = inside(scene);
+            it.group = Some((320, 180));
+            it
+        };
+        let hidden = |src: u64| {
+            let mut it = SceneItem::new(src, Placement::default());
+            it.visible = false;
+            it
+        };
+        e.set_scene("Inner", vec![item(2), hidden(3)]);
+        e.set_scene("Grp", vec![item(4), hidden(5)]);
+        e.set_scene("Main", vec![item(1), inside("Inner"), group("Grp"), hidden(6)]);
+        e.set_scene("Other", vec![item(7)]);
+        e.set_scene("Vertical", vec![item(8)]);
+        e.set_scene("Next", vec![item(9)]);
+        e.set_scene("Box", vec![item(10)]);
+        e.set_scene("Quiet", vec![item(11)]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let ids = |v: &[u64]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(drawn(&e), ids(&[1, 2, 4]), "program: the scene, a scene inside it, a group; not hidden items");
+
+        // The vertical canvas draws its own scene whether an output or a tap takes the picture.
+        let vertical = Canvas { scene: Some("Vertical".into()), ..Canvas::main(e.config()) };
+        let tap = e.tap_frames(vertical, Box::new(|_, _| {})).unwrap_or_else(|x| panic!("{x}"));
+        assert_eq!(drawn(&e), ids(&[1, 2, 4, 8]), "the vertical canvas's scene");
+        assert!(e.stop_tap(tap));
+        assert_eq!(drawn(&e), ids(&[1, 2, 4]), "its scene is let go when it stops");
+
+        // Studio Mode's preview scene, until Performance mode pauses the view.
+        preview(&e, 100, Some("Next"));
+        assert!(drawn(&e).contains(&9), "a preview's scene");
+        e.set_preview_paused(100, true);
+        assert!(!drawn(&e).contains(&9), "a paused preview draws nothing");
+        e.set_preview_paused(100, false);
+        assert!(drawn(&e).contains(&9));
+        e.set_preview_scene(100, None);
+        assert!(!drawn(&e).contains(&9), "the preview follows program again");
+
+        // A projector: every scene in boxes.
+        let boxed = |scene: &str| MultiviewBox {
+            scene: Some(scene.to_string()),
+            area: (0.0, 0.0, 0.5, 0.5),
+            frame: [255; 4],
+            live: None,
+            marks: Vec::new(),
+            label: None,
+        };
+        preview(&e, 101, None);
+        e.set_preview_multiview(101, (640, 360), (640, 360), vec![boxed("Box")]);
+        assert!(drawn(&e).contains(&10), "a projector's box");
+        e.set_preview_multiview(101, (640, 360), (640, 360), Vec::new());
+        assert!(!drawn(&e).contains(&10), "a plain preview again");
+        assert!(!drawn(&e).contains(&11) && !drawn(&e).contains(&7), "scenes nothing shows");
+
+        // A scene change moves what's drawn.
+        e.go("Other").unwrap_or_else(|x| panic!("{x}"));
+        assert_eq!(drawn(&e), ids(&[7]));
+    }
+
+    /// A page nothing shows isn't photographed (each snapshot costs the web engine's graphics
+    /// process a frame of the page's size, for every page in the collection, on air or not): the
+    /// engine tells a fed source whether it wants pictures, once it has one, and wakes whoever
+    /// makes them the moment it does.
+    #[test]
+    fn a_fed_source_nothing_draws_stops_being_wanted_and_wakes_when_drawn() {
+        let Some(e) = engine() else { return };
+        fed_sources(&e, 1..=2);
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+        e.set_scene("Other", vec![SceneItem::new(2, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let (on, off) = (e.fed(1).unwrap_or_else(|| panic!("fed")), e.fed(2).unwrap_or_else(|| panic!("fed")));
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counter = woken.clone();
+        off.on_wanted(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        // Nothing yet: wanted whatever is drawn (the first picture gives the source its size).
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(on.wanted() && off.wanted(), "no picture yet: both are wanted");
+        for f in [&on, &off] {
+            f.picture(Picture::solid(64, 36, [255, 0, 0, 255]));
+        }
+        eventually("the picture is taken in and the unseen one idles", || !off.wanted());
+        assert!(on.wanted(), "on air");
+        assert_eq!(woken.load(Ordering::SeqCst), 0, "idling wakes nobody");
+        e.go("Other").unwrap_or_else(|x| panic!("{x}"));
+        eventually("the scene change wakes it", || off.wanted() && woken.load(Ordering::SeqCst) == 1);
+        eventually("the one that went off air idles", || !on.wanted());
+    }
+
+    /// A thumbnail of a scene nothing draws asks its pages for one fresh picture (and waits for
+    /// it, off the main thread); it doesn't keep them photographed.
+    #[test]
+    fn a_thumbnail_of_an_idle_page_gets_one_fresh_picture() {
+        let Some(e) = engine() else { return };
+        fed_sources(&e, 1..=2);
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+        e.set_scene("Other", vec![SceneItem::new(2, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let page = e.fed(2).unwrap_or_else(|| panic!("fed"));
+        // A page's loop in miniature: a picture whenever one is wanted, red until a thumbnail is
+        // asked for, brighter after.
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
+        let made = Arc::new(AtomicUsize::new(0));
+        let maker = {
+            let (page, stop, asked, made) = (page.clone(), stop.clone(), asked.clone(), made.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if page.wanted() {
+                        let shade = if asked.load(Ordering::SeqCst) { 200 } else { 10 };
+                        page.picture(Picture::solid(64, 36, [shade, 0, 0, 255]));
+                        made.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        eventually("it idles", || made.load(Ordering::SeqCst) >= 1 && !page.wanted());
+        let idle_at = made.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(made.load(Ordering::SeqCst), idle_at, "nothing draws it: no more pictures are made");
+        asked.store(true, Ordering::SeqCst);
+        e.refresh_scene("Other");
+        let thumb = e.snapshot_scene_at("Other", (64, 36), (64, 36)).unwrap_or_default();
+        assert_eq!(made.load(Ordering::SeqCst), idle_at + 1, "a thumbnail asks for one picture");
+        assert_eq!(&thumb[0..3], &[200, 0, 0], "and shows it, not the old one");
+        eventually("it idles again", || !page.wanted());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(made.load(Ordering::SeqCst), idle_at + 1, "one, not a stream of them");
+        stop.store(true, Ordering::Release);
+        let _ = maker.join();
     }
 
     /// A shadow drawn outside the box leaves the picture its size; an older one (not outside)
