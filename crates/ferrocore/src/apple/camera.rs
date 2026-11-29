@@ -206,6 +206,7 @@ fn bump_hotplug_epoch() {
 
 fn record_hotplug_connected(id: String) {
     let seq = HOTPLUG_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::engine::wake_watchdog();
     bump_hotplug_epoch();
     if let Ok(mut q) = HOTPLUG_RECENT.lock() {
         q.push_back((seq, id));
@@ -249,6 +250,9 @@ fn record_stopped(shared: &Shared, reason: String) {
         && stopped.is_none()
     {
         *stopped = Some(reason);
+        // The watchdog looks now, not at its next second: a stopped microphone is back within a
+        // few tenths of a second when its device is still there.
+        crate::engine::wake_watchdog();
     }
 }
 

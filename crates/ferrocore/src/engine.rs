@@ -1480,6 +1480,9 @@ struct Watch {
     quick_retry: bool,
     /// Set once `cap_no_signal && !ever_sent` reaches [`NO_SIGNAL_MAX_TRIES`] with an open session.
     no_signal: bool,
+    /// Its device connected while it was being opened again (the open then failed, having looked
+    /// just before the device came back): the next try is at once, not after the wait.
+    rewake: bool,
     /// It panicked in the loop (and was stopped there).
     faulted: bool,
     /// Ended because the system turned its permission off (Screen Recording): not tried again
@@ -1500,8 +1503,10 @@ impl Watch {
         if self.camera_backoff {
             return crate::camera_retry::backoff_ns(n);
         }
-        let wait = backoff_ns(n);
-        if self.quick_retry && self.ever_sent { wait.min(CARD_RETRY_MAX_NS) } else { wait }
+        if self.quick_retry && self.ever_sent {
+            return mic_retry_ns(n);
+        }
+        backoff_ns(n)
     }
 
     fn for_kind(kind: Option<&SourceKind>, now: u64) -> Self {
@@ -1525,6 +1530,28 @@ const NO_SIGNAL_MAX_TRIES: u32 = crate::camera_retry::NO_SIGNAL_MAX_TRIES;
 const STABLE_NS: u64 = 10_000_000_000;
 /// The longest wait between tries at a capture card that has worked before.
 const CARD_RETRY_MAX_NS: u64 = 3_000_000_000;
+/// The waits before the first tries at a microphone (or capture card) that has worked and went
+/// (a USB hub or the audio system dropped it): it is usually back within a second, and a voice
+/// should not wait two for the timer (29 Nov: both mics gone for 2 s after a camera drop).
+const MIC_QUICK_NS: [u64; 4] = [100_000_000, 250_000_000, 500_000_000, 1_000_000_000];
+
+/// The wait before try `n` at a microphone that has worked before: 100, 250, 500 ms, 1 s, then
+/// 2 s and 3 s at most.
+fn mic_retry_ns(n: u32) -> u64 {
+    match MIC_QUICK_NS.get(n as usize) {
+        Some(w) => *w,
+        None => (2_000_000_000u64 * u64::from(n - 3)).min(CARD_RETRY_MAX_NS),
+    }
+}
+
+/// Set by a capture that stopped (or a device that came back): the watchdog looks at once
+/// instead of at its next second.
+static WATCHDOG_WAKE: AtomicBool = AtomicBool::new(false);
+
+/// Asks the watchdog to look at the captures now.
+pub(crate) fn wake_watchdog() {
+    WATCHDOG_WAKE.store(true, Ordering::Release);
+}
 /// Hard deadline before the watchdog clears a stalled reopen worker slot.
 const REOPEN_TIMEOUT_NS: u64 = 60_000_000_000;
 /// Caps simultaneous reopen worker threads so a USB hub reset doesn't contend on every device at once.
@@ -6353,6 +6380,20 @@ fn apply_hotplug_reconnects(sources: &mut BTreeMap<u64, Src>, connected: &[Strin
     let mut woke = 0;
     for src in sources.values_mut() {
         if src.opening.is_some() {
+            // Its device came back while an open was under way: that open may have looked just
+            // before it did. Noted, so a failed open is tried again at once, not after the wait.
+            let matches_device = match &src.kind {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                Some(SourceKind::Camera(spec)) => spec.id.is_empty() || connected.iter().any(|id| id == &spec.id),
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                Some(SourceKind::Microphone(dev)) => {
+                    dev.is_empty() || dev == "default" || connected.iter().any(|id| id == dev)
+                }
+                _ => false,
+            };
+            if matches_device && !connected.is_empty() {
+                src.watch.rewake = true;
+            }
             continue;
         }
         let dead = matches!(src.live, Live::Still)
@@ -6546,12 +6587,13 @@ fn watchdog_step(
             // own reopen worker outside the lock.
             let old = std::mem::replace(&mut src.live, Live::Still);
             st.source_reopen_workers.entry(id).or_insert_with(|| (Some(kind.clone()), workers));
-            todo.push((id, kind, why, old, token, prev_tries, worker_guard));
+            let name = st.opened.iter().find(|(_, (i, _))| *i == id).map(|(n, _)| n.clone()).unwrap_or_default();
+            todo.push((id, name, kind, why, old, token, prev_tries, worker_guard));
             launched += 1;
         }
         st.prune_source_workers();
     }
-    for (id, kind, why, old, token, prev_tries, worker_guard) in todo {
+    for (id, name, kind, why, old, token, prev_tries, worker_guard) in todo {
         if stop.load(Ordering::Acquire) {
             drop(worker_guard);
             drop(old);
@@ -6559,6 +6601,7 @@ fn watchdog_step(
         }
         let (state_w, state_panic, audio_w, stop_w, reopen_w) =
             (state.clone(), state.clone(), audio_cmd.clone(), stop.clone(), reopen.clone());
+        let name_w = name;
         let spawned = std::thread::Builder::new().name("ferrocore-reopen".into()).spawn(move || {
             let _worker_guard = worker_guard;
             let worker_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -6573,7 +6616,7 @@ fn watchdog_step(
                 if !still_mine {
                     return;
                 }
-                tracing::warn!(source = id, %why, "the watchdog starts a source again");
+                tracing::warn!(source = id, name = %name_w, %why, "the watchdog starts a source again");
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reopen_w(&kind)))
                     .unwrap_or_else(|p| {
                         Some(Err(AvError::Source(format!("reopening it failed: {}", panic_text(&*p)))))
@@ -6610,6 +6653,7 @@ fn watchdog_step(
                             src.audio_delay = None;
                             src.delay_cap = None;
                             src.watch.count = 0;
+                            src.watch.rewake = false;
                             src.watch.since = now_ns();
                             if let Some(retry) = src.camera_retry.as_mut() {
                                 retry.on_reopen_finished(prev_tries, true, finished_at, None);
@@ -6621,13 +6665,21 @@ fn watchdog_step(
                             let _ = audio_w.send(AudioCmd::SetOutputCapture { id, capture: oc });
                         }
                         Some(Err(e)) => {
+                            let back = std::mem::take(&mut src.watch.rewake);
                             if let Some(retry) = src.camera_retry.as_mut() {
                                 retry.on_reopen_finished(prev_tries, false, finished_at, Some(&e.to_string()));
+                                if back {
+                                    retry.on_hotplug(finished_at);
+                                }
                                 src.watch.next_try = retry.next_try_ns();
+                            } else if back {
+                                // Its device came back while this open was looking: again at once.
+                                src.watch.tries = 0;
+                                src.watch.next_try = finished_at + MIC_QUICK_NS[0];
                             } else {
                                 src.watch.next_try = finished_at + src.watch.backoff(prev_tries);
                             }
-                            tracing::warn!(source = id, error = %e, "the source didn't start again; it's tried later");
+                            tracing::warn!(source = id, name = %name_w, error = %e, "the source didn't start again; it's tried later");
                         }
                         None => {}
                     }
@@ -6692,9 +6744,15 @@ fn watchdog(
     let mut hotplug_seq = 0u64;
     let _ = poll_hotplug(&mut hotplug_seq);
     let reopen: Reopener = Arc::new(move |kind| open_capture(&config, kind));
+    // When a microphone that has worked is next due a try (None: none is waiting for one).
+    let mut due: Option<u64> = None;
+    let mut last_step = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let mut connected = None;
-        for _ in 0..10 {
+        // A second at most between looks, but sooner for a device that came back, a capture that
+        // just stopped, or a microphone whose quick retry is due (100 ms at the first), never
+        // closer than 100 ms apart.
+        for _ in 0..20 {
             if stop.load(Ordering::Acquire) {
                 return;
             }
@@ -6702,10 +6760,33 @@ fn watchdog(
                 connected = Some(ids);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let waited = last_step.elapsed() >= Duration::from_millis(100);
+            if waited && (WATCHDOG_WAKE.load(Ordering::Acquire) || due.is_some_and(|d| now_ns() >= d)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
+        WATCHDOG_WAKE.store(false, Ordering::Release);
         watchdog_step(&state, &audio_cmd, &stop, &reopen, connected.as_deref(), now_ns());
+        last_step = Instant::now();
+        due = soonest_quick_retry(&state);
     }
+}
+
+/// When the soonest microphone (or card) that has worked and has gone is due its next try.
+fn soonest_quick_retry(state: &Mutex<State>) -> Option<u64> {
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.sources
+        .values()
+        .filter(|s| {
+            s.opening.is_none()
+                && s.watch.quick_retry
+                && !s.watch.camera_backoff
+                && s.watch.ever_sent
+                && (matches!(s.live, Live::Still) || s.watch.faulted || is_live_ended(&s.live))
+        })
+        .map(|s| s.watch.next_try)
+        .min()
 }
 
 /// Frames a canvas waits for at most before the loop waits for the card: two (33 ms at 60
@@ -11577,6 +11658,68 @@ mod tests {
         assert_eq!(woke, 3);
         assert_eq!(sources[&2].watch.next_try, now);
         assert_eq!(sources[&3].watch.next_try, now);
+    }
+
+    /// 29 Nov: both mics went at once and were back after the 2 s timer. A microphone that has
+    /// worked is tried again after 100, 250, 500 ms and 1 s, then 2 s and 3 s; one that never
+    /// sent keeps the longer waits.
+    #[test]
+    fn a_microphone_that_has_worked_is_tried_again_within_a_tenth_of_a_second() {
+        let ms = |n: u32| mic_retry_ns(n) / 1_000_000;
+        assert_eq!((ms(0), ms(1), ms(2), ms(3)), (100, 250, 500, 1000));
+        assert_eq!((ms(4), ms(5), ms(9)), (2000, 3000, 3000), "then 2 s, and 3 s at most");
+        let mut mic = Src::new(Live::Still, None, Some(SourceKind::Microphone("mic-usb-1".into())));
+        mic.watch.ever_sent = true;
+        assert_eq!(mic.watch.backoff(0), 100_000_000);
+        assert_eq!(mic.watch.backoff(1), 250_000_000);
+        mic.watch.ever_sent = false;
+        assert_eq!(mic.watch.backoff(0), 2_000_000_000, "one that never sent keeps the long wait");
+        let mut cam = Src::new(Live::Still, None, Some(SourceKind::Camera(CameraSpec::from("cam-usb-1"))));
+        cam.watch.ever_sent = true;
+        assert_eq!(cam.watch.backoff(0), crate::camera_retry::backoff_ns(0), "cameras keep their own");
+    }
+
+    /// The watchdog looks sooner than its second only for a microphone that has worked and has
+    /// gone: a healthy one, one still opening and one that never sent do not make it look.
+    #[test]
+    fn the_watchdog_looks_early_only_for_a_gone_microphone_waiting_for_a_try() {
+        let Some(e) = engine() else { return };
+        let mic = |ever: bool, live: Live, opening: Option<u64>, next: u64| {
+            let mut s = Src::new(live, None, Some(SourceKind::Microphone("mic-usb-1".into())));
+            s.watch.ever_sent = ever;
+            s.watch.next_try = next;
+            s.opening = opening;
+            s
+        };
+        {
+            let mut st = e.lock();
+            st.sources.insert(901, mic(true, Live::Still, None, 5_000));
+            st.sources.insert(902, mic(true, Live::Still, None, 3_000));
+            st.sources.insert(903, mic(false, Live::Still, None, 1_000));
+            st.sources.insert(904, mic(true, Live::Still, Some(1), 500));
+        }
+        assert_eq!(soonest_quick_retry(&e.state), Some(3_000));
+        e.lock().sources.remove(&902);
+        assert_eq!(soonest_quick_retry(&e.state), Some(5_000));
+        e.lock().sources.remove(&901);
+        assert_eq!(soonest_quick_retry(&e.state), None);
+    }
+
+    /// The device came back while the open that failed was looking: that is noted, so the retry
+    /// is at once and not after the wait; a device that did not come back changes nothing.
+    #[test]
+    fn a_device_that_returns_during_an_open_makes_the_next_try_at_once() {
+        let now = 50_000_000_000u64;
+        let mut sources = BTreeMap::new();
+        let mut mic = Src::new(Live::Still, None, Some(SourceKind::Microphone("mic-usb-1".into())));
+        mic.opening = Some(7);
+        let mut other = Src::new(Live::Still, None, Some(SourceKind::Microphone("mic-other".into())));
+        other.opening = Some(8);
+        sources.insert(1, mic);
+        sources.insert(2, other);
+        assert_eq!(apply_hotplug_reconnects(&mut sources, &["mic-usb-1".into()], now), 0, "nothing to wake yet");
+        assert!(sources[&1].watch.rewake, "its device came back while it was opening");
+        assert!(!sources[&2].watch.rewake, "another device's coming back is not its");
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
