@@ -6486,6 +6486,12 @@ fn watchdog_step(
             {
                 said.push(n);
             }
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            if let Live::Camera(c) = &src.live
+                && let Some(n) = c.take_notice()
+            {
+                said.push(n);
+            }
             let live_signs = signs(&src.live);
             if let Some(retry) = src.camera_retry.as_mut() {
                 let visible_or_on_air = !has_scenes || shown_ids.contains(id) || active_ids.contains(id);

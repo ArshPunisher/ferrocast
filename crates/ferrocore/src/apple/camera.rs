@@ -822,6 +822,24 @@ fn compare_fps_and_fourcc(a: &Format, b: &Format, usb: bool) -> std::cmp::Orderi
     fourcc_rank(a, usb).cmp(&fourcc_rank(b, usb)).then_with(|| a.max_fps.total_cmp(&b.max_fps))
 }
 
+/// Below this area (1280×720) a device's own mode is taken for a fallback, not a choice.
+const MIN_OWN_AREA: u64 = 1280 * 720;
+
+/// What a capture card on a small mode, when it can do better, says on the dashboard.
+fn low_mode_notice(name: &str, picked: &Format, list: &[Format], want_fps: u32) -> Option<crate::notices::Notice> {
+    let area = |f: &Format| u64::from(f.width) * u64::from(f.height);
+    let better = list.iter().any(|f| area(f) >= MIN_OWN_AREA && f.max_fps + 0.5 >= f64::from(want_fps));
+    (area(picked) < MIN_OWN_AREA && better).then(|| crate::notices::Notice {
+        key: "camera-low-mode",
+        line: format!("{name} is sending {}×{}: it may look soft.", picked.width, picked.height),
+        detail: format!(
+            "The device is on a small picture mode ({}×{}) though it can send more at that frame rate. \
+             Pick a size in its settings, or unplug it and plug it in again.",
+            picked.width, picked.height
+        ),
+    })
+}
+
 /// Format selector that also breaks ties by compressed vs raw FourCC on USB2 capture cards.
 pub(crate) fn pick_format_for(
     formats: &[Format],
@@ -834,9 +852,12 @@ pub(crate) fn pick_format_for(
         return None;
     }
     // Only a rate asked: its own size when that reaches it ("Its own" with 30 kept a card's
-    // 1080p, not 1440p it only upscales to; review, 18 Nov).
+    // 1080p, not 1440p it only upscales to; review, 18 Nov). Not when "its own" is a small
+    // fallback: a capture card plugged in again comes up at 640×480 whatever it did before, and
+    // keeping that left the game soft for the rest of the stream (29 Nov).
     if size.is_none()
         && let Some((w, h)) = own
+        && u64::from(w) * u64::from(h) >= MIN_OWN_AREA
     {
         let want = f64::from(fps.unwrap_or(0));
         let best = formats
@@ -986,13 +1007,13 @@ impl Drop for DeviceLock<'_> {
 }
 
 /// Applies the chosen format & clamped frame duration to a device already locked with `DeviceLock`.
-fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) {
+fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) -> Option<crate::notices::Notice> {
     let (formats, list) = device_formats(device);
     let own = own_of(device);
     // SAFETY: reading transportType of live device.
     let usb = unsafe { device.transportType() == USB_TRANSPORT };
-    let Some(i) = pick_format_for(&list, spec.size, spec.fps, own, usb) else { return };
-    let Some(format) = formats.iter().nth(i) else { return };
+    let i = pick_format_for(&list, spec.size, spec.fps, own, usb)?;
+    let format = formats.iter().nth(i)?;
     // `own` is the size the device had when it was first opened by this run: a card left on a
     // lower mode by an earlier run (or another app) keeps it under "Its own" whatever it could do.
     let top = list
@@ -1042,7 +1063,15 @@ fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) {
             "the camera wouldn't take that size or frame rate; it keeps its own: {}",
             e.map(|e| e.to_string()).unwrap_or_default()
         );
+        return None;
     }
+    // SAFETY: reading the name of the live device.
+    let name = unsafe { device.localizedName() }.to_string();
+    let notice = low_mode_notice(&name, &list[i], &list, spec.fps.unwrap_or(0));
+    if notice.is_some() {
+        tracing::warn!(device = %name, width = list[i].width, height = list[i].height, "the capture is on a small mode though it can send more");
+    }
+    notice
 }
 
 fn pick_output_pixel_format(available: &[u32]) -> u32 {
@@ -1107,7 +1136,11 @@ impl Capture {
                 }
                 remember_own(&device);
                 let lock = DeviceLock::acquire(&device)?;
-                apply_format(&device, cfg_spec);
+                if let Some(n) = apply_format(&device, cfg_spec)
+                    && let Ok(mut slot) = shared.pending_notice.lock()
+                {
+                    *slot = Some(n);
+                }
                 Some(lock)
             });
             session.commitConfiguration();
@@ -1481,6 +1514,33 @@ mod tests {
         assert_eq!(pick_format(usb2, None, Some(60), own), Some(3), "1080p doesn't reach 60 here");
         assert_eq!(pick_format(usb2, None, None, own), None, "nothing asked: the session's preset keeps its own");
         assert_eq!(pick_format(usb2, Some((1280, 720)), Some(30), own), Some(3), "a size asked wins");
+    }
+
+    /// 29 Nov: a capture card plugged in again came up on 640×480, which "Its own" then kept (it
+    /// reached 60) for the rest of the stream. A small mode is a fallback, not a choice: the best
+    /// 16:9 mode reaching the rate is picked, while an HD "own" is still kept.
+    #[test]
+    fn a_small_own_mode_after_a_replug_is_not_kept() {
+        let card = [(640, 480, 60.0), (1280, 720, 60.0), (1360, 768, 60.0), (1920, 1080, 30.0)];
+        assert_eq!(pick_format(&card, None, Some(60), Some((640, 480))), Some(2));
+        assert_eq!(pick_format(&card, None, Some(60), Some((1280, 720))), Some(1), "an HD own is kept");
+        assert_eq!(pick_format(&card, None, Some(30), Some((640, 480))), Some(3), "1080p reaches 30");
+        // Nothing better to move to: it stays on what it has.
+        assert_eq!(pick_format(&[(640, 480, 60.0)], None, Some(60), Some((640, 480))), Some(0));
+    }
+
+    #[test]
+    fn a_card_on_a_small_mode_that_can_do_more_says_so() {
+        use super::{Format, low_mode_notice};
+        let f = |w, h, fps| Format { width: w, height: h, max_fps: fps, fourcc: 0 };
+        let list = [f(640, 480, 60.0), f(1280, 720, 60.0), f(1920, 1080, 30.0)];
+        let n = low_mode_notice("USB2 Video", &list[0], &list, 60).expect("a notice");
+        assert_eq!(n.line, "USB2 Video is sending 640×480: it may look soft.");
+        assert!(low_mode_notice("USB2 Video", &list[1], &list, 60).is_none(), "720p is not small");
+        // It could do better only at a lower rate than the one asked: nothing to say about 60 fps.
+        let slow = [f(640, 480, 60.0), f(1920, 1080, 30.0)];
+        assert!(low_mode_notice("USB2 Video", &slow[0], &slow, 60).is_none());
+        assert!(low_mode_notice("USB2 Video", &slow[0], &slow, 30).is_some());
     }
 
     #[test]
