@@ -565,6 +565,8 @@ struct Source {
     vgain_applied: Option<f32>,
     /// True peak's oversampling memory (the last samples of each side).
     tp: [[f32; TP_TAPS]; 2],
+    /// The same for the vertical mix's meter.
+    tp_v: [[f32; TP_TAPS]; 2],
     /// Added to its times: a source whose sound came later than [`RETIME_NS`] is timed by when
     /// it comes from then on, so it never holds the whole mix back (libobs's timing_adjust).
     adjust_ns: u64,
@@ -1432,6 +1434,7 @@ impl Mixer {
             recent_v: VecDeque::with_capacity(METER_BLOCKS + 1),
             vgain_applied: None,
             tp: [[0.0; TP_TAPS]; 2],
+            tp_v: [[0.0; TP_TAPS]; 2],
             adjust_ns: 0,
             offset_ns: None,
             drift: DriftTrack::default(),
@@ -2571,6 +2574,26 @@ impl Mixer {
                 }
             }
         }
+        // The same for the vertical mix, from what the vertical mix hears (its own faders and its
+        // scene), so a capture muted there doesn't take another sound off it.
+        let mut dup_tracks_mask_v = 0u8;
+        if let Some(mon) = mon_dev
+            && !vertical.is_empty()
+        {
+            for (id, s) in sources.iter() {
+                let (volume, muted) = s.settings.vertical();
+                if s.active
+                    && !muted
+                    && !s.gated
+                    && volume > 0.0001
+                    && s.settings.monitoring != Monitoring::Only
+                    && vertical.binary_search(id).is_ok()
+                    && s.output_capture.as_ref().is_some_and(|oc| !oc.excludes_self && oc.device == mon)
+                {
+                    dup_tracks_mask_v |= s.settings.tracks;
+                }
+            }
+        }
         for &id in mix_order.iter() {
             let Some(src) = sources.get_mut(&id) else { continue };
             buf.clear();
@@ -2782,9 +2805,14 @@ impl Mixer {
             // track 1 and not monitored alone, exactly as the first track hears it. Its fader and
             // mute are its own (they follow the main ones until set). Leaving the scene (or the
             // list) ramps down, entering ramps up: no click.
+            let effective_tracks_v = if s.monitoring != Monitoring::Off && !suppress_self {
+                s.tracks & !dup_tracks_mask_v
+            } else {
+                s.tracks
+            };
             let vsend = !vertical.is_empty()
                 && s.monitoring != Monitoring::Only
-                && effective_tracks & 1 != 0
+                && effective_tracks_v & 1 != 0
                 && vertical.binary_search(&id).is_ok();
             let (vvol, vmuted) = s.vertical();
             let vvol = if vmuted || gated { 0.0 } else { vvol.max(0.0) };
@@ -2906,6 +2934,20 @@ impl Mixer {
                         vm.peak[c] = vm.peak[c].max(f[c].abs());
                         vm.sq[c] += f[c] * f[c];
                         o[c] += f[c];
+                    }
+                }
+                // Between samples too, when the meters read true peak (as the main one does).
+                if true_peak {
+                    let phases = tp_phases();
+                    for f in vbuf.as_chunks::<2>().0 {
+                        for ((h, peak), v) in src.tp_v.iter_mut().zip(vm.peak.iter_mut()).zip(f) {
+                            h.rotate_left(1);
+                            h[TP_TAPS - 1] = *v;
+                            for ph in phases {
+                                let at: f32 = ph.iter().zip(h.iter()).map(|(a, b)| a * b).sum();
+                                *peak = peak.max(at.abs());
+                            }
+                        }
                     }
                 }
                 vm.speech = speech && vtarget > 1e-4;
@@ -5735,6 +5777,62 @@ mod vertical_tests {
         );
         let fast = m.levels_vertical_over(1, METER_FAST_BLOCKS).unwrap_or_default();
         assert!((fast.peak[0] - db(0.1)).abs() < 0.05);
+    }
+
+    /// A desktop capture sharing the monitoring device takes a monitored mic off the track it
+    /// covers (it already carries that sound). Muted on the vertical mix alone, it carries
+    /// nothing there: the mic stays on the vertical mix, and is still off the main track.
+    #[test]
+    fn a_capture_muted_on_vertical_alone_does_not_take_the_mic_off_it() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set_monitor_device(Some("speakers".into()));
+        // 1: the mic, heard here and sent. 2: the desktop's sound, which plays on the same device.
+        m.set(1, SourceSettings { monitoring: Monitoring::AndOutput, ..Default::default() });
+        m.set(2, SourceSettings { vertical_muted: Some(true), ..Default::default() });
+        m.set_output_capture(2, Some(OutputCapture { device: "speakers".into(), excludes_self: false }));
+        m.set_vertical(ids(&[1, 2]));
+        let out = steady(&mut m, &[(1, 0.3), (2, 0.2)], 8);
+        let b = &out[6];
+        assert!((first(b, 0) - 0.2).abs() < 1e-5, "main: only the desktop, the mic is on it: {}", first(b, 0));
+        assert!((first(b, VERTICAL_BUS) - 0.3).abs() < 1e-5, "vertical: the mic: {}", first(b, VERTICAL_BUS));
+        // Unmuted there, the desktop carries the mic's sound as on main: the same dedup.
+        let mut m = Mixer::new(RATE, 0);
+        m.set_monitor_device(Some("speakers".into()));
+        m.set(1, SourceSettings { monitoring: Monitoring::AndOutput, ..Default::default() });
+        m.set(2, SourceSettings::default());
+        m.set_output_capture(2, Some(OutputCapture { device: "speakers".into(), excludes_self: false }));
+        m.set_vertical(ids(&[1, 2]));
+        let b = &steady(&mut m, &[(1, 0.3), (2, 0.2)], 8)[6];
+        assert_eq!(b.tracks[VERTICAL_BUS], b.tracks[0], "as the first track does");
+        assert!((first(b, VERTICAL_BUS) - 0.2).abs() < 1e-5);
+    }
+
+    /// With true peak on, the vertical meter reads between samples too, as the main one does.
+    #[test]
+    fn the_vertical_meter_reads_true_peak_like_the_main_one() {
+        let sine: Vec<f32> = (0..4800)
+            .flat_map(|i| {
+                let v = (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin();
+                [v, v]
+            })
+            .collect();
+        let read = |tp: bool| {
+            let mut m = Mixer::new(RATE, 0);
+            m.set(1, SourceSettings::default());
+            m.set_vertical(ids(&[1]));
+            m.set_true_peak(tp);
+            let _ = m.mix_until(1_000_000_000);
+            m.push(1, &sine, 2, RATE, 1_000_000_000);
+            let _ = m.mix_until(1_100_000_000);
+            (
+                m.levels(1).map_or(f32::NEG_INFINITY, |l| l.peak[0]),
+                m.levels_vertical(1).map_or(f32::NEG_INFINITY, |l| l.peak[0]),
+            )
+        };
+        let (main, tall) = read(false);
+        assert!((main + 3.0).abs() < 0.2 && (tall + 3.0).abs() < 0.2, "sample peak -3 dB: {main} {tall}");
+        let (main, tall) = read(true);
+        assert!(main.abs() < 0.5 && tall.abs() < 0.5, "true peak about 0 dB on both: {main} {tall}");
     }
 
     #[test]

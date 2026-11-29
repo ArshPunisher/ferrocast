@@ -8528,6 +8528,9 @@ mod tests {
     /// leaves the main track alone; the list goes with the output.
     #[test]
     fn the_vertical_mix_hears_its_scene_and_the_global_sounds() {
+        if !encodes_here() {
+            return;
+        }
         let Some(e) = engine() else { return };
         e.set_source(1, SourceKind::Color { width: 640, height: 360, rgba: [0, 0, 0, 255] })
             .unwrap_or_else(|x| panic!("{x}"));
