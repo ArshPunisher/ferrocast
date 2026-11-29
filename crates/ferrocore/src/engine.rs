@@ -1611,8 +1611,12 @@ struct State {
     started: std::collections::HashMap<String, u64>,
     /// Scenes that are OBS groups (shown inside scenes, not listed as scenes).
     groups: Vec<String>,
-    /// Sources heard whatever is on air (OBS's Desktop Audio and Mic/Aux channels).
+    /// Sources heard whatever is on air in the main picture (OBS's Desktop Audio and Mic/Aux
+    /// channels that play Everywhere there).
     globals: std::collections::HashSet<u64>,
+    /// The same for the vertical picture's mix: a channel is Everywhere on each picture on its
+    /// own, so one that plays on main alone is in `globals` only, and the other way round.
+    globals_vertical: std::collections::HashSet<u64>,
     /// Sources a collection brought, by name: their id here and what they are (kept running
     /// when the collection is opened again unchanged).
     opened: HashMap<String, (u64, SourceKind)>,
@@ -1838,6 +1842,7 @@ struct Loaded {
     groups: Vec<String>,
     top: Option<String>,
     globals: Vec<String>,
+    globals_vertical: Vec<String>,
     /// The scene the collection had on air (an edit in place leaves what's on air alone).
     current: Option<String>,
 }
@@ -2068,7 +2073,7 @@ fn vertical_meter_heard(st: &State) -> Vec<u64> {
         }
     }
     let Some(scene) = st.vertical_scene.as_deref() else { return Vec::new() };
-    let mut out = st.globals.clone();
+    let mut out = st.globals_vertical.clone();
     walk(st, scene, 0, &mut out);
     let mut list: Vec<u64> = out.into_iter().collect();
     list.sort_unstable();
@@ -2097,11 +2102,16 @@ fn vertical_heard(st: &State) -> Vec<u64> {
     if sends.is_empty() {
         return Vec::new();
     }
-    let mut out = st.globals.clone();
+    let mut out = std::collections::HashSet::new();
     for c in sends {
         match c.scene.as_deref() {
-            Some(scene) => walk(st, scene, 0, &mut out),
+            Some(scene) => {
+                out.extend(st.globals_vertical.iter().copied());
+                walk(st, scene, 0, &mut out);
+            }
+            // Follows the picture on air (the main one): the sounds that play Everywhere there.
             None => {
+                out.extend(st.globals.iter().copied());
                 let mut roots: Vec<&str> = Vec::new();
                 roots.extend(st.on_air.as_deref());
                 roots.extend(st.top.as_deref());
@@ -2208,6 +2218,7 @@ impl Engine {
             started: std::collections::HashMap::new(),
             groups: Vec::new(),
             globals: std::collections::HashSet::new(),
+            globals_vertical: std::collections::HashSet::new(),
             opened: HashMap::new(),
             missing: HashMap::new(),
             loaded_at: None,
@@ -2747,6 +2758,7 @@ impl Engine {
         let gone = {
             let mut st = self.lock();
             st.globals.remove(&id);
+            st.globals_vertical.remove(&id);
             let removed = match st.sources.remove(&id) {
                 // A running, healthy camera is parked a moment (see `State::parked`).
                 Some(src)
@@ -3044,11 +3056,13 @@ impl Engine {
             groups: imported.groups.clone(),
             top: imported.top_layer.clone(),
             globals: imported.sources.iter().filter(|s| s.global).map(|s| s.name.clone()).collect(),
+            globals_vertical: imported.sources.iter().filter(|s| s.global_vertical).map(|s| s.name.clone()).collect(),
             current: imported.current.clone(),
         };
         // New sources opened, and every source's sound set, while the scenes on air go on
         // drawing (nothing shows a new source until the scenes are swapped in below).
         let (mut opened, mut missing, mut globals) = (HashMap::new(), HashMap::new(), std::collections::HashSet::new());
+        let mut globals_vertical = std::collections::HashSet::new();
         for mut s in imported.sources {
             s.id = to(s.id);
             for e in &mut s.sound_effects {
@@ -3086,6 +3100,9 @@ impl Engine {
             }
             if s.global {
                 globals.insert(s.id);
+            }
+            if s.global_vertical {
+                globals_vertical.insert(s.id);
             }
         }
         let live_ids: std::collections::HashSet<u64> = opened.values().map(|(id, _)| *id).collect();
@@ -3147,6 +3164,7 @@ impl Engine {
             st.top = imported.top_layer;
             st.groups = imported.groups;
             st.globals = globals;
+            st.globals_vertical = globals_vertical;
             st.opened = opened;
             st.missing = missing;
             st.loaded = Some(loaded);
@@ -3194,6 +3212,7 @@ impl Engine {
             groups: imported.groups.clone(),
             top: imported.top_layer.clone(),
             globals: imported.sources.iter().filter(|s| s.global).map(|s| s.name.clone()).collect(),
+            globals_vertical: imported.sources.iter().filter(|s| s.global_vertical).map(|s| s.name.clone()).collect(),
             current: imported.current.clone(),
         };
         let mut st = self.lock();
@@ -3342,13 +3361,23 @@ impl Engine {
         self.lock().vertical_scene.clone()
     }
 
-    /// Makes a source heard whatever is on air (OBS's Desktop Audio and Mic/Aux), or not.
+    /// Makes a source heard whatever is on air (OBS's Desktop Audio and Mic/Aux), or not, on
+    /// both pictures; [`Engine::set_global_on`] picks the pictures one by one.
     pub fn set_global(&self, id: u64, global: bool) {
+        self.set_global_on(id, global, global);
+    }
+
+    /// Makes a source heard in every scene of the main picture (`main`) and in every scene of
+    /// the vertical picture (`vertical`), each on its own.
+    pub fn set_global_on(&self, id: u64, main: bool, vertical: bool) {
         let mut st = self.lock();
-        if global {
-            st.globals.insert(id);
-        } else {
-            st.globals.remove(&id);
+        let inner = &mut *st;
+        for (set, on) in [(&mut inner.globals, main), (&mut inner.globals_vertical, vertical)] {
+            if on {
+                set.insert(id);
+            } else {
+                set.remove(&id);
+            }
         }
         sync_heard(&mut st, &self.audio.cmd_sender());
     }
@@ -8834,6 +8863,58 @@ mod tests {
         assert!(e.lock().last_vertical_meter.is_empty());
         wait("the meter goes quiet", &|| peak(&|| e.levels_vertical(3, false)) < -60.0);
         assert!(peak(&|| e.levels(2)) > -12.0, "the main mix is still as it was");
+    }
+
+    /// "Everywhere" is per picture (3.8.3): a global sound that plays on the main picture is in
+    /// the main mix and not in the vertical one, one that plays on the vertical picture is the
+    /// other way round, one on both is in both. Changing the switches moves it at once.
+    #[test]
+    fn a_global_sound_plays_on_the_picture_it_is_everywhere_on_and_not_the_other() {
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 640, height: 360, rgba: [0, 0, 0, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        for id in [2, 3, 4, 5] {
+            e.set_source(id, SourceKind::Tone { hz: 440.0, every_ms: 50, beep_ms: 50 })
+                .unwrap_or_else(|x| panic!("{x}"));
+        }
+        // 3: main only, 4: vertical only, 5: both.
+        e.set_global_on(3, true, false);
+        e.set_global_on(4, false, true);
+        e.set_global(5, true);
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default()), SceneItem::new(2, Placement::default())]);
+        e.set_scene("Tall", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        e.set_vertical_scene(Some("Tall".into()));
+        assert_eq!(e.lock().last_vertical_meter, vec![1, 4, 5], "the vertical picture: its scene and its globals");
+        let peak = |f: &dyn Fn() -> Option<crate::mix::Levels>| f().map_or(f32::NEG_INFINITY, |l| l.peak[0]);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while !ok() {
+                assert!(Instant::now() < until, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("main-only global is in the main mix", &|| peak(&|| e.levels(3)) > -12.0);
+        wait("vertical-only global is in the vertical one", &|| peak(&|| e.levels_vertical(4, false)) > -12.0);
+        wait("the both-pictures one is in both", &|| {
+            peak(&|| e.levels(5)) > -12.0 && peak(&|| e.levels_vertical(5, false)) > -12.0
+        });
+        assert!(peak(&|| e.levels_vertical(3, false)) < -60.0, "a main-only global never reaches the vertical mix");
+        assert!(peak(&|| e.levels(4)) < -60.0, "a vertical-only global never reaches the main mix");
+        // Switched over: 3 now plays on vertical alone, 4 on main alone.
+        e.set_global_on(3, false, true);
+        e.set_global_on(4, true, false);
+        wait("3 moved to the vertical mix", &|| peak(&|| e.levels_vertical(3, false)) > -12.0);
+        wait("4 moved to the main mix", &|| peak(&|| e.levels(4)) > -12.0);
+        wait("3 left the main mix", &|| peak(&|| e.levels(3)) < -60.0);
+        wait("4 left the vertical mix", &|| peak(&|| e.levels_vertical(4, false)) < -60.0);
+        // On neither picture: heard nowhere unless a scene shows it.
+        e.set_global_on(5, false, false);
+        wait("5 is on neither", &|| peak(&|| e.levels(5)) < -60.0 && peak(&|| e.levels_vertical(5, false)) < -60.0);
+        // A sound a scene shows is heard on that picture whatever its Everywhere switches say.
+        e.set_scene("Tall", vec![SceneItem::new(1, Placement::default()), SceneItem::new(5, Placement::default())]);
+        wait("a scene's own item plays on its picture", &|| peak(&|| e.levels_vertical(5, false)) > -12.0);
+        assert!(peak(&|| e.levels(5)) < -60.0, "and not on the other");
     }
 
     /// A vertical stream starting or stopping does not change what the vertical meters read: with

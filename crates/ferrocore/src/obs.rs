@@ -20,8 +20,11 @@ pub struct ImportedSource {
     /// Its sound settings, for kinds with sound.
     pub sound: Option<SourceSettings>,
     pub sound_effects: Vec<AudioEffect>,
-    /// Heard whatever is on air: OBS's Desktop Audio and Mic/Aux channels.
+    /// Heard whatever is on air in the main picture: OBS's Desktop Audio and Mic/Aux channels.
     pub global: bool,
+    /// The same for the vertical picture's mix: a channel is Everywhere on each picture
+    /// ([`everywhere_of`]) on its own.
+    pub global_vertical: bool,
 }
 
 /// Where OBS keeps its global sound sources in a collection.
@@ -62,6 +65,17 @@ pub struct Imported {
 /// canvas's mix. Ferrocast's keys: missing means the main `volume` and `muted` apply.
 pub const VERTICAL_VOLUME_KEY: &str = "ferrocast_vertical_volume";
 pub const VERTICAL_MUTED_KEY: &str = "ferrocast_vertical_muted";
+
+/// Where a global channel (Desktop Audio, Mic/Aux) plays "Everywhere": `{ "main": bool,
+/// "vertical": bool }`, one switch per picture. Ferrocast's key: a channel without it (every
+/// 3.8.2 and OBS collection) plays on both pictures, as it always did.
+pub const EVERYWHERE_KEY: &str = "ferrocast_everywhere";
+
+/// A channel's Everywhere switches, `(main, vertical)`; a missing or unreadable one is on.
+pub fn everywhere_of(src: &Value) -> (bool, bool) {
+    let on = |k: &str| src.get(EVERYWHERE_KEY).and_then(|e| e.get(k)).and_then(Value::as_bool).unwrap_or(true);
+    (on("main"), on("vertical"))
+}
 
 fn f(v: &Value, k: &str, d: f64) -> f32 {
     let x = v.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
@@ -1137,6 +1151,7 @@ fn push_video_filter(
                     sound: None,
                     sound_effects: Vec::new(),
                     global: false,
+                    global_vertical: false,
                 });
                 *next_id += 1;
                 effects.push(e);
@@ -1158,6 +1173,7 @@ fn push_video_filter(
             sound: None,
             sound_effects: Vec::new(),
             global: false,
+            global_vertical: false,
         });
         let int = |k: &str, d: i64, lo: i64, hi: i64| fs.get(k).and_then(Value::as_i64).unwrap_or(d).clamp(lo, hi);
         effects.push(Effect::Cutout {
@@ -1372,7 +1388,8 @@ pub fn import_with(doc: &Value, canvas: (u32, u32), before: &dyn Fn(&str) -> Opt
                     kind,
                     sound,
                     sound_effects,
-                    global,
+                    global: global && everywhere_of(s).0,
+                    global_vertical: global && everywhere_of(s).1,
                 });
                 ids.push((name, next_id, effects, true));
                 next_id += 1;
@@ -2285,6 +2302,33 @@ mod tests {
         assert_eq!(desk.and_then(|d| d.sound.as_ref()).map(|s| s.volume), Some(0.5));
         assert!(got.sources.iter().any(|s| s.name == "Mic/Aux" && s.global));
         assert!(got.skipped.iter().any(|s| s.starts_with("One app")));
+    }
+
+    /// A channel plays Everywhere on each picture on its own (3.8.3): its switches are in the
+    /// saved channel, and a channel without them (every OBS and 3.8.2 collection) plays on both.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_global_channel_is_everywhere_on_each_picture_on_its_own() {
+        let ch = |name: &str, everywhere: Value| {
+            let mut c = json!({ "id": "coreaudio_input_capture", "name": name, "settings": { "device_id": "x" } });
+            if !everywhere.is_null() {
+                c[EVERYWHERE_KEY] = everywhere;
+            }
+            c
+        };
+        let doc = json!({
+            "AuxAudioDevice1": ch("Old", Value::Null),
+            "AuxAudioDevice2": ch("Main only", json!({ "main": true, "vertical": false })),
+            "AuxAudioDevice3": ch("Tall only", json!({ "main": false, "vertical": true })),
+            "AuxAudioDevice4": ch("Garbled", json!({ "main": "no", "vertical": 0 })),
+            "sources": []
+        });
+        let got = import(&doc, (64, 64));
+        let flags = |n: &str| got.sources.iter().find(|s| s.name == n).map(|s| (s.global, s.global_vertical));
+        assert_eq!(flags("Old"), Some((true, true)), "no switches: both pictures, as before");
+        assert_eq!(flags("Main only"), Some((true, false)));
+        assert_eq!(flags("Tall only"), Some((false, true)));
+        assert_eq!(flags("Garbled"), Some((true, true)), "an unreadable switch is on");
     }
 
     /// A web page's sound is in the mixer only with "Control audio" on (`reroute_audio`), as in
