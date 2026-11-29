@@ -298,6 +298,13 @@ fn shown_of(item: &Value) -> ferrocore::engine::Show {
     ferrocore::engine::Show::from_name(item.get(SHOW_KEY).and_then(Value::as_str).unwrap_or(""))
 }
 
+/// How often a web page is photographed: as asked, but never faster than the canvas draws (a
+/// snapshot above its rate is one the engine drops, the newest wins each frame).
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn page_fps(asked: u32, canvas_fps: u32) -> u32 {
+    asked.min(canvas_fps.max(1)).max(1)
+}
+
 fn kind_of(s: &Value) -> &str {
     s.get("versioned_id").or_else(|| s.get("id")).and_then(Value::as_str).unwrap_or_default()
 }
@@ -988,7 +995,13 @@ impl Stage {
             for (name, set) in web {
                 let Some(feed) = e.engine.source_named(&name).and_then(|(id, _)| e.engine.fed(id)) else { continue };
                 let n = |k: &str, d: u32| set.get(k).and_then(Value::as_u64).filter(|v| *v > 0).map_or(d, |v| v as u32);
-                let (w, h, fps) = (n("width", 800), n("height", 600), n("fps", 30));
+                let (w, h, fps) = (n("width", 800), n("height", 600), page_fps(n("fps", 30), self.canvas.fps));
+                // What the page was last given: its settings with the rate it really runs at, so a
+                // change of the canvas's rate moves the pages too.
+                let mut set = set;
+                if let Some(o) = set.as_object_mut() {
+                    o.insert("fps".into(), fps.into());
+                }
                 let css = set.get("css").and_then(Value::as_str).unwrap_or_default().to_string();
                 let local = set.get("is_local_file").and_then(Value::as_bool) == Some(true);
                 let url = if local {
@@ -8068,6 +8081,15 @@ fn remember_display(kind: &str, set: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_page_is_photographed_no_faster_than_the_canvas_draws() {
+        assert_eq!(page_fps(60, 30), 30, "a 60 fps page in a 30 fps picture");
+        assert_eq!(page_fps(30, 60), 30, "slower than the canvas stays as asked");
+        assert_eq!(page_fps(15, 30), 15);
+        assert_eq!(page_fps(30, 0), 1, "a canvas with no rate never gives a page 0");
+        assert_eq!(page_fps(0, 30), 1);
+    }
 
     /// One encode for a stream and a recording "Same as stream" only when nothing differs, and
     /// why not, in words, when something does (the same reasons the budget warning gives).
