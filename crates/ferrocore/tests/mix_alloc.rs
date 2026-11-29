@@ -103,6 +103,13 @@ fn a_steady_mix_allocates_nothing() {
     // The vertical canvas's mix hears sources 1 and 3 (the list is swapped in below, steady-state
     // moves of its faders and scene included).
     let _ = m.set_vertical(std::sync::Arc::from([1u64, 3]));
+    // The vertical meters read these when no mix is made (the list above is then empty: swapped
+    // in and out below, the bus made and not made, in steady state).
+    let meter: std::sync::Arc<[u64]> = std::sync::Arc::from([1u64, 2, 3]);
+    let _ = m.set_vertical_meter(std::sync::Arc::clone(&meter));
+    let none: std::sync::Arc<[u64]> = std::sync::Arc::from([]);
+    // Source 2 is off air (as a sound only the vertical scene shows is): measured, not mixed.
+    m.sync_active_sorted(&[1, 3]);
     let both: std::sync::Arc<[u64]> = std::sync::Arc::from([1u64, 2, 3]);
     let some: std::sync::Arc<[u64]> = std::sync::Arc::from([1u64, 3]);
     let mic = vec![0.2f32; 960 * 2];
@@ -126,7 +133,11 @@ fn a_steady_mix_allocates_nothing() {
                     ..SourceSettings::default()
                 },
             );
-            let list = if (k / 25).is_multiple_of(2) { &both } else { &some };
+            let list = match (k / 25) % 4 {
+                0 | 2 => &both,
+                1 => &some,
+                _ => &none,
+            };
             let _ = m.set_vertical(std::sync::Arc::clone(list));
         }
         m.push(1, &mic, 2, 48_000, at);

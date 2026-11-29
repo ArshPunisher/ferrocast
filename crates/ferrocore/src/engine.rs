@@ -1609,6 +1609,11 @@ struct State {
     last_heard: Vec<u64>,
     /// The same for the sources the vertical canvas's mix hears (`SetVertical` dedup).
     last_vertical: Vec<u64>,
+    /// The vertical picture's scene on air while the vertical canvas is on (None: it is off). Its
+    /// sounds are measured for the vertical meters whether or not an output sends that mix.
+    vertical_scene: Option<String>,
+    /// The same for the sources the vertical meters read (`SetVerticalMeter` dedup).
+    last_vertical_meter: Vec<u64>,
     stats: Stats,
     miss_monitor: FrameMissMonitor,
     /// Why an output failed, by id, until it stops (`deliver`).
@@ -2005,6 +2010,37 @@ fn sync_heard(st: &mut State, audio_cmd: &mpsc::Sender<AudioCmd>) {
         st.last_vertical = vertical;
         let _ = audio_cmd.send(AudioCmd::SetVertical(msg));
     }
+    let meter = vertical_meter_heard(st);
+    if meter != st.last_vertical_meter {
+        let msg: Arc<[u64]> = Arc::from(meter.as_slice());
+        st.last_vertical_meter = meter;
+        let _ = audio_cmd.send(AudioCmd::SetVerticalMeter(msg));
+    }
+}
+
+/// The sources the vertical canvas's meters read, sorted: the sounds of the vertical picture's
+/// scene on air (visible items, down through groups and scenes inside scenes, as `heard` walks)
+/// and the global ones. Empty while the vertical canvas is off. They are measured as the vertical
+/// mix would hear them whether or not an output sends it ([`vertical_heard`] is that mix).
+fn vertical_meter_heard(st: &State) -> Vec<u64> {
+    fn walk(st: &State, scene: &str, depth: u32, out: &mut std::collections::HashSet<u64>) {
+        let Some(items) = st.scenes.get(scene) else { return };
+        for it in items.iter().filter(|i| i.visible) {
+            match &it.scene {
+                Some(inner) if depth < MAX_NESTING => walk(st, inner, depth + 1, out),
+                Some(_) => {}
+                None => {
+                    out.insert(it.source);
+                }
+            }
+        }
+    }
+    let Some(scene) = st.vertical_scene.as_deref() else { return Vec::new() };
+    let mut out = st.globals.clone();
+    walk(st, scene, 0, &mut out);
+    let mut list: Vec<u64> = out.into_iter().collect();
+    list.sort_unstable();
+    list
 }
 
 /// The sources the vertical canvas's mix hears, sorted: those the scene of each output that
@@ -2158,6 +2194,8 @@ impl Engine {
             audio: AudioConfig { sample_rate: config.sample_rate, ..audio_cfg },
             last_heard: Vec::new(),
             last_vertical: Vec::new(),
+            vertical_scene: None,
+            last_vertical_meter: Vec::new(),
             stats: Stats::default(),
             miss_monitor: FrameMissMonitor::with_enc_skipped(crate::video::dropped_frames()),
             errors: HashMap::new(),
@@ -3245,6 +3283,24 @@ impl Engine {
         };
         self.set_ducking(ducking);
         self.set_loudness(a["loudness_lufs"].as_f64().map(|l| (l as f32).clamp(-30.0, -8.0)));
+    }
+
+    /// The vertical picture's scene on air, or None while the vertical canvas is off. While it is
+    /// set, that scene's sounds (and the global ones) are measured for the vertical meters, as the
+    /// vertical stream would hear them, whether or not an output sends the vertical mix: nothing
+    /// is mixed for it then, and none of it reaches the main mix. None: no vertical work at all.
+    pub fn set_vertical_scene(&self, scene: Option<String>) {
+        let mut st = self.lock();
+        if st.vertical_scene == scene {
+            return;
+        }
+        st.vertical_scene = scene;
+        sync_heard(&mut st, &self.audio.cmd_sender());
+    }
+
+    /// The scene [`Engine::set_vertical_scene`] was given (None: the vertical canvas is off).
+    pub fn vertical_scene(&self) -> Option<String> {
+        self.lock().vertical_scene.clone()
     }
 
     /// Makes a source heard whatever is on air (OBS's Desktop Audio and Mic/Aux), or not.
@@ -5130,7 +5186,14 @@ fn heard(st: &State) -> std::collections::HashSet<u64> {
     roots.extend(st.moving.as_ref().map(|(from, ..)| from.as_str()));
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     roots.extend(st.stinger.as_ref().map(|(from, ..)| from.as_str()));
-    roots.extend(st.outputs.iter().filter_map(|(.., c)| c.scene.as_deref()));
+    // An output's own scene is heard on air, except the vertical mix's: what only the vertical
+    // picture shows is in the vertical mix (`vertical_heard`), not in the main one.
+    roots.extend(
+        st.outputs
+            .iter()
+            .filter(|(.., c)| c.track != crate::mix::VERTICAL_BUS)
+            .filter_map(|(.., c)| c.scene.as_deref()),
+    );
     for r in roots {
         walk(st, r, 0, &mut out);
     }
@@ -5161,6 +5224,9 @@ fn active(st: &State) -> std::collections::HashSet<u64> {
             walk(st, s, 0, &mut out);
         }
     }
+    // What the vertical picture has on air plays too (a clip in its scene), sent or not.
+    out.extend(vertical_meter_heard(st));
+    out.extend(vertical_heard(st));
     out
 }
 
@@ -6903,6 +6969,12 @@ fn frame(
     // rest still has its sound taken, so it doesn't pile up.
     let heard = heard(&st);
     sync_heard(&mut st, audio_cmd);
+    // A sound is taken into the mixer when it is heard on air, or when the vertical meters read
+    // it (the vertical picture's scene while the vertical canvas is on). The mixer sums only
+    // what is heard on air into the main mix; the rest is measured for the vertical meters alone.
+    let vmeter = st.last_vertical_meter.clone();
+    let vbus = st.last_vertical.clone();
+    let feeds = |id: &u64| heard.contains(id) || vmeter.binary_search(id).is_ok() || vbus.binary_search(id).is_ok();
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let active_set = active(&st);
     // Pictures go to the GPU only for sources something drawn shows (and a source's first,
@@ -6952,7 +7024,7 @@ fn frame(
                     (false, _) => src.audio_delay = None,
                 }
                 // Off air, its sound isn't taken in: what's held mustn't come back later.
-                if !heard.contains(id)
+                if !feeds(id)
                     && let Some(a) = &mut src.audio_delay
                 {
                     a.clear();
@@ -7004,7 +7076,7 @@ fn frame(
                     uploads.push((*id, Fresh::Pic(p)));
                 }
                 for (pcm, t) in cap.take_sound() {
-                    if heard.contains(id) {
+                    if feeds(id) {
                         forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, 48_000, t, audio_delay.as_mut());
                     }
                 }
@@ -7030,7 +7102,7 @@ fn frame(
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Live::Microphone(cap) => {
                 for (pcm, t) in cap.take_sound() {
-                    let on_air = heard.contains(id);
+                    let on_air = feeds(id);
                     forward_device_sound(*id, on_air, audio_tx, audio_cmd, pcm, t, dc_block, audio_delay.as_mut());
                 }
             }
@@ -7038,7 +7110,7 @@ fn frame(
             Live::FakeMic(heard_sound) => {
                 let sound: Vec<_> = heard_sound.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
                 for (pcm, t) in sound {
-                    let on_air = heard.contains(id);
+                    let on_air = feeds(id);
                     forward_device_sound(*id, on_air, audio_tx, audio_cmd, pcm, t, dc_block, audio_delay.as_mut());
                 }
             }
@@ -7098,7 +7170,7 @@ fn frame(
                         uploads.push((*id, f));
                     }
                     for (pcm, t) in m.take_sound() {
-                        if heard.contains(id) {
+                        if feeds(id) {
                             forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, 48_000, t, audio_delay.as_mut());
                         }
                     }
@@ -7142,7 +7214,7 @@ fn frame(
                     uploads.push((*id, Fresh::Pic(p)));
                 }
                 let sound: Vec<_> = feed.0.sound.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-                if heard.contains(id) {
+                if feeds(id) {
                     for (pcm, ch_rate, t) in sound {
                         forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, ch_rate, t, audio_delay.as_mut());
                     }
@@ -8563,9 +8635,118 @@ mod tests {
         // Muted on the vertical canvas alone: the main track keeps it.
         e.set_sound(3, SourceSettings { vertical_muted: Some(true), ..Default::default() });
         wait("the vertical mute reaches the mix", &|| peak(&|| e.levels_vertical(3, false)) < -60.0);
-        assert!(peak(&|| e.levels(3)) > -12.0, "main track has it as before");
+        assert!(peak(&|| e.levels(3)) < -60.0, "what only the vertical picture shows is not in the main mix");
+        assert!(peak(&|| e.levels(2)) > -12.0, "the program's sound is, as before");
         e.stop_output(id).unwrap_or_else(|x| panic!("{x}"));
         assert!(e.lock().last_vertical.is_empty(), "the list goes with the output");
+    }
+
+    /// The vertical meters with no vertical stream (3.8.3): while the vertical canvas is on, its
+    /// scene's sounds and the global ones are measured at their vertical faders and mutes, nothing
+    /// is mixed for it, and none of it reaches the main mix; with the canvas off, nothing at all.
+    #[test]
+    fn the_vertical_meters_read_with_no_output_and_stop_when_the_canvas_is_off() {
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 640, height: 360, rgba: [0, 0, 0, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        for id in [2, 3, 4, 5] {
+            e.set_source(id, SourceKind::Tone { hz: 440.0, every_ms: 50, beep_ms: 50 })
+                .unwrap_or_else(|x| panic!("{x}"));
+        }
+        e.set_global(4, true);
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default()), SceneItem::new(2, Placement::default())]);
+        // A scene inside the vertical one holds source 5 (nested, as OBS counts it too).
+        e.set_scene("Inner", vec![SceneItem::new(5, Placement::default())]);
+        let mut nested = SceneItem::new(0, Placement::default());
+        nested.scene = Some("Inner".into());
+        e.set_scene(
+            "Tall",
+            vec![SceneItem::new(1, Placement::default()), SceneItem::new(3, Placement::default()), nested],
+        );
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let peak = |f: &dyn Fn() -> Option<crate::mix::Levels>| f().map_or(f32::NEG_INFINITY, |l| l.peak[0]);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while !ok() {
+                assert!(Instant::now() < until, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // The canvas is off: no list, no vertical work, the sound only in its scene isn't read.
+        assert!(e.lock().last_vertical_meter.is_empty());
+        wait("the program's sound is heard", &|| peak(&|| e.levels(2)) > -12.0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(peak(&|| e.levels_vertical(3, false)) < -60.0, "canvas off: silent");
+        assert!(peak(&|| e.levels_vertical(2, false)) < -60.0, "canvas off: silent");
+        // On, with no output sending it.
+        e.set_vertical_scene(Some("Tall".into()));
+        assert_eq!(
+            e.lock().last_vertical_meter,
+            vec![1, 3, 4, 5],
+            "its scene, the one inside it (the picture too) and the global one"
+        );
+        assert!(e.lock().last_vertical.is_empty(), "no mix is made for it");
+        wait("its scene's sound is read", &|| peak(&|| e.levels_vertical(3, false)) > -12.0);
+        wait("the global one too", &|| peak(&|| e.levels_vertical(4, false)) > -12.0);
+        wait("a sound in a scene inside it too", &|| peak(&|| e.levels_vertical(5, false)) > -12.0);
+        assert!(peak(&|| e.levels(5)) < -60.0, "and that one is not in the main mix either");
+        assert!(peak(&|| e.levels_vertical(2, false)) < -60.0, "the program's sound isn't in its scene");
+        assert!(peak(&|| e.levels(3)) < -60.0, "and the main mix never hears what only it shows");
+        assert!(peak(&|| e.levels(2)) > -12.0, "the main mix is as it was");
+        // Its own mute and fader: the main side keeps its sound.
+        e.set_sound(3, SourceSettings { vertical_muted: Some(true), ..Default::default() });
+        wait("the vertical mute reaches the meter", &|| peak(&|| e.levels_vertical(3, false)) < -60.0);
+        e.set_sound(3, SourceSettings { vertical_volume: Some(0.5), ..Default::default() });
+        wait("the vertical fader reaches the meter", &|| {
+            let p = peak(&|| e.levels_vertical(3, false));
+            p < -9.0 && p > -14.0
+        });
+        // Off again: the work goes with the canvas.
+        e.set_vertical_scene(None);
+        assert!(e.lock().last_vertical_meter.is_empty());
+        wait("the meter goes quiet", &|| peak(&|| e.levels_vertical(3, false)) < -60.0);
+        assert!(peak(&|| e.levels(2)) > -12.0, "the main mix is still as it was");
+    }
+
+    /// A vertical stream starting or stopping does not change what the vertical meters read: with
+    /// the mix made they read it, without they read the same sound.
+    #[test]
+    fn the_vertical_meters_carry_on_when_a_vertical_output_starts_and_stops() {
+        if !encodes_here() {
+            return;
+        }
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 640, height: 360, rgba: [0, 0, 0, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        for id in [2, 3] {
+            e.set_source(id, SourceKind::Tone { hz: 440.0, every_ms: 50, beep_ms: 50 })
+                .unwrap_or_else(|x| panic!("{x}"));
+        }
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default()), SceneItem::new(2, Placement::default())]);
+        e.set_scene("Tall", vec![SceneItem::new(1, Placement::default()), SceneItem::new(3, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        e.set_vertical_scene(Some("Tall".into()));
+        let peak = |f: &dyn Fn() -> Option<crate::mix::Levels>| f().map_or(f32::NEG_INFINITY, |l| l.peak[0]);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while !ok() {
+                assert!(Instant::now() < until, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("read with no mix", &|| peak(&|| e.levels_vertical(3, false)) > -12.0);
+        let file = std::env::temp_dir().join("ferrocore-vertical-meters.mp4");
+        let canvas = Canvas { scene: Some("Tall".into()), track: crate::mix::VERTICAL_BUS, ..Canvas::main(e.config()) };
+        let id = e.start_output_on(OutputKind::Record(file), canvas).unwrap_or_else(|x| panic!("{x}"));
+        assert_eq!(e.lock().last_vertical, vec![1, 3], "the mix is made now");
+        std::thread::sleep(Duration::from_millis(400));
+        let live = peak(&|| e.levels_vertical(3, false));
+        assert!(live > -9.0 && live < -3.0, "read from the made mix: {live}");
+        e.stop_output(id).unwrap_or_else(|x| panic!("{x}"));
+        assert!(e.lock().last_vertical.is_empty());
+        std::thread::sleep(Duration::from_millis(400));
+        let after = peak(&|| e.levels_vertical(3, false));
+        assert!((after - live).abs() < 1.0, "the same reading once the mix is gone: {live} then {after}");
     }
 
     #[test]

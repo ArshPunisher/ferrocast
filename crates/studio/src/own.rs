@@ -288,6 +288,7 @@ impl Shared {
             tracing::info!("Ferrocast's own engine doesn't bring this over yet: {s}");
         }
         let on_air = doc.get("current_program_scene").and_then(serde_json::Value::as_str).map(String::from);
+        engine.set_vertical_scene(vertical_meter_scene(doc));
         tracing::info!("Ferrocast's own engine opened the scenes");
         Ok(Arc::new(Self {
             engine,
@@ -367,6 +368,7 @@ impl Shared {
             for id in &seen.vertical {
                 let _ = self.engine.set_output_scene(*id, on.clone());
             }
+            self.engine.set_vertical_scene(vertical_meter_scene(doc));
             return;
         }
         let skipped = self.engine.load_obs(doc);
@@ -388,6 +390,7 @@ impl Shared {
         for id in &seen.vertical {
             let _ = self.engine.set_output_scene(*id, on.clone());
         }
+        self.engine.set_vertical_scene(vertical_meter_scene(doc));
         // Opening again cleared the black scene and put the scene on air back: black stays.
         if seen.black {
             self.engine.set_scene(BLACK, Vec::new());
@@ -626,6 +629,15 @@ fn vertical_on_air(doc: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(String::from)
+}
+
+/// The scene the vertical meters read: the vertical picture's scene on air while the vertical
+/// picture is on (None when it is off: no vertical audio work at all).
+fn vertical_meter_scene(doc: &serde_json::Value) -> Option<String> {
+    if doc.pointer("/ferrocast/vertical/on").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    vertical_on_air(doc)
 }
 
 /// The audio format, from the settings (set before the engine opens or an output starts): the rate
@@ -2512,6 +2524,41 @@ mod tests {
     /// The vertical picture sends the vertical canvas's own mix (its scene's sounds and the global
     /// ones at the vertical faders) where it would send track 1; the main picture, and a track the
     /// owner picked other than 1, are as they were.
+    #[test]
+    fn the_vertical_meters_follow_the_vertical_picture_being_on() {
+        use serde_json::json;
+        let mut doc = json!({
+            "sources": [
+                { "id": "scene", "versioned_id": "scene", "name": "Main", "settings": { "items": [] } },
+                { "id": "scene", "versioned_id": "scene", "name": "VScene", "settings": { "items": [] } }
+            ],
+            "current_scene": "Main",
+            "scene_order": [{ "name": "Main" }],
+            "ferrocast": {
+                "vertical": { "on": true, "current_scene": "VScene", "scene_order": [{ "name": "VScene" }] }
+            }
+        });
+        assert_eq!(vertical_meter_scene(&doc), Some("VScene".into()));
+        doc["ferrocast"]["vertical"]["on"] = json!(false);
+        assert_eq!(vertical_meter_scene(&doc), None, "the vertical picture off: no vertical audio work");
+        doc["ferrocast"]["vertical"]["on"] = json!(true);
+        doc["ferrocast"]["vertical"]["current_scene"] = json!("");
+        assert_eq!(vertical_meter_scene(&doc), None, "no scene on air there");
+        doc["ferrocast"]["vertical"]["current_scene"] = json!("VScene");
+        // The engine is told at open and at every edit, with no output sending the vertical mix.
+        let Ok(shared) = Shared::open_at(crate::Canvas { width: 640, height: 360, fps: 60 }, &doc) else {
+            eprintln!("skipped: no engine here");
+            return;
+        };
+        assert_eq!(shared.engine.vertical_scene(), Some("VScene".into()));
+        doc["ferrocast"]["vertical"]["on"] = json!(false);
+        shared.reopen(&doc);
+        assert_eq!(shared.engine.vertical_scene(), None);
+        doc["ferrocast"]["vertical"]["on"] = json!(true);
+        shared.reopen_with(&doc, true);
+        assert_eq!(shared.engine.vertical_scene(), Some("VScene".into()));
+    }
+
     #[test]
     fn the_vertical_picture_sends_its_own_mix_where_it_would_send_track_one() {
         let doc = serde_json::json!({

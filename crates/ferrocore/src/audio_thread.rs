@@ -100,6 +100,9 @@ pub enum AudioCmd {
     SetHeard(Arc<[u64]>),
     /// The sources the vertical canvas's mix hears, sorted; empty when no output sends it.
     SetVertical(Arc<[u64]>),
+    /// The sources the vertical canvas's meters read while no output sends that mix, sorted;
+    /// empty when the vertical canvas is off.
+    SetVerticalMeter(Arc<[u64]>),
     SetLowLatency(bool),
     SetTruePeak(bool),
     SetDucking(Option<Ducking>),
@@ -154,6 +157,7 @@ impl std::fmt::Debug for AudioCmd {
             }
             Self::SetHeard(h) => f.debug_tuple("SetHeard").field(&h.len()).finish(),
             Self::SetVertical(h) => f.debug_tuple("SetVertical").field(&h.len()).finish(),
+            Self::SetVerticalMeter(h) => f.debug_tuple("SetVerticalMeter").field(&h.len()).finish(),
             Self::SetLowLatency(on) => f.debug_tuple("SetLowLatency").field(on).finish(),
             Self::SetTruePeak(on) => f.debug_tuple("SetTruePeak").field(on).finish(),
             Self::SetDucking(d) => f.debug_tuple("SetDucking").field(d).finish(),
@@ -335,6 +339,12 @@ pub struct AudioRunner<C: AudioClock> {
     levels: crate::rt::PreMap<Arc<AtomicLevels>>,
     pending_removals: crate::rt::PreMap<u64>,
     heard: Arc<[u64]>,
+    /// The sources the vertical meters read (sorted; a copy of the mixer's list): their sound is
+    /// taken in though they are not heard on air, and the mixer keeps it out of the main mix.
+    vmeter: Arc<[u64]>,
+    /// The sources the vertical mix is made of (sorted; a copy of the mixer's list), taken in the
+    /// same way: what only the vertical picture shows is no longer in the main heard list.
+    vbus: Arc<[u64]>,
     master_taps: Vec<Weak<Mutex<VecDeque<f32>>>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     monitor: Option<Feeder>,
@@ -395,6 +405,8 @@ impl<C: AudioClock> AudioRunner<C> {
             levels: crate::rt::PreMap::new(),
             pending_removals: crate::rt::PreMap::new(),
             heard: Arc::from([]),
+            vmeter: Arc::from([]),
+            vbus: Arc::from([]),
             master_taps: Vec::new(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             monitor: None,
@@ -655,7 +667,15 @@ impl<C: AudioClock> AudioRunner<C> {
             }
             AudioCmd::SetVertical(ids) => {
                 // The list it had is freed on the background thread, as `SetHeard`'s.
-                let old = self.mixer.set_vertical(ids);
+                let old = self.mixer.set_vertical(Arc::clone(&ids));
+                self.send_afx(AfxJob::DropHeard(old));
+                let old = std::mem::replace(&mut self.vbus, ids);
+                self.send_afx(AfxJob::DropHeard(old));
+            }
+            AudioCmd::SetVerticalMeter(ids) => {
+                let old = self.mixer.set_vertical_meter(Arc::clone(&ids));
+                self.send_afx(AfxJob::DropHeard(old));
+                let old = std::mem::replace(&mut self.vmeter, ids);
                 self.send_afx(AfxJob::DropHeard(old));
             }
             AudioCmd::SetLowLatency(on) => self.mixer.set_low_latency(on),
@@ -836,6 +856,13 @@ impl<C: AudioClock> AudioRunner<C> {
         }
     }
 
+    /// Whether a source's sound is taken into the mixer: heard on the main canvas's air, or in
+    /// the vertical canvas's scene (for its mix or its meters). The mixer keeps the second kind
+    /// out of the main mix.
+    fn takes_in(lists: [&[u64]; 3], id: u64) -> bool {
+        lists.iter().any(|l| l.binary_search(&id).is_ok())
+    }
+
     fn push_tones(&mut self, now: u64) {
         let rate = self.rate;
         let tau = std::f32::consts::TAU;
@@ -843,7 +870,7 @@ impl<C: AudioClock> AudioRunner<C> {
             let every = tone.spec.every_ns.max(1);
             let fresh = now - now % every;
             let mut at = tone.pushed_to.filter(|p| *p + MAX_CATCH_UP_NS >= now).unwrap_or(fresh);
-            let heard = self.heard.binary_search(&id).is_ok();
+            let heard = Self::takes_in([&self.heard, &self.vmeter, &self.vbus], id);
             while at < now + 500_000_000 {
                 if heard {
                     let n = (u128::from(tone.spec.beep_ns) * u128::from(rate) / 1_000_000_000) as usize;
@@ -867,7 +894,8 @@ impl<C: AudioClock> AudioRunner<C> {
 
     fn drain_rings(&mut self) {
         for (&id, consumer) in &mut self.rings {
-            let heard = self.heard.binary_search(&id).is_ok() || self.pending_removals.contains_key(&id);
+            let heard =
+                Self::takes_in([&self.heard, &self.vmeter, &self.vbus], id) || self.pending_removals.contains_key(&id);
             while let Some(piece) = consumer.peek() {
                 let needed = piece.samples();
                 if self.ring_scratch.len() < needed {
@@ -1213,6 +1241,73 @@ mod tests {
         assert!((voice.load_vertical_fresh(now, true).peak[0] - db(0.2)).abs() < 0.1);
         assert_eq!(music.load_vertical_fresh(now, false).peak[0], f32::NEG_INFINITY, "not in its scene");
         assert!((music.load_fresh(now).peak[0] - db(0.4)).abs() < 0.1, "but on the main track");
+        for b in seen {
+            let _ = recycle_tx.try_send(b);
+        }
+    }
+
+    /// With no vertical mix made, `SetVerticalMeter` makes the audio thread take in the listed
+    /// sound though it is not heard on air: its vertical meter reads it at the vertical fader, no
+    /// vertical bus is built, and the main track and main meter never hear it.
+    #[test]
+    fn the_vertical_meter_list_reads_a_sound_the_main_mix_does_not_hear() {
+        let t0 = 10_000_000_000u64;
+        let clock = SimClock::at(t0);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(RECYCLE_CAP);
+        let (bridge_tx, bridge_rx) = mpsc::sync_channel(BRIDGE_CAP);
+        let mut runner = AudioRunner::new(
+            clock.clone(),
+            RATE,
+            40_000_000,
+            cmd_rx,
+            recycle_rx,
+            Some(bridge_tx),
+            None,
+            AudioFilter::effect_needs_plugin,
+        );
+        let send = |c: AudioCmd| cmd_tx.send(c).unwrap_or_else(|e| panic!("{e}"));
+        let (main_only, tall_only) = (AtomicLevels::shared(), AtomicLevels::shared());
+        // Source 2 has its headphone button on.
+        let monitored = SourceSettings {
+            vertical_volume: Some(0.5),
+            monitoring: crate::mix::Monitoring::AndOutput,
+            ..Default::default()
+        };
+        let (mut prod_a, cons_a) = SpscAudioRing::for_seconds(3, RATE, 2, 480);
+        let (mut prod_b, cons_b) = SpscAudioRing::for_seconds(3, RATE, 2, 480);
+        send(AudioCmd::EnsureSource { id: 1, levels: main_only.clone() });
+        send(AudioCmd::EnsureSource { id: 2, levels: tall_only.clone() });
+        send(AudioCmd::SetSettings { id: 2, settings: monitored, levels: tall_only.clone() });
+        send(AudioCmd::AttachRing { id: 1, consumer: cons_a });
+        send(AudioCmd::AttachRing { id: 2, consumer: cons_b });
+        // Source 1 is on air; source 2 is only in the vertical scene.
+        send(AudioCmd::SetHeard(Arc::from([1])));
+        send(AudioCmd::SetVerticalMeter(Arc::from([2])));
+        let piece = [0.4f32; 960 * 2];
+        let mut next_piece = t0;
+        let mut seen = Vec::new();
+        for _ in 0..40 {
+            while next_piece <= clock.now_ns() {
+                prod_a.push(&piece, 2, RATE, next_piece).unwrap_or_else(|e| panic!("{e:?}"));
+                prod_b.push(&piece, 2, RATE, next_piece).unwrap_or_else(|e| panic!("{e:?}"));
+                next_piece += 20_000_000;
+            }
+            runner.tick();
+            while let Ok(b) = bridge_rx.try_recv() {
+                seen.push(b);
+            }
+        }
+        let b = seen.last().unwrap_or_else(|| panic!("blocks came"));
+        assert!((b.tracks[0][BLOCK] - 0.4).abs() < 1e-4, "main track: only the one on air, {}", b.tracks[0][BLOCK]);
+        assert!(b.tracks[crate::mix::VERTICAL_BUS].iter().all(|v| *v == 0.0), "no vertical bus is built");
+        assert!((b.monitor[BLOCK] - 0.4).abs() < 1e-4, "the headphones hear it: {}", b.monitor[BLOCK]);
+        let now = clock.now_ns();
+        let db = |v: f32| 20.0 * v.log10();
+        assert!((tall_only.load_vertical_fresh(now, false).peak[0] - db(0.2)).abs() < 0.1, "read at half");
+        assert_eq!(tall_only.load_fresh(now).peak[0], f32::NEG_INFINITY, "the main meter never hears it");
+        assert!((main_only.load_fresh(now).peak[0] - db(0.4)).abs() < 0.1);
+        assert_eq!(main_only.load_vertical_fresh(now, false).peak[0], f32::NEG_INFINITY, "not in its scene");
         for b in seen {
             let _ = recycle_tx.try_send(b);
         }
