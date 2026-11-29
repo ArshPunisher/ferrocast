@@ -626,6 +626,19 @@ const WM_SIZE_MSG: u32 = 0x0005;
 const WM_SHOWWINDOW_MSG: u32 = 0x0018;
 const SIZE_MINIMIZED_WPARAM: usize = 1;
 
+/// Whether the window is shown and not minimised.
+fn window_is_seen(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    // SAFETY: asks the system about a window handle it just gave this procedure.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !window_is_minimised(hwnd) }
+}
+
+fn window_is_minimised(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    // SAFETY: asks the system about a window handle it just gave this procedure.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
 impl SubclassState {
     /// Tells the host when the window goes from seen to not seen or back.
     fn seen(&self, visible: bool) {
@@ -697,15 +710,16 @@ unsafe extern "system" fn window_subclass_proc(
         WM_SIZE_MSG => {
             // SAFETY: forwards message to the next window procedure in the subclass chain.
             let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            // Minimised: nothing of it is seen. Any other size is the window shown.
-            state.seen(wparam.0 != SIZE_MINIMIZED_WPARAM);
+            // Minimised: nothing of it is seen. Any other size only says the size changed, so
+            // the window's own state is read: a hidden window can be resized and is still hidden.
+            state.seen(wparam.0 != SIZE_MINIMIZED_WPARAM && window_is_seen(hwnd));
             res
         }
         WM_SHOWWINDOW_MSG => {
             // SAFETY: forwards message to the next window procedure in the subclass chain.
             let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            // Hidden (to the tray) or shown again.
-            state.seen(wparam.0 != 0);
+            // Hidden (to the tray) or shown again (but not while it is minimised).
+            state.seen(wparam.0 != 0 && !window_is_minimised(hwnd));
             res
         }
         WM_DPICHANGED => {
