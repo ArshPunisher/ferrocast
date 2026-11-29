@@ -2863,9 +2863,9 @@ impl Mixer {
             if !bus_on && vtarget != 0.0 && !vwork {
                 let mut m = Measured::default();
                 for f in buf.as_chunks::<2>().0 {
-                    for c in 0..2 {
-                        m.peak[c] = m.peak[c].max(f[c].abs());
-                        m.sq[c] += f[c] * f[c];
+                    for ((peak, sq), v) in m.peak.iter_mut().zip(m.sq.iter_mut()).zip(f) {
+                        *peak = peak.max(v.abs());
+                        *sq += v * v;
                     }
                 }
                 if true_peak {
