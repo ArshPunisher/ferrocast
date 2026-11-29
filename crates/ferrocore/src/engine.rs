@@ -2668,6 +2668,12 @@ impl Engine {
                         }
                         src.watch.next_try = now + src.watch.backoff(0);
                         src.watch.tries = 1;
+                        // Its device came back while this open was looking: again at once.
+                        if std::mem::take(&mut src.watch.rewake) {
+                            src.watch.tries = 0;
+                            src.watch.next_try = now + MIC_QUICK_NS[0];
+                            wake_watchdog();
+                        }
                     } else {
                         // Nothing restarts a file: let it go, so the next opening of the
                         // collection tries again and says why it's left out (CodeRabbit).
@@ -6698,6 +6704,8 @@ fn watchdog_step(
                             } else {
                                 src.watch.next_try = finished_at + src.watch.backoff(prev_tries);
                             }
+                            // The loop works out when the next try is due again (100 ms for a microphone).
+                            wake_watchdog();
                             tracing::warn!(source = id, name = %name_w, error = %e, "the source didn't start again; it's tried later");
                         }
                         None => {}

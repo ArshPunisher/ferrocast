@@ -857,7 +857,10 @@ pub(crate) fn pick_format_for(
     // keeping that left the game soft for the rest of the stream (29 Nov).
     if size.is_none()
         && let Some((w, h)) = own
-        && u64::from(w) * u64::from(h) >= MIN_OWN_AREA
+        && (u64::from(w) * u64::from(h) >= MIN_OWN_AREA
+            // A small one is still kept when nothing bigger reaches the rate (a card with no
+            // 720p60 keeps 480p60 rather than a 720p it can only give 30 fps in).
+            || !formats.iter().any(|f| u64::from(f.width) * u64::from(f.height) >= MIN_OWN_AREA && f.max_fps + 0.5 >= f64::from(fps.unwrap_or(0))))
     {
         let want = f64::from(fps.unwrap_or(0));
         let best = formats
@@ -1527,6 +1530,8 @@ mod tests {
         assert_eq!(pick_format(&card, None, Some(30), Some((640, 480))), Some(3), "1080p reaches 30");
         // Nothing better to move to: it stays on what it has.
         assert_eq!(pick_format(&[(640, 480, 60.0)], None, Some(60), Some((640, 480))), Some(0));
+        // Bigger modes that can't reach the rate don't take it from a small one that does.
+        assert_eq!(pick_format(&[(640, 480, 60.0), (1280, 720, 30.0)], None, Some(60), Some((640, 480))), Some(0));
     }
 
     #[test]
