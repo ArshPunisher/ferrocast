@@ -63,6 +63,11 @@ struct Held(CFRetained<CVImageBuffer>);
 unsafe impl Send for Held {}
 
 impl Held {
+    /// What it keeps alive (bytes), counted against the same budget as copied pictures.
+    fn bytes(&self) -> usize {
+        objc2_core_video::CVPixelBufferGetDataSize(&self.0)
+    }
+
     /// The picture, as the reader makes it for a clip that is drawn.
     fn picture(&self) -> Option<Picture> {
         let mut p = super::screen::copy_bgra(&self.0)?;
@@ -97,6 +102,8 @@ struct Shared {
     latest: Mutex<Option<(Held, u64)>>,
     /// A picture was asked for while idle (a thumbnail): made, and the flag clears when shown.
     owed: AtomicBool,
+    /// The reader has frames out of the queue, being made: the clip isn't over till they're back.
+    reviving: AtomicBool,
     sound: Mutex<VecDeque<(Vec<f32>, u64)>>,
     error: Mutex<Option<String>>,
     cmd: Mutex<CmdState>,
@@ -265,7 +272,7 @@ fn frame_queue_has_room(q: &VecDeque<Waiting>) -> bool {
     q.iter()
         .map(|(f, ..)| match f {
             Frame::Pic(p) => p.rgba.len(),
-            Frame::Held(_) => 0,
+            Frame::Held(h) => h.bytes(),
         })
         .sum::<usize>()
         < MAX_FRAME_BYTES
@@ -285,23 +292,45 @@ fn revive(shared: &Shared) {
         shared.made.fetch_add(1, Ordering::Relaxed);
         Some(Frame::Pic(p))
     };
+    // Frames are out of the queue while they are made: the clip is not over meanwhile.
+    shared.reviving.store(true, Ordering::Release);
     let on = shared.latest.lock().ok().and_then(|mut l| l.take()).and_then(|(h, pos)| make(&h).map(|f| (f, 0u64, pos)));
     let mut on_its_way = on.is_some();
-    let mut waiting = match shared.frames.lock() {
+    let taken = match shared.frames.lock() {
         Ok(mut q) => {
             on_its_way |= q.iter().any(|(f, ..)| matches!(f, Frame::Pic(_)));
-            if q.iter().any(|(f, ..)| matches!(f, Frame::Held(_))) { std::mem::take(&mut *q) } else { VecDeque::new() }
+            if q.iter().any(|(f, ..)| matches!(f, Frame::Held(_))) { Some(std::mem::take(&mut *q)) } else { None }
         }
-        Err(_) => return,
+        Err(_) => {
+            shared.reviving.store(false, Ordering::Release);
+            return;
+        }
     };
-    // A picture asked for is made once: not again while it waits to be shown.
+    let mut waiting = taken.unwrap_or_default();
+    // A picture asked for is made once: not again while it waits to be shown. And what is made
+    // when drawn again stays within the copied-frame budget: the rest waits held, made as the
+    // ones before it are shown (this runs every pass).
     let mut asked = owed && !on_its_way;
+    let mut bytes: usize = waiting
+        .iter()
+        .map(|(f, ..)| match f {
+            Frame::Pic(p) => p.rgba.len(),
+            Frame::Held(_) => 0,
+        })
+        .sum::<usize>()
+        + on.as_ref().map_or(0, |(f, ..)| match f {
+            Frame::Pic(p) => p.rgba.len(),
+            Frame::Held(_) => 0,
+        });
     for (frame, ..) in waiting.iter_mut() {
         if let Frame::Held(h) = frame
-            && (drawn || asked)
+            && ((drawn && bytes < MAX_FRAME_BYTES) || asked)
         {
             asked = false;
             if let Some(f) = make(h) {
+                if let Frame::Pic(p) = &f {
+                    bytes += p.rgba.len();
+                }
                 *frame = f;
             }
         }
@@ -317,6 +346,7 @@ fn revive(shared: &Shared) {
         }
         *q = waiting;
     }
+    shared.reviving.store(false, Ordering::Release);
 }
 
 impl Shared {
@@ -359,6 +389,7 @@ impl Shared {
     fn finished(&self) -> bool {
         let ended = self.cmd.lock().map(|st| st.ended).unwrap_or(false);
         ended
+            && !self.reviving.load(Ordering::Acquire)
             && self.frames.lock().map(|q| q.is_empty()).unwrap_or(true)
             && self.sound.lock().map(|q| q.is_empty()).unwrap_or(true)
     }
@@ -526,6 +557,16 @@ impl Media {
     /// Whether a picture asked for with [`Media::owe_picture`] has not been shown yet.
     pub fn owes_picture(&self) -> bool {
         matches!(&self.backend, Backend::Apple { shared, .. } if shared.owed.load(Ordering::Acquire))
+    }
+
+    /// The picture a clip nothing drew was on is let go: the engine has cleared its texture (the
+    /// clip ended), and drawn again it shows that, not a last frame it was told to forget.
+    pub fn forget_picture(&self) {
+        if let Backend::Apple { shared, .. } = &self.backend
+            && let Ok(mut l) = shared.latest.lock()
+        {
+            *l = None;
+        }
     }
 
     /// How many pictures the reader has copied so far (AVFoundation clips; 0 for FFmpeg's).
@@ -739,12 +780,15 @@ fn read(
                 Some(Control::Play) => {
                     if matches!(reader_state, MediaState::Stopped | MediaState::Ended) {
                         from = 0;
+                        // Played again from the start: the last picture it was on is not its own.
+                        clear(false);
                     }
                     reader_state = MediaState::Playing;
                 }
                 Some(Control::Restart) => {
                     from = 0;
                     shared.position.store(0, Ordering::Relaxed);
+                    clear(false);
                     reader_state = MediaState::Playing;
                 }
                 Some(Control::Stop) => {
