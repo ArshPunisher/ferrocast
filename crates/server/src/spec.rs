@@ -1140,7 +1140,7 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
         "GET",
         "/studio/engine/scenes/{scene}/audio",
         "Studio Engine",
-        "Audio mixer channels used in a scene.",
+        "Audio mixer channels used in a scene (`?canvas=vertical` for the vertical canvas's mix).",
         None,
         None,
     ),
@@ -1236,7 +1236,7 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
         "PUT",
         "/studio/engine/sources/{name}/audio",
         "Studio Engine",
-        "Set audio gain, mute, monitor, sync offset, balance, or tracks.",
+        "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain and mute of the vertical canvas's mix only).",
         None,
         None,
     ),
@@ -1424,7 +1424,14 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
         None,
         None,
     ),
-    doc("POST", "/studio/engine/levels", "Studio Engine", "Sample live peak audio levels.", None, None),
+    doc(
+        "POST",
+        "/studio/engine/levels",
+        "Studio Engine",
+        "Sample live peak audio levels (`canvas: \"vertical\"`: as the vertical canvas's mix hears them).",
+        None,
+        None,
+    ),
     doc("GET", "/studio/engine/audio-care", "Studio Engine", "Audio clipping/ducking care configuration.", None, None),
     doc("PUT", "/studio/engine/audio-care", "Studio Engine", "Save audio care configuration.", None, None),
     doc(
@@ -2190,6 +2197,13 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "required": false,
             "description": "Viewer timezone offset in minutes (`-720` to `840`, default `0` UTC) for monthly label calendar bounds.",
             "schema": { "type": "integer", "minimum": -720, "maximum": 840, "default": 0 }
+        })],
+        ("GET", "/studio/engine/scenes/{scene}/audio") => vec![json!({
+            "name": "canvas",
+            "in": "query",
+            "required": false,
+            "description": "`vertical` lists each sound's volume and mute as the vertical canvas's own mix has them (its own where set, else the main ones); `main` (the default) is the main mix. Anything else is a 400.",
+            "schema": { "type": "string", "enum": ["main", "vertical"], "default": "main" }
         })],
         ("GET", "/store/catalog") => vec![json!({
             "name": "fresh",

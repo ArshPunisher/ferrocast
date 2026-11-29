@@ -1386,7 +1386,7 @@ impl FakeStudio {
                     // scenes inside it), read together: one call from the engine's side.
                     let scenes = self.fake_act(A::Scenes).await?;
                     let current = scenes["current"].as_str().unwrap_or_default().to_string();
-                    let audio = self.fake_act(A::Audio { scene: current.clone() }).await?;
+                    let audio = self.fake_act(A::Audio { scene: current.clone(), canvas: Default::default() }).await?;
                     let items = self.fake_act(A::Items { scene: current.clone() }).await?;
                     json!({ "scenes": scenes, "audio": audio, "items": { current: items } })
                 }

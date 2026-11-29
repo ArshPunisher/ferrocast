@@ -315,6 +315,10 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     fn levels_now(&self, _names: &[String], _fast: bool) -> Option<Value> {
         None
     }
+    /// [`StudioHost::levels_now`] as the vertical canvas's mix hears the sounds.
+    fn levels_vertical_now(&self, _names: &[String], _fast: bool) -> Option<Value> {
+        None
+    }
     /// A shortcut field is waiting for a key (`on`) or stopped waiting: the host's global
     /// shortcuts are let go for the wait, so the page gets every key (those already in use too)
     /// and no action runs from it. Asked again within seconds, it keeps them off; it puts them
@@ -1559,9 +1563,36 @@ pub struct StudioModeOptions {
     pub double_click: bool,
 }
 
+/// Which canvas's mix a mixer call is about. The vertical canvas sends its own mix: the sounds its
+/// scene shows and the global ones, each with a fader and mute of its own that follow the main
+/// ones until set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCanvas {
+    #[default]
+    Main,
+    Vertical,
+}
+
+impl AudioCanvas {
+    /// `"main"` or `"vertical"` (a query value); None for anything else.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "main" => Some(Self::Main),
+            "vertical" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+}
+
 /// What to change in a sound's mixer settings (anything left out stays).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct AudioChange {
+    /// The canvas the change is for (main when left out). On the vertical one only `volume_db`
+    /// and `muted` differ; the rest is the sound's own and is refused (400).
+    #[serde(default)]
+    pub canvas: AudioCanvas,
     pub volume_db: Option<f32>,
     pub muted: Option<bool>,
     pub monitor: Option<Monitor>,
@@ -1768,6 +1799,9 @@ pub enum StudioAct {
     /// The mixer for a scene: the global devices, then its own sounds.
     Audio {
         scene: String,
+        /// Vertical: each sound's volume and mute as the vertical canvas's mix has them.
+        #[serde(default)]
+        canvas: AudioCanvas,
     },
     /// One audio source or global channel by name -> `AudioInfo`.
     AudioByName {
@@ -1785,6 +1819,9 @@ pub enum StudioAct {
     /// Levels now, dBFS, for these sounds.
     Levels {
         names: Vec<String>,
+        /// Vertical: as the vertical canvas's mix hears them (after its own fader and mute).
+        #[serde(default)]
+        canvas: AudioCanvas,
     },
     /// A push-to-talk (`talk`) or push-to-mute key went down or up for a sound → whether the sound
     /// has that switched on (false: the key then toggles its mute as before). Never saved.
@@ -2211,7 +2248,7 @@ impl StudioAct {
             | A::MoveScene { scene, .. }
             | A::SetCurrent { scene }
             | A::Items { scene }
-            | A::Audio { scene }
+            | A::Audio { scene, .. }
             | A::AudioByName { name: scene } => check_source_name(scene),
             A::DuplicateScene { scene, name } | A::AddExisting { scene, name } => {
                 check_source_name(scene)?;
@@ -2309,6 +2346,22 @@ impl StudioAct {
             }
             A::SetAudio { name, change: c } => {
                 check_source_name(name)?;
+                if c.canvas == AudioCanvas::Vertical
+                    && (c.monitor.is_some()
+                        || c.balance.is_some()
+                        || c.sync_ms.is_some()
+                        || c.mono.is_some()
+                        || c.tracks.is_some()
+                        || c.mic.is_some()
+                        || c.push_to_talk.is_some()
+                        || c.push_to_talk_ms.is_some()
+                        || c.push_to_mute.is_some()
+                        || c.push_to_mute_ms.is_some())
+                {
+                    return Err(EngineError::Invalid(
+                        "canvas \"vertical\": only volume_db and muted can differ from the main mix.".into(),
+                    ));
+                }
                 if let Some(v) = c.volume_db
                     && !(v.is_finite() && (-100.0..=26.0).contains(&v))
                 {
@@ -2346,7 +2399,7 @@ impl StudioAct {
                 check_source_name(name)?;
                 check_source_name(filter)
             }
-            A::Levels { names } | A::Look { names } => {
+            A::Levels { names, .. } | A::Look { names } => {
                 if names.len() > 64 {
                     return Err(EngineError::Invalid("names: up to 64 sources at once.".into()));
                 }
@@ -3199,10 +3252,26 @@ impl Engine {
     /// wait-free meters over a short window, so thirty polls a second never queue behind (or in
     /// front of) the user's edits; the Studio's own queue answers when no engine runs.
     pub async fn studio_levels(&self, names: Vec<String>, fast: bool) -> Result<Value, EngineError> {
-        let mut act = StudioAct::Levels { names };
+        self.studio_levels_on(names, fast, AudioCanvas::Main).await
+    }
+
+    /// [`Engine::studio_levels`] for one canvas's mix: `Vertical` reads each sound after the
+    /// vertical canvas's own fader and mute (silent where its scene doesn't show it).
+    pub async fn studio_levels_on(
+        &self,
+        names: Vec<String>,
+        fast: bool,
+        canvas: AudioCanvas,
+    ) -> Result<Value, EngineError> {
+        let mut act = StudioAct::Levels { names, canvas };
         act.check()?;
-        let StudioAct::Levels { names } = &act else { unreachable!() };
-        if let Some(v) = self.studio_host()?.levels_now(names, fast) {
+        let StudioAct::Levels { names, .. } = &act else { unreachable!() };
+        let host = self.studio_host()?;
+        let now = match canvas {
+            AudioCanvas::Main => host.levels_now(names, fast),
+            AudioCanvas::Vertical => host.levels_vertical_now(names, fast),
+        };
+        if let Some(v) = now {
             return Ok(v);
         }
         self.studio_act(act).await
@@ -5469,7 +5538,7 @@ mod tests {
                 "volume_db",
             ),
             (StudioAct::SetChannel { channel: 7, device: None }, "channel"),
-            (StudioAct::Levels { names: vec!["x".into(); 65] }, "names"),
+            (StudioAct::Levels { names: vec!["x".into(); 65], canvas: AudioCanvas::Main }, "names"),
             (StudioAct::Items { scene: "a\nb".into() }, "name"),
             (
                 StudioAct::AddFilter { name: "Mic".into(), filter: src("bad id", "Gate", Value::Null), item: None },
@@ -5487,7 +5556,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fake.acts.lock().unwrap().len(), 3, "only good acts reach the app");
-        assert!(StudioAct::Levels { names: vec![] }.check().is_ok());
+        assert!(StudioAct::Levels { names: vec![], canvas: AudioCanvas::Main }.check().is_ok());
         // Settings: the defaults pass, and every field outside what OBS takes is refused.
         let d = StudioSettings::default();
         assert!(d.check().is_ok());
@@ -5591,7 +5660,8 @@ mod tests {
                 && !old.projector_hide_cursor
         );
         assert!(
-            !StudioAct::Audio { scene: "x".into() }.changes() && StudioAct::RemoveScene { scene: "x".into() }.changes()
+            !StudioAct::Audio { scene: "x".into(), canvas: AudioCanvas::Main }.changes()
+                && StudioAct::RemoveScene { scene: "x".into() }.changes()
         );
 
         for (msg, status) in [
@@ -5609,6 +5679,41 @@ mod tests {
             assert!(message.ends_with('.') && !message.starts_with(char::is_lowercase), "{message}");
             assert!(!message.starts_with("Name:"), "{message}");
         }
+    }
+
+    #[test]
+    fn the_vertical_mix_takes_only_a_volume_and_a_mute() {
+        let set = |change: AudioChange| StudioAct::SetAudio { name: "Mic".into(), change };
+        let tall = |change: AudioChange| AudioChange { canvas: AudioCanvas::Vertical, ..change };
+        let mut ok = [
+            set(tall(AudioChange { volume_db: Some(-6.0), muted: Some(true), ..Default::default() })),
+            set(AudioChange { balance: Some(0.2), tracks: Some(vec![2]), ..Default::default() }),
+        ];
+        for a in &mut ok {
+            assert!(a.check().is_ok(), "{a:?}");
+        }
+        for change in [
+            AudioChange { balance: Some(0.2), ..Default::default() },
+            AudioChange { sync_ms: Some(10), ..Default::default() },
+            AudioChange { mono: Some(true), ..Default::default() },
+            AudioChange { tracks: Some(vec![1]), ..Default::default() },
+            AudioChange { monitor: Some(Monitor::OnlyMe), ..Default::default() },
+            AudioChange { push_to_talk: Some(true), ..Default::default() },
+            AudioChange { push_to_mute_ms: Some(10), ..Default::default() },
+            AudioChange { mic: Some(true), ..Default::default() },
+        ] {
+            let mut a = set(tall(change.clone()));
+            let Err(EngineError::Invalid(why)) = a.check() else { panic!("{change:?} should be refused") };
+            assert!(why.contains("vertical"), "{why}");
+        }
+        // The volume's range is the same on both.
+        assert!(set(tall(AudioChange { volume_db: Some(99.0), ..Default::default() })).check().is_err());
+        // A change to the vertical mix is a change to the collection, like the main one.
+        assert!(set(tall(AudioChange { muted: Some(true), ..Default::default() })).changes());
+        assert_eq!(AudioCanvas::parse("vertical"), Some(AudioCanvas::Vertical));
+        assert_eq!(AudioCanvas::parse("Main "), None);
+        let none: AudioChange = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.canvas, AudioCanvas::Main, "left out: main");
     }
 
     #[test]

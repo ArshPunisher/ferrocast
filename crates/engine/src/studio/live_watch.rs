@@ -950,7 +950,10 @@ impl Engine {
             }
         }
         let Some(scene) = cfg.live_scene.as_deref().or(on_air) else { return };
-        let Ok(mixer) = self.studio_act(StudioAct::Audio { scene: scene.into() }).await else { return };
+        let Ok(mixer) = self.studio_act(StudioAct::Audio { scene: scene.into(), canvas: Default::default() }).await
+        else {
+            return;
+        };
         let names: Vec<String> =
             judged_names(&mixer, &cfg.mic_sources).into_iter().filter(|n| !cfg.mic_sources.contains(n)).collect();
         if names.is_empty() {

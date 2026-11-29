@@ -2396,7 +2396,9 @@ impl Engine {
             ..Default::default()
         };
         if !program.is_empty() {
-            if let Ok(list) = self.studio_act(StudioAct::Audio { scene: program.clone() }).await {
+            if let Ok(list) =
+                self.studio_act(StudioAct::Audio { scene: program.clone(), canvas: Default::default() }).await
+            {
                 for a in list.as_array().into_iter().flatten() {
                     if let Some(n) = a["name"].as_str() {
                         snap.inputs.insert(
@@ -3348,7 +3350,7 @@ mod tests {
                         }
                         Value::Null
                     }
-                    StudioAct::Audio { scene } => {
+                    StudioAct::Audio { scene, .. } => {
                         if s.extra_scenes.last().is_some_and(|last| last == &scene) {
                             json!([{ "name": "Aux", "muted": s.aux.0, "volume_db": s.aux.1 }])
                         } else {

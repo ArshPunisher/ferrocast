@@ -236,7 +236,10 @@ impl Engine {
                 let order =
                     current.clone().into_iter().chain(scenes.into_iter().filter(|s| Some(s) != current.as_ref()));
                 for scene in order {
-                    let Ok(mixer) = self.studio_act(StudioAct::Audio { scene }).await else { continue };
+                    let Ok(mixer) = self.studio_act(StudioAct::Audio { scene, canvas: Default::default() }).await
+                    else {
+                        continue;
+                    };
                     let found = mixer
                         .as_array()
                         .and_then(|a| a.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(name)));
@@ -279,7 +282,10 @@ impl Engine {
             if i > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-            let Ok(v) = self.studio_act(StudioAct::Levels { names: names.to_vec() }).await else { return None };
+            let Ok(v) = self.studio_act(StudioAct::Levels { names: names.to_vec(), canvas: Default::default() }).await
+            else {
+                return None;
+            };
             for n in names {
                 let peak =
                     v[n]["peak"].as_array().into_iter().flatten().filter_map(Value::as_f64).fold(f64::MIN, f64::max);

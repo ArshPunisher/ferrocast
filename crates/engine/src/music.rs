@@ -324,7 +324,8 @@ impl Engine {
                 _ = tick.tick() => {}
                 () = self.music().wake_beat.notified() => return,
             }
-            let act = crate::studio_host::StudioAct::Levels { names: vec![input.to_string()] };
+            let act =
+                crate::studio_host::StudioAct::Levels { names: vec![input.to_string()], canvas: Default::default() };
             let Ok(v) = self.studio_act(act).await else {
                 // Stopped (or the sound is gone): quiet, then see what runs now.
                 self.set_level(0.0);

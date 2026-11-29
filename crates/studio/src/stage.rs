@@ -49,12 +49,17 @@ fn read_levels(
     e: &own::Shared,
     names: &[String],
     fast: bool,
+    vertical: bool,
 ) -> std::collections::HashMap<String, crate::collection::LevelInfo> {
     names
         .iter()
         .filter_map(|n| {
             let (id, _) = e.engine.source_named(n)?;
-            let l = if fast { e.engine.levels_fast(id)? } else { e.engine.levels(id)? };
+            let l = match (vertical, fast) {
+                (true, fast) => e.engine.levels_vertical(id, fast)?,
+                (false, true) => e.engine.levels_fast(id)?,
+                (false, false) => e.engine.levels(id)?,
+            };
             // Silence is -100, not -inf: JSON has no infinity, so it went out as null, which
             // the page read as 0 dB, a full red meter the moment the sound stopped.
             let floor = |v: [f32; 2]| v.map(|x| if x.is_finite() { x.max(-100.0) } else { -100.0 });
@@ -103,7 +108,16 @@ pub fn levels_now(
     fast: bool,
 ) -> Option<std::collections::HashMap<String, crate::collection::LevelInfo>> {
     let e = LIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
-    Some(read_levels(&e, names, fast))
+    Some(read_levels(&e, names, fast, false))
+}
+
+/// [`levels_now`] as the vertical canvas's mix hears each sound (after its own fader and mute).
+pub fn levels_vertical_now(
+    names: &[String],
+    fast: bool,
+) -> Option<std::collections::HashMap<String, crate::collection::LevelInfo>> {
+    let e = LIVE_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+    Some(read_levels(&e, names, fast, true))
 }
 
 /// Handle to a [`Stage`]'s active engine, used by views and lifetime tests.
@@ -2681,6 +2695,19 @@ impl Stage {
         self.with_source(name, |s| s["muted"] = json!(muted))
     }
 
+    /// The fader of a sound on the vertical canvas's mix (its own from now on; until then it
+    /// follows the main one).
+    pub fn set_volume_vertical(&self, name: &str, volume_db: f32) -> Result<(), StudioError> {
+        self.with_source(name, |s| {
+            s[ferrocore::obs::VERTICAL_VOLUME_KEY] = json!(mul_of(volume_db.clamp(-100.0, 26.0)));
+        })
+    }
+
+    /// The mute of a sound on the vertical canvas's mix.
+    pub fn set_muted_vertical(&self, name: &str, muted: bool) -> Result<(), StudioError> {
+        self.with_source(name, |s| s[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(muted))
+    }
+
     /// Push-to-talk (`talk`) or push-to-mute on or off for a sound, and its release delay (OBS's
     /// keys: `push-to-talk`, `push-to-talk-delay`, in ms, at most 5 s).
     pub fn set_push(&self, name: &str, talk: bool, on: Option<bool>, delay_ms: Option<u32>) -> Result<(), StudioError> {
@@ -4575,11 +4602,20 @@ impl Stage {
     /// the mic's level with no preview on screen to have started it, so the meter never moved
     /// (owner, 24 Nov: "mic doesnt show here on setup when i talk").
     pub fn levels(&self, names: &[String]) -> std::collections::HashMap<String, crate::collection::LevelInfo> {
+        self.levels_on(names, false)
+    }
+
+    /// [`Stage::levels`] as the vertical canvas's mix hears them when `vertical`.
+    pub fn levels_on(
+        &self,
+        names: &[String],
+        vertical: bool,
+    ) -> std::collections::HashMap<String, crate::collection::LevelInfo> {
         let running = self.engine.borrow().clone();
         let Some(e) = running.or_else(|| if names.is_empty() { None } else { self.start_for_levels() }) else {
             return Default::default();
         };
-        read_levels(&e, names, false)
+        read_levels(&e, names, false, vertical)
     }
 
     /// Starts the engine for a level ask, but not again for a while after it failed to.
@@ -5733,11 +5769,28 @@ impl Stage {
     /// with those inside its groups and the scenes shown inside it (OBS hears them all; so does
     /// the engine's mixer). `shown` says whether it is on air through every item above it.
     pub fn audio(&self, scene: &str) -> Result<Vec<AudioInfo>, StudioError> {
+        self.audio_on(scene, false)
+    }
+
+    /// [`Stage::audio`] with each sound's volume and mute as the vertical canvas's mix has them
+    /// when `vertical`: its own where set, else the main ones.
+    pub fn audio_on(&self, scene: &str, vertical: bool) -> Result<Vec<AudioInfo>, StudioError> {
         // The devices heard in every scene first (Desktop Audio, Mic/Aux), then the scene's own
         // sources: the same order in "This scene" and "All", so a mic never jumps.
         let mut out: Vec<AudioInfo> = self.channels();
         let mut path = vec![scene.to_string()];
         self.collect_audio(scene, true, &mut out, &mut path)?;
+        if vertical {
+            for a in &mut out {
+                let Ok(src) = self.source(&a.name) else { continue };
+                if let Some(v) = src.get(ferrocore::obs::VERTICAL_VOLUME_KEY).and_then(Value::as_f64) {
+                    a.volume_db = db_of(v);
+                }
+                if let Some(m) = src.get(ferrocore::obs::VERTICAL_MUTED_KEY).and_then(Value::as_bool) {
+                    a.muted = m;
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -10608,6 +10661,42 @@ mod tests {
         assert!((ok(s.audio_of("Mic/Aux")).volume_db + 3.0).abs() < 0.01);
         ok(s.set_channel(4, None));
         assert!(s.channels().is_empty());
+    }
+
+    /// The vertical canvas's mixer: each sound's volume and mute follow the main ones until the
+    /// vertical ones are set, then are their own; the main ones never move for them. They are
+    /// kept in the source, so they save with the collection.
+    #[test]
+    fn a_sounds_vertical_fader_and_mute_are_its_own_and_follow_main_until_set() {
+        let s = stage();
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Mic", &json!({})))));
+        ok(s.add_source("Main", "ffmpeg_source", "Music", &json!({ "local_file": "/no/such.mp4" }), false));
+        ok(s.set_volume("Mic", -3.0));
+        let get = |vertical: bool, name: &str| {
+            ok(s.audio_on("Main", vertical)).into_iter().find(|a| a.name == name).map(|a| (a.volume_db, a.muted))
+        };
+        // Nothing set: the vertical list is the main one.
+        assert_eq!(get(true, "Mic"), get(false, "Mic"));
+        assert_eq!(get(true, "Music"), get(false, "Music"));
+        ok(s.set_volume_vertical("Mic", -12.0));
+        ok(s.set_muted_vertical("Music", true));
+        let (vol, muted) = get(true, "Mic").unwrap_or_else(|| panic!("Mic"));
+        assert!((vol + 12.0).abs() < 0.01 && !muted, "its own fader: {vol}");
+        assert_eq!(get(true, "Music").map(|m| m.1), Some(true), "muted on vertical");
+        // The main mixer is as it was.
+        let (vol, _) = get(false, "Mic").unwrap_or_else(|| panic!("Mic"));
+        assert!((vol + 3.0).abs() < 0.01, "main fader untouched: {vol}");
+        assert_eq!(get(false, "Music").map(|m| m.1), Some(false), "main mute untouched");
+        // A main move after that leaves the vertical one where it was (it is its own now), and the
+        // one never touched keeps following.
+        ok(s.set_volume("Mic", -6.0));
+        ok(s.set_volume("Music", -9.0));
+        assert!((get(true, "Mic").map_or(0.0, |m| m.0) + 12.0).abs() < 0.01);
+        assert!((get(true, "Music").map_or(0.0, |m| m.0) + 9.0).abs() < 0.01, "follows main: no fader of its own");
+        // The saved collection carries the keys the engine reads.
+        let mic = ok(s.source("Mic"));
+        assert!(mic.get(ferrocore::obs::VERTICAL_VOLUME_KEY).is_some(), "kept in the source: {mic}");
+        assert!(mic.get(ferrocore::obs::VERTICAL_MUTED_KEY).is_none(), "never set, never written");
     }
 
     /// The live watch judges only microphones: a capture card's sound (the owner's "USB2 Digital

@@ -27708,7 +27708,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Sample live peak audio levels.",
+        "summary": "Sample live peak audio levels (`canvas: \"vertical\"`: as the vertical canvas's mix hears them).",
         "tags": [
           "Studio Engine"
         ],
@@ -30772,6 +30772,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "`vertical` lists each sound's volume and mute as the vertical canvas's own mix has them (its own where set, else the main ones); `main` (the default) is the main mix. Anything else is a 400.",
+            "in": "query",
+            "name": "canvas",
+            "required": false,
+            "schema": {
+              "default": "main",
+              "enum": [
+                "main",
+                "vertical"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -30824,7 +30838,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Audio mixer channels used in a scene.",
+        "summary": "Audio mixer channels used in a scene (`?canvas=vertical` for the vertical canvas's mix).",
         "tags": [
           "Studio Engine"
         ],
@@ -33749,7 +33763,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks.",
+        "summary": "Set audio gain, mute, monitor, sync offset, balance, or tracks (`canvas: \"vertical\"`: gain and mute of the vertical canvas's mix only).",
         "tags": [
           "Studio Engine"
         ],

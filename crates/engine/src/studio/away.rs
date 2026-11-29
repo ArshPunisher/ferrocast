@@ -105,7 +105,10 @@ pub(crate) async fn run(engine: Engine) {
         if mics.is_empty() {
             continue;
         }
-        let Ok(levels) = engine.studio_act(StudioAct::Levels { names: mics.clone() }).await else { continue };
+        let Ok(levels) = engine.studio_act(StudioAct::Levels { names: mics.clone(), canvas: Default::default() }).await
+        else {
+            continue;
+        };
         let brb_scene = cfg.brb_scene.clone().unwrap_or_default();
         let on_air = engine.rig_scenes(&Rig::Studio).await.ok().and_then(|(c, _)| c);
         let brb = on_air.as_deref() == Some(brb_scene.as_str());

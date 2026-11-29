@@ -1196,6 +1196,12 @@ impl OwnStream {
             out.track = first;
             out.more_tracks = picked.collect();
         }
+        // The vertical picture sends the vertical canvas's own mix (its scene's sounds and the
+        // global ones, at the vertical faders) where it would send track 1; a track the owner
+        // picked other than 1 is still that track.
+        if vertical && out.track == 0 {
+            out.track = ferrocore::mix::VERTICAL_BUS;
+        }
         // The names the streamer gave the tracks go into a recording's file.
         if record.is_some() {
             let carried: Vec<u8> = tracks.iter().copied().filter(|t| (1..=6).contains(t)).collect();
@@ -2501,6 +2507,57 @@ mod tests {
         assert_eq!((meta.video_width, meta.video_height, meta.video_frame_rate), (Some(720), Some(1280), Some(30.0)));
         drop(own);
         let _ = sub.rx.try_recv();
+    }
+
+    /// The vertical picture sends the vertical canvas's own mix (its scene's sounds and the global
+    /// ones at the vertical faders) where it would send track 1; the main picture, and a track the
+    /// owner picked other than 1, are as they were.
+    #[test]
+    fn the_vertical_picture_sends_its_own_mix_where_it_would_send_track_one() {
+        let doc = serde_json::json!({
+            "sources": [
+                { "id": "scene", "versioned_id": "scene", "name": "Main", "settings": { "items": [] } },
+                { "id": "scene", "versioned_id": "scene", "name": "VScene", "settings": { "items": [] } }
+            ],
+            "current_scene": "Main",
+            "scene_order": [{ "name": "Main" }],
+            "ferrocast": {
+                "vertical": { "on": true, "current_scene": "VScene", "scene_order": [{ "name": "VScene" }] }
+            }
+        });
+        if !ferrocore::ffenc::available() {
+            eprintln!("skipped: x264 needs FFmpeg here");
+            return;
+        }
+        let Ok(shared) = Shared::open_at(crate::Canvas { width: 640, height: 360, fps: 60 }, &doc) else {
+            eprintln!("skipped: no engine here");
+            return;
+        };
+        let enc = EncodeSettings::with_encoder("obs_x264");
+        let track_of = |vertical: bool, tracks: &[u8]| {
+            let how = Drawing {
+                send_to: None,
+                hub: Some(Hub::new()),
+                fps: Some(30),
+                record: None,
+                encode: &enc,
+                tracks,
+                delay_s: 0,
+                vertical,
+                replay: None,
+                solo: None,
+                video_tracks: &[],
+            };
+            let own = OwnStream::drawn(shared.clone(), &doc, how).unwrap();
+            let id = own.drawn.as_ref().map(|d| d.output).unwrap_or_else(|| panic!("an output"));
+            let track = shared.engine.output_track(id);
+            drop(own);
+            track
+        };
+        assert_eq!(track_of(true, &[1]), Some(ferrocore::mix::VERTICAL_BUS));
+        assert_eq!(track_of(true, &[]), Some(ferrocore::mix::VERTICAL_BUS), "no track named is track 1");
+        assert_eq!(track_of(true, &[2]), Some(1), "a track the owner picked stays that track");
+        assert_eq!(track_of(false, &[1]), Some(0), "the main picture is track 1 as before");
     }
 
     #[test]

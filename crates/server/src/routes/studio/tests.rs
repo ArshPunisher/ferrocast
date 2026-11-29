@@ -949,6 +949,9 @@ impl ferrocast_engine::studio_host::StudioHost for LevelsStudio {
     fn levels_now(&self, names: &[String], fast: bool) -> Option<Value> {
         Some(json!({ names[0].clone(): { "peak": [if fast { -6.0 } else { -20.0 }, -6.0] } }))
     }
+    fn levels_vertical_now(&self, names: &[String], fast: bool) -> Option<Value> {
+        Some(json!({ names[0].clone(): { "peak": [if fast { -16.0 } else { -30.0 }, -16.0] } }))
+    }
 }
 
 #[tokio::test]
@@ -975,6 +978,73 @@ async fn levels_use_the_slow_window_unless_fast_is_asked_and_never_wait_for_the_
     let (s, v) = ask(json!({ "names": ["Mic"], "window": "bogus" })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"]["message"].as_str().unwrap_or("").contains("window"), "{v}");
+}
+
+/// `canvas: "vertical"` reads the sound as the vertical canvas's mix hears it, again straight from
+/// the engine; main (or nothing) is as before; anything else is a 400 that says so.
+#[tokio::test]
+async fn levels_can_be_read_for_the_vertical_canvas() {
+    let r = start().await;
+    r.engine.set_studio_host(Arc::new(LevelsStudio));
+    let ask = |req: Value| async { body(r.send(reqwest::Method::POST, "/studio/engine/levels", req).await).await };
+    let (s, v) = ask(json!({ "names": ["Mic"], "canvas": "vertical" })).await;
+    assert_eq!((s, v["Mic"]["peak"][0].as_f64()), (StatusCode::OK, Some(-30.0)));
+    let (s, v) = ask(json!({ "names": ["Mic"], "canvas": "vertical", "window": "fast" })).await;
+    assert_eq!((s, v["Mic"]["peak"][0].as_f64()), (StatusCode::OK, Some(-16.0)));
+    let (s, v) = ask(json!({ "names": ["Mic"], "canvas": "main" })).await;
+    assert_eq!((s, v["Mic"]["peak"][0].as_f64()), (StatusCode::OK, Some(-20.0)));
+    let (s, _) = ask(json!({ "names": ["Mic"], "canvas": "tall" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an unknown canvas");
+}
+
+/// The mixer's list and a fader move carry the canvas to the Studio; the vertical canvas takes
+/// only a volume and a mute, and a canvas that is neither is refused with its words.
+#[tokio::test]
+async fn the_mixer_routes_carry_the_canvas() {
+    use ferrocast_engine::studio_host::{AudioCanvas, StudioAct};
+    let r = start().await;
+    let host = Arc::new(ItemFilterHost::default());
+    r.engine.set_studio_host(host.clone());
+    assert_eq!(r.get("/studio/engine/scenes/Tall/audio").await.status(), StatusCode::OK);
+    assert_eq!(r.get("/studio/engine/scenes/Tall/audio?canvas=vertical").await.status(), StatusCode::OK);
+    let res = r.get("/studio/engine/scenes/Tall/audio?canvas=sideways").await;
+    let (s, v) = body(res).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("canvas"), "{v}");
+    assert_eq!(
+        r.put("/studio/engine/sources/Mic/audio", json!({ "canvas": "vertical", "volume_db": -6.0, "muted": true }))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        r.put("/studio/engine/sources/Mic/audio", json!({ "volume_db": -3.0 })).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for bad in [
+        json!({ "canvas": "vertical", "balance": 0.2 }),
+        json!({ "canvas": "vertical", "tracks": [2] }),
+        json!({ "canvas": "vertical", "monitor": "only_me" }),
+        json!({ "canvas": "sideways", "volume_db": 0 }),
+        json!({ "canvas": "vertical", "volume_db": 99 }),
+    ] {
+        let res = r.put("/studio/engine/sources/Mic/audio", bad.clone()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let acts = host.acts.lock().unwrap().clone();
+    let canvases: Vec<AudioCanvas> = acts
+        .iter()
+        .filter_map(|a| match a {
+            StudioAct::Audio { canvas, .. } => Some(*canvas),
+            StudioAct::SetAudio { change, .. } => Some(change.canvas),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        canvases,
+        [AudioCanvas::Main, AudioCanvas::Vertical, AudioCanvas::Vertical, AudioCanvas::Main],
+        "main when nothing is said; refused asks never reach the Studio"
+    );
 }
 
 #[derive(Debug, Default)]

@@ -273,7 +273,9 @@ impl History {
             // Shortcuts (mute, push-to-talk) aren't undo steps, as in OBS.
             StudioAct::SetAudio { change, .. } if change.by_shortcut => None,
             StudioAct::SetAudio { name, change } => {
-                let key = ("audio", name.clone(), 0);
+                // The vertical canvas's fader is its own step (and slider run), named as such.
+                let tall = change.canvas == ferrocast_engine::studio_host::AudioCanvas::Vertical;
+                let key = ("audio", name.clone(), i64::from(tall));
                 // A volume or balance slider's moves are one step.
                 let slide = change.volume_db.is_some() || change.balance.is_some() || change.sync_ms.is_some();
                 if slide && self.joins(&key) {
@@ -289,6 +291,7 @@ impl History {
                     _ if change.sync_ms.is_some() => format!("Change sync of {name}"),
                     _ => format!("Change volume of {name}"),
                 };
+                let label = if tall { format!("{label} (vertical)") } else { label };
                 Some(fresh(label, slide.then_some(key), false))
             }
             StudioAct::SetChannel { channel, device } => match device {

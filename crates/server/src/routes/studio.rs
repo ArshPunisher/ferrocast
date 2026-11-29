@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use ferrocast_engine::studio_host::{
-    AudioChange, FilterEdit, ItemEdit, ItemTarget, MediaAct, NamedTransitionInput, NamedTransitionPatch, NewSource,
-    SceneTransition, StudioAct, StudioModeOptions, WebAct,
+    AudioCanvas, AudioChange, FilterEdit, ItemEdit, ItemTarget, MediaAct, NamedTransitionInput, NamedTransitionPatch,
+    NewSource, SceneTransition, StudioAct, StudioModeOptions, WebAct,
 };
 
 use crate::AppState;
@@ -581,6 +581,9 @@ struct LevelsBody {
     /// "fast": the last few blocks (about 43 ms); otherwise the 300 ms window.
     #[serde(default)]
     window: Option<String>,
+    /// "main" (default) or "vertical": the sound as the vertical canvas's mix hears it.
+    #[serde(default)]
+    canvas: AudioCanvas,
 }
 
 /// `GET /studio/engine/scenes` → `{ scenes, current, transition }`.
@@ -1339,8 +1342,22 @@ async fn engine_restart(State(app): State<AppState>) -> ApiResult<StatusCode> {
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn engine_audio(State(app): State<AppState>, Path(scene): Path<String>) -> ApiResult<Json<Value>> {
-    act(&app, StudioAct::Audio { scene }).await
+/// `?canvas=main|vertical` (main when left out); anything else is a 400.
+fn audio_canvas(q: &HashMap<String, String>) -> Result<AudioCanvas, ferrocast_engine::EngineError> {
+    match q.get("canvas") {
+        None => Ok(AudioCanvas::Main),
+        Some(c) => AudioCanvas::parse(c)
+            .ok_or_else(|| ferrocast_engine::EngineError::Invalid("canvas: \"main\" or \"vertical\".".into())),
+    }
+}
+
+async fn engine_audio(
+    State(app): State<AppState>,
+    Path(scene): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let canvas = audio_canvas(&q)?;
+    act(&app, StudioAct::Audio { scene, canvas }).await
 }
 
 /// `GET /studio/engine/sources`: every source, with the scenes it's in.
@@ -2139,7 +2156,7 @@ async fn engine_levels(State(app): State<AppState>, Body(b): Body<LevelsBody>) -
         Some("fast") => true,
         Some(_) => return Err(ferrocast_engine::EngineError::Invalid("window: \"fast\" or \"slow\".".into()).into()),
     };
-    Ok(Json(app.engine.studio_levels(b.names, fast).await?))
+    Ok(Json(app.engine.studio_levels_on(b.names, fast, b.canvas).await?))
 }
 
 async fn show_config(State(app): State<AppState>) -> Json<Value> {

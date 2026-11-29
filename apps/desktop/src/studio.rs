@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use ferrocast_engine::golive::{GROUP_LIGHT, GROUP_MAIN};
 use ferrocast_engine::studio_host::{
-    CaptionsSet, EncodeCanvas, EncodeCodec, EncodeGroupSpec, FilePick, FilterEdit, FollowSet, HostBudgetInfo, Hub,
-    ItemEdit as Edit, Monitor as Hear, PreviewRect, ProjectorReq, STOPPED, ShelfAct, StreamCap, StudioAct, StudioHost,
-    StudioSettings, StudioStatus,
+    AudioCanvas, CaptionsSet, EncodeCanvas, EncodeCodec, EncodeGroupSpec, FilePick, FilterEdit, FollowSet,
+    HostBudgetInfo, Hub, ItemEdit as Edit, Monitor as Hear, PreviewRect, ProjectorReq, STOPPED, ShelfAct, StreamCap,
+    StudioAct, StudioHost, StudioSettings, StudioStatus,
 };
 // The Studio's scenes kept by Ferrocast's own engine (ENGINE.md step 3): no libobs.
 use ferrocast_studio::stage::Stage as Collection;
@@ -3321,9 +3321,20 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
         A::Settings { name } => c.settings(&name),
         A::Options { name } => v(to_json!(c.options(&name)?)),
         A::Update { name, settings } => done(c.update(&name, &settings)),
-        A::Audio { scene } => v(to_json!(c.audio(&scene)?)),
+        A::Audio { scene, canvas } => v(to_json!(c.audio_on(&scene, canvas == AudioCanvas::Vertical)?)),
         A::AudioByName { name } => v(to_json!(c.audio_of(&name)?)),
         A::SetAudio { name, change } => {
+            if change.canvas == AudioCanvas::Vertical {
+                // Only the fader and the mute differ on the vertical canvas's mix (the rest is
+                // refused when the act is checked).
+                if let Some(d) = change.volume_db {
+                    c.set_volume_vertical(&name, d)?;
+                }
+                if let Some(m) = change.muted {
+                    c.set_muted_vertical(&name, m)?;
+                }
+                return Ok(Value::Null);
+            }
             if let Some(d) = change.volume_db {
                 c.set_volume(&name, d)?;
             }
@@ -3364,7 +3375,7 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
         A::SetChannel { channel, device } => {
             done(c.set_channel(channel, device.as_ref().map(|d| (d.kind.as_str(), d.name.as_str(), &d.settings))))
         }
-        A::Levels { names } => v(to_json!(c.levels(&names))),
+        A::Levels { names, canvas } => v(to_json!(c.levels_on(&names, canvas == AudioCanvas::Vertical))),
         A::PushKey { name, talk, down, .. } => v(Ok(json!(c.push_key(&name, talk, down)?))),
         A::Look { names } => v(to_json!(c.look(&names)?)),
         A::AudioCare => v(Ok(c.audio_care())),
@@ -4693,6 +4704,10 @@ impl StudioHost for DesktopStudio {
 
     fn levels_now(&self, names: &[String], fast: bool) -> Option<Value> {
         serde_json::to_value(ferrocast_studio::stage::levels_now(names, fast)?).ok()
+    }
+
+    fn levels_vertical_now(&self, names: &[String], fast: bool) -> Option<Value> {
+        serde_json::to_value(ferrocast_studio::stage::levels_vertical_now(names, fast)?).ok()
     }
 
     async fn act(&self, act: StudioAct) -> Result<Value, String> {

@@ -647,7 +647,7 @@ async fn start_vertical_with_fallback(engine: &Engine) -> Result<(), EngineError
 async fn muted(engine: &Engine, name: &str) -> Result<bool, EngineError> {
     let scenes = engine.studio_act(StudioAct::Scenes).await?;
     let scene = scenes["current"].as_str().unwrap_or_default().to_string();
-    let list = engine.studio_act(StudioAct::Audio { scene }).await?;
+    let list = engine.studio_act(StudioAct::Audio { scene, canvas: Default::default() }).await?;
     Ok(list
         .as_array()
         .and_then(|l| l.iter().find(|a| a["name"] == Value::String(name.into())))
