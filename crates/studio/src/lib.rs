@@ -367,6 +367,9 @@ pub struct WindowWatchHooks {
     pub on_fullscreen: Box<dyn Fn(bool)>,
     pub on_scale_changed: Box<dyn Fn(f64)>,
     pub on_window_reset: Box<dyn Fn()>,
+    /// Whether anything of the window can be seen: false when it is minimised, fully covered, on
+    /// another desktop or hidden; true when it is shown again. The previews in it rest meanwhile.
+    pub on_visible: Box<dyn Fn(bool)>,
 }
 
 /// Guard keeping native OS window observers active until dropped.

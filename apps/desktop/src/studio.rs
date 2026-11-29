@@ -54,6 +54,7 @@ struct TestView {
     opacity: std::cell::Cell<f64>,
     shade: std::cell::Cell<f64>,
     paused: std::cell::Cell<bool>,
+    window_hidden: std::cell::Cell<bool>,
     hidden_for_resize: std::cell::Cell<bool>,
     live_resize: std::cell::Cell<bool>,
 }
@@ -166,6 +167,14 @@ impl Preview {
         match self {
             Preview::Real(p) => p.set_paused(paused),
             Preview::Test(p) => p.paused.set(paused),
+        }
+    }
+
+    /// The window this view is in can't be seen (or can again): nothing is drawn for it meanwhile.
+    fn set_window_hidden(&self, hidden: bool) {
+        match self {
+            Preview::Real(p) => p.set_window_hidden(hidden),
+            Preview::Test(p) => p.window_hidden.set(hidden),
         }
     }
 
@@ -385,6 +394,10 @@ struct Held {
     /// not drawn (outputs and projectors are untouched). Kept here so a picture made again
     /// after a canvas change is paused too.
     preview_paused: bool,
+    /// The main window can't be seen (minimised, covered, on another desktop, hidden to the tray):
+    /// its three views rest, apart from Performance mode (`preview_paused`), and draw again
+    /// the moment it is seen. A view made meanwhile starts at rest too.
+    window_hidden: bool,
     /// The dialog backdrop's shade over the preview, 0 to 1.
     preview_shade: f64,
     /// The same for Studio Mode's picture of what's on air.
@@ -580,6 +593,7 @@ fn create_stage_view(
                 opacity: std::cell::Cell::new(1.0),
                 shade: std::cell::Cell::new(0.0),
                 paused: std::cell::Cell::new(false),
+                window_hidden: std::cell::Cell::new(false),
                 hidden_for_resize: std::cell::Cell::new(false),
                 live_resize: std::cell::Cell::new(false),
             }))
@@ -618,6 +632,7 @@ fn make_vertical_view(ctx: ViewCtx<'_>, h: &mut Held) -> Result<(), String> {
         p.select(h.selected.as_ref().map(|(s, i)| (s.as_str(), i.as_slice())));
         p.frames(h.frames.as_deref());
         p.set_paused(h.preview_paused);
+        p.set_window_hidden(h.window_hidden);
         Ok(p)
     })?;
     h.vertical.view = Some(p);
@@ -1348,6 +1363,31 @@ fn handle_fullscreen_event(app: &AppHandle, active: bool) {
     apply_resize_actions(app, actions);
 }
 
+/// The main window can't be seen (`visible` false: minimised, covered, on another desktop, hidden to
+/// the tray) or can again: the preview, Studio Mode's second picture and the vertical picture stop
+/// being composed and drawn, and draw again within a frame of being seen. The stream, recordings,
+/// replay buffer, virtual camera and projector windows are never touched. Main thread.
+fn set_window_seen(app: &AppHandle, visible: bool) {
+    let applied = HELD.with(|h| {
+        let Ok(mut h) = h.try_borrow_mut() else { return false };
+        apply_window_hidden(&mut h, !visible);
+        true
+    });
+    if !applied {
+        // The views are being changed right now: once that is done they are told.
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || set_window_seen(&a, visible));
+    }
+}
+
+/// Rests (or wakes) the three views over the page, and keeps it for views made later.
+fn apply_window_hidden(h: &mut Held, hidden: bool) {
+    h.window_hidden = hidden;
+    for p in [h.preview.as_ref(), h.program_view.as_ref(), h.vertical.view.as_ref()].into_iter().flatten() {
+        p.set_window_hidden(hidden);
+    }
+}
+
 fn on_window_reset_event(app: &AppHandle) {
     let actions = WINDOW_RESIZE.with(|w| w.borrow_mut().force_reset(true));
     apply_resize_actions(app, actions);
@@ -1407,6 +1447,7 @@ fn attach_window_watcher_on_main(window: &tauri::WebviewWindow) {
     let app_fs = app.clone();
     let app_scale = app.clone();
     let app_reset = app.clone();
+    let app_visible = app.clone();
     let watcher = ferrocast_studio::watch_window(
         handle.as_raw(),
         ferrocast_studio::WindowWatchHooks {
@@ -1414,6 +1455,7 @@ fn attach_window_watcher_on_main(window: &tauri::WebviewWindow) {
             on_fullscreen: Box::new(move |active| handle_fullscreen_event(&app_fs, active)),
             on_scale_changed: Box::new(move |s| handle_scale_changed_event(&app_scale, s, None)),
             on_window_reset: Box::new(move || on_window_reset_event(&app_reset)),
+            on_visible: Box::new(move |visible| set_window_seen(&app_visible, visible)),
         },
     );
     WINDOW_WATCHER.with(|slot| *slot.borrow_mut() = watcher);
@@ -1470,11 +1512,16 @@ pub(crate) fn on_window_destroyed(app: &AppHandle) {
 /// Clears any pending resize hide/park state when the window hides to the tray.
 pub(crate) fn on_window_hidden(app: &AppHandle) {
     on_window_reset_event(app);
+    // The views belong to the main thread; this may be called from another.
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || set_window_seen(&a, false));
 }
 
 /// Clears any stale resize hide/park state when the window is re-shown or unminimized.
 pub(crate) fn on_window_shown(app: &AppHandle) {
     on_window_reset_event(app);
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || set_window_seen(&a, true));
 }
 
 /// Hides native previews synchronously when a non-drag window resize (maximize, tile, snap)
@@ -3566,6 +3613,7 @@ fn make_program_view(ctx: ViewCtx<'_>, h: &mut Held) -> Result<(), String> {
             },
         );
         p.set_paused(h.preview_paused);
+        p.set_window_hidden(h.window_hidden);
         Ok(p)
     })?;
     h.program_view = Some(p);
@@ -3597,6 +3645,7 @@ fn make_preview(ctx: ViewCtx<'_>, h: &mut Held) -> Result<(), String> {
         p.select(h.selected.as_ref().map(|(s, i)| (s.as_str(), i.as_slice())));
         p.frames(h.frames.as_deref());
         p.set_paused(h.preview_paused);
+        p.set_window_hidden(h.window_hidden);
         Ok(p)
     })?;
     h.preview = Some(p);
@@ -9805,6 +9854,59 @@ mod collection_profile_tests {
         assert!((tv.opacity.get() - h.vertical.opacity.unwrap_or(1.0)).abs() < 1e-6);
         assert!((tv.shade.get() - h.vertical.shade).abs() < 1e-6);
         assert_eq!(tv.paused.get(), h.preview_paused);
+    }
+
+    /// A window nobody can see (minimised, covered, hidden to the tray) rests the three views over
+    /// the page, apart from Performance mode, and a view made while it is out of sight starts at
+    /// rest too; seen again, they draw. Projector windows are their own windows and never rest.
+    #[test]
+    fn a_window_out_of_sight_rests_the_three_views_and_leaves_performance_mode_alone() {
+        let _guard = lock_engine();
+        let _reset = ResetAudioFormat;
+        apply_audio_format(&StudioSettings::default());
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let canvas = Canvas { width: 1280, height: 720, fps: 30 };
+        let scenes_a = dir.path().join("collections").join("a.json");
+        let scenes_b = dir.path().join("collections").join("b.json");
+        let doc_a = make_collection_doc(canvas, "MainA", "PreviewA", Some("VertA"), "SharedColor");
+        let doc_b = make_collection_doc(canvas, "GameB", "PreviewB", Some("VertB"), "SharedColor");
+        write_json_sync(&scenes_a, &doc_a);
+        write_json_sync(&scenes_b, &doc_b);
+        let col_a = Collection::load(canvas, &doc_a, FIRST_SCENE).unwrap_or_else(|e| panic!("load A: {e}"));
+        if cfg!(not(any(target_os = "macos", target_os = "windows"))) && col_a.engine_ref().is_err() {
+            return;
+        }
+        let mut h = Held { settings: Some(StudioSettings::default()), collection: Some(col_a), ..Held::default() };
+        populate_cached_views(&mut h, dir.path(), false);
+        let rests = |h: &Held| {
+            [h.preview.as_ref(), h.program_view.as_ref(), h.vertical.view.as_ref()]
+                .map(|p| p.and_then(|p| p.test_view()).map(|t| (t.window_hidden.get(), t.paused.get())))
+        };
+        assert_eq!(rests(&h), [Some((false, false)); 3]);
+
+        apply_window_hidden(&mut h, true);
+        assert_eq!(rests(&h), [Some((true, false)); 3], "resting, and Performance mode is not what did it");
+        assert!(!h.preview_paused, "the owner's switch is as it was");
+
+        // Performance mode on while out of sight, then seen again: Performance mode stays.
+        h.preview_paused = true;
+        for p in [h.preview.as_ref(), h.program_view.as_ref(), h.vertical.view.as_ref()].into_iter().flatten() {
+            p.set_paused(true);
+        }
+        apply_window_hidden(&mut h, false);
+        assert_eq!(rests(&h), [Some((false, true)); 3], "seen again, still in Performance mode");
+        h.preview_paused = false;
+        for p in [h.preview.as_ref(), h.program_view.as_ref(), h.vertical.view.as_ref()].into_iter().flatten() {
+            p.set_paused(false);
+        }
+
+        // Views made again while it is out of sight (a collection switch) start at rest.
+        apply_window_hidden(&mut h, true);
+        swap_collection(ViewCtx::Test, &mut h, dir.path(), &scenes_a, &scenes_b)
+            .unwrap_or_else(|e| panic!("swap A->B: {e}"));
+        assert_eq!(rests(&h), [Some((true, false)); 3], "new views at rest");
+        apply_window_hidden(&mut h, false);
+        assert_eq!(rests(&h), [Some((false, false)); 3], "and they draw when seen");
     }
 
     #[test]

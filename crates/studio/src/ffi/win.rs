@@ -617,6 +617,22 @@ struct SubclassState {
     in_size_move: Cell<bool>,
     live_resizing: Cell<bool>,
     removed: Cell<bool>,
+    /// Whether the window was last said to be seen (see `WindowWatchHooks::on_visible`).
+    visible: Cell<bool>,
+}
+
+/// `WM_SIZE` and `WM_SHOWWINDOW` (their numbers, as `winuser.h` has them) and `SIZE_MINIMIZED`.
+const WM_SIZE_MSG: u32 = 0x0005;
+const WM_SHOWWINDOW_MSG: u32 = 0x0018;
+const SIZE_MINIMIZED_WPARAM: usize = 1;
+
+impl SubclassState {
+    /// Tells the host when the window goes from seen to not seen or back.
+    fn seen(&self, visible: bool) {
+        if self.visible.replace(visible) != visible {
+            (self.hooks.on_visible)(visible);
+        }
+    }
 }
 
 pub struct WindowWatch {
@@ -676,6 +692,20 @@ unsafe extern "system" fn window_subclass_proc(
             if state.live_resizing.replace(false) {
                 (state.hooks.on_live_resize)(false);
             }
+            res
+        }
+        WM_SIZE_MSG => {
+            // SAFETY: forwards message to the next window procedure in the subclass chain.
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            // Minimised: nothing of it is seen. Any other size is the window shown.
+            state.seen(wparam.0 != SIZE_MINIMIZED_WPARAM);
+            res
+        }
+        WM_SHOWWINDOW_MSG => {
+            // SAFETY: forwards message to the next window procedure in the subclass chain.
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            // Hidden (to the tray) or shown again.
+            state.seen(wparam.0 != 0);
             res
         }
         WM_DPICHANGED => {
@@ -759,6 +789,7 @@ pub fn watch_window(hwnd: *mut c_void, hooks: crate::WindowWatchHooks) -> Option
         in_size_move: Cell::new(false),
         live_resizing: Cell::new(false),
         removed: Cell::new(false),
+        visible: Cell::new(true),
     });
     let raw = Rc::into_raw(state.clone());
     // SAFETY: `hwnd` is the main Tauri window's live HWND; the subclass holds `raw` until removed.

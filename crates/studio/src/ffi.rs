@@ -64,10 +64,11 @@ pub(crate) mod mac {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSResponder, NSView, NSWindowDidChangeBackingPropertiesNotification,
-        NSWindowDidDeminiaturizeNotification, NSWindowDidEndLiveResizeNotification,
-        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowWillCloseNotification,
-        NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+        NSAutoresizingMaskOptions, NSResponder, NSView, NSWindow, NSWindowDidChangeBackingPropertiesNotification,
+        NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
+        NSWindowDidEndLiveResizeNotification, NSWindowDidEnterFullScreenNotification,
+        NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification, NSWindowOcclusionState,
+        NSWindowWillCloseNotification, NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
         NSWindowWillMiniaturizeNotification, NSWindowWillStartLiveResizeNotification,
     };
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize};
@@ -356,6 +357,20 @@ pub(crate) mod mac {
                 (hooks.on_window_reset)();
             }
 
+            /// The window was minimised or brought back, or something covered it or uncovered it,
+            /// or it moved to another desktop: say whether anything of it can be seen.
+            #[unsafe(method(visibilityChanged:))]
+            fn visibility_changed(&self, note: &NSNotification) {
+                if let Some(obj) = note.object() {
+                    // SAFETY: `object` is the NSWindow registered with `addObserver_selector_name_object`.
+                    let window: &NSWindow = unsafe { &*(Retained::as_ptr(&obj) as *const NSWindow) };
+                    let visible = !window.isMiniaturized()
+                        && window.occlusionState().contains(NSWindowOcclusionState::Visible);
+                    let hooks = Rc::clone(self.ivars());
+                    (hooks.on_visible)(visible);
+                }
+            }
+
             #[unsafe(method(didChangeBackingProperties:))]
             fn did_change_backing_properties(&self, note: &NSNotification) {
                 if let Some(obj) = note.object() {
@@ -425,6 +440,9 @@ pub(crate) mod mac {
                 (NSWindowWillMiniaturizeNotification, sel!(willMiniaturize:)),
                 (NSWindowDidDeminiaturizeNotification, sel!(didDeminiaturize:)),
                 (NSWindowDidChangeBackingPropertiesNotification, sel!(didChangeBackingProperties:)),
+                (NSWindowDidChangeOcclusionStateNotification, sel!(visibilityChanged:)),
+                (NSWindowDidMiniaturizeNotification, sel!(visibilityChanged:)),
+                (NSWindowDidDeminiaturizeNotification, sel!(visibilityChanged:)),
             ] {
                 center.addObserver_selector_name_object(&observer, selector, Some(name), Some(&window));
             }

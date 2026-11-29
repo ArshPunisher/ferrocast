@@ -7134,6 +7134,8 @@ pub struct StageView {
     /// Performance mode: nothing is drawn and the view is clear (the page shows its
     /// "Preview paused" card there). Outputs are never touched.
     paused: Cell<bool>,
+    /// The window it is in can't be seen: nothing is drawn for it (see [`StageView::set_window_hidden`]).
+    window_hidden: Cell<bool>,
     /// True while a window live-resize or fullscreen transition holds the native view hidden.
     hidden_for_resize: Cell<bool>,
     /// The opacity the page asked for (a paused or resizing view is clear whatever it is).
@@ -7274,6 +7276,7 @@ impl Stage {
             look: RefCell::new(look),
             vertical,
             paused: Cell::new(false),
+            window_hidden: Cell::new(false),
             hidden_for_resize: Cell::new(false),
             opacity: Cell::new(1.0),
         };
@@ -7547,6 +7550,25 @@ impl StageView {
 
     pub fn is_paused(&self) -> bool {
         self.paused.get()
+    }
+
+    /// The window this view is in can't be seen (minimised, covered, on another desktop, hidden
+    /// to the tray) or can again: nothing is composed or drawn for it meanwhile, and it draws
+    /// again within a frame of being shown. Apart from [`StageView::set_paused`] (the owner's
+    /// Performance mode, which this neither sets nor lets go of), and no output is touched.
+    /// Main thread.
+    pub fn set_window_hidden(&self, hidden: bool) {
+        if self.window_hidden.replace(hidden) == hidden {
+            return;
+        }
+        self.shared.engine.set_preview_hidden(self.id, hidden);
+        if !hidden {
+            self.push();
+        }
+    }
+
+    pub fn is_window_hidden(&self) -> bool {
+        self.window_hidden.get()
     }
 
     /// Mouse actions over it go to `cb` (Windows: the picture's own window takes them; on a
@@ -7939,6 +7961,10 @@ impl StageView {
     pub fn set_live_resize(&self, _active: bool) {}
     pub fn set_paused(&self, _paused: bool) {}
     pub fn is_paused(&self) -> bool {
+        false
+    }
+    pub fn set_window_hidden(&self, _hidden: bool) {}
+    pub fn is_window_hidden(&self) -> bool {
         false
     }
     pub fn set_input(&self, _cb: Box<dyn Fn(crate::PreviewInput)>) {}

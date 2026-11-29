@@ -1819,6 +1819,17 @@ struct Preview {
     /// Performance mode: nothing is composed or drawn for this view until it is let go. Never
     /// touches an output: streams and recordings draw their own frames.
     paused: bool,
+    /// Its window can't be seen (minimised, covered, on another desktop, hidden to the tray):
+    /// the same rest as `paused`, but its own reason, so Performance mode (the owner's switch)
+    /// is never undone by a window coming back, nor set by one going away.
+    hidden: bool,
+}
+
+impl Preview {
+    /// Whether nothing is composed or drawn for it now, for either reason.
+    fn at_rest(&self) -> bool {
+        self.paused || self.hidden
+    }
 }
 
 /// One box of a multiview: a scene (None: what's on air) stretched into `area` (the
@@ -3675,9 +3686,10 @@ impl Engine {
         // SAFETY: passed on from the caller's promise.
         let surface = unsafe { self.gpu.preview_surface(ns_view, width, height) }?;
         let id = self.next_preview.fetch_add(1, Ordering::Relaxed);
-        self.lock()
-            .previews
-            .insert(id, Preview { look: Default::default(), scene, size, multiview: None, paused: false });
+        self.lock().previews.insert(
+            id,
+            Preview { look: Default::default(), scene, size, multiview: None, paused: false, hidden: false },
+        );
         let signal = Arc::new(PreviewSignal {
             resize: surface.pending_resize(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -3733,11 +3745,36 @@ impl Engine {
     /// picture, or is hidden by the host) until `paused` is false again. The outputs (stream,
     /// recording, replay, virtual camera) are never touched. An unknown id changes nothing.
     pub fn set_preview_paused(&self, id: u64, paused: bool) {
-        if let Some(p) = self.lock().previews.get_mut(&id) {
+        let rest = self.lock().previews.get_mut(&id).map(|p| {
             p.paused = paused;
-        }
+            p.at_rest()
+        });
+        self.rest_preview_thread(id, rest);
+    }
+
+    /// A preview's window can't be seen (`hidden`: minimised, covered, on another desktop, in
+    /// the tray) or can again: it rests as in Performance mode, and draws again within a frame
+    /// of being shown. Its own reason, apart from [`Engine::set_preview_paused`]'s: neither
+    /// undoes the other. No output (stream, recording, replay, virtual camera) is touched.
+    /// An unknown id changes nothing.
+    pub fn set_preview_hidden(&self, id: u64, hidden: bool) {
+        let rest = self.lock().previews.get_mut(&id).map(|p| {
+            p.hidden = hidden;
+            p.at_rest()
+        });
+        self.rest_preview_thread(id, rest);
+    }
+
+    /// Whether a preview is resting because its window can't be seen (None: no such preview).
+    pub fn preview_hidden(&self, id: u64) -> Option<bool> {
+        self.lock().previews.get(&id).map(|p| p.hidden)
+    }
+
+    /// Puts a preview's thread to rest (or wakes it): `rest` is whether either reason holds.
+    fn rest_preview_thread(&self, id: u64, rest: Option<bool>) {
+        let Some(rest) = rest else { return };
         if let Some(t) = self.preview_threads().get(&id) {
-            t.signal.paused.store(paused, Ordering::Release);
+            t.signal.paused.store(rest, Ordering::Release);
             wake_preview(&t.signal.wake);
         }
     }
@@ -4764,8 +4801,8 @@ fn preview_loop(
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let found = st.previews.get(&id);
             // Paused: nothing is composed (no scene walk, no GPU pass) until it is let go.
-            paused = found.is_some_and(|p| p.paused);
-            found.filter(|p| !p.paused).map(|p| {
+            paused = found.is_some_and(Preview::at_rest);
+            found.filter(|p| !p.at_rest()).map(|p| {
                 let draw = match &p.multiview {
                     Some(mv) => Draw::Scene(multiview_scene(&st, mv, now_ns())),
                     None => what_to_draw(&st, p.size.0, p.size.1, p.scene.as_deref(), now_ns(), Audience::Everyone),
@@ -5241,7 +5278,7 @@ fn seen(st: &State) -> (std::collections::HashSet<u64>, HashMap<u64, (u32, bool)
     // A frame tap's scene too (the virtual camera showing one source alone), or its sources'
     // new pictures would wait and it would look frozen.
     roots.extend(st.taps.iter().filter_map(|(_, c, _)| c.scene.as_deref()));
-    for p in st.previews.values().filter(|p| !p.paused) {
+    for p in st.previews.values().filter(|p| !p.at_rest()) {
         roots.extend(p.scene.as_deref());
         if let Some(mv) = &p.multiview {
             roots.extend(mv.boxes.iter().filter_map(|(b, _)| b.scene.as_deref()));
@@ -7524,7 +7561,14 @@ mod tests {
     }
 
     fn some_preview() -> Preview {
-        Preview { look: Default::default(), scene: None, size: (640, 360), multiview: None, paused: false }
+        Preview {
+            look: Default::default(),
+            scene: None,
+            size: (640, 360),
+            multiview: None,
+            paused: false,
+            hidden: false,
+        }
     }
 
     #[test]
@@ -7610,6 +7654,96 @@ mod tests {
         let waited = std::cell::Cell::new(false);
         wait_while_paused_with(&paused, &stop, &wake, || waited.set(true));
         assert!(!waited.get(), "an unpaused thread does not wait");
+    }
+
+    /// A preview whose window can't be seen (minimised, covered) rests as in Performance mode and
+    /// draws again the moment it is shown, while the engine's frames (what streams and recordings
+    /// are made of) go on. The two reasons are apart: showing the window never lets go of
+    /// Performance mode, and hiding it never sets it. What a resting preview showed is not
+    /// something the engine draws for it.
+    #[test]
+    fn a_hidden_preview_rests_and_wakes_at_once_and_performance_mode_is_untouched() {
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 64, height: 64, rgba: [9, 9, 9, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+        e.set_source(3, SourceKind::Color { width: 64, height: 64, rgba: [90, 9, 9, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Aux", vec![SceneItem::new(3, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let mut view = some_preview();
+        view.scene = Some("Aux".into());
+        e.lock().previews.insert(7, view);
+        // Stands in for the preview's thread: a "draw" each time round, waiting while at rest.
+        let signal = Arc::new(PreviewSignal {
+            resize: Arc::new(crate::preview::PendingResize::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
+        });
+        let draws = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let thread = {
+            let (sig, draws) = (signal.clone(), draws.clone());
+            std::thread::spawn(move || {
+                while !sig.stop.load(Ordering::Acquire) {
+                    wait_while_paused_or_resizing_with(&sig.paused, &sig.resize, &sig.stop, &sig.wake, || {
+                        let _ = parked_tx.send(());
+                    });
+                    if sig.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    draws.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        e.preview_threads().insert(7, PreviewThread { signal, thread });
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < until, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let at = || draws.load(Ordering::SeqCst);
+        let frames = || e.stats().frames;
+        let seen_aux = || seen(&e.lock()).0.contains(&3);
+        wait("it draws", &|| at() > 5);
+        assert!(seen_aux(), "its scene is shown while it draws");
+
+        // The window goes away: it parks, nothing draws, its scene is not kept alive for it.
+        e.set_preview_hidden(7, true);
+        parked_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("it parked"));
+        let rested = at();
+        let engine_frames = frames();
+        wait("the engine's own frames go on", &|| frames() > engine_frames + 3);
+        assert_eq!(at(), rested, "nothing drawn for a window nobody sees");
+        assert_eq!((e.preview_hidden(7), e.preview_paused(7)), (Some(true), Some(false)), "not Performance mode");
+        assert!(!seen_aux(), "a hidden preview's scene is not drawn for it");
+
+        // Performance mode is on meanwhile; the window coming back does not let go of it.
+        e.set_preview_paused(7, true);
+        e.set_preview_hidden(7, false);
+        assert_eq!((e.preview_hidden(7), e.preview_paused(7)), (Some(false), Some(true)));
+        assert_eq!(at(), rested, "Performance mode still holds it");
+        assert!(!seen_aux());
+
+        // Let go of Performance mode and hide again: then showing is what brings it back.
+        e.set_preview_paused(7, false);
+        wait("it draws again", &|| at() > rested + 5);
+        assert!(seen_aux());
+        e.set_preview_hidden(7, true);
+        parked_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("it parked again"));
+        let rested = at();
+        e.set_preview_hidden(7, false);
+        wait("shown, it is back at once", &|| at() > rested + 5);
+        assert_eq!(e.preview_paused(7), Some(false), "Performance mode was never set");
+
+        // An unknown preview changes nothing.
+        e.set_preview_hidden(99, true);
+        assert_eq!(e.preview_hidden(99), None);
+        e.stop_preview(7);
     }
 
     #[test]
@@ -10469,6 +10603,7 @@ mod tests {
                 size: (640, 360),
                 multiview: None,
                 paused: false,
+                hidden: false,
             },
         );
     }
