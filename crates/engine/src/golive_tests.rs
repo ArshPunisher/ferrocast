@@ -1641,8 +1641,12 @@ async fn light_hub_destination_checks_light_hub_rules_and_eb_is_exempt() {
     assert!(twitch.rules.is_empty(), "Twitch EB must be exempt from legacy 6,000 limit: {:?}", twitch.rules);
     assert!(twitch.issues.is_empty(), "{:?}", twitch.issues);
 
-    // Turning EB off exposes C-2 structured rule data against main hub's 12,000 kbps.
+    // Turning EB off exposes C-2 structured rule data against main hub's 12,000 kbps: judged on
+    // an average, so it takes 10+ s of the stream being over (the clock is moved on).
     e.set_golive_enhanced("twitch", false).await.unwrap();
+    let v = e.golive_view().await;
+    assert!(v.destinations.iter().find(|d| d.id == "twitch").unwrap().issues.is_empty(), "not on one reading");
+    e.golive().rate_skew_ms.fetch_add(12_000, std::sync::atomic::Ordering::Relaxed);
     let v = e.golive_view().await;
     let twitch = v.destinations.iter().find(|d| d.id == "twitch").unwrap();
     assert_eq!(twitch.issues.len(), 1);
@@ -2154,6 +2158,9 @@ async fn a_cap_that_could_not_be_applied_is_not_claimed_and_hides_nothing() {
     let twitch = |v: &crate::golive::GoLiveView| v.destinations.iter().find(|d| d.id == "twitch").cloned().unwrap();
     let v = e.golive_view().await;
     assert_eq!(twitch(&v).capped, None, "not claimed");
+    assert!(twitch(&v).issues.is_empty(), "one reading over the line is not over");
+    e.golive().rate_skew_ms.fetch_add(12_000, std::sync::atomic::Ordering::Relaxed);
+    let v = e.golive_view().await;
     assert_eq!(twitch(&v).issues.len(), 1, "{:?}", twitch(&v).issues);
     assert_eq!(twitch(&v).issues[0].code, ferrocast_golive::probe::RuleCode::Bitrate);
     // Applied again (the recording stopped): held, as before.

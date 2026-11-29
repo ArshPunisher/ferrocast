@@ -765,6 +765,11 @@ pub(crate) struct GoLive {
     cached_host_budget: RwLock<Option<crate::studio_host::HostBudgetInfo>>,
     /// Latest per-group telemetry from [`StudioHost::group_stats`] while Studio is streaming.
     cached_group_stats: Mutex<Option<serde_json::Value>>,
+    /// Each destination's measured rate, judged on an average with hysteresis (not one reading).
+    rate_judges: Mutex<HashMap<String, probe::RateJudge>>,
+    /// Tests: how far the rate judge's clock has been moved on (ms), to judge 10 s of a stream at once.
+    #[cfg(test)]
+    pub(crate) rate_skew_ms: std::sync::atomic::AtomicU64,
     /// Direct Hub encode groups currently started on [`StudioHost`].
     active_groups: Mutex<HashMap<GroupId, crate::studio_host::EncodeGroupSpec>>,
     /// Destination IDs currently executing or queued for a mid-stream quality switch (`409` guard + per-dest cancel token).
@@ -1006,6 +1011,9 @@ impl Default for GoLive {
             studio_video: Mutex::new(None),
             cached_host_budget: RwLock::new(None),
             cached_group_stats: Mutex::new(None),
+            rate_judges: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            rate_skew_ms: std::sync::atomic::AtomicU64::new(0),
             active_groups: Mutex::new(HashMap::new()),
             switching: Mutex::new(HashMap::new()),
             orphaned_groups: Mutex::new(std::collections::HashSet::new()),
@@ -1024,6 +1032,19 @@ impl Default for GoLive {
 }
 
 impl GoLive {
+    /// The clock the rate judge reads (a test moves it on).
+    fn rate_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        {
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(self.rate_skew_ms.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            std::time::Instant::now()
+        }
+    }
+
     pub(crate) fn active_switching_ids(&self) -> std::collections::HashSet<String> {
         lock(&self.switching).iter().filter(|(_, s)| s.active).map(|(id, _)| id.clone()).collect()
     }
@@ -2164,7 +2185,18 @@ impl Engine {
                         }),
                     ),
                 };
-                let dest_stats = self.resolve_hub_for_destination(d, Some(&plan)).1.stats();
+                let mut dest_stats = self.resolve_hub_for_destination(d, Some(&plan)).1.stats();
+                // The bitrate rule judges a 15 s average with hysteresis, so one busy moment
+                // doesn't flash a warning on and off.
+                if let Some(max) = probe::rule_max_kbps(d.kind) {
+                    let mut judges = lock(&g.rate_judges);
+                    if d.enabled {
+                        dest_stats.kbps =
+                            judges.entry(d.id.clone()).or_default().judge(g.rate_now(), dest_stats.kbps, max);
+                    } else {
+                        judges.remove(&d.id);
+                    }
+                }
                 let mut issues =
                     if d.enabled { probe::rules_structured(&dest_stats, d.kind, d.enhanced) } else { Vec::new() };
                 let sends = destination_sends(&cfg, &failing, d);

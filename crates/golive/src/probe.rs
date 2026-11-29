@@ -1097,6 +1097,16 @@ pub fn capped_info(
 
 /// Structured rules broken by a live stream against platform `s`. Unknown numbers are skipped;
 /// Twitch Enhanced Broadcasting (`enhanced == true`) is exempt from the legacy 6,000 kbps check.
+/// The rate a platform's rule judges the measured stream against (its published limit), if it has one.
+pub fn rule_max_kbps(s: Service) -> Option<u32> {
+    match s {
+        Service::Twitch => Some(6_000),
+        Service::Youtube => Some(51_000),
+        Service::Kick => Some(8_000),
+        Service::Custom => None,
+    }
+}
+
 pub fn rules_structured(stats: &StreamStats, s: Service, enhanced: bool) -> Vec<RuleNotice> {
     if enhanced && s == Service::Twitch {
         return Vec::new();
@@ -1149,6 +1159,53 @@ pub fn rules_structured(stats: &StreamStats, s: Service, enhanced: bool) -> Vec<
         });
     }
     out
+}
+
+/// Judges whether a stream is over its platform's rate from a rolling average, not one reading:
+/// a two-second window of a busy scene can read 500 kbps over while the stream is fine. The
+/// average is over [`RateJudge::WINDOW`]; it says "over" once that average is more than
+/// [`RateJudge::SLACK_KBPS`] over the limit (after at least [`RateJudge::MIN_SPAN`] of readings)
+/// and keeps saying it until the average is back within [`RateJudge::CLEAR_KBPS`] of it, so a
+/// rate hovering at the line does not flap.
+#[derive(Debug, Clone, Default)]
+pub struct RateJudge {
+    samples: std::collections::VecDeque<(std::time::Instant, u32)>,
+    over: bool,
+}
+
+impl RateJudge {
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+    pub const MIN_SPAN: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How far over the limit the average must be to say over (the measured rate counts audio
+    /// and the container, as [`rules_structured`] does).
+    pub const SLACK_KBPS: u32 = 400;
+    /// How close to the limit the average must fall to stop saying it.
+    pub const CLEAR_KBPS: u32 = 200;
+
+    /// One reading (`kbps` 0 means nothing is being sent: the history starts again). Returns the
+    /// rate to judge against `max_kbps`: the average while it counts as over, else the average
+    /// held at the limit, so nothing over is reported until it really is.
+    pub fn judge(&mut self, now: std::time::Instant, kbps: u32, max_kbps: u32) -> u32 {
+        if kbps == 0 {
+            self.samples.clear();
+            self.over = false;
+            return 0;
+        }
+        self.samples.push_back((now, kbps));
+        while self.samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Self::WINDOW) {
+            self.samples.pop_front();
+        }
+        let avg = (self.samples.iter().map(|(_, k)| u64::from(*k)).sum::<u64>() / self.samples.len() as u64) as u32;
+        let span = self.samples.front().map_or(std::time::Duration::ZERO, |(t, _)| now.duration_since(*t));
+        if self.over {
+            if avg <= max_kbps + Self::CLEAR_KBPS {
+                self.over = false;
+            }
+        } else if avg > max_kbps + Self::SLACK_KBPS && span >= Self::MIN_SPAN {
+            self.over = true;
+        }
+        if self.over { avg } else { avg.min(max_kbps) }
+    }
 }
 
 /// Each platform's rules, held against the stream OBS really sends. Unknown numbers (not
@@ -1791,5 +1848,42 @@ mod tests {
         let fitted = fit(&main_cbr, Some(&kick_lim), &q, false).unwrap();
         assert!(!fitted.separate_encode, "matching CBR Custom must share main instead of splitting strict_cbr");
         assert_eq!(fitted.key, main_cbr.as_key());
+    }
+
+    /// One busy 2 s reading over the line is not "over"; a stream that stays over for 10 s is, and
+    /// it stays said until the average is back near the limit (no flapping).
+    #[test]
+    fn the_rate_is_judged_on_an_average_with_hysteresis() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut j = RateJudge::default();
+        let max = 6_000;
+        // A steady 5,900 with one 7,000 burst: never over.
+        let mut seen_over = false;
+        for s in 0..30u64 {
+            let k = if s == 12 { 7_000 } else { 5_900 };
+            seen_over |= j.judge(at(s), k, max) > max + 400;
+        }
+        assert!(!seen_over, "one burst is not over");
+        // Steadily 6,600: over once 10 s of it are in, and not before.
+        let mut j = RateJudge::default();
+        let first_over = (0..40u64).find(|s| j.judge(at(*s), 6_600, max) > max + 400);
+        assert!(first_over.is_some_and(|s| (10..=11).contains(&s)), "{first_over:?}");
+        // Back to about 6,150: the average falls to the limit's side only after it has moved
+        // (hysteresis), then it stays quiet, and a 6,350 reading does not bring it back.
+        let mut flips = 0;
+        let mut was = true;
+        for s in 40..120u64 {
+            let k = if s % 2 == 0 { 6_350 } else { 5_950 };
+            let now_over = j.judge(at(s), k, max) > max + 400;
+            if now_over != was {
+                flips += 1;
+                was = now_over;
+            }
+        }
+        assert!(flips <= 1, "it cleared once and stayed clear: {flips}");
+        assert!(!was);
+        // Nothing sent: the history starts again.
+        assert_eq!(j.judge(at(130), 0, max), 0);
     }
 }
