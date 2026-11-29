@@ -989,9 +989,17 @@ fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) {
     let usb = unsafe { device.transportType() == USB_TRANSPORT };
     let Some(i) = pick_format_for(&list, spec.size, spec.fps, own, usb) else { return };
     let Some(format) = formats.iter().nth(i) else { return };
+    // `own` is the size the device had when it was first opened by this run: a card left on a
+    // lower mode by an earlier run (or another app) keeps it under "Its own" whatever it could do.
+    let top = list
+        .iter()
+        .filter(|f| f.max_fps + 0.5 >= f64::from(spec.fps.unwrap_or(0)))
+        .max_by_key(|f| u64::from(f.width) * u64::from(f.height));
     tracing::info!(
         asked = ?(spec.size, spec.fps),
+        own = ?own,
         picked = ?list[i],
+        biggest_at_that_rate = ?top.map(|f| (f.width, f.height)),
         usb,
         modes = list.len(),
         "the camera's mode for the size and frame rate asked"
@@ -1552,6 +1560,33 @@ mod tests {
             let want_30 = CMTime::new(1, 30);
             assert_eq!(inside_30.compare(want_30), 0);
         }
+    }
+
+    /// A real USB capture card (MacroSilicon, 28 Nov): 720p and under reach 60 fps, 1080p tops at 50. Asked
+    /// for 60 with no size, it takes the size it had when it was opened (a lower mode left by an
+    /// earlier run keeps it, even at a rate the 1080p mode reaches), else the biggest 16:9-ish one
+    /// that reaches 60.
+    #[test]
+    fn a_usb_capture_card_asked_for_60_with_no_size() {
+        use super::{Format, pick_format_for};
+        use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as nv12;
+        let m = |width, height, max_fps| Format { width, height, max_fps, fourcc: nv12 };
+        let card = [
+            m(640, 480, 60.0),
+            m(1024, 768, 60.0),
+            m(1280, 720, 60.0),
+            m(1360, 768, 60.0),
+            m(1920, 1080, 50.0),
+            m(2560, 1440, 30.0),
+        ];
+        let size_of = |i: Option<usize>| i.map(|i| (card[i].width, card[i].height));
+        // Left at 720p by an earlier run: stays there, at 60 and at 30.
+        assert_eq!(size_of(pick_format_for(&card, None, Some(60), Some((1280, 720)), true)), Some((1280, 720)));
+        assert_eq!(size_of(pick_format_for(&card, None, Some(30), Some((1280, 720)), true)), Some((1280, 720)));
+        // Opened at its 1080p: 60 isn't reached there, so the biggest mode of the shape that is.
+        assert_eq!(size_of(pick_format_for(&card, None, Some(60), Some((1920, 1080)), true)), Some((1360, 768)));
+        assert_eq!(size_of(pick_format_for(&card, None, Some(50), Some((1920, 1080)), true)), Some((1920, 1080)));
+        assert_eq!(size_of(pick_format_for(&card, None, Some(30), Some((1920, 1080)), true)), Some((1920, 1080)));
     }
 
     #[test]
