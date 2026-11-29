@@ -3745,11 +3745,7 @@ impl Engine {
     /// picture, or is hidden by the host) until `paused` is false again. The outputs (stream,
     /// recording, replay, virtual camera) are never touched. An unknown id changes nothing.
     pub fn set_preview_paused(&self, id: u64, paused: bool) {
-        let rest = self.lock().previews.get_mut(&id).map(|p| {
-            p.paused = paused;
-            p.at_rest()
-        });
-        self.rest_preview_thread(id, rest);
+        self.change_preview_rest(id, |p| p.paused = paused);
     }
 
     /// A preview's window can't be seen (`hidden`: minimised, covered, on another desktop, in
@@ -3758,11 +3754,7 @@ impl Engine {
     /// undoes the other. No output (stream, recording, replay, virtual camera) is touched.
     /// An unknown id changes nothing.
     pub fn set_preview_hidden(&self, id: u64, hidden: bool) {
-        let rest = self.lock().previews.get_mut(&id).map(|p| {
-            p.hidden = hidden;
-            p.at_rest()
-        });
-        self.rest_preview_thread(id, rest);
+        self.change_preview_rest(id, |p| p.hidden = hidden);
     }
 
     /// Whether a preview is resting because its window can't be seen (None: no such preview).
@@ -3770,9 +3762,15 @@ impl Engine {
         self.lock().previews.get(&id).map(|p| p.hidden)
     }
 
-    /// Puts a preview's thread to rest (or wakes it): `rest` is whether either reason holds.
-    fn rest_preview_thread(&self, id: u64, rest: Option<bool>) {
-        let Some(rest) = rest else { return };
+    /// Changes one of a preview's two reasons to rest and puts its thread to rest (or wakes it) by
+    /// both: the state and the thread's flag change under the engine's lock, so two changes made
+    /// at once can't leave the flag with what the earlier one worked out (both reasons clear,
+    /// the thread still asleep).
+    fn change_preview_rest(&self, id: u64, change: impl FnOnce(&mut Preview)) {
+        let mut st = self.lock();
+        let Some(p) = st.previews.get_mut(&id) else { return };
+        change(p);
+        let rest = p.at_rest();
         if let Some(t) = self.preview_threads().get(&id) {
             t.signal.paused.store(rest, Ordering::Release);
             wake_preview(&t.signal.wake);
