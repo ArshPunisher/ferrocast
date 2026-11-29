@@ -5,6 +5,26 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 3.8.2
+
+A much smoother stream, separate vertical sound, one Apply for your platforms, and the filter
+sliders back as they were.
+
+- **Smoother streams**: overlays and browser sources that nothing is showing no longer get drawn
+  in the background, and browser sources never run faster than your canvas. On a busy scene this
+  cut Ferrocast's CPU by more than half and stopped the missed frames. Previews also rest while the
+  window is minimised or covered, and videos nobody is showing stop making pictures.
+- **Vertical has its own sound**: the vertical stream mixes its own scene's sounds (plus anything
+  set to play everywhere), with its own faders and mute in the Audio panel on the vertical side.
+- **Your platforms**: change anything for any platform, then one Apply saves it all (Cancel undoes
+  it all). Platforms on "Match main stream" keep your full main quality; when your computer is
+  short of encoders, Twitch's extra smaller versions are dropped first.
+- **Filters**: the sliders look and work as before. The source drawer no longer closes when you
+  click outside it, clicking empty space folds an open filter, and the empty "None yet." line is gone.
+- **Add a source**: camera and capture card tiles show a fresh picture when you open the window.
+- **Fixes**: quitting after a stream no longer says you're live; the Go live list's summary line
+  is gone; and Kick's and Twitch's notes now say exactly which encode they share.
+
 ## 3.8.1
 
 A smoother Studio when you resize, clearer frame stats, and an optional way to send us a crash
