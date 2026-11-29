@@ -1605,7 +1605,7 @@ pub struct AudioChange {
     /// and of the vertical picture; each on its own (the main canvas's PUT only). Switching one
     /// on drops the scene items that showed the sound on that picture. Both off takes the sound
     /// off the channel (it stays as a plain source in the scenes that show it, or is deleted).
-    /// 400 for a sound that is not a global one.
+    /// 422 for a sound that is not a global one.
     #[serde(default)]
     pub global_main: Option<bool>,
     #[serde(default)]
