@@ -7107,6 +7107,9 @@ fn frame(
                         if slot.options.clear_on_media_end && !slot.cleared {
                             media_clear.push(*id);
                             slot.cleared = true;
+                            // Cleared: drawn again, it must not show a last frame it was told to drop.
+                            #[cfg(target_os = "macos")]
+                            m.forget_picture();
                         }
                         if slot.options.close_when_inactive
                             && let Some(old) = slot.player.take()
@@ -11746,6 +11749,107 @@ mod tests {
         let m2 = made();
         std::thread::sleep(Duration::from_millis(800));
         assert!(made() >= m2 + 10, "copying again: {m2} -> {}", made());
+        drop(e);
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    /// A clip that ended while nothing drew it, and whose texture was cleared for it, shows
+    /// nothing when a scene shows it: not even the last frame it held for the moment it is drawn.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clip_that_ended_unseen_and_was_cleared_does_not_flash_its_last_frame() {
+        let Some(ff) = test_ffmpeg() else { return };
+        let Some(e) = engine() else { return };
+        let clip = std::env::temp_dir().join(format!("ferrocore-undrawn-ended-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=0.6"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg made the clip");
+        let opts = crate::ffsrc::MediaOptions {
+            looping: false,
+            restart_on_activate: false,
+            close_when_inactive: false,
+            clear_on_media_end: true,
+            speed_percent: 100,
+            hw_decode: true,
+        };
+        e.set_source(1, SourceKind::Media { path: clip.clone(), options: opts }).unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Off", vec![]);
+        e.set_scene("On", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Off").unwrap_or_else(|x| panic!("{x}"));
+        let until = Instant::now() + Duration::from_secs(10);
+        while e.media_state(1).map(|s| s.0) != Some(crate::media::MediaState::Ended) {
+            assert!(Instant::now() < until, "the clip ended off air");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let the engine clear its texture for it (a frame or two), then show it.
+        std::thread::sleep(Duration::from_millis(300));
+        let made = || {
+            let st = e.lock();
+            match st.sources.get(&1).map(|s| &s.live) {
+                Some(Live::Media(slot)) => slot.player.as_ref().map_or(0, |m| m.pictures_made()),
+                _ => 0,
+            }
+        };
+        let before = made();
+        e.go("On").unwrap_or_else(|x| panic!("{x}"));
+        let mid = (40 * 640 + 40) * 4;
+        let shown = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < shown {
+            if let Ok(px) = e.snapshot() {
+                assert!(px.get(mid).copied().unwrap_or(0) < 100, "the last frame flashed");
+            }
+        }
+        assert_eq!(made(), before, "no picture was made for a clip that has been cleared");
+        drop(e);
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    /// A thumbnail of a scene whose clip nothing draws gets the picture the clip is on now, each
+    /// time it is asked: the clip makes none of its own while it is not drawn.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_thumbnail_of_a_clip_nothing_draws_has_its_picture_as_it_is_now() {
+        let Some(ff) = test_ffmpeg() else { return };
+        let Some(e) = engine() else { return };
+        let clip = std::env::temp_dir().join(format!("ferrocore-undrawn-thumb-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=8"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg made the clip");
+        let opts = crate::ffsrc::MediaOptions {
+            looping: true,
+            restart_on_activate: false,
+            close_when_inactive: false,
+            clear_on_media_end: false,
+            speed_percent: 100,
+            hw_decode: true,
+        };
+        e.set_source(1, SourceKind::Media { path: clip.clone(), options: opts }).unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Off", vec![]);
+        e.set_scene("Thumb", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Off").unwrap_or_else(|x| panic!("{x}"));
+        // Plays off air, its first pictures made.
+        let until = Instant::now() + Duration::from_secs(10);
+        while e.media_state(1).map_or(0, |s| s.1) < 1_000_000_000 {
+            assert!(Instant::now() < until, "it plays off air");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let thumb = |e: &Engine| {
+            e.refresh_scene("Thumb");
+            e.snapshot_scene("Thumb").unwrap_or_else(|x| panic!("{x}"))
+        };
+        let first = thumb(&e);
+        std::thread::sleep(Duration::from_millis(1500));
+        let second = thumb(&e);
+        assert!(first.iter().any(|b| *b != 0), "a picture, not nothing");
+        assert_ne!(first, second, "a second later it is on another frame of the clip");
         drop(e);
         let _ = std::fs::remove_file(&clip);
     }
