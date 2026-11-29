@@ -517,6 +517,27 @@ fn uuid() -> String {
 }
 
 /// dB to OBS's saved volume (a multiplier) and back.
+/// Whether a sound's fader and mute on the vertical canvas's mix follow the main ones: neither
+/// has a value of its own. A setup saved by 3.8.2 with an explicit vertical value is unlinked.
+fn vertical_linked(s: &Value) -> bool {
+    [ferrocore::obs::VERTICAL_VOLUME_KEY, ferrocore::obs::VERTICAL_MUTED_KEY]
+        .iter()
+        .all(|k| s.get(*k).is_none_or(Value::is_null))
+}
+
+/// Gives the vertical fader and mute values of their own, from the main ones where they have
+/// none (so unlinking changes nothing that is heard, and a sound with only one of them set has both).
+fn unlink_vertical(s: &mut Value) {
+    let volume = s.get("volume").and_then(Value::as_f64).unwrap_or(1.0);
+    let muted = s.get("muted").and_then(Value::as_bool).unwrap_or(false);
+    if s.get(ferrocore::obs::VERTICAL_VOLUME_KEY).is_none_or(Value::is_null) {
+        s[ferrocore::obs::VERTICAL_VOLUME_KEY] = json!(volume);
+    }
+    if s.get(ferrocore::obs::VERTICAL_MUTED_KEY).is_none_or(Value::is_null) {
+        s[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(muted);
+    }
+}
+
 fn mul_of(db: f32) -> f64 {
     if db <= -100.0 { 0.0 } else { 10f64.powf(f64::from(db) / 20.0) }
 }
@@ -2638,6 +2659,7 @@ impl Stage {
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| mic_by_default(kind_of(s), name_of(s), device_of(s), channel)),
             shown: true,
+            vertical_linked: vertical_linked(s),
         }
     }
 
@@ -2699,13 +2721,46 @@ impl Stage {
     /// follows the main one).
     pub fn set_volume_vertical(&self, name: &str, volume_db: f32) -> Result<(), StudioError> {
         self.with_source(name, |s| {
+            // A change on the vertical side unlinks it from the main ones, both fader and mute.
+            unlink_vertical(s);
             s[ferrocore::obs::VERTICAL_VOLUME_KEY] = json!(mul_of(volume_db.clamp(-100.0, 26.0)));
         })
     }
 
-    /// The mute of a sound on the vertical canvas's mix.
+    /// The mute of a sound on the vertical canvas's mix (unlinks it from the main one).
     pub fn set_muted_vertical(&self, name: &str, muted: bool) -> Result<(), StudioError> {
-        self.with_source(name, |s| s[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(muted))
+        self.with_source(name, |s| {
+            unlink_vertical(s);
+            s[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(muted);
+        })
+    }
+
+    /// Links a sound's vertical fader and mute to the main ones again (`linked`: they follow
+    /// the main ones from now, so the main values are the vertical ones), or unlinks them (the
+    /// vertical ones stay where the main ones are now).
+    pub fn set_vertical_linked(&self, name: &str, linked: bool) -> Result<(), StudioError> {
+        self.with_source(name, |s| {
+            if linked {
+                if let Some(o) = s.as_object_mut() {
+                    o.remove(ferrocore::obs::VERTICAL_VOLUME_KEY);
+                    o.remove(ferrocore::obs::VERTICAL_MUTED_KEY);
+                }
+            } else {
+                unlink_vertical(s);
+            }
+        })
+    }
+
+    /// Mutes or unmutes a sound everywhere: the main mix and the vertical one (what the mute
+    /// shortcut and OBS's mute requests mean). A linked one follows the main mute by itself; an
+    /// unlinked one gets its own mute set too, and stays unlinked.
+    pub fn set_muted_everywhere(&self, name: &str, muted: bool) -> Result<(), StudioError> {
+        self.with_source(name, |s| {
+            s["muted"] = json!(muted);
+            if !vertical_linked(s) {
+                s[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(muted);
+            }
+        })
     }
 
     /// Push-to-talk (`talk`) or push-to-mute on or off for a sound, and its release delay (OBS's
@@ -10713,16 +10768,108 @@ mod tests {
         let (vol, _) = get(false, "Mic").unwrap_or_else(|| panic!("Mic"));
         assert!((vol + 3.0).abs() < 0.01, "main fader untouched: {vol}");
         assert_eq!(get(false, "Music").map(|m| m.1), Some(false), "main mute untouched");
-        // A main move after that leaves the vertical one where it was (it is its own now), and the
-        // one never touched keeps following.
+        // A main move after that leaves the vertical one where it was (it is its own now: a change
+        // on the vertical side unlinks both its fader and its mute), and the one never touched
+        // keeps following.
         ok(s.set_volume("Mic", -6.0));
-        ok(s.set_volume("Music", -9.0));
+        ok(s.add_source("Main", "ffmpeg_source", "Loop", &json!({ "local_file": "/no/such2.mp4" }), false));
+        ok(s.set_volume("Loop", -9.0));
         assert!((get(true, "Mic").map_or(0.0, |m| m.0) + 12.0).abs() < 0.01);
-        assert!((get(true, "Music").map_or(0.0, |m| m.0) + 9.0).abs() < 0.01, "follows main: no fader of its own");
-        // The saved collection carries the keys the engine reads.
+        assert!((get(true, "Loop").map_or(0.0, |m| m.0) + 9.0).abs() < 0.01, "follows main: no fader of its own");
+        // The saved collection carries the keys the engine reads, both once it is unlinked.
         let mic = ok(s.source("Mic"));
         assert!(mic.get(ferrocore::obs::VERTICAL_VOLUME_KEY).is_some(), "kept in the source: {mic}");
-        assert!(mic.get(ferrocore::obs::VERTICAL_MUTED_KEY).is_none(), "never set, never written");
+        assert_eq!(mic.get(ferrocore::obs::VERTICAL_MUTED_KEY), Some(&json!(false)), "its mute taken from main: {mic}");
+        let loop_ = ok(s.source("Loop"));
+        assert!(loop_.get(ferrocore::obs::VERTICAL_VOLUME_KEY).is_none(), "never set, never written");
+        assert!(loop_.get(ferrocore::obs::VERTICAL_MUTED_KEY).is_none(), "never set, never written");
+    }
+
+    /// Rule 7: a sound's vertical fader and mute start linked to the main ones; a change on the
+    /// vertical side unlinks both (the other keeps what was heard); linking again copies the main
+    /// values back; a 3.8.2 setup with one explicit vertical value loads unlinked. The state is in
+    /// the saved source, so it persists.
+    #[test]
+    fn a_sounds_vertical_side_starts_linked_unlinks_on_a_change_and_links_again() {
+        let s = stage();
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Mic", &json!({})))));
+        let row = |vertical: bool| {
+            ok(s.audio_on("Main", vertical))
+                .into_iter()
+                .find(|a| a.name == "Mic")
+                .map(|a| (a.volume_db, a.muted, a.vertical_linked))
+                .unwrap_or_else(|| panic!("Mic"))
+        };
+        assert!(row(false).2 && row(true).2, "new: linked, on either list");
+        // Linked: a main change shows on the vertical side too.
+        ok(s.set_volume("Mic", -6.0));
+        assert!((row(true).0 + 6.0).abs() < 0.01);
+        // A vertical fader move unlinks, and the mute is kept as it was heard (main's).
+        ok(s.set_volume_vertical("Mic", -15.0));
+        assert!(!row(true).2 && !row(false).2);
+        assert!((row(true).0 + 15.0).abs() < 0.01 && !row(true).1);
+        ok(s.set_muted("Mic", true));
+        assert!(!row(true).1, "unlinked: main's mute no longer moves it");
+        // Linking again copies the main values back (it follows them).
+        ok(s.set_vertical_linked("Mic", true));
+        assert_eq!((row(true).2, row(true).1), (true, true));
+        assert!((row(true).0 + 6.0).abs() < 0.01, "main's fader again: {}", row(true).0);
+        let src = ok(s.source("Mic"));
+        assert!(
+            src.get(ferrocore::obs::VERTICAL_VOLUME_KEY).is_none()
+                && src.get(ferrocore::obs::VERTICAL_MUTED_KEY).is_none()
+        );
+        // Unlinking by itself keeps what is heard now.
+        ok(s.set_vertical_linked("Mic", false));
+        ok(s.set_volume("Mic", -20.0));
+        assert!(!row(true).2);
+        assert!((row(true).0 + 6.0).abs() < 0.01 && row(true).1, "kept where main was: {:?}", row(true));
+        // A 3.8.2 collection with one explicit value (a mute) and the rest following: unlinked,
+        // and the fader it never set still follows main until it is moved.
+        let old = stage();
+        ok(old.set_channel(3, Some(("coreaudio_input_capture", "Mic", &json!({})))));
+        ok(old.with_source("Mic", |m| m[ferrocore::obs::VERTICAL_MUTED_KEY] = json!(true)));
+        let got = ok(old.audio_on("Main", true)).into_iter().find(|a| a.name == "Mic").unwrap_or_else(|| panic!("Mic"));
+        assert!(!got.vertical_linked && got.muted, "explicit value: unlinked");
+        ok(old.set_volume("Mic", -4.0));
+        let got = ok(old.audio_on("Main", true)).into_iter().find(|a| a.name == "Mic").unwrap_or_else(|| panic!("Mic"));
+        assert!((got.volume_db + 4.0).abs() < 0.01, "its fader still follows main: {}", got.volume_db);
+    }
+
+    /// Rule 8: the mute shortcut and OBS's mute mute a sound everywhere and unmute it likewise,
+    /// whether its vertical side is linked or not, and never change the link.
+    #[test]
+    fn muting_everywhere_mutes_the_main_and_the_vertical_mix_and_keeps_the_link() {
+        let s = stage();
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Mic", &json!({})))));
+        ok(s.set_channel(4, Some(("coreaudio_input_capture", "Aux", &json!({})))));
+        let row = |name: &str, vertical: bool| {
+            ok(s.audio_on("Main", vertical))
+                .into_iter()
+                .find(|a| a.name == name)
+                .map(|a| (a.muted, a.vertical_linked))
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        // Mic is linked, Aux unlinked with its own fader.
+        ok(s.set_volume_vertical("Aux", -10.0));
+        for name in ["Mic", "Aux"] {
+            ok(s.set_muted_everywhere(name, true));
+            assert!(row(name, false).0 && row(name, true).0, "{name}: muted on both");
+        }
+        assert!(row("Mic", true).1, "Mic stays linked");
+        assert!(!row("Aux", true).1, "Aux stays unlinked");
+        let aux = ok(s.source("Aux"));
+        assert!(
+            (aux[ferrocore::obs::VERTICAL_VOLUME_KEY].as_f64().unwrap_or(0.0) - 10f64.powf(-10.0 / 20.0)).abs() < 1e-3,
+            "its fader is as it was"
+        );
+        for name in ["Mic", "Aux"] {
+            ok(s.set_muted_everywhere(name, false));
+            assert!(!row(name, false).0 && !row(name, true).0, "{name}: heard on both");
+        }
+        // The main mute alone (the API) leaves an unlinked vertical one where it was.
+        ok(s.set_muted("Aux", true));
+        assert!(row("Aux", false).0 && !row("Aux", true).0);
     }
 
     /// The live watch judges only microphones: a capture card's sound (the owner's "USB2 Digital

@@ -274,6 +274,10 @@ pub struct AudioInfo {
     /// Whether it is on air in this scene: its item and every scene item above it are shown. A
     /// hidden one makes no sound (nothing is mixed), so it is never judged dead or quiet.
     pub shown: bool,
+    /// Whether the sound's fader and mute on the vertical canvas's mix follow the main ones (a
+    /// new sound's do; moving or muting it on the vertical side unlinks it, and linking it again
+    /// copies the main values back). The same on either canvas's list: it is the sound's own.
+    pub vertical_linked: bool,
 }
 
 /// A source and the scenes it's in.
