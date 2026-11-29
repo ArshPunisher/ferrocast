@@ -6795,9 +6795,16 @@ fn soonest_quick_retry(state: &Mutex<State>) -> Option<u64> {
         .min()
 }
 
-/// Frames a canvas waits for at most before the loop waits for the card: two (33 ms at 60
-/// fps), as OBS keeps its staging surfaces.
-pub(crate) const IN_FLIGHT: usize = 2;
+/// Frames a canvas waits for at most before the loop waits for the card: three (50 ms at 60 fps).
+/// OBS keeps two, but 29 Nov's live stream showed the card stalling 18-25 ms in bursts (the
+/// preview's presents and the web pages' snapshots share its queue, `preview_present` p99 35 ms)
+/// while a frame is drawn in 2-4 ms: with two in flight each stall blocked the render thread
+/// (`forced_gpu_waits` in the frame-stage log) and a frame was missed. A third absorbs a stall
+/// of up to about two frame times; the stream goes out one frame later, never fewer frames.
+pub(crate) const IN_FLIGHT: usize = 3;
+// The stall the card is allowed (about two frame times at 60 fps) is what the bursts of 29 Nov
+// asked for; going back to two would block the render thread on each again.
+const _: () = assert!(IN_FLIGHT >= 3);
 
 /// One frame time's work on its way out: its pictures coming back from the card, its sound, and
 /// the outputs and taps there were then (one started later doesn't get this frame's sound
