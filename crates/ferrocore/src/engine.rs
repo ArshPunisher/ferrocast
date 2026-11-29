@@ -204,6 +204,11 @@ impl Feed {
         !self.0.idle.load(Ordering::Acquire) || self.0.owed.load(Ordering::Acquire)
     }
 
+    /// Whether the engine has said nothing draws this source (what it is handed is only kept).
+    fn is_idle(&self) -> bool {
+        self.0.idle.load(Ordering::Acquire)
+    }
+
     /// Asks for one fresh picture even though nothing draws the source (a thumbnail of it, a
     /// changed address or size): it's wanted until one arrives. False when that isn't needed
     /// (pictures are wanted anyway, and come).
@@ -4114,10 +4119,12 @@ impl Engine {
             let held = frozen(&st).contains(&id);
             if let Some(src) = st.sources.get_mut(&id)
                 && !(held && src.sent > 0)
-                && let Some(f) = src.pending.take().or_else(|| match &src.live {
-                    Live::Fed(feed) | Live::Series { feed, .. } => feed.take_fresh(),
+                && let Some(f) = match &src.live {
+                    // Newer than what was kept, when nothing draws it (a drawn one is the loop's).
+                    Live::Fed(feed) if feed.is_idle() => feed.take_fresh().inspect(|_| src.pending = None),
                     _ => None,
-                })
+                }
+                .or_else(|| src.pending.take())
             {
                 src.pending_since = 0;
                 if f.send(&self.gpu, id) {
@@ -5188,8 +5195,10 @@ fn send_pending(st: &mut State, gpu: &Compositor) {
             src.pending_since = 0;
             continue;
         }
-        // What an outside source (a web page) handed in since the loop last looked is newer.
-        if let Live::Fed(feed) | Live::Series { feed, .. } = &src.live
+        // What an outside source (a web page) nothing draws handed in since the loop last looked
+        // is newer. One that is drawn is the loop's (its Video Delay, its freeze).
+        if let Live::Fed(feed) = &src.live
+            && feed.is_idle()
             && let Some(fresh) = feed.take_fresh()
         {
             src.pending = Some(fresh);
@@ -5210,7 +5219,9 @@ fn owe_pictures(st: &State, ids: &std::collections::HashSet<u64>) -> Vec<Feed> {
     ids.iter()
         .filter(|id| !shown.contains(id))
         .filter_map(|id| match st.sources.get(id).map(|s| &s.live) {
-            Some(Live::Fed(f) | Live::Series { feed: f, .. }) => Some(f.clone()),
+            // Not a slideshow or playlist: they make pictures on their own timeline and ignore
+            // `wanted`, so a picture asked of one could be seconds away.
+            Some(Live::Fed(f)) => Some(f.clone()),
             _ => None,
         })
         .filter(Feed::owe_picture)
@@ -5226,10 +5237,17 @@ fn scene_sources(st: &State, name: &str) -> std::collections::HashSet<u64> {
 
 /// What one scene item draws: its source, or what a group (a scene inside) holds.
 fn item_sources(st: &State, it: &SceneItem) -> std::collections::HashSet<u64> {
-    match &it.scene {
+    let mut out = match &it.scene {
         Some(inner) => scene_sources(st, inner),
         None => std::iter::once(it.source).collect(),
+    };
+    // Its mask and cutout pictures too.
+    for e in &it.effects {
+        if let Effect::Mask { image, .. } | Effect::Cutout { mask: image, .. } = e {
+            out.insert(*image);
+        }
     }
+    out
 }
 
 /// How long a thumbnail waits for the fresh picture it asked a web page for (a snapshot of a page
@@ -10419,6 +10437,25 @@ mod tests {
         // A scene change moves what's drawn.
         e.go("Other").unwrap_or_else(|x| panic!("{x}"));
         assert_eq!(drawn(&e), ids(&[7]));
+    }
+
+    /// A thumbnail of one item asks for what it draws: its source, its mask and cutout pictures,
+    /// and what a group holds.
+    #[test]
+    fn what_an_item_draws_includes_its_mask_and_its_group() {
+        let Some(e) = engine() else { return };
+        fed_sources(&e, 1..=4);
+        let mut masked = SceneItem::new(1, Placement::default());
+        masked.effects = vec![Effect::Mask { kind: crate::MaskKind::Alpha, image: 2, rgba: [1.0; 4], stretch: true }];
+        let mut group = SceneItem::new(0, Placement::default());
+        group.scene = Some("Grp".into());
+        group.group = Some((320, 180));
+        group.effects = vec![Effect::Mask { kind: crate::MaskKind::Alpha, image: 4, rgba: [1.0; 4], stretch: true }];
+        e.set_scene("Grp", vec![SceneItem::new(3, Placement::default())]);
+        let ids = |v: &[u64]| v.iter().copied().collect::<std::collections::HashSet<_>>();
+        let st = e.lock();
+        assert_eq!(item_sources(&st, &masked), ids(&[1, 2]));
+        assert_eq!(item_sources(&st, &group), ids(&[3, 4]));
     }
 
     /// A page nothing shows isn't photographed (each snapshot costs the web engine's graphics
