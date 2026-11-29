@@ -464,6 +464,82 @@ fn drop_unused(d: &mut Value) {
     list.retain(|s| scene(s) || used.contains(name_of(s)));
 }
 
+/// Writes where a global channel plays Everywhere (see [`ferrocore::obs::EVERYWHERE_KEY`]):
+/// nothing is kept for both pictures, the way every older collection has it.
+fn write_everywhere(src: &mut Value, main: bool, vertical: bool) {
+    let Some(o) = src.as_object_mut() else { return };
+    if main && vertical {
+        o.remove(ferrocore::obs::EVERYWHERE_KEY);
+    } else {
+        o.insert(ferrocore::obs::EVERYWHERE_KEY.into(), json!({ "main": main, "vertical": vertical }));
+    }
+}
+
+/// The scenes and groups that belong to the vertical picture: its scenes, and the groups and
+/// scenes they show.
+fn vertical_homes(d: &Value) -> std::collections::HashSet<String> {
+    let mut homes: std::collections::HashSet<String> = d
+        .pointer("/ferrocast/vertical/scene_order")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("name").and_then(Value::as_str).map(String::from))
+        .collect();
+    let sources = d.get("sources").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut todo: Vec<String> = homes.iter().cloned().collect();
+    while let Some(h) = todo.pop() {
+        let Some(home) = sources.iter().find(|s| is_scene(s) && name_of(s) == h) else { continue };
+        for it in home.pointer("/settings/items").and_then(Value::as_array).into_iter().flatten() {
+            let n = name_of(it);
+            if sources.iter().any(|s| is_scene(s) && name_of(s) == n) && homes.insert(n.to_string()) {
+                todo.push(n.to_string());
+            }
+        }
+    }
+    homes
+}
+
+/// Takes every scene item showing the source `name` out of the scenes (and groups) of one
+/// picture (`Some(true)` vertical, `Some(false)` main) or of both (None).
+fn remove_items_named(d: &mut Value, name: &str, only: Option<bool>) {
+    let tall = vertical_homes(d);
+    let Some(list) = d.get_mut("sources").and_then(Value::as_array_mut) else { return };
+    for home in list.iter_mut().filter(|s| is_scene(s)) {
+        if only.is_some_and(|v| v != tall.contains(name_of(home))) {
+            continue;
+        }
+        if let Some(items) = home.pointer_mut("/settings/items").and_then(Value::as_array_mut) {
+            items.retain(|i| name_of(i) != name);
+        }
+    }
+}
+
+/// Whether any scene or group still shows the source `name`.
+fn shown_by_a_scene(d: &Value, name: &str) -> bool {
+    d.get("sources").and_then(Value::as_array).into_iter().flatten().filter(|s| is_scene(s)).any(|s| {
+        s.pointer("/settings/items").and_then(Value::as_array).is_some_and(|i| i.iter().any(|i| name_of(i) == name))
+    })
+}
+
+/// A global channel's new switches, once set: on one picture or both it stays where it is; on
+/// neither it is no channel any more: a plain source of the scenes that still show it, or gone
+/// when none does (a source nothing uses is not kept).
+fn settle_channel(d: &mut Value, key: &str, main: bool, vertical: bool) {
+    if main || vertical {
+        write_everywhere(&mut d[key], main, vertical);
+        return;
+    }
+    let Some(mut src) = d.as_object_mut().and_then(|m| m.remove(key)) else { return };
+    if shown_by_a_scene(d, name_of(&src)) {
+        if let Some(o) = src.as_object_mut() {
+            o.remove(ferrocore::obs::EVERYWHERE_KEY);
+        }
+        if let Some(list) = d.get_mut("sources").and_then(Value::as_array_mut) {
+            list.push(src);
+        }
+    }
+}
+
 /// `old` with " k" on the end, the name cut so the whole fits the 100 letters a name may have.
 fn numbered(old: &str, k: u32) -> String {
     let suffix = format!(" {k}");
@@ -2660,6 +2736,8 @@ impl Stage {
                 .unwrap_or_else(|| mic_by_default(kind_of(s), name_of(s), device_of(s), channel)),
             shown: true,
             vertical_linked: vertical_linked(s),
+            global_main: channel.is_some() && ferrocore::obs::everywhere_of(s).0,
+            global_vertical: channel.is_some() && ferrocore::obs::everywhere_of(s).1,
         }
     }
 
@@ -2677,11 +2755,13 @@ impl Stage {
     }
 
     pub fn audio_of(&self, name: &str) -> Result<AudioInfo, StudioError> {
-        let ch = {
-            let d = self.doc.borrow();
-            CHANNEL_KEYS.iter().position(|k| d.get(*k).is_some_and(|s| name_of(s) == name)).map(|i| i as u32 + 1)
-        };
-        Ok(self.audio_info(&self.source(name)?, ch))
+        Ok(self.audio_info(&self.source(name)?, self.channel_of(name)))
+    }
+
+    /// The global channel (1 to 6) holding the sound `name`, if it is on one.
+    fn channel_of(&self, name: &str) -> Option<u32> {
+        let d = self.doc.borrow();
+        CHANNEL_KEYS.iter().position(|k| d.get(*k).is_some_and(|s| name_of(s) == name)).map(|i| i as u32 + 1)
     }
 
     /// The global channels in use (Desktop Audio, Mic/Aux).
@@ -2692,6 +2772,11 @@ impl Stage {
             .enumerate()
             .filter_map(|(i, k)| d.get(*k).map(|s| self.audio_info(s, Some(i as u32 + 1))))
             .collect()
+    }
+
+    /// The global channels that play Everywhere on one picture: the vertical one, or the main one.
+    pub fn channels_on(&self, vertical: bool) -> Vec<AudioInfo> {
+        self.channels().into_iter().filter(|a| if vertical { a.global_vertical } else { a.global_main }).collect()
     }
 
     /// Global channels plus every audio source in the collection (including off-scene sources),
@@ -4812,14 +4897,36 @@ impl Stage {
     }
 
     /// Puts a device on global channel `ch` (1-6: Desktop Audio 1-2, Mic/Aux 1-4), heard in every
-    /// scene, or takes it off (None). The device is (kind, name, settings).
+    /// scene of both pictures, or takes it off (None). The device is (kind, name, settings).
     pub fn set_channel(&self, ch: u32, device: Option<(&str, &str, &Value)>) -> Result<(), StudioError> {
+        self.set_channel_on(ch, device, true, true)
+    }
+
+    /// [`Self::set_channel`] with the pictures it plays Everywhere on: `main` in every scene of
+    /// the main picture, `vertical` in every scene of the vertical one (each on its own). A
+    /// device on neither is no channel (the call is refused); taking one off (None) takes it off
+    /// both pictures and out of the scenes that show it.
+    pub fn set_channel_on(
+        &self,
+        ch: u32,
+        device: Option<(&str, &str, &Value)>,
+        main: bool,
+        vertical: bool,
+    ) -> Result<(), StudioError> {
         let key = *CHANNEL_KEYS.get(ch.wrapping_sub(1) as usize).ok_or_else(|| fail("channel: 1 to 6."))?;
         match device {
             None => {
-                self.edit(|d| d.as_object_mut().map(|m| m.remove(key)));
+                self.edit(|d| {
+                    if let Some(name) = d.get(key).map(|s| name_of(s).to_string()) {
+                        remove_items_named(d, &name, None);
+                    }
+                    d.as_object_mut().map(|m| m.remove(key))
+                });
             }
             Some((kind, name, settings)) => {
+                if !main && !vertical {
+                    return Err(fail("A sound plays on at least one picture."));
+                }
                 let taken = self.doc.borrow().get(key).is_some_and(|s| name_of(s) == name);
                 if !taken {
                     self.name_free(name)?;
@@ -4830,15 +4937,56 @@ impl Stage {
                         base.insert(k.clone(), v.clone());
                     }
                 }
-                let src = json!({
+                let mut src = json!({
                     "id": kind, "versioned_id": kind, "name": name, "uuid": uuid(), "settings": set,
                     "mixers": 255, "sync": 0, "flags": 0, "volume": 1.0, "balance": 0.5,
                     "enabled": true, "muted": false, "monitoring_type": 0, "filters": [],
                 });
+                write_everywhere(&mut src, main, vertical);
                 self.edit(|d| d[key] = src);
             }
         }
         Ok(())
+    }
+
+    /// Changes where a global sound plays Everywhere: `main` and `vertical` are the pictures it
+    /// plays in every scene of (None keeps one as it is). A picture it is switched on for no
+    /// longer needs the scene items that showed it there, so they go. Off on both: it is a
+    /// plain source of the scenes still showing it, or gone when none does.
+    pub fn set_everywhere(&self, name: &str, main: Option<bool>, vertical: Option<bool>) -> Result<(), StudioError> {
+        let key = self.channel_key(name).ok_or_else(|| fail(format!("\"{name}\" doesn't play everywhere.")))?;
+        self.edit(|d| {
+            let (was_main, was_vertical) = ferrocore::obs::everywhere_of(&d[key]);
+            let (now_main, now_vertical) = (main.unwrap_or(was_main), vertical.unwrap_or(was_vertical));
+            for (now, was, tall) in [(now_main, was_main, false), (now_vertical, was_vertical, true)] {
+                if now && !was {
+                    remove_items_named(d, name, Some(tall));
+                }
+            }
+            settle_channel(d, key, now_main, now_vertical);
+        });
+        Ok(())
+    }
+
+    /// Takes a global sound off one picture: it no longer plays Everywhere there and the scenes
+    /// of that picture stop showing it. The other picture keeps it; a sound on neither picture
+    /// any more is deleted.
+    pub fn remove_channel_from(&self, ch: u32, vertical: bool) -> Result<(), StudioError> {
+        let key = *CHANNEL_KEYS.get(ch.wrapping_sub(1) as usize).ok_or_else(|| fail("channel: 1 to 6."))?;
+        self.edit(|d| {
+            let Some(name) = d.get(key).map(|s| name_of(s).to_string()) else { return };
+            let (main, tall) = ferrocore::obs::everywhere_of(&d[key]);
+            remove_items_named(d, &name, Some(vertical));
+            // The picture it is taken off is off; the other keeps what it had.
+            settle_channel(d, key, if vertical { main } else { false }, if vertical { false } else { tall });
+        });
+        Ok(())
+    }
+
+    /// The saved key of the global channel holding the sound `name`.
+    fn channel_key(&self, name: &str) -> Option<&'static str> {
+        let d = self.doc.borrow();
+        CHANNEL_KEYS.iter().copied().find(|k| d.get(*k).is_some_and(|s| name_of(s) == name))
     }
 
     // ------------------------------------------------------------------ files
@@ -5841,7 +5989,10 @@ impl Stage {
     pub fn audio_on(&self, scene: &str, vertical: bool) -> Result<Vec<AudioInfo>, StudioError> {
         // The devices heard in every scene first (Desktop Audio, Mic/Aux), then the scene's own
         // sources: the same order in "This scene" and "All", so a mic never jumps.
-        let mut out: Vec<AudioInfo> = self.channels();
+        // The ones that play Everywhere on this picture: the vertical one's list, or the main
+        // one's. A scene of the vertical picture is always that picture's.
+        let tall = vertical || self.vertical_order().iter().any(|n| n == scene);
+        let mut out: Vec<AudioInfo> = self.channels_on(tall);
         let mut path = vec![scene.to_string()];
         self.collect_audio(scene, true, &mut out, &mut path)?;
         if vertical {
@@ -5883,7 +6034,8 @@ impl Stage {
                 if let Some(a) = out.iter_mut().find(|a| a.name == name) {
                     a.shown |= on;
                 } else {
-                    let mut info = self.audio_info(&src, None);
+                    // A global sound shown by a scene of the other picture is still on its channel.
+                    let mut info = self.audio_info(&src, self.channel_of(name));
                     info.shown = on;
                     out.push(info);
                 }
@@ -10751,6 +10903,105 @@ mod tests {
         assert!((ok(s.audio_of("Mic/Aux")).volume_db + 3.0).abs() < 0.01);
         ok(s.set_channel(4, None));
         assert!(s.channels().is_empty());
+    }
+
+    /// 3.8.3: "Everywhere" is per picture. A sound added as Everywhere on the main picture is in
+    /// every main scene and not in the vertical picture's list, and the other way round; both is
+    /// both; a collection saved before has none of this and plays on both, as it always did.
+    #[test]
+    fn everywhere_is_per_picture_and_an_old_channel_plays_on_both() {
+        let s = stage();
+        ok(s.start_vertical("Tall"));
+        let mic = ("coreaudio_input_capture", "Mic", &json!({}));
+        let desk = ("sck_audio_capture", "Desk", &json!({}));
+        ok(s.set_channel_on(3, Some(mic), true, false));
+        ok(s.set_channel_on(1, Some(desk), false, true));
+        ok(s.set_channel(4, Some(("coreaudio_input_capture", "Old", &json!({})))));
+        let names = |scene: &str, vertical: bool| -> Vec<String> {
+            ok(s.audio_on(scene, vertical)).into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(names("Main", false), ["Mic", "Old"].map(String::from));
+        assert_eq!(names("Tall", true), ["Desk", "Old"].map(String::from));
+        assert_eq!(
+            names("Tall", false),
+            ["Desk", "Old"].map(String::from),
+            "a vertical scene is the vertical picture's"
+        );
+        let get = |n: &str| ok(s.audio_of(n));
+        assert_eq!((get("Mic").global_main, get("Mic").global_vertical), (true, false));
+        assert_eq!((get("Desk").global_main, get("Desk").global_vertical), (false, true));
+        assert_eq!((get("Old").global_main, get("Old").global_vertical), (true, true));
+        // Both is how every older collection has it: nothing is written for it.
+        assert!(ok(s.source("Old")).get(ferrocore::obs::EVERYWHERE_KEY).is_none());
+        // A sound on neither picture is not a channel.
+        assert!(s.set_channel_on(5, Some(("coreaudio_input_capture", "Nowhere", &json!({}))), false, false).is_err());
+        // Switched on for the other picture too.
+        ok(s.set_everywhere("Mic", None, Some(true)));
+        assert_eq!(names("Tall", true), ["Desk", "Mic", "Old"].map(String::from));
+        assert!(ok(s.source("Mic")).get(ferrocore::obs::EVERYWHERE_KEY).is_none(), "both again: nothing kept");
+        assert!(s.set_everywhere("Nope", Some(true), None).is_err());
+    }
+
+    /// Removing an Everywhere sound from one picture leaves the other with it; from the last one
+    /// it is deleted. The scene items that showed it on that picture go; a sound still shown by
+    /// the other picture's scenes stays as a plain source there.
+    #[test]
+    fn removing_an_everywhere_sound_from_one_picture_keeps_the_other() {
+        let s = stage();
+        ok(s.start_vertical("Tall"));
+        let mic = ("coreaudio_input_capture", "Mic", &json!({}));
+        let tall_has = |n: &str| ok(s.audio_on("Tall", true)).iter().any(|a| a.name == n);
+        let main_has = |n: &str| ok(s.audio_on("Main", false)).iter().any(|a| a.name == n);
+        ok(s.set_channel(3, Some(mic)));
+        assert!(main_has("Mic") && tall_has("Mic"));
+        ok(s.remove_channel_from(3, true));
+        assert!(main_has("Mic"), "main keeps it");
+        assert!(!tall_has("Mic"), "the vertical picture lost it");
+        assert_eq!(ok(s.audio_of("Mic")).channel, Some(3), "still a channel, on main");
+        // Main loses it too: it is used on neither picture, so it is deleted.
+        ok(s.remove_channel_from(3, false));
+        assert!(s.audio_of("Mic").is_err(), "deleted");
+        assert!(!main_has("Mic") && !tall_has("Mic"));
+        // From main first, the vertical picture keeps it.
+        ok(s.set_channel(3, Some(mic)));
+        ok(s.remove_channel_from(3, false));
+        assert!(!main_has("Mic") && tall_has("Mic"));
+        // Vertical-only everywhere, and shown by a main scene: removing it from the vertical
+        // picture leaves a plain source in that main scene (not deleted: main uses it).
+        ok(s.set_everywhere("Mic", Some(false), Some(true)));
+        ok(s.add_existing("Main", "Mic"));
+        assert!(main_has("Mic"), "a main scene shows it");
+        ok(s.remove_channel_from(3, true));
+        assert!(main_has("Mic") && !tall_has("Mic"));
+        let a = ok(s.audio_of("Mic"));
+        assert_eq!((a.channel, a.global_main, a.global_vertical), (None, false, false), "a plain source now");
+        assert!(s.sources().iter().any(|u| u.name == "Mic" && u.scenes == ["Main"]));
+        // Taking the channel off entirely takes its scene items with it.
+        ok(s.set_channel(3, Some(("coreaudio_input_capture", "Mic2", &json!({})))));
+        ok(s.add_existing("Tall", "Mic2"));
+        ok(s.set_channel(3, None));
+        assert!(s.audio_of("Mic2").is_err());
+        assert!(ok(s.items("Tall")).iter().all(|i| i.name != "Mic2"), "no item of a deleted sound is left");
+    }
+
+    /// A channel Everywhere on the main picture only can still play in some scenes of the vertical
+    /// one: a vertical scene shows it, the vertical list has it (with its channel), and removing
+    /// it from the vertical picture takes that item out and leaves main alone.
+    #[test]
+    fn a_main_everywhere_sound_can_play_in_some_vertical_scenes() {
+        let s = stage();
+        ok(s.start_vertical("Tall"));
+        ok(s.add_vertical_scene("Tall 2"));
+        ok(s.set_channel_on(3, Some(("coreaudio_input_capture", "Mic", &json!({}))), true, false));
+        ok(s.add_existing("Tall 2", "Mic"));
+        let row = |vertical: bool, scene: &str| ok(s.audio_on(scene, vertical)).into_iter().find(|a| a.name == "Mic");
+        assert!(row(true, "Tall").is_none(), "not in a vertical scene that does not show it");
+        let r = row(true, "Tall 2").unwrap_or_else(|| panic!("shown by Tall 2"));
+        assert_eq!((r.channel, r.global_main, r.global_vertical), (Some(3), true, false));
+        ok(s.remove_channel_from(3, true));
+        assert!(row(true, "Tall 2").is_none(), "its vertical item is gone");
+        assert!(row(false, "Main").is_some(), "main keeps it");
+        assert_eq!(ok(s.items("Tall 2")).len(), 0);
     }
 
     /// The vertical canvas's mixer: each sound's volume and mute follow the main ones until the

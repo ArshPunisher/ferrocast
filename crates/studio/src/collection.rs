@@ -278,6 +278,12 @@ pub struct AudioInfo {
     /// new sound's do; moving or muting it on the vertical side unlinks it, and linking it again
     /// copies the main values back). The same on either canvas's list: it is the sound's own.
     pub vertical_linked: bool,
+    /// A global sound (`channel` is set) plays in every scene of the main picture. Each picture
+    /// has its own switch: a sound can be Everywhere on one, on both, or (not a channel then)
+    /// in some scenes. False for a sound that is not a channel.
+    pub global_main: bool,
+    /// The same for the vertical picture.
+    pub global_vertical: bool,
 }
 
 /// A source and the scenes it's in.
