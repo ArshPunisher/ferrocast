@@ -5,6 +5,22 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 3.8.4
+
+A much lighter load on your graphics card while you stream, so frames don't drop when you look at
+the vertical preview.
+
+- **Previews cost almost nothing while you're live**: they show the picture your stream already
+  drew instead of drawing it again. Seeing the main and vertical previews together no longer takes
+  frames from your stream.
+- **Filters run once**: a camera's filters are worked out once for each picture it sends, and
+  shared by your main picture, the vertical one, smaller copies and the previews.
+- **Smaller copies** (a 1080p stream from a 1440p picture) are made from the finished picture
+  instead of drawing the scene again.
+- **Wide blurs** look the same and are much cheaper.
+- **Your stream comes first**: if the graphics card can't keep up, the previews slow down before
+  your stream does, and speed up again by themselves.
+
 ## 3.8.3
 
 Sound on the vertical picture works the way you expect, steadier mics, and no false red errors
