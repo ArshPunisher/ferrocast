@@ -1666,6 +1666,10 @@ struct State {
     delay_conv: Option<DelayConv>,
     /// Frames drawn and on their way back from the card, oldest first (`deliver`).
     in_flight: std::collections::VecDeque<InFlight>,
+    /// What the outputs drew last, for the previews to show (nothing while none draws).
+    shown_canvases: Vec<ShownCanvas>,
+    /// Whether the card keeps up, for how often the previews draw.
+    pressure: Pressure,
     /// Cameras just taken out, still running for [`PARK_NS`]: one added again meanwhile (Undo,
     /// a rename, the same camera added back) comes back at once instead of being opened again,
     /// which takes seconds on Windows. What each was, and when it was parked.
@@ -2248,6 +2252,8 @@ impl Engine {
             notices: Default::default(),
             previews: HashMap::new(),
             in_flight: std::collections::VecDeque::new(),
+            shown_canvases: Vec::new(),
+            pressure: Pressure::default(),
             parked: Vec::new(),
             sleep_want: false,
             sleep_epoch: 0,
@@ -4917,6 +4923,8 @@ fn preview_loop(
     signal: &PreviewSignal,
     every: Duration,
 ) {
+    // The output's frame in the window now, and how it looks.
+    let mut last: Option<(u64, crate::preview::PreviewLook)> = None;
     while !signal.stop.load(Ordering::Acquire) {
         // Paused or live resizing: asleep until settled or stopped so preview never contends with outputs.
         wait_while_paused_or_resizing_with(&signal.paused, &signal.resize, &signal.stop, &signal.wake, || {});
@@ -4931,40 +4939,88 @@ fn preview_loop(
             // Paused: nothing is composed (no scene walk, no GPU pass) until it is let go.
             paused = found.is_some_and(Preview::at_rest);
             found.filter(|p| !p.at_rest()).map(|p| {
-                let draw = match &p.multiview {
-                    Some(mv) => Draw::Scene(multiview_scene(&st, mv, now_ns())),
-                    None => what_to_draw(&st, p.size.0, p.size.1, p.scene.as_deref(), now_ns(), Audience::Everyone),
+                let shown = match &p.multiview {
+                    None => shown_canvas(&st.shown_canvases, p.size, p.scene.as_deref(), now_ns()),
+                    Some(_) => None,
+                };
+                let draw = match (shown, &p.multiview) {
+                    // An output draws this picture: shown as it is.
+                    (Some(s), _) => PreviewDraw::Drawn(s.drawn.clone(), s.frame),
+                    (None, Some(mv)) => PreviewDraw::Own(Draw::Scene(multiview_scene(&st, mv, now_ns()))),
+                    (None, None) => PreviewDraw::Own(what_to_draw(
+                        &st,
+                        p.size.0,
+                        p.size.1,
+                        p.scene.as_deref(),
+                        now_ns(),
+                        Audience::Everyone,
+                    )),
                 };
                 // The outlines from the same items, at the same moment, as the picture: drawn
                 // together they can't drift apart while a source is dragged (as OBS draws its
                 // selection boxes in the frame it draws the scene).
                 let mut look = p.look.clone();
                 if let Some(m) = &look.marks {
-                    let shown = p.scene.as_deref().or(st.on_air.as_deref()).unwrap_or("");
-                    look.outlines = outlines(&st, m, p.size, shown, now_ns());
+                    let theirs = shown.and_then(|s| s.outlines.iter().find(|(i, _)| *i == id));
+                    look.outlines = match theirs {
+                        Some((_, o)) => o.clone(),
+                        None => {
+                            let scene = p.scene.as_deref().or(st.on_air.as_deref()).unwrap_or("");
+                            outlines(&st, m, p.size, scene, now_ns())
+                        }
+                    };
                 }
                 (draw, look)
             })
         };
         if let Some((draw, look)) = next {
             let shown = match &draw {
-                Draw::Scene(s) => crate::preview::Shown::Scene(s),
-                Draw::Moving(t) => crate::preview::Shown::Moving(t),
+                PreviewDraw::Drawn(t, _) => crate::preview::Shown::Drawn(t),
+                PreviewDraw::Own(Draw::Scene(s)) => crate::preview::Shown::Scene(s),
+                PreviewDraw::Own(Draw::Moving(t)) => crate::preview::Shown::Moving(t),
             };
             let mut s = surface.lock().unwrap_or_else(|e| e.into_inner());
             if signal.resize.is_live_resizing() {
                 continue;
             }
-            gpu.apply_pending_resize(&mut s);
+            let resized = gpu.apply_pending_resize(&mut s);
+            // The same frame in the same look is in the window already.
+            let now_shown = match &draw {
+                PreviewDraw::Drawn(_, frame) => Some((*frame, look.clone())),
+                PreviewDraw::Own(_) => None,
+            };
+            if !resized && now_shown.is_some() && now_shown == last {
+                drop(s);
+                std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
+                continue;
+            }
             let present = Timer::start();
-            if let Err(e) = gpu.present(&mut s, shown, &look) {
-                tracing::warn!("the preview couldn't be drawn: {e}");
+            match gpu.present(&mut s, shown, &look) {
+                Ok(taken) => last = now_shown.filter(|_| taken),
+                Err(e) => {
+                    last = None;
+                    tracing::warn!("the preview couldn't be drawn: {e}");
+                }
             }
             present.sample(Stage::PreviewPresent);
             crate::frame_stages::sample(Stage::Preview, started.elapsed());
         }
-        std::thread::sleep(preview_wait(paused, every, started.elapsed()));
+        std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
     }
+}
+
+/// What a preview shows this time.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+enum PreviewDraw {
+    /// What an output drew, and its frame.
+    Drawn(crate::compose::DrawnCanvas, u64),
+    Own(Draw),
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+/// How often a preview draws now: `every`, or less while the card is behind (`Pressure`).
+fn preview_every(gpu: &Compositor, every: Duration) -> Duration {
+    every * (1 << gpu.preview_rest.load(Ordering::Relaxed).min(2))
 }
 
 /// How long a preview's thread waits before looking again: the rest of the frame, or (paused)
@@ -5235,6 +5291,18 @@ fn scaled(scene: Scene, width: u32, height: u32, filter: Filter) -> Scene {
         opacity: 1.0,
     };
     Scene { width, height, items: vec![item] }
+}
+
+/// `canvas` made from the bigger picture it copies, when that was drawn this frame.
+fn copy_drawn(
+    gpu: &Compositor,
+    drawn: &[(Canvas, Result<crate::compose::PendingNv12, String>)],
+    canvas: &Canvas,
+) -> Option<Result<crate::compose::PendingNv12, String>> {
+    let (base, filter) = copy_of(canvas)?;
+    let (_, from) = drawn.iter().find(|(c, _)| same_picture(c, &base))?;
+    let from = from.as_ref().ok()?;
+    Some(gpu.begin_scaled_nv12(from, canvas.width, canvas.height, filter).map_err(|e| e.to_string()))
 }
 
 /// The sources heard now: the global ones, and every source shown (scenes inside scenes and
@@ -6872,6 +6940,115 @@ const _: () = assert!(IN_FLIGHT >= 3);
 /// One frame time's work on its way out: its pictures coming back from the card, its sound, and
 /// the outputs and taps there were then (one started later doesn't get this frame's sound
 /// without its picture).
+/// A canvas an output drew, shown by the previews of the same picture instead of drawing it
+/// again (1 Dec: the vertical preview drew its whole scene, filters and all, beside the
+/// stream's own drawing of it, and the card couldn't do both).
+#[derive(Debug, Clone)]
+struct ShownCanvas {
+    canvas: Canvas,
+    drawn: crate::compose::DrawnCanvas,
+    /// The frame it belongs to (a preview draws each once), and when it was drawn (ns).
+    frame: u64,
+    at_ns: u64,
+    /// Each preview's outlines at that moment, by its id: drawn with the picture they belong to,
+    /// so they can't drift apart while a source is dragged.
+    outlines: Vec<(u64, Vec<crate::preview::Outline>)>,
+}
+
+/// A canvas older than this is no longer what an output shows (a stall, a slow canvas): the
+/// preview draws its own.
+const SHOWN_FRESH_NS: u64 = 120_000_000;
+
+/// What an output drew of `scene` (None: what's on air) at `size`, if it is recent.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn shown_canvas<'a>(
+    shown: &'a [ShownCanvas],
+    size: (u32, u32),
+    scene: Option<&str>,
+    now: u64,
+) -> Option<&'a ShownCanvas> {
+    shown.iter().find(|s| {
+        (s.canvas.width, s.canvas.height) == size
+            && s.canvas.scene.as_deref() == scene
+            && s.canvas.scaled_from.is_none()
+            && s.canvas.every == 1
+            && s.canvas.audience == Audience::Everyone
+            && now.saturating_sub(s.at_ns) < SHOWN_FRESH_NS
+    })
+}
+
+/// The outlines of the previews that show `canvas`, as its items are at `ts`.
+fn outlines_on(st: &State, canvas: &Canvas, ts: u64) -> Vec<(u64, Vec<crate::preview::Outline>)> {
+    let size = (canvas.width, canvas.height);
+    st.previews
+        .iter()
+        .filter(|(_, p)| !p.at_rest() && p.multiview.is_none() && p.size == size && p.scene == canvas.scene)
+        .filter_map(|(id, p)| {
+            let m = p.look.marks.as_ref()?;
+            let shown = p.scene.as_deref().or(st.on_air.as_deref()).unwrap_or("");
+            Some((*id, outlines(st, m, p.size, shown, ts)))
+        })
+        .collect()
+}
+
+/// The canvas `c` is a smaller copy of, as a key: the same picture at the size it is drawn first.
+fn copy_of(c: &Canvas) -> Option<(Canvas, Filter)> {
+    let (w, h, filter) = c.scaled_from?;
+    Some((Canvas { width: w, height: h, scaled_from: None, ..c.clone() }, filter))
+}
+
+/// Whether `drawn` is `base`'s picture (how often each takes a frame is no part of it).
+fn same_picture(drawn: &Canvas, base: &Canvas) -> bool {
+    Canvas { every: base.every, ..drawn.clone() } == *base
+}
+
+/// How often the previews draw while the card is behind: the outputs come first. Up a step when
+/// the frame loop had to wait for the card in many of the last second's frames, down one after
+/// several seconds without.
+#[derive(Debug, Default)]
+struct Pressure {
+    frames: u32,
+    waits: u32,
+    calm: u32,
+    /// 0, 1 or 2: the previews draw every frame, every second, every fourth.
+    level: u8,
+}
+
+impl Pressure {
+    /// Frames judged at a time.
+    const WINDOW: u32 = 60;
+    /// Waits in a window that mean the card is behind, not one stall.
+    const BEHIND: u32 = 12;
+    /// Windows without a wait before a step back (so it doesn't go to and fro).
+    const CALM: u32 = 5;
+
+    /// The loop had to wait for the card.
+    fn waited(&mut self) {
+        self.waits += 1;
+    }
+
+    /// A frame is done → the level.
+    fn frame(&mut self) -> u8 {
+        self.frames += 1;
+        if self.frames >= Self::WINDOW {
+            if self.waits >= Self::BEHIND {
+                self.level = (self.level + 1).min(2);
+                self.calm = 0;
+            } else if self.waits == 0 {
+                self.calm += 1;
+                if self.calm >= Self::CALM {
+                    self.level = self.level.saturating_sub(1);
+                    self.calm = 0;
+                }
+            } else {
+                self.calm = 0;
+            }
+            (self.frames, self.waits) = (0, 0);
+        }
+        self.level
+    }
+}
+
 struct InFlight {
     ts: u64,
     blocks: Vec<crate::mix::Block>,
@@ -6966,6 +7143,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
         if !ready && !flush {
             // The card is behind by more than the frames allowed in flight: the loop waits for it below.
             crate::frame_stages::note_forced_wait();
+            st.pressure.waited();
         }
         let Some(e) = st.in_flight.pop_front() else { break };
         let InFlight { ts, blocks, outputs, taps, drawn, sides } = e;
@@ -7531,9 +7709,15 @@ fn frame(
             .collect();
         let sides_of = |id: u64| all.iter().find(|(i, ..)| *i == id).map_or(Sides::default(), |s| s.2);
         let mut drawn: Vec<(Canvas, Result<PendingNv12, String>)> = Vec::new();
-        for (_, canvas, side) in &all {
+        // The whole pictures first, so a smaller copy of one is made from it, not drawn again.
+        let (whole, copies): (Vec<_>, Vec<_>) = all.iter().partition(|(_, c, _)| c.scaled_from.is_none());
+        for (_, canvas, side) in whole.into_iter().chain(copies) {
             let canvas = &view(canvas, *side);
             if !index.is_multiple_of(u64::from(canvas.every)) || drawn.iter().any(|(c, _)| c == canvas) {
+                continue;
+            }
+            if let Some(frame) = copy_drawn(gpu, &drawn, canvas) {
+                drawn.push((canvas.clone(), frame));
                 continue;
             }
             let (w, h) = canvas.scaled_from.map_or((canvas.width, canvas.height), |(w, h, _)| (w, h));
@@ -7564,6 +7748,10 @@ fn frame(
                 if drawn.iter().chain(extra.iter()).any(|(d, _)| *d == c) {
                     continue;
                 }
+                if let Some(frame) = copy_drawn(gpu, &drawn, &c) {
+                    extra.push((c, frame));
+                    continue;
+                }
                 let (bw, bh) = c.scaled_from.map_or((w, h), |(bw, bh, _)| (bw, bh));
                 let f = c.scaled_from.map_or(Filter::Bicubic, |(.., f)| f);
                 let frame = match what_to_draw(&st, bw, bh, c.scene.as_deref(), ts, c.audience) {
@@ -7578,6 +7766,15 @@ fn frame(
             }
         }
         drawn.extend(extra);
+        let (frame, at_ns) = (st.stats.frames, now_ns());
+        st.shown_canvases = drawn
+            .iter()
+            .filter_map(|(c, f)| {
+                let drawn = f.as_ref().ok()?.canvas();
+                let outlines = outlines_on(&st, c, ts);
+                Some(ShownCanvas { canvas: c.clone(), drawn, frame, at_ns, outlines })
+            })
+            .collect();
         clock.lap(Stage::Draw);
         let blocks = if st.outputs.is_empty() {
             for b in blocks {
@@ -7597,11 +7794,14 @@ fn frame(
         };
         st.in_flight.push_back(entry);
     } else {
+        st.shown_canvases.clear();
         for b in blocks {
             let _ = recycle_tx.try_send(b);
         }
     }
     deliver(&mut st, gpu, false, recycle_tx);
+    let level = st.pressure.frame();
+    gpu.preview_rest.store(level, Ordering::Relaxed);
     let ms = started.elapsed().as_secs_f32() * 1000.0;
     crate::frame_stages::add(Stage::Total, started.elapsed());
     st.stats.frames += 1;
@@ -7650,6 +7850,139 @@ mod tests {
     use super::*;
     use crate::audio::AudioConfig;
     use crate::video::{PixelFormat, RateControl, VideoCodec};
+
+    #[test]
+    fn the_previews_slow_down_while_the_card_is_behind_and_come_back_when_it_is_calm() {
+        let mut p = Pressure::default();
+        let window = |p: &mut Pressure, waits: u32| {
+            (0..Pressure::WINDOW).fold(0, |_, i| {
+                if i < waits {
+                    p.waited();
+                }
+                p.frame()
+            })
+        };
+        assert_eq!(window(&mut p, 2), 0, "a stall or two is not behind");
+        assert_eq!(window(&mut p, 40), 1);
+        assert_eq!(window(&mut p, 40), 2);
+        assert_eq!(window(&mut p, 60), 2, "no slower than every fourth frame");
+        for _ in 0..Pressure::CALM - 1 {
+            assert_eq!(window(&mut p, 0), 2);
+        }
+        // One wait starts the calm over.
+        assert_eq!(window(&mut p, 1), 2);
+        for _ in 0..Pressure::CALM - 1 {
+            assert_eq!(window(&mut p, 0), 2);
+        }
+        assert_eq!(window(&mut p, 0), 1);
+    }
+
+    #[test]
+    fn a_preview_shows_an_outputs_canvas_only_when_it_is_the_same_recent_picture() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let frame = |w, h| {
+            let scene = Scene { width: w, height: h, items: Vec::new() };
+            gpu.begin_nv12(&scene).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let config = EngineConfig { width: 64, height: 32, ..Default::default() };
+        let main = Canvas::main(config);
+        let pending = frame(64, 32);
+        let entry = |canvas: Canvas| ShownCanvas {
+            canvas,
+            drawn: pending.canvas(),
+            frame: 7,
+            at_ns: 1_000_000_000,
+            outlines: Vec::new(),
+        };
+        let now = 1_010_000_000;
+        let one = |c: Canvas| vec![entry(view(&c, Sides::default()))];
+        assert!(shown_canvas(&one(main.clone()), (64, 32), None, now).is_some());
+        assert!(shown_canvas(&one(main.clone()), (64, 64), None, now).is_none(), "another size");
+        assert!(shown_canvas(&one(main.clone()), (64, 32), Some("B"), now).is_none(), "Studio Mode's scene");
+        assert!(shown_canvas(&one(main.clone()), (64, 32), None, now + SHOWN_FRESH_NS).is_none(), "stale");
+        let vertical = Canvas { scene: Some("V".into()), ..main.clone() };
+        assert!(shown_canvas(&one(vertical.clone()), (64, 32), Some("V"), now).is_some());
+        assert!(shown_canvas(&one(vertical), (64, 32), None, now).is_none());
+        let half = Canvas { every: 2, ..main.clone() };
+        assert!(shown_canvas(&one(half), (64, 32), None, now).is_none(), "half the frames");
+        let copy = Canvas { scaled_from: Some((128, 64, Filter::Bicubic)), ..main.clone() };
+        assert!(shown_canvas(&one(copy), (64, 32), None, now).is_none(), "a scaled copy");
+        let only = Sides { recording_only: true, ..Default::default() };
+        let streamed = Canvas { audience: Audience::Stream, ..main };
+        assert!(shown_canvas(&[entry(view(&streamed, only))], (64, 32), None, now).is_none(), "not what everyone sees");
+        let _ = gpu.finish_nv12(pending);
+    }
+
+    /// A running output's pictures (and the boxes over them) are there for the previews, each of
+    /// its own scene; and gone once nothing draws.
+    #[test]
+    fn a_running_output_gives_the_previews_its_pictures() {
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 100, height: 50, rgba: [200, 0, 0, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        let item = |x: f32| {
+            let mut it = SceneItem::new(1, Placement { x, y: 20.0, ..Default::default() });
+            it.item_id = 7;
+            it
+        };
+        e.set_scene("Main", vec![item(10.0)]);
+        e.set_scene("Vertical", vec![item(30.0)]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let marks = |scene: &str| crate::preview::Marks {
+            scene: None,
+            picked: Some((scene.into(), vec![7])),
+            colors: vec![[1.0, 0.0, 0.0, 1.0]],
+        };
+        for (id, scene, size) in [(1u64, None, (640u32, 360u32)), (2, Some("Vertical"), (360, 640))] {
+            let look =
+                crate::preview::PreviewLook { marks: Some(marks(scene.unwrap_or("Main"))), ..Default::default() };
+            let p =
+                Preview { look, scene: scene.map(str::to_string), size, multiview: None, paused: false, hidden: false };
+            e.lock().previews.insert(id, p);
+        }
+        assert!(e.lock().shown_canvases.is_empty());
+        let main = e.tap_frames(Canvas::main(e.config), Box::new(|_, _| {})).unwrap_or_else(|x| panic!("{x}"));
+        let tall = Canvas { width: 360, height: 640, scene: Some("Vertical".into()), ..Canvas::main(e.config) };
+        let vertical = e.tap_frames(tall, Box::new(|_, _| {})).unwrap_or_else(|x| panic!("{x}"));
+        let see = |want: &dyn Fn(&State) -> bool, what: &str| {
+            let t = Instant::now();
+            while !want(&e.lock()) {
+                assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let left = |st: &State, id: u64, size: (u32, u32), scene: Option<&str>| -> Option<f32> {
+            let s = shown_canvas(&st.shown_canvases, size, scene, now_ns())?;
+            assert_eq!(s.drawn.size(), size);
+            Some(s.outlines.iter().find(|(i, _)| *i == id)?.1.first()?.corners[0].0)
+        };
+        see(&|st| left(st, 1, (640, 360), None) == Some(10.0), "the main preview's picture and box");
+        see(&|st| left(st, 2, (360, 640), Some("Vertical")) == Some(30.0), "the vertical preview's");
+        // Studio Mode's scene is nobody's output: the preview draws its own.
+        assert!(shown_canvas(&e.lock().shown_canvases, (640, 360), Some("Vertical"), now_ns()).is_none());
+        // Moved: the box moves with the picture.
+        e.set_scene("Main", vec![item(50.0)]);
+        see(&|st| left(st, 1, (640, 360), None) == Some(50.0), "moved with it");
+        // A preview that can't be seen has no boxes made for it.
+        e.set_preview_hidden(1, true);
+        see(&|st| !st.shown_canvases.iter().any(|s| s.outlines.iter().any(|(i, _)| *i == 1)), "hidden");
+        e.stop_tap(main);
+        e.stop_tap(vertical);
+        see(&|st| st.shown_canvases.is_empty(), "nothing draws any more");
+    }
+
+    #[test]
+    fn a_smaller_copy_is_made_from_the_picture_it_copies() {
+        let config = EngineConfig { width: 64, height: 32, ..Default::default() };
+        let main = Canvas::main(config);
+        let copy = Canvas::scaled_with(config, 32, 16, Filter::Area);
+        let (base, filter) = copy_of(&copy).unwrap_or_else(|| panic!("a copy"));
+        assert_eq!(filter, Filter::Area);
+        assert!(same_picture(&main, &base));
+        assert!(same_picture(&Canvas { every: 1, ..main.clone() }, &Canvas { every: 2, ..base.clone() }));
+        assert!(!same_picture(&Canvas { scene: Some("V".into()), ..main.clone() }, &base));
+        assert!(copy_of(&main).is_none());
+    }
 
     #[test]
     fn a_sources_default_filters_ignore_items_with_their_own() {

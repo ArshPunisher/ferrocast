@@ -198,6 +198,27 @@ fn fs_blur_area(i: Out) -> @location(0) vec4<f32> {
     return acc / 64.0;
 }
 
+// A picture at half its size: each pixel the even mean of the four it covers.
+@fragment
+fn fs_half(i: Out) -> @location(0) vec4<f32> {
+    return textureSampleLevel(image, pick, clamp(i.uv, 0.5 / f.size, 1.0 - 0.5 / f.size), 0.0);
+}
+
+// The area blurred at a smaller size (`second`), over the picture: p2..p5 as fs_blur_area.
+@fragment
+fn fs_blur_over(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    let c = src_at(p);
+    let lo = vec2<f32>(f.p2, f.p3) * 0.01 * f.size;
+    let hi = lo + vec2<f32>(f.p4, f.p5) * 0.01 * f.size;
+    let inside = step(lo.x, p.x) * step(lo.y, p.y) * step(p.x, hi.x) * step(p.y, hi.y);
+    if inside < 0.5 {
+        return c;
+    }
+    let px = 0.5 / vec2<f32>(textureDimensions(second));
+    return textureSampleLevel(second, pick, clamp(p / f.size, px, 1.0 - px), 0.0);
+}
+
 // Colour look: p0 look, p1 strength (percent).
 @fragment
 fn fs_look(i: Out) -> @location(0) vec4<f32> {

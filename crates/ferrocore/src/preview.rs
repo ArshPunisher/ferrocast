@@ -96,6 +96,8 @@ pub struct Marks {
 pub enum Shown<'a> {
     Scene(&'a Scene),
     Moving(&'a Transition),
+    /// A picture an output just drew, shown as it is: nothing is drawn again.
+    Drawn(&'a crate::compose::DrawnCanvas),
 }
 
 impl Shown<'_> {
@@ -103,6 +105,7 @@ impl Shown<'_> {
         match self {
             Self::Scene(s) => (s.width, s.height),
             Self::Moving(t) => (t.from.width, t.from.height),
+            Self::Drawn(t) => t.size(),
         }
     }
 }
@@ -357,22 +360,25 @@ impl Compositor {
         false
     }
 
-    /// Draws `shown` and presents it in the surface. A frame the window can't take now (hidden,
-    /// being resized) is skipped.
-    pub fn present(&self, s: &mut PreviewSurface, shown: Shown<'_>, look: &PreviewLook) -> Result<(), AvError> {
+    /// Draws `shown` and presents it in the surface → whether the window took it: a frame it
+    /// can't take now (hidden, being resized) is skipped.
+    pub fn present(&self, s: &mut PreviewSurface, shown: Shown<'_>, look: &PreviewLook) -> Result<bool, AvError> {
         let got = s.surface.get_current_texture();
         let Some(frame) = self.finish_surface_acquire(s, got) else {
-            return Ok(());
+            return Ok(false);
         };
         let view = frame.texture.create_view(&Default::default());
+        // Held until the submit: what it draws from isn't drawn over before.
+        let _chains = crate::compose::ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let canvas = self.canvas_of(&mut enc, shown)?;
         self.paint(&mut enc, &view, s.config.format, (s.config.width, s.config.height), &canvas, look);
         self.submit([enc.finish()]);
+        self.keep_chains();
         self.present_surface(frame);
         // What finished drawing is let go now (Direct3D and Vulkan hold it until asked).
         let _ = self.device.poll(wgpu::PollType::Poll);
-        Ok(())
+        Ok(true)
     }
 
     fn finish_surface_acquire(
@@ -418,12 +424,16 @@ impl Compositor {
         });
         let view = texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let _chains = crate::compose::ChainScope::new();
         let canvas = self.canvas_of(&mut enc, shown)?;
         self.paint(&mut enc, &view, format, (width, height), &canvas, look);
         self.read_back(enc, &texture, width, height)
     }
 
-    fn canvas_of(&self, enc: &mut wgpu::CommandEncoder, shown: Shown<'_>) -> Result<Target, AvError> {
+    fn canvas_of(&self, enc: &mut wgpu::CommandEncoder, shown: Shown<'_>) -> Result<Arc<Target>, AvError> {
+        if let Shown::Drawn(t) = shown {
+            return Ok(t.0.clone());
+        }
         let (w, h) = shown.size();
         crate::compose::check_size(w, h)?;
         let canvas = self.target(w, h, wgpu::TextureUsages::empty());
@@ -434,8 +444,9 @@ impl Compositor {
                 self.draw_items(enc, &canvas, &scene.items, &crate::Affine::IDENTITY)?;
             }
             Shown::Moving(tr) => self.transition_into(enc, &canvas, tr)?,
+            Shown::Drawn(_) => {}
         }
-        Ok(canvas)
+        Ok(Arc::new(canvas))
     }
 
     fn painter(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {

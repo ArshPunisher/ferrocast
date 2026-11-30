@@ -7,7 +7,7 @@
 //! same, so both engines' pictures match pixel for pixel.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::transform::{Affine, cropped, draw_transform, output_scale};
@@ -80,12 +80,14 @@ const TRANSITION_PIPELINES: [(&str, bool); 5] =
     [("fs_fade", false), ("fs_fade_to_color", false), ("fs_slide", true), ("fs_swipe", true), ("fs_luma", true)];
 
 /// Every filter's fragment entry in `effects.wgsl`.
-const EFFECT_ENTRIES: [&str; 17] = [
+const EFFECT_ENTRIES: [&str; 19] = [
     "fs_rounded",
     "fs_border",
     "fs_shadow",
     "fs_shape",
     "fs_blur_area",
+    "fs_blur_over",
+    "fs_half",
     "fs_look",
     "fs_chroma_key",
     "fs_color_correction",
@@ -199,7 +201,8 @@ pub(crate) fn yuv_rows(bt709: bool, full: bool) -> [f32; 12] {
 /// and freeing these through the driver each frame (35 MB of memory to allocate, zero and give
 /// back, 30 or 60 times a second) was most of the engine's system time.
 struct Rig {
-    canvas: Target,
+    /// Shared with the previews that show it: drawn over again only once none does.
+    canvas: Arc<Target>,
     y: wgpu::Texture,
     uv: wgpu::Texture,
     ubuf: wgpu::Buffer,
@@ -268,6 +271,29 @@ impl PendingNv12 {
     pub fn size(&self) -> (u32, u32) {
         (self.rig.canvas.width, self.rig.canvas.height)
     }
+
+    /// The picture drawn (its work is submitted): for a preview to show as it is. It isn't drawn
+    /// over while this is held.
+    pub fn canvas(&self) -> DrawnCanvas {
+        DrawnCanvas(self.rig.canvas.clone())
+    }
+}
+
+/// A canvas an output drew, for a preview to show without drawing it again. Not drawn over
+/// while it is held.
+#[derive(Clone)]
+pub struct DrawnCanvas(pub(crate) Arc<Target>);
+
+impl DrawnCanvas {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.width, self.0.height)
+    }
+}
+
+impl std::fmt::Debug for DrawnCanvas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DrawnCanvas({}x{})", self.0.width, self.0.height)
+    }
 }
 
 impl std::fmt::Debug for Rig {
@@ -310,6 +336,8 @@ struct Upload {
     /// True when backed by an external OS surface (`zerocopy::texture` pinning a `CVImageBuffer`):
     /// copied onto a private GPU texture when hidden or frozen so buffer pools don't starve.
     pinned: bool,
+    /// Which picture it holds: another number with every one sent, never used twice.
+    rev: u64,
 }
 
 /// The compositor: a graphics card and what drawing needs on it.
@@ -354,6 +382,13 @@ pub struct Compositor {
     custom_pipelines: Mutex<CustomPipelineCache>,
     /// Pictures kept on the card between frames, by the caller's id.
     uploads: Mutex<HashMap<u64, Upload>>,
+    /// The last picture's number (`Upload::rev`).
+    upload_rev: AtomicU64,
+    /// Filter chains' results kept until their source has a new picture (`KeptChain`).
+    kept: Mutex<Vec<KeptChain>>,
+    /// How much slower the previews draw now, as a shift (0, 1 or 2): set by the frame loop
+    /// while the card can't keep up, so the outputs come first.
+    pub(crate) preview_rest: std::sync::atomic::AtomicU8,
     /// Buffers kept between frames to send each upload through (see `write_staged`).
     staging: Mutex<HashMap<u64, Staging>>,
     /// NV12 frames' resources, kept between frames (see `Rig`).
@@ -451,13 +486,70 @@ impl Drop for Target {
 /// What a frame's filter chains made, by what they were made from, so an item with the same
 /// picture and the same filters as another (copy-on-add gives a camera in two scenes identical
 /// lists) draws the first one's result. Per thread, cleared at the start and end of each render.
+#[derive(Clone)]
 struct ChainKey {
     id: u64,
+    /// Which picture of it, and of each other upload its filters read (a mask): `Upload::rev`.
+    revs: Vec<u64>,
     size: (u32, u32),
     premultiplied: bool,
     linear: bool,
     effects: Vec<Effect>,
 }
+
+impl ChainKey {
+    fn same(&self, o: &Self) -> bool {
+        self.id == o.id
+            && self.revs == o.revs
+            && self.size == o.size
+            && self.premultiplied == o.premultiplied
+            && self.linear == o.linear
+            && same_effects(&self.effects, &o.effects)
+    }
+
+    /// Whether what it makes is worth keeping for later frames: not when its filters move by
+    /// themselves (another result every frame).
+    fn lasts(&self) -> bool {
+        !self.effects.iter().any(|e| matches!(e, Effect::Scroll { .. } | Effect::Custom { .. }))
+    }
+}
+
+/// As `==`, without comparing a LUT's table (hundreds of thousands of numbers) with itself.
+fn same_effects(a: &[Effect], b: &[Effect]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (
+                Effect::Lut { lut: l, amount: n, passthrough_alpha: c },
+                Effect::Lut { lut: m, amount: o, passthrough_alpha: d },
+            ) if Arc::ptr_eq(l, m) => n == o && c == d,
+            _ => x == y,
+        })
+}
+
+/// A filter chain's result kept between frames, for every canvas and preview that shows the
+/// same picture with the same filters: a camera's filters run once per picture of the camera,
+/// not once per canvas per frame (1 Dec: the same blur and shadow ran for the stream, its copy,
+/// the vertical picture and both previews, 60 times a second, and filled the card).
+///
+/// Put here only once the work that draws it was submitted, so a later submit always reads it
+/// finished; and whoever reads it holds it until their own submit, so it isn't drawn over
+/// before (`ChainScope`).
+struct KeptChain {
+    key: ChainKey,
+    target: Arc<Target>,
+    used: std::time::Instant,
+}
+
+impl std::fmt::Debug for KeptChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptChain({})", self.key.id)
+    }
+}
+
+/// A kept chain nothing has drawn for this long goes (its source is hidden, or has a new picture).
+const CHAIN_UNUSED: std::time::Duration = std::time::Duration::from_millis(150);
+/// Most kept at once.
+const CHAINS_KEPT: usize = 24;
 
 thread_local! {
     static CHAINS: std::cell::RefCell<Vec<(ChainKey, Arc<Target>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -466,10 +558,10 @@ thread_local! {
 }
 
 /// Clears the thread's chain cache when made and when dropped (a render's start and end).
-struct ChainScope;
+pub(crate) struct ChainScope;
 
 impl ChainScope {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         CHAINS.with(|c| c.borrow_mut().clear());
         SCOPES.with(|n| n.set(n.get() + 1));
         Self
@@ -480,6 +572,29 @@ impl Drop for ChainScope {
     fn drop(&mut self) {
         SCOPES.with(|n| n.set(n.get().saturating_sub(1)));
         CHAINS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// How many times a picture is halved before it is blurred by `strength` pixels: a wide blur has
+/// nothing as fine as a pixel left to keep.
+fn blur_halvings(strength: f32) -> u8 {
+    match strength {
+        s if s >= 32.0 => 2,
+        s if s >= 16.0 => 1,
+        _ => 0,
+    }
+}
+
+/// How a picture drawn `sx` by `sy` times its size is sampled (libobs's render_item_texture).
+fn scale_shader(filter: Filter, sx: f32, sy: f32) -> Shader {
+    let scaled = (sx - 1.0).abs() > EPSILON || (sy - 1.0).abs() > EPSILON;
+    match filter {
+        Filter::Bicubic | Filter::Lanczos | Filter::Area if scaled && (sx < 0.5 || sy < 0.5) => Shader::Lowres,
+        Filter::Bicubic if scaled => Shader::Bicubic,
+        Filter::Lanczos if scaled => Shader::Lanczos,
+        Filter::Area if scaled && sx >= 1.0 && sy >= 1.0 => Shader::AreaUpscale,
+        Filter::Area if scaled => Shader::Area,
+        _ => Shader::Default,
     }
 }
 
@@ -772,6 +887,9 @@ impl Compositor {
             #[cfg(test)]
             uncaptured_errors: error_count,
             uploads: Mutex::new(HashMap::new()),
+            upload_rev: AtomicU64::new(0),
+            kept: Mutex::new(Vec::new()),
+            preview_rest: std::sync::atomic::AtomicU8::new(0),
             staging: Mutex::new(HashMap::new()),
             rigs: Mutex::new(Vec::new()),
             #[cfg(target_os = "macos")]
@@ -1236,15 +1354,7 @@ impl Compositor {
 
         // Then drawn with the scale filter and the blend mode (render_item_texture).
         let (sx, sy) = output_scale(p, w, h);
-        let scaled = (sx - 1.0).abs() > EPSILON || (sy - 1.0).abs() > EPSILON;
-        let shader = match item.filter {
-            Filter::Bicubic | Filter::Lanczos | Filter::Area if scaled && (sx < 0.5 || sy < 0.5) => Shader::Lowres,
-            Filter::Bicubic if scaled => Shader::Bicubic,
-            Filter::Lanczos if scaled => Shader::Lanczos,
-            Filter::Area if scaled && sx >= 1.0 && sy >= 1.0 => Shader::AreaUpscale,
-            Filter::Area if scaled => Shader::Area,
-            _ => Shader::Default,
-        };
+        let shader = scale_shader(item.filter, sx, sy);
         let linear = !item.srgb_off;
         self.quad(
             enc,
@@ -1316,8 +1426,9 @@ impl Compositor {
             Content::Uploaded { id, width, height, premultiplied }
                 if !self.pool.share_off.load(Relaxed) && SCOPES.with(std::cell::Cell::get) > 0 =>
             {
-                Some(ChainKey {
+                self.chain_revs(*id, &item.effects).map(|revs| ChainKey {
                     id: *id,
+                    revs,
                     size: (*width, *height),
                     premultiplied: *premultiplied,
                     linear: item.linear,
@@ -1327,20 +1438,22 @@ impl Compositor {
             _ => None,
         };
         if let Some(k) = &key {
-            let hit = CHAINS.with(|c| {
-                c.borrow()
-                    .iter()
-                    .find(|(o, _)| {
-                        o.id == k.id
-                            && o.size == k.size
-                            && o.premultiplied == k.premultiplied
-                            && o.linear == k.linear
-                            && o.effects == k.effects
-                    })
-                    .map(|(_, t)| t.clone())
-            });
-            if let Some(t) = hit {
+            let mine = CHAINS.with(|c| c.borrow().iter().find(|(o, _)| o.same(k)).map(|(_, t)| t.clone()));
+            if let Some(t) = mine {
                 self.pool.shared.fetch_add(1, Relaxed);
+                return Ok(t);
+            }
+            let kept = {
+                let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                all.iter_mut().find(|o| o.key.same(k)).map(|o| {
+                    o.used = std::time::Instant::now();
+                    o.target.clone()
+                })
+            };
+            if let Some(t) = kept {
+                self.pool.shared.fetch_add(1, Relaxed);
+                // Held until this render's own submit (the scope's end).
+                CHAINS.with(|c| c.borrow_mut().push((k.clone(), t.clone())));
                 return Ok(t);
             }
         }
@@ -1349,6 +1462,51 @@ impl Compositor {
             CHAINS.with(|c| c.borrow_mut().push((k, t.clone())));
         }
         Ok(t)
+    }
+
+    /// The numbers of the pictures an item's filters are drawn from now: the source's own, then
+    /// each mask's. None when one isn't there (the drawing says so).
+    fn chain_revs(&self, id: u64, effects: &[Effect]) -> Option<Vec<u64>> {
+        let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        std::iter::once(id)
+            .chain(effects.iter().filter_map(|e| match e {
+                Effect::Cutout { mask, .. } => Some(*mask),
+                Effect::Mask { image, .. } => Some(*image),
+                _ => None,
+            }))
+            .map(|id| ups.get(&id).map(|u| u.rev))
+            .collect()
+    }
+
+    /// Keeps what this thread's render made for the next frames and the other threads. Only
+    /// after its work was submitted (see `KeptChain`).
+    pub(crate) fn keep_chains(&self) {
+        let now = std::time::Instant::now();
+        let mut old = Vec::new();
+        {
+            let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            CHAINS.with(|c| {
+                for (k, t) in c.borrow().iter().filter(|(k, _)| k.lasts()) {
+                    if !all.iter().any(|o| o.key.same(k)) {
+                        all.push(KeptChain { key: k.clone(), target: t.clone(), used: now });
+                    }
+                }
+            });
+            let mut i = 0;
+            while i < all.len() {
+                if now.duration_since(all[i].used) > CHAIN_UNUSED {
+                    old.push(all.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            while all.len() > CHAINS_KEPT {
+                let Some(i) = (0..all.len()).min_by_key(|&i| all[i].used) else { break };
+                old.push(all.swap_remove(i));
+            }
+        }
+        // Let go outside the lock (their textures go back to the pool).
+        drop(old);
     }
 
     /// Runs an item's filters (libobs's filter chain): its picture drawn raw into a texture, then
@@ -1419,6 +1577,12 @@ impl Compositor {
                 },
                 _ => None,
             };
+            let small = match e {
+                Effect::BlurArea { pixelate: false, strength, .. } if blur_halvings(*strength) > 0 => {
+                    Some(self.blurred_small(enc, &cur, *strength, in_linear(e)))
+                }
+                _ => None,
+            };
             let pad = e.pad();
             let (ow, oh) = e.out_size(cur.width, cur.height);
             check_size(ow, oh)?;
@@ -1444,6 +1608,10 @@ impl Compositor {
                 Effect::Shadow { rgba, blur, x, y, .. } => ("fs_shadow", [*blur, *x, *y, 0.0, 0.0, 0.0], picked(rgba)),
                 Effect::Shape { shape, feather, stretch } => {
                     ("fs_shape", [*shape as f32, *feather, if *stretch { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], [0.0; 4])
+                }
+                Effect::BlurArea { strength, area, .. } if small.is_some() => {
+                    second = small.as_ref().map(|t| t.texture.clone());
+                    ("fs_blur_over", [0.0, *strength, area[0], area[1], area[2], area[3]], [0.0; 4])
                 }
                 Effect::BlurArea { pixelate, strength, area } => (
                     "fs_blur_area",
@@ -1646,6 +1814,71 @@ impl Compositor {
         Ok(cur)
     }
 
+    /// `from` blurred by `strength` pixels, a half or a quarter of its size (`blur_halvings`): the
+    /// same look as blurring it whole, at a fraction of the samples.
+    fn blurred_small(&self, enc: &mut wgpu::CommandEncoder, from: &Target, strength: f32, lin: bool) -> Target {
+        let n = blur_halvings(strength);
+        let mut cur: Option<Target> = None;
+        for _ in 0..n {
+            let src = cur.as_ref().unwrap_or(from);
+            let next = self.pooled_target(src.width.div_ceil(2), src.height.div_ceil(2));
+            self.clear(enc, &next);
+            self.plain_effect(enc, "fs_half", lin, src, &next, [0.0; 6]);
+            cur = Some(next);
+        }
+        let src = cur.as_ref().unwrap_or(from);
+        let out = self.pooled_target(src.width, src.height);
+        self.clear(enc, &out);
+        let small = strength / f32::from(1u8 << n);
+        self.plain_effect(enc, "fs_blur_area", lin, src, &out, [0.0, small, 0.0, 0.0, 100.0, 100.0]);
+        out
+    }
+
+    /// One pass of a filter that needs nothing but its picture and six numbers.
+    fn plain_effect(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        entry: &'static str,
+        lin: bool,
+        from: &Target,
+        to: &Target,
+        p: [f32; 6],
+    ) {
+        let mut u = vec![from.width as f32, from.height as f32, to.width as f32, to.height as f32, 0.0];
+        u.extend(p);
+        u.resize(40, 0.0);
+        let ubuf = self.buffer(&floats(&u), wgpu::BufferUsages::UNIFORM);
+        let blank = view(&self.blank, if lin { LINEAR } else { GAMMA });
+        let cube = self.blank_cube.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("effect"),
+            layout: &self.effect_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(if lin { &from.linear } else { &from.gamma }),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&blank) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cube) },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("effect"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: if lin { &to.linear } else { &to.gamma },
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.effect_pipeline(entry, lin));
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
     /// A shader effect's pipeline, made once per code; None when it doesn't pass `shaderfx::check`
     /// or the card refuses it (caught, never a crash), and not tried again.
     fn custom_pipeline(&self, code: &str) -> Option<wgpu::RenderPipeline> {
@@ -1750,7 +1983,7 @@ impl Compositor {
         }
         let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
         match ups.get(&id) {
-            Some(Upload { texture: tex, width: w, height: h, pinned: false })
+            Some(Upload { texture: tex, width: w, height: h, pinned: false, .. })
                 if *w == p.width && *h == p.height && tex.format() == GAMMA =>
             {
                 let sent = self.write_staged(id, tex, (p.width, p.height), |dst| {
@@ -1760,10 +1993,12 @@ impl Compositor {
                 if !sent {
                     self.write(tex, p);
                 }
+                self.renew(&mut ups, id);
             }
             _ => {
                 let tex = self.new_picture(p);
-                ups.insert(id, Upload { texture: tex, width: p.width, height: p.height, pinned: false });
+                let rev = self.next_rev();
+                ups.insert(id, Upload { texture: tex, width: p.width, height: p.height, pinned: false, rev });
             }
         }
         drop(ups);
@@ -1789,13 +2024,13 @@ impl Compositor {
             self.uploads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(id, Upload { texture: t, width: w, height: h, pinned: true });
+                .insert(id, Upload { texture: t, width: w, height: h, pinned: true, rev: self.next_rev() });
             // The copying path's buffers for it aren't needed now.
             self.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Ok(());
         }
         let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(ups.get(&id), Some(Upload { texture: t, width: tw, height: th, pinned: false }) if (*tw, *th) == (w, h) && t.format() == BGRA)
+        if !matches!(ups.get(&id), Some(Upload { texture: t, width: tw, height: th, pinned: false, .. }) if (*tw, *th) == (w, h) && t.format() == BGRA)
         {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("screen"),
@@ -1807,11 +2042,13 @@ impl Compositor {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[BGRA_SRGB],
             });
-            ups.insert(id, Upload { texture, width: w, height: h, pinned: false });
+            let rev = self.next_rev();
+            ups.insert(id, Upload { texture, width: w, height: h, pinned: false, rev });
         }
         let Some(Upload { texture, .. }) = ups.get(&id) else { return Err(AvError::NotUploaded(id)) };
+        let texture = texture.clone();
         let row = w as usize * 4;
-        let staged = self.write_staged(id, texture, (w, h), |dst| {
+        let staged = self.write_staged(id, &texture, (w, h), |dst| {
             s.with_bytes(|src, stride| {
                 if stride == row {
                     dst.copy_from_slice(&src[..row * h as usize]);
@@ -1824,6 +2061,7 @@ impl Compositor {
             .is_some()
         });
         if staged {
+            self.renew(&mut ups, id);
             return Ok(());
         }
         // No buffer free yet (or rows that don't line up): straight from the system's memory.
@@ -1835,6 +2073,7 @@ impl Compositor {
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         });
+        self.renew(&mut ups, id);
         sent.ok_or_else(|| AvError::Source("a frame of the screen couldn't be read".into()))
     }
 
@@ -1854,7 +2093,7 @@ impl Compositor {
         let target = {
             let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
             match ups.get(&id) {
-                Some(Upload { texture: t, width: tw, height: th, pinned: false })
+                Some(Upload { texture: t, width: tw, height: th, pinned: false, .. })
                     if (*tw, *th) == (w, h)
                         && t.format() == GAMMA
                         && t.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) =>
@@ -1874,7 +2113,8 @@ impl Compositor {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[LINEAR],
                     });
-                    ups.insert(id, Upload { texture: t.clone(), width: w, height: h, pinned: false });
+                    let rev = self.next_rev();
+                    ups.insert(id, Upload { texture: t.clone(), width: w, height: h, pinned: false, rev });
                     t
                 }
             }
@@ -1919,6 +2159,8 @@ impl Compositor {
         }
         drop(planes);
         self.submit(std::iter::once(enc.finish()));
+        // Only now: nothing made before from its texture is this picture's.
+        self.renew(&mut self.uploads.lock().unwrap_or_else(|e| e.into_inner()), id);
         Ok(())
     }
 
@@ -2061,8 +2303,9 @@ impl Compositor {
         );
         let done_at = self.submit(std::iter::once(enc.finish()));
         let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        if ups.get(&id).is_some_and(|u| u.pinned && u.width == w && u.height == h) {
-            ups.insert(id, Upload { texture: dst.texture.clone(), width: w, height: h, pinned: false });
+        // The same picture, only elsewhere: what was made from it stays good.
+        if let Some(rev) = ups.get(&id).filter(|u| u.pinned && u.width == w && u.height == h).map(|u| u.rev) {
+            ups.insert(id, Upload { texture: dst.texture.clone(), width: w, height: h, pinned: false, rev });
         }
         drop(ups);
         drop(src_tex);
@@ -2077,6 +2320,7 @@ impl Compositor {
     /// Lets an uploaded picture go.
     pub fn forget(&self, id: u64) {
         self.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k.key.id != id);
         self.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.planes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
@@ -2129,6 +2373,17 @@ impl Compositor {
         texture
     }
 
+    fn next_rev(&self) -> u64 {
+        self.upload_rev.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// `id`'s texture holds another picture now.
+    fn renew(&self, ups: &mut HashMap<u64, Upload>, id: u64) {
+        if let Some(u) = ups.get_mut(&id) {
+            u.rev = self.next_rev();
+        }
+    }
+
     fn uploaded(&self, id: u64) -> Result<wgpu::Texture, AvError> {
         let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
         ups.get(&id).map(|u| u.texture.clone()).ok_or(AvError::NotUploaded(id))
@@ -2154,7 +2409,9 @@ impl Compositor {
     fn rig(&self, w: u32, h: u32) -> Rig {
         {
             let mut rigs = self.rigs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = rigs.iter().position(|r| (r.canvas.width, r.canvas.height) == (w, h)) {
+            // One whose picture a preview still shows isn't drawn over.
+            let free = |r: &Rig| (r.canvas.width, r.canvas.height) == (w, h) && Arc::strong_count(&r.canvas) == 1;
+            if let Some(i) = rigs.iter().position(free) {
                 return rigs.remove(i);
             }
         }
@@ -2187,7 +2444,7 @@ impl Compositor {
             (buf, padded)
         };
         Rig {
-            canvas: self.target(w, h, wgpu::TextureUsages::empty()),
+            canvas: Arc::new(self.target(w, h, wgpu::TextureUsages::empty())),
             y: plane(wgpu::TextureFormat::R8Unorm, w, h),
             uv: plane(wgpu::TextureFormat::Rg8Unorm, w / 2, h / 2),
             ubuf: self.buffer(&floats(&u), wgpu::BufferUsages::UNIFORM),
@@ -2445,7 +2702,9 @@ impl Compositor {
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
         self.draw_items(&mut enc, &rig.canvas, &scene.items, &Affine::IDENTITY)?;
-        Ok(self.nv12_begin(enc, rig))
+        let pending = self.nv12_begin(enc, rig);
+        self.keep_chains();
+        Ok(pending)
     }
 
     /// A transition's frame, the same way.
@@ -2460,7 +2719,56 @@ impl Compositor {
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
         self.transition_into(&mut enc, &rig.canvas, tr)?;
+        let pending = self.nv12_begin(enc, rig);
+        self.keep_chains();
+        Ok(pending)
+    }
+
+    /// A frame already drawn, at another size: the same picture as drawing the scene and scaling
+    /// it, without drawing the scene again.
+    pub(crate) fn begin_scaled_nv12(
+        &self,
+        from: &PendingNv12,
+        w: u32,
+        h: u32,
+        filter: Filter,
+    ) -> Result<PendingNv12, AvError> {
+        check_size(w, h)?;
+        if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+            return Err(AvError::BadSize(w, h));
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let rig = self.rig(w, h);
+        self.clear(&mut enc, &rig.canvas);
+        self.scale_into(&mut enc, &rig.canvas, &from.rig.canvas, filter);
         Ok(self.nv12_begin(enc, rig))
+    }
+
+    /// `from` stretched over `to`, as an item of the scene scaled to it is (`draw_item`).
+    fn scale_into(&self, enc: &mut wgpu::CommandEncoder, to: &Target, from: &Target, filter: Filter) {
+        let (w, h) = (from.width, from.height);
+        let p = crate::Placement {
+            bounds: crate::Bounds::Stretch,
+            bounds_width: to.width as f32,
+            bounds_height: to.height as f32,
+            ..Default::default()
+        };
+        let (sx, sy) = output_scale(&p, w, h);
+        self.quad(
+            enc,
+            to,
+            &Quad {
+                corners: corners(&draw_transform(&p, w, h), w as f32, h as f32),
+                view: &from.linear,
+                size: (w, h),
+                shader: scale_shader(filter, sx, sy),
+                blend: Blend::Normal,
+                linear: true,
+                straight: false,
+                point: filter == Filter::Point,
+                opacity: 1.0,
+            },
+        );
     }
 
     /// A frame begun with [`Self::begin_nv12`], read back (waiting for the card if it isn't done).
@@ -3091,6 +3399,314 @@ mod mask_tests {
         // Oldest keys were evicted; newest are retained.
         assert!(cache.get(0).is_none());
         assert!(cache.get(9_999).is_some());
+    }
+}
+
+/// One drawing shared by canvases, copies, previews and frames.
+#[cfg(test)]
+mod shared_drawing_tests {
+    use super::*;
+    use crate::Placement;
+
+    /// A filtered source drawn for two canvases, over and over: its filters run once for each
+    /// picture it sends, and a new picture (or another mask) is never drawn with an old result.
+    #[test]
+    fn filters_run_once_a_picture_however_many_canvases_show_it() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (64u32, 32u32);
+        let pic =
+            |v: u8| Picture { width: w, height: h, rgba: [v, v, v, 255].repeat((w * h) as usize), premultiplied: true };
+        let scene = |x: f32| Scene {
+            width: w,
+            height: h,
+            items: vec![Item {
+                content: Content::Uploaded { id: 3, width: w, height: h, premultiplied: true },
+                effects: vec![
+                    Effect::BlurArea { pixelate: false, strength: 4.0, area: [0.0, 0.0, 100.0, 100.0] },
+                    Effect::RoundedCorners { radius: 2.0 },
+                ],
+                placement: Placement { x, ..Default::default() },
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        // The luma in the middle.
+        let draw = |x: f32| {
+            let f = c.begin_nv12(&scene(x)).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        let shared = || c.texture_stats().2;
+        c.upload(3, &pic(40)).unwrap_or_else(|e| panic!("{e}"));
+        let before = shared();
+        let dark = draw(0.0);
+        assert_eq!(shared(), before, "the first is made");
+        for _ in 0..3 {
+            assert_eq!(draw(0.0), dark);
+            assert_eq!(draw(1.0), dark, "another canvas");
+        }
+        assert_eq!(shared(), before + 6, "all the others show it");
+        // Its next picture: made anew, once.
+        c.upload(3, &pic(200)).unwrap_or_else(|e| panic!("{e}"));
+        let bright = draw(0.0);
+        assert!(bright > dark + 60, "never the old picture: {dark} then {bright}");
+        assert_eq!(shared(), before + 6);
+        assert_eq!(draw(1.0), bright);
+        assert_eq!(shared(), before + 7);
+        // Gone and back under the same number, with the same size.
+        c.forget(3);
+        c.upload(3, &pic(40)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(draw(0.0), dark);
+        assert_eq!(shared(), before + 7);
+        // Nothing is kept for a source nobody draws.
+        std::thread::sleep(CHAIN_UNUSED + std::time::Duration::from_millis(50));
+        c.keep_chains();
+        assert!(c.kept.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    /// The same for a video's pictures (and Windows cameras'), which come as NV12.
+    #[test]
+    fn a_kept_filter_follows_a_video() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        let frame = |y: u8| crate::ffsrc::Nv12Picture {
+            width: w,
+            height: h,
+            data: [vec![y; (w * h) as usize], vec![128; (w * h / 2) as usize]].concat(),
+            bt709: true,
+            full_range: false,
+        };
+        let scene = Scene {
+            width: w,
+            height: h,
+            items: vec![Item {
+                content: Content::Uploaded { id: 1, width: w, height: h, premultiplied: true },
+                effects: vec![Effect::RoundedCorners { radius: 2.0 }],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        let luma = || {
+            let f = c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        for y in [60u8, 180, 90, 200] {
+            c.upload_nv12(1, &frame(y)).unwrap_or_else(|e| panic!("{e}"));
+            let got = luma();
+            assert!(got.abs_diff(y) <= 4, "sent {y}, shown {got}");
+        }
+    }
+
+    /// A filter that reads another picture is made again when that picture changes.
+    #[test]
+    fn a_kept_filter_follows_its_mask() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        let pic = |px: [u8; 4]| Picture { width: w, height: h, rgba: px.repeat((w * h) as usize), premultiplied: true };
+        let item = Item {
+            content: Content::Uploaded { id: 1, width: w, height: h, premultiplied: true },
+            effects: vec![Effect::Mask { kind: MaskKind::Alpha, image: 2, rgba: [1.0; 4], stretch: true }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let scene = Scene { width: w, height: h, items: vec![item] };
+        let luma = || {
+            let f = c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        c.upload(1, &pic([220, 220, 220, 255])).unwrap_or_else(|e| panic!("{e}"));
+        c.upload(2, &pic([255, 255, 255, 255])).unwrap_or_else(|e| panic!("{e}"));
+        let seen = luma();
+        c.upload(2, &pic([0, 0, 0, 0])).unwrap_or_else(|e| panic!("{e}"));
+        let hidden = luma();
+        assert!(hidden + 60 < seen, "{seen} then {hidden}");
+    }
+
+    /// A moving filter is another result every frame: nothing of it is kept.
+    #[test]
+    fn moving_filters_are_not_kept() {
+        let Ok(c) = Compositor::new() else { return };
+        let pic = Picture { width: 32, height: 32, rgba: vec![90; 32 * 32 * 4], premultiplied: true };
+        c.upload(1, &pic).unwrap_or_else(|e| panic!("{e}"));
+        for t in 0..5u64 {
+            let item = Item {
+                content: Content::Uploaded { id: 1, width: 32, height: 32, premultiplied: true },
+                effects: vec![Effect::Scroll {
+                    speed_x: 10.0,
+                    speed_y: 0.0,
+                    looping: true,
+                    elapsed_ms: t * 16,
+                    width: None,
+                    height: None,
+                }],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            };
+            let scene = Scene { width: 32, height: 32, items: vec![item] };
+            c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(c.kept.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    /// A copy made from the drawn canvas is the picture drawing the scene scaled gives.
+    #[test]
+    fn a_copy_from_the_canvas_is_the_scene_scaled() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (128u32, 64u32);
+        let rgba: Vec<u8> =
+            (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w * 4) as u8, (i % 7 * 30) as u8, 255]).collect();
+        let item = |content: Content, placement: Placement, filter: Filter| Item {
+            content,
+            effects: Vec::new(),
+            placement,
+            filter,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let whole = Scene {
+            width: w,
+            height: h,
+            items: vec![item(
+                Content::Picture(Picture { width: w, height: h, rgba, premultiplied: true }),
+                Placement { x: 5.0, y: 3.0, ..Default::default() },
+                Filter::Disable,
+            )],
+        };
+        for (to, filter) in [
+            ((96u32, 48u32), Filter::Bicubic),
+            ((96, 48), Filter::Lanczos),
+            ((96, 48), Filter::Area),
+            ((96, 48), Filter::Disable),
+            ((32, 16), Filter::Bicubic),
+            ((100, 64), Filter::Bicubic),
+        ] {
+            let stretch = Placement {
+                bounds: crate::Bounds::Stretch,
+                bounds_width: to.0 as f32,
+                bounds_height: to.1 as f32,
+                ..Default::default()
+            };
+            let scaled =
+                Scene { width: to.0, height: to.1, items: vec![item(Content::Scene(whole.clone()), stretch, filter)] };
+            let want = c.begin_nv12(&scaled).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            let from = c.begin_nv12(&whole).unwrap_or_else(|e| panic!("{e}"));
+            let got = c
+                .begin_scaled_nv12(&from, to.0, to.1, filter)
+                .and_then(|p| c.finish_nv12(p))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let _ = c.finish_nv12(from);
+            let far = want.y.iter().zip(&got.y).chain(want.uv.iter().zip(&got.uv)).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(far.is_some_and(|d| d <= 1), "{filter:?} {to:?}: off by {far:?}");
+        }
+    }
+
+    /// A canvas a preview holds is not drawn over by the next frames.
+    #[test]
+    fn a_canvas_held_by_a_preview_keeps_its_picture() {
+        let Ok(c) = Compositor::new() else { return };
+        let scene = |v: u8| Scene {
+            width: 32,
+            height: 32,
+            items: vec![Item {
+                content: Content::Picture(Picture::solid(32, 32, [v, v, v, 255])),
+                effects: Vec::new(),
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        let first = c.begin_nv12(&scene(200)).unwrap_or_else(|e| panic!("{e}"));
+        let held = first.canvas();
+        let _ = c.finish_nv12(first);
+        for _ in 0..4 {
+            let p = c.begin_nv12(&scene(10)).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!Arc::ptr_eq(&p.canvas().0, &held.0), "still shown");
+            let _ = c.finish_nv12(p);
+        }
+        let look = crate::preview::PreviewLook::default();
+        let px = c.render_preview(32, 32, crate::preview::Shown::Drawn(&held), &look).unwrap_or_else(|e| panic!("{e}"));
+        let mid = px[(16 * 32 + 16) * 4];
+        assert!(mid.abs_diff(200) <= 2, "{mid}");
+        // Let go: used again.
+        drop(held);
+        let rigs = c.rigs.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let p = c.begin_nv12(&scene(10)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.rigs.lock().unwrap_or_else(|e| e.into_inner()).len() + 1, rigs);
+        let _ = c.finish_nv12(p);
+    }
+
+    /// The wide blur is made small: it must look as the whole one did.
+    #[test]
+    fn a_wide_blur_made_small_looks_the_same() {
+        let Ok(c) = Compositor::new() else { return };
+        assert_eq!([4.0, 15.9, 16.0, 31.0, 32.0, 48.0].map(blur_halvings), [0, 0, 1, 1, 2, 2]);
+        let (w, h) = (320u32, 180u32);
+        // Edges and soft colour: a bright box and a ramp.
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let boxed = (80..200).contains(&x) && (40..120).contains(&y);
+                if boxed { [250, 240, 60, 255] } else { [(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255] }
+            })
+            .collect();
+        c.upload(1, &crate::Picture { width: w, height: h, rgba, premultiplied: true })
+            .unwrap_or_else(|e| panic!("{e}"));
+        for lin in [false, true] {
+            for strength in [16.0f32, 32.0, 48.0] {
+                let mut enc = c.device.create_command_encoder(&Default::default());
+                let src = c.target(w, h, wgpu::TextureUsages::empty());
+                c.clear(&mut enc, &src);
+                let up = c.uploaded(1).unwrap_or_else(|e| panic!("{e}"));
+                c.quad(
+                    &mut enc,
+                    &src,
+                    &Quad {
+                        corners: corners(&Affine::IDENTITY, w as f32, h as f32),
+                        view: &view(&up, GAMMA),
+                        size: (w, h),
+                        shader: Shader::Default,
+                        blend: Blend::Normal,
+                        linear: false,
+                        straight: false,
+                        point: true,
+                        opacity: 1.0,
+                    },
+                );
+                let whole = c.target(w, h, wgpu::TextureUsages::COPY_SRC);
+                c.clear(&mut enc, &whole);
+                c.plain_effect(&mut enc, "fs_blur_area", lin, &src, &whole, [0.0, strength, 0.0, 0.0, 100.0, 100.0]);
+                let small = c.blurred_small(&mut enc, &src, strength, lin);
+                let up_again = c.target(w, h, wgpu::TextureUsages::COPY_SRC);
+                c.clear(&mut enc, &up_again);
+                c.plain_effect(&mut enc, "fs_half", lin, &small, &up_again, [0.0; 6]);
+                let a = c.read_back(enc, &whole.texture, w, h).unwrap_or_else(|e| panic!("{e}"));
+                let b = c
+                    .read_back(c.device.create_command_encoder(&Default::default()), &up_again.texture, w, h)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let mean = a.iter().zip(&b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64;
+                let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                assert!(mean < 3.0 && worst < 40, "linear {lin}, {strength}: mean {mean:.2}, worst {worst}");
+            }
+        }
     }
 }
 
