@@ -1646,8 +1646,12 @@ async fn light_hub_destination_checks_light_hub_rules_and_eb_is_exempt() {
     e.set_golive_enhanced("twitch", false).await.unwrap();
     let v = e.golive_view().await;
     assert!(v.destinations.iter().find(|d| d.id == "twitch").unwrap().issues.is_empty(), "not on one reading");
-    e.golive().rate_skew_ms.fetch_add(12_000, std::sync::atomic::Ordering::Relaxed);
-    let v = e.golive_view().await;
+    // 12 s of readings, a second apart on the judge's clock (a gap is not history).
+    let mut v = e.golive_view().await;
+    for _ in 0..12 {
+        e.golive().rate_skew_ms.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        v = e.golive_view().await;
+    }
     let twitch = v.destinations.iter().find(|d| d.id == "twitch").unwrap();
     assert_eq!(twitch.issues.len(), 1);
     assert_eq!(twitch.issues[0].code, ferrocast_golive::probe::RuleCode::Bitrate);
@@ -2159,8 +2163,12 @@ async fn a_cap_that_could_not_be_applied_is_not_claimed_and_hides_nothing() {
     let v = e.golive_view().await;
     assert_eq!(twitch(&v).capped, None, "not claimed");
     assert!(twitch(&v).issues.is_empty(), "one reading over the line is not over");
-    e.golive().rate_skew_ms.fetch_add(12_000, std::sync::atomic::Ordering::Relaxed);
-    let v = e.golive_view().await;
+    // 12 s of readings, a second apart on the judge's clock (a gap is not history).
+    let mut v = e.golive_view().await;
+    for _ in 0..12 {
+        e.golive().rate_skew_ms.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        v = e.golive_view().await;
+    }
     assert_eq!(twitch(&v).issues.len(), 1, "{:?}", twitch(&v).issues);
     assert_eq!(twitch(&v).issues[0].code, ferrocast_golive::probe::RuleCode::Bitrate);
     // Applied again (the recording stopped): held, as before.
@@ -10393,4 +10401,745 @@ async fn a_platform_still_saying_live_is_not_a_stream_ferrocast_sends() {
     // The Go live hub on air is what counts.
     e.golive().main_hub().start();
     assert!(e.is_sending());
+}
+
+#[tokio::test]
+async fn hub_already_live_before_golive_run_first_poll_reconciles_and_updates_agg_main_live() {
+    use ferrocast_testkit::rtmp::platform;
+    use tokio::time::{Duration, timeout};
+
+    let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("tempdir: {err}"));
+    let e = Engine::start_with_secrets(dir.path(), Arc::new(ferrocast_secrets::MemorySecrets::default()))
+        .await
+        .unwrap_or_else(|err| panic!("start_with_secrets: {err}"));
+    let (port, mut got) = platform("prelive-race").await;
+    let _dest = e
+        .add_golive_destination(
+            "PreLive",
+            &format!("rtmp://127.0.0.1:{port}/app"),
+            "prelive-race",
+            crate::golive::Canvas::Main,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("add_golive_destination: {err}"));
+
+    // Go live BEFORE `start_golive(0)` spawns `golive::run`: previously `was_live` snapshotted
+    // `on = true`, swallowed the edge, and left `agg_main_live` false with zero forwarders.
+    let hub = e.golive().main_hub();
+    hub.start();
+    let mut meta = ferrocast_golive::hub::StreamMetadata::new();
+    meta.video_width = Some(1920);
+    meta.video_height = Some(1080);
+    meta.video_frame_rate = Some(60.0);
+    meta.video_bitrate_kbps = Some(6_000);
+    meta.video_codec_id = Some(7);
+    meta.audio_codec_id = Some(10);
+    hub.metadata(meta);
+    hub.video(0, ferrocast_golive::flv::minimal_avc_header(1920, 1080).into());
+    hub.audio(0, (&[0xAFu8, 0x00, 0x12, 0x10][..]).into());
+    hub.video(0, (&[0x17u8, 0x01, 0x00, 0x00, 0x01][..]).into());
+
+    let mut live_rx = e.golive_live();
+    assert!(!live_rx.borrow().on);
+
+    e.start_golive(0).await;
+
+    let live_state = *timeout(Duration::from_secs(2), live_rx.wait_for(|l| l.on))
+        .await
+        .unwrap_or_else(|_| panic!("agg_main_live must flip live when hub starts before golive::run"))
+        .unwrap_or_else(|err| panic!("agg_main_live closed: {err}"));
+    assert!(live_state.on);
+    assert!(live_state.stream >= 1);
+
+    async fn wait_for_publish(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ferrocast_testkit::rtmp::Got>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Some(ferrocast_testkit::rtmp::Got::Publish(k)) if k == "prelive-race" => return true,
+                    Some(ferrocast_testkit::rtmp::Got::Closed) | None => return false,
+                    Some(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+    assert!(
+        wait_for_publish(&mut got).await,
+        "destination must publish even when hub went live before golive::run first polled"
+    );
+
+    // Calling `start_golive` again does not double-start `run` or replace the running ingest.
+    let ingest_before = e.golive_ingest().await.unwrap_or_else(|err| panic!("golive_ingest: {err}"));
+    e.start_golive(0).await;
+    assert_eq!(e.golive().run_spawns.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(
+        e.golive_ingest().await.unwrap_or_else(|err| panic!("golive_ingest: {err}")),
+        ingest_before,
+        "start_golive twice must keep the same ingest server"
+    );
+
+    hub.end();
+}
+
+/// A quality or encode-group change while live turns one group off and another on between two
+/// polls of `golive::run`. That is the same stream, not a new one: the stream counter (which a new
+/// stream bumps) does not move, and what the stream's protection state holds (here a backup
+/// takeover, which a new stream resets along with paused destinations, the protector and
+/// quality) is left as it was.
+#[tokio::test]
+async fn swapping_encode_groups_between_two_polls_is_not_a_new_stream() {
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let hub = e.golive().main_hub();
+    hub.start();
+    hub.video(0, ferrocast_golive::flv::minimal_avc_header(1920, 1080).into());
+    let mut live_rx = e.golive_live();
+    timeout(Duration::from_secs(2), live_rx.wait_for(|l| l.on))
+        .await
+        .unwrap_or_else(|_| panic!("the stream goes live"))
+        .unwrap_or_else(|err| panic!("agg_main_live closed: {err}"));
+    let stream_before = live_rx.borrow().stream;
+    e.seed_backup_failing_for_test("twitch", true);
+    assert!(e.backup_failing_for_test("twitch"));
+
+    // Old group off, new group on, with nothing awaited in between: the run task (on this
+    // single-threaded runtime) sees only the result.
+    let next = e.golive().ensure_hub("g_swapped", crate::golive::Canvas::Main);
+    next.start();
+    next.video(0, ferrocast_golive::flv::minimal_avc_header(1920, 1080).into());
+    hub.end();
+    // Given time to take it in (and to wrongly restart things).
+    for _ in 0..40 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(live_rx.borrow().stream, stream_before, "a group swap is not a new stream");
+    assert!(live_rx.borrow().on, "and the stream is still live");
+    assert!(e.backup_failing_for_test("twitch"), "a group swap must not reset the stream's protection state");
+    next.end();
+    e.golive().end_and_remove_hub("g_swapped");
+}
+
+/// A destination that gave up for good (the platform keeps refusing it) stays `Failed`: later
+/// reconciles, and another destination being switched off and on, do not start it again. Its task
+/// has ended, but its `Failed` entry is what says so.
+#[tokio::test]
+async fn a_destination_that_failed_for_good_is_not_contacted_again() {
+    use ferrocast_golive::push::PushState;
+    use ferrocast_testkit::rtmp::platform;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{Duration, sleep};
+
+    let (e, _dir) = engine().await;
+    // A platform that takes the connection and drops it at once, counting every try.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap_or_else(|err| panic!("{err}"));
+    let bad_port = listener.local_addr().unwrap_or_else(|err| panic!("{err}")).port();
+    let tries = Arc::new(AtomicUsize::new(0));
+    {
+        let tries = tries.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tries.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+    }
+    let (good_port, _good_got) = platform("good-key").await;
+    let bad = e
+        .add_golive_destination(
+            "Bad",
+            &format!("rtmp://127.0.0.1:{bad_port}/app"),
+            "bad-key",
+            crate::golive::Canvas::Main,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("add_golive_destination: {err}"));
+    let good = e
+        .add_golive_destination(
+            "Good",
+            &format!("rtmp://127.0.0.1:{good_port}/app"),
+            "good-key",
+            crate::golive::Canvas::Main,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("add_golive_destination: {err}"));
+    let mut adv = e.golive_config().advanced;
+    adv.per
+        .insert(bad.id.clone(), crate::golive::DestAdvanced { first_retry_s: 1, max_retry_s: 1, ..Default::default() });
+    e.set_golive_advanced(adv).await.unwrap_or_else(|err| panic!("set_golive_advanced: {err}"));
+
+    let hub = e.golive().main_hub();
+    hub.start();
+    hub.video(0, ferrocast_golive::flv::minimal_avc_header(1920, 1080).into());
+
+    let failed = |v: &crate::golive::GoLiveView| {
+        matches!(
+            v.destinations.iter().find(|d| d.id == bad.id).and_then(|d| d.health.as_ref()).map(|h| &h.state),
+            Some(PushState::Failed { .. })
+        )
+    };
+    let mut got_up = false;
+    for _ in 0..200 {
+        if failed(&e.golive_view().await) {
+            got_up = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(got_up, "the refused destination gives up into Failed");
+    sleep(Duration::from_millis(300)).await;
+    let tries_at_failure = tries.load(Ordering::SeqCst);
+    assert!(tries_at_failure >= 1);
+
+    // Later reconciles, and another destination switched off and on.
+    for _ in 0..5 {
+        e.reconcile().await;
+    }
+    let all: Vec<String> = e.golive_config().destinations.iter().map(|d| d.id.clone()).collect();
+    let order = |good_on: bool| -> Vec<(String, bool)> {
+        all.iter().map(|id| (id.clone(), *id == bad.id || (*id == good.id && good_on))).collect()
+    };
+    e.set_golive_destinations(order(false)).await.unwrap_or_else(|err| panic!("{err}"));
+    e.reconcile().await;
+    e.set_golive_destinations(order(true)).await.unwrap_or_else(|err| panic!("{err}"));
+    for _ in 0..3 {
+        e.reconcile().await;
+    }
+    sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(
+        tries.load(Ordering::SeqCst),
+        tries_at_failure,
+        "a destination that failed for good is not contacted again"
+    );
+    assert!(failed(&e.golive_view().await), "and it still says Failed");
+    hub.end();
+}
+
+/// A platform that never answers when asked for its address.
+#[derive(Debug)]
+struct Silent(ferrocast_core::event::Platform);
+#[async_trait::async_trait]
+impl ferrocast_connector::Connector for Silent {
+    fn platform(&self) -> ferrocast_core::event::Platform {
+        self.0
+    }
+    fn capabilities(&self) -> ferrocast_core::moderation::Capabilities {
+        Default::default()
+    }
+    async fn send_chat(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn delete_message(&self, _: &str) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn timeout(&self, _: &str, _: u32, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn ban(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn unban(&self, _: &str) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn set_mode(&self, _: ferrocast_core::moderation::ModeChange) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn ingest(&self) -> ferrocast_connector::Result<ferrocast_connector::Ingest> {
+        std::future::pending().await
+    }
+}
+
+/// Starting the stream answers at once and stopping it works though a destination's platform
+/// is slow to give its address: the start's own locks (`output_gate`, `output_lock`) aren't held
+/// across that, and the slow answer is given up on instead of held for ever.
+#[tokio::test]
+async fn a_platform_that_never_answers_does_not_hold_the_stream_start_or_stop() {
+    use ferrocast_core::event::Platform;
+    use tokio::time::{Duration, Instant, timeout};
+
+    let (e, _dir) = engine().await;
+    let host = Arc::new(MultiGroupHost::default());
+    *host.settings.lock().unwrap() = crate::studio_host::StudioSettings {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        video_kbps: 6_000,
+        ..Default::default()
+    };
+    e.set_studio_host(host.clone());
+    e.register_connector(Arc::new(Silent(Platform::Twitch)));
+    let only_twitch: Vec<(String, bool)> =
+        GoLiveConfig::default().destinations.into_iter().map(|d| (d.id.clone(), d.id == "twitch")).collect();
+    e.set_golive_destinations(only_twitch).await.unwrap();
+    e.golive().resolve_timeout_ms.store(2_500, std::sync::atomic::Ordering::Relaxed);
+
+    // The start's answer does not wait for the platform (it would take 2.5 s).
+    let began = Instant::now();
+    timeout(Duration::from_secs(10), e.studio_stream(true))
+        .await
+        .unwrap_or_else(|_| panic!("the start hangs"))
+        .unwrap_or_else(|err| panic!("start: {err}"));
+    assert!(
+        began.elapsed() < Duration::from_millis(1_500),
+        "the start waited {:?} for a platform's answer",
+        began.elapsed()
+    );
+    // And stopping works: the slow answer is given up on, not waited for for ever.
+    timeout(Duration::from_secs(10), e.studio_stream(false))
+        .await
+        .unwrap_or_else(|_| panic!("the stop hangs behind the platform's answer"))
+        .unwrap_or_else(|err| panic!("stop: {err}"));
+}
+
+/// A platform connector whose ingest asks wait on an explicit release signal, count calls and
+/// completions, report mid-flight drops, and can panic on demand.
+#[derive(Debug)]
+struct ControlledConnector {
+    platform: ferrocast_core::event::Platform,
+    calls: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
+    started_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    done_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+    release: Arc<tokio::sync::Semaphore>,
+    panic_next: std::sync::atomic::AtomicBool,
+}
+
+impl ControlledConnector {
+    async fn run_ingest(&self, prefix: &str) -> ferrocast_connector::Result<ferrocast_connector::Ingest> {
+        struct AskGuard {
+            done_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+            finished: bool,
+        }
+        impl Drop for AskGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    let _ = self.done_tx.send(false);
+                }
+            }
+        }
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let mut guard = AskGuard { done_tx: self.done_tx.clone(), finished: false };
+        let _ = self.started_tx.send(());
+        if self.panic_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("boom in connector ingest");
+        }
+        if let Ok(permit) = self.release.acquire().await {
+            permit.forget();
+        }
+        self.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard.finished = true;
+        let _ = self.done_tx.send(true);
+        Ok(ferrocast_connector::Ingest {
+            url: "rtmp://127.0.0.1:9/app".into(),
+            key: format!("{prefix}-{n}"),
+            backup: None,
+            note: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ferrocast_connector::Connector for ControlledConnector {
+    fn platform(&self) -> ferrocast_core::event::Platform {
+        self.platform
+    }
+    fn capabilities(&self) -> ferrocast_core::moderation::Capabilities {
+        Default::default()
+    }
+    async fn send_chat(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn delete_message(&self, _: &str) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn timeout(&self, _: &str, _: u32, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn ban(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn unban(&self, _: &str) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn set_mode(&self, _: ferrocast_core::moderation::ModeChange) -> ferrocast_connector::Result<()> {
+        Ok(())
+    }
+    async fn ingest(&self) -> ferrocast_connector::Result<ferrocast_connector::Ingest> {
+        self.run_ingest("k").await
+    }
+    async fn vertical_ingest(&self) -> ferrocast_connector::Result<ferrocast_connector::Ingest> {
+        self.run_ingest("kv").await
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn controlled_connector(
+    platform: ferrocast_core::event::Platform,
+) -> (
+    Arc<ControlledConnector>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedReceiver<bool>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let conn = Arc::new(ControlledConnector {
+        platform,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        finished: std::sync::atomic::AtomicUsize::new(0),
+        started_tx,
+        done_tx,
+        release: release.clone(),
+        panic_next: std::sync::atomic::AtomicBool::new(false),
+    });
+    (conn, started_rx, done_rx, release)
+}
+
+/// An ask that is slower than the resolve timeout keeps running in its spawned task and
+/// finishes after `resolve` gives up, instead of being dropped mid-request.
+#[tokio::test]
+async fn a_slow_ask_completes_after_resolve_gives_up() {
+    use ferrocast_core::event::Platform;
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let (conn, mut started_rx, mut done_rx, release) = controlled_connector(Platform::Twitch);
+    e.register_connector(conn.clone());
+    let tw = e.golive_config().destinations.into_iter().find(|d| d.id == "twitch").unwrap();
+    e.golive().resolve_timeout_ms.store(50, Ordering::Relaxed);
+
+    let err = e.resolve(&tw).await.unwrap_err();
+    assert!(err.contains("didn't answer in time"), "{err}");
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(conn.finished.load(Ordering::SeqCst), 0);
+    assert!(done_rx.try_recv().is_err(), "a slow ask must not be cancelled on timeout");
+
+    release.add_permits(1);
+    assert_eq!(
+        timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(),
+        Some(true),
+        "the slow ask should complete after resolve timed out"
+    );
+    assert_eq!(conn.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A second `resolve` for the same `(platform, canvas)` while the first ask still runs waits for
+/// that running ask instead of calling the connector again, and receives its answer.
+#[tokio::test]
+async fn a_second_resolve_while_first_runs_waits_for_it_instead_of_asking_again() {
+    use ferrocast_core::event::Platform;
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let (conn, mut started_rx, mut done_rx, release) = controlled_connector(Platform::Youtube);
+    e.register_connector(conn.clone());
+    let yt = e.golive_config().destinations.into_iter().find(|d| d.id == "youtube").unwrap();
+
+    // 1. Concurrent second resolve while the first resolve is still waiting.
+    let t1 = tokio::spawn({
+        let e = e.clone();
+        let yt = yt.clone();
+        async move { e.resolve(&yt).await }
+    });
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 1);
+
+    let t2 = tokio::spawn({
+        let e = e.clone();
+        let yt = yt.clone();
+        async move { e.resolve(&yt).await }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 1, "second resolve must reuse the running ask");
+    assert!(started_rx.try_recv().is_err(), "connector must not be called a second time");
+
+    release.add_permits(1);
+    let d1 = timeout(Duration::from_secs(10), t1).await.unwrap().unwrap().unwrap();
+    let d2 = timeout(Duration::from_secs(10), t2).await.unwrap().unwrap().unwrap();
+    assert_eq!(d1.key, "k-1");
+    assert_eq!(d2.key, "k-1");
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 1);
+
+    // 2. First resolve times out while the ask still runs; a later resolve attaches to the
+    //    still-running ask instead of starting a new one.
+    e.golive().resolve_timeout_ms.store(50, Ordering::Relaxed);
+    let err = e.resolve(&yt).await.unwrap_err();
+    assert!(err.contains("didn't answer in time"), "{err}");
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2);
+
+    e.golive().resolve_timeout_ms.store(0, Ordering::Relaxed);
+    let t3 = tokio::spawn({
+        let e = e.clone();
+        let yt = yt.clone();
+        async move { e.resolve(&yt).await }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2, "later resolve must wait on the running ask");
+    release.add_permits(1);
+    let d3 = timeout(Duration::from_secs(10), t3).await.unwrap().unwrap().unwrap();
+    assert_eq!(d3.key, "k-2");
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2);
+}
+
+/// An answer that finished while nobody waited is used by the next `resolve` if under 60 s old,
+/// dropped once 60 s have elapsed, and isolated per `(platform, canvas)`.
+#[tokio::test]
+async fn an_unwaited_answer_is_reused_within_60s_and_dropped_after() {
+    use crate::golive::Canvas;
+    use ferrocast_core::event::Platform;
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let (conn, mut started_rx, mut done_rx, release) = controlled_connector(Platform::Youtube);
+    e.register_connector(conn.clone());
+    let cfg = e.golive_config();
+    let yt_main = cfg.destinations.iter().find(|d| d.id == "youtube").cloned().unwrap();
+    let yt_vert = cfg.destinations.iter().find(|d| d.id == crate::golive::YOUTUBE_VERTICAL).cloned().unwrap();
+
+    // Main ask times out, then finishes while nobody waits.
+    e.golive().resolve_timeout_ms.store(50, Ordering::Relaxed);
+    assert!(e.resolve(&yt_main).await.unwrap_err().contains("didn't answer in time"));
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    release.add_permits(1);
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    e.golive().wait_resolve_finished_for_test(Platform::Youtube, Canvas::Main).await;
+
+    // Vertical canvas has its own map key and does not consume Main's unwaited answer.
+    e.golive().resolve_timeout_ms.store(0, Ordering::Relaxed);
+    release.add_permits(1);
+    let dv = e.resolve(&yt_vert).await.unwrap();
+    assert_eq!(dv.key, "kv-2");
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2);
+
+    // Next Main resolve within 60 s uses the finished answer without calling the connector again.
+    let d1 = e.resolve(&yt_main).await.unwrap();
+    assert_eq!(d1.key, "k-1");
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2);
+
+    // Once 60 s have passed since completion, the unwaited answer is dropped and a new ask starts.
+    e.golive().resolve_timeout_ms.store(50, Ordering::Relaxed);
+    assert!(e.resolve(&yt_main).await.unwrap_err().contains("didn't answer in time"));
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    release.add_permits(1);
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    e.golive().wait_resolve_finished_for_test(Platform::Youtube, Canvas::Main).await;
+
+    e.golive().resolve_skew_ms.store(60_000, Ordering::Relaxed);
+    e.golive().resolve_timeout_ms.store(0, Ordering::Relaxed);
+    release.add_permits(1);
+    let d4 = e.resolve(&yt_main).await.unwrap();
+    assert_eq!(d4.key, "k-4");
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 4);
+}
+
+/// An unwaited answer from a replaced `Platform::Facebook` connector is not reused; the new
+/// connector is asked instead.
+#[tokio::test]
+async fn an_unwaited_answer_of_a_replaced_facebook_connector_is_not_reused() {
+    use crate::golive::Canvas;
+    use ferrocast_core::event::Platform;
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let (conn1, mut started1_rx, mut done1_rx, release1) = controlled_connector(Platform::Facebook);
+    let (conn2, mut started2_rx, mut done2_rx, release2) = controlled_connector(Platform::Facebook);
+    e.register_connector(conn1.clone());
+
+    // First ask succeeds with "k-1"; second ask times out, then finishes while nobody waits ("k-2").
+    release1.add_permits(1);
+    let c1 = e.connector(Platform::Facebook).unwrap();
+    let first = timeout(Duration::from_secs(10), e.resolve_platform_ingest(Platform::Facebook, Canvas::Main, c1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.key, "k-1");
+    timeout(Duration::from_secs(10), started1_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), done1_rx.recv()).await.unwrap(), Some(true));
+
+    e.golive().resolve_timeout_ms.store(50, Ordering::Relaxed);
+    let c1 = e.connector(Platform::Facebook).unwrap();
+    let err = e.resolve_platform_ingest(Platform::Facebook, Canvas::Main, c1).await.unwrap_err();
+    assert!(err.contains("didn't answer in time"), "{err}");
+    timeout(Duration::from_secs(10), started1_rx.recv()).await.unwrap().unwrap();
+    release1.add_permits(1);
+    assert_eq!(timeout(Duration::from_secs(10), done1_rx.recv()).await.unwrap(), Some(true));
+    e.golive().wait_resolve_finished_for_test(Platform::Facebook, Canvas::Main).await;
+
+    // Switching the Facebook connector discards the unwaited "k-2" and asks the new connector.
+    e.golive().resolve_timeout_ms.store(0, Ordering::Relaxed);
+    e.register_connector(conn2.clone());
+    let next = tokio::spawn({
+        let e = e.clone();
+        async move {
+            let c2 = e.connector(Platform::Facebook).unwrap();
+            e.resolve_platform_ingest(Platform::Facebook, Canvas::Main, c2).await
+        }
+    });
+    timeout(Duration::from_secs(10), started2_rx.recv()).await.unwrap().unwrap();
+    release2.add_permits(1);
+
+    let ingest = timeout(Duration::from_secs(10), next).await.unwrap().unwrap().unwrap();
+    assert_eq!(ingest.key, "k-1");
+    assert_eq!(timeout(Duration::from_secs(10), done2_rx.recv()).await.unwrap(), Some(true));
+    assert_eq!(conn1.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(conn2.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A panicking connector ingest task turns into a clear error instead of hanging, and a
+/// subsequent `resolve` can start a fresh ask.
+#[tokio::test]
+async fn a_panicking_ask_returns_a_clear_error_and_recovers() {
+    use ferrocast_core::event::Platform;
+    use std::sync::atomic::Ordering;
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let (conn, mut started_rx, mut done_rx, release) = controlled_connector(Platform::Twitch);
+    conn.panic_next.store(true, Ordering::SeqCst);
+    e.register_connector(conn.clone());
+    let tw = e.golive_config().destinations.into_iter().find(|d| d.id == "twitch").unwrap();
+
+    let err = timeout(Duration::from_secs(10), e.resolve(&tw)).await.unwrap().unwrap_err();
+    assert!(err.contains("Twitch"), "{err}");
+    assert!(!err.contains("didn't answer in time"), "panic should fail promptly, not via timeout: {err}");
+    timeout(Duration::from_secs(10), started_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), done_rx.recv()).await.unwrap(), Some(false));
+
+    release.add_permits(1);
+    let d = timeout(Duration::from_secs(10), e.resolve(&tw)).await.unwrap().unwrap();
+    assert_eq!(d.key, "k-2");
+    assert_eq!(conn.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn rate_judge_1s_tick_caches_for_golive_view_and_keyint_requires_consecutive_gaps() {
+    use ferrocast_core::event::Platform;
+    use ferrocast_golive::probe::RuleCode;
+
+    let (e, _dir) = engine().await;
+    e.register_connector(Arc::new(SignedIn(Platform::Twitch)));
+    let only_twitch: Vec<(String, bool)> =
+        GoLiveConfig::default().destinations.into_iter().map(|d| (d.id.clone(), d.id == "twitch")).collect();
+    e.set_golive_destinations(only_twitch).await.unwrap_or_else(|err| panic!("set_golive_destinations: {err}"));
+
+    let hub = e.golive().main_hub();
+    hub.start();
+    hub.video(0, ferrocast_golive::flv::minimal_avc_header(1920, 1080).into());
+    let keyframe = |ts: u32, bytes: usize| {
+        let mut d = vec![0x17u8, 0x01, 0x00, 0x00, 0x01];
+        d.resize(bytes, 0);
+        hub.video(ts, d.into());
+    };
+    keyframe(0, 1_000);
+
+    // 1. Keyint outlier: single 2,500 ms interval followed by repeated polls & normal 2,000 ms recovery.
+    keyframe(2_500, 1_000);
+    for _ in 0..5 {
+        let v = e.golive_view().await;
+        let twitch =
+            v.destinations.iter().find(|d| d.id == "twitch").unwrap_or_else(|| panic!("twitch destination missing"));
+        assert!(
+            !twitch.issues.iter().any(|i| i.code == RuleCode::Keyint),
+            "single keyframe outlier must not flash Keyint: {:?}",
+            twitch.issues
+        );
+    }
+    keyframe(4_500, 1_000);
+    let recovered_v = e.golive_view().await;
+    assert!(
+        !recovered_v
+            .destinations
+            .iter()
+            .find(|d| d.id == "twitch")
+            .unwrap_or_else(|| panic!("twitch missing"))
+            .issues
+            .iter()
+            .any(|i| i.code == RuleCode::Keyint)
+    );
+
+    // Two consecutive oversized gaps trip Keyint cleanly.
+    keyframe(7_100, 1_000);
+    let after_one = e.golive_view().await;
+    assert!(
+        !after_one
+            .destinations
+            .iter()
+            .find(|d| d.id == "twitch")
+            .unwrap_or_else(|| panic!("twitch missing"))
+            .issues
+            .iter()
+            .any(|i| i.code == RuleCode::Keyint)
+    );
+    keyframe(9_800, 1_000);
+    let after_two = e.golive_view().await;
+    assert!(
+        after_two
+            .destinations
+            .iter()
+            .find(|d| d.id == "twitch")
+            .unwrap_or_else(|| panic!("twitch missing"))
+            .issues
+            .iter()
+            .any(|i| i.code == RuleCode::Keyint),
+        "two consecutive oversized keyframes must trigger Keyint"
+    );
+
+    // 2. The bitrate rule is judged on readings the 1 s tick feeds (`rate_tick`), not on how often
+    //    `golive_view()` is polled: a burst of polls adds nothing, and ~9 Mbps steadily (over
+    //    Twitch's 6,000 kbps) says Bitrate only after 10 s of readings, not before.
+    keyframe(11_800, 1_000);
+    let feeder = keep_streaming(hub.clone(), 95_000, 12_000);
+    let has_bitrate = |v: &crate::golive::GoLiveView| {
+        v.destinations
+            .iter()
+            .find(|d| d.id == "twitch")
+            .unwrap_or_else(|| panic!("twitch missing"))
+            .issues
+            .iter()
+            .any(|i| i.code == RuleCode::Bitrate)
+    };
+    // The stream's rate is measured once packets have come (it reads 0 until then).
+    for _ in 0..50 {
+        if hub.stats().kbps > 6_400 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(hub.stats().kbps > 6_400, "the test stream is over the limit");
+    for _ in 0..30 {
+        assert!(!has_bitrate(&e.golive_view().await), "a burst of polls is not 10 s of readings");
+    }
+    // Seconds of readings, a second apart on the judge's own clock.
+    let mut said_at = None;
+    for second in 1..=14u32 {
+        e.golive().rate_skew_ms.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        e.rate_tick();
+        if has_bitrate(&e.golive_view().await) {
+            said_at = Some(second);
+            break;
+        }
+    }
+    assert!(said_at.is_some_and(|s| (9..=14).contains(&s)), "Bitrate after about 10 s of readings: {said_at:?}");
+    feeder.abort();
+    hub.end();
 }
