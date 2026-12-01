@@ -1052,7 +1052,7 @@ mod tests {
         assert_eq!(capped_video_kbps(6_000), 5_800);
         assert_eq!(capped_video_kbps(8_000), 7_800, "never more than 200 kbps held back");
         assert_eq!(capped_video_kbps(2_000), 1_800);
-        assert_eq!(capped_video_kbps(1_000), 825, "the sound and the container, on a small rate");
+        assert_eq!(capped_video_kbps(1_000), 820, "the sound and the container, on a small rate");
         assert_eq!(capped_video_kbps(0), 0);
         for k in [3_000, 6_000, 9_000] {
             assert!(capped_video_kbps(k) + 160 <= k, "{k}: the sound still fits");

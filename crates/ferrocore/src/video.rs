@@ -88,12 +88,12 @@ impl VideoConfig {
 }
 
 /// What a platform's limit leaves the video once the sound (up to ~160 kbps) and the container
-/// (~1.5%) are counted: the most a strictly capped rate control (`RateControl::CappedCbr`)
-/// lets the video average and burst to. A tenth of the limit, at most 200 kbps, is held back; a
-/// limit under 2,000 kbps holds back what the sound and the container really take (a tenth of
-/// 1,500 is less than the sound alone), never more than half. Shared by VideoToolbox and FFmpeg.
+/// (~2%) are counted: the most a strictly capped rate control (`RateControl::CappedCbr`)
+/// lets the video average and burst to. From 2,000 kbps up, 200 kbps is held back; under
+/// 2,000 kbps it holds back the sound and container (up to 200 kbps as it meets 2,000), never
+/// more than half. Shared by VideoToolbox and FFmpeg.
 pub(crate) fn capped_video_kbps(kbps: u32) -> u32 {
-    let held = if kbps >= 2_000 { (kbps / 10).min(200) } else { (160 + kbps * 15 / 1_000).min(kbps / 2) };
+    let held = if kbps >= 2_000 { 200 } else { (160 + kbps * 20 / 1_000).min(kbps / 2) };
     kbps - held
 }
 
@@ -549,10 +549,13 @@ mod rate_tests {
             assert!(video >= limit / 2, "{limit}: never less than half ({video})");
         }
         assert!(effective_video_kbps(300, RateControl::CappedCbr) >= 150, "never less than half of a tiny limit");
-        assert_eq!(capped_video_kbps(1_000), 825);
-        assert_eq!(capped_video_kbps(2_000), 1_800, "from 2,000 up: a tenth, as before");
+        assert_eq!(capped_video_kbps(1_000), 820);
+        assert_eq!(capped_video_kbps(2_000), 1_800, "from 2,000 up: 200 kbps held back");
         assert_eq!(capped_video_kbps(0), 0);
         // What `ffenc::set_kbps` compares: two limits one kbps apart can be the same encoder.
         assert_eq!(capped_video_kbps(1_000), capped_video_kbps(999));
+        for k in 1..=10_000u32 {
+            assert!(capped_video_kbps(k) >= capped_video_kbps(k - 1), "capped_video_kbps must never fall at {k}");
+        }
     }
 }
