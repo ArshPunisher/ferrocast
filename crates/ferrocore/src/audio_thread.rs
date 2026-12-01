@@ -220,9 +220,10 @@ pub(crate) enum AfxJob {
 const AFX_QUEUE: usize = 256;
 const AFX_RETRY_CAP: usize = 128;
 
-type PluginBuilder = fn(AudioEffect, u32) -> Option<Box<dyn SoundPlugin>>;
-
-fn run_afx_bg(rx: mpsc::Receiver<AfxJob>, cmd_tx: mpsc::Sender<AudioCmd>, builder: PluginBuilder) {
+fn run_afx_bg<F>(rx: mpsc::Receiver<AfxJob>, cmd_tx: mpsc::Sender<AudioCmd>, mut builder: F)
+where
+    F: FnMut(AudioEffect, u32) -> Option<Box<dyn SoundPlugin>>,
+{
     while let Ok(job) = rx.recv() {
         match job {
             AfxJob::Build { id, rate, items } => {
@@ -1315,8 +1316,22 @@ mod tests {
 
     /// Gate: a 500 ms slow plugin constructor on `ferrocast-afx-bg` never stalls `AudioRunner`
     /// ticks; audio ticks complete in microseconds and attach the plugin once construction ends.
+    /// Lets a blocked background builder finish when dropped (a test that fails before its own release
+    /// would leave the thread blocked for good).
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lk, cv) = &*self.0;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+
     #[test]
     fn slow_plugin_ctor_does_not_stall_audio_ticks() {
+        use std::sync::Condvar;
+
         #[derive(Debug)]
         struct SlowGainPlugin;
         impl SoundPlugin for SlowGainPlugin {
@@ -1329,17 +1344,16 @@ mod tests {
             }
         }
 
-        fn slow_builder(effect: AudioEffect, _rate: u32) -> Option<Box<dyn SoundPlugin>> {
-            if matches!(effect, AudioEffect::Plugin { slot: 77 }) {
-                std::thread::sleep(Duration::from_millis(500));
-                Some(Box::new(SlowGainPlugin))
-            } else {
-                None
-            }
-        }
         fn test_needs_plugin(effect: AudioEffect, _rate: u32) -> bool {
             matches!(effect, AudioEffect::Plugin { slot: 77 })
         }
+
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_finish = Arc::new((Mutex::new(false), Condvar::new()));
+        // If an assertion fails first, the blocked builder is let go as the test unwinds.
+        let _release = ReleaseOnDrop(Arc::clone(&allow_finish));
+        let started_bg = Arc::clone(&started);
+        let allow_bg = Arc::clone(&allow_finish);
 
         let t0 = 5_000_000_000u64;
         let clock = SimClock::at(t0);
@@ -1351,7 +1365,25 @@ mod tests {
         let afx_cmd = cmd_tx.clone();
         let afx_thread = std::thread::Builder::new()
             .name("test-afx-bg".into())
-            .spawn(move || run_afx_bg(afx_rx, afx_cmd, slow_builder))
+            .spawn(move || {
+                run_afx_bg(afx_rx, afx_cmd, move |effect, _rate| {
+                    if matches!(effect, AudioEffect::Plugin { slot: 77 }) {
+                        {
+                            let (lk, cv) = &*started_bg;
+                            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            cv.notify_all();
+                        }
+                        let (lk, cv) = &*allow_bg;
+                        let mut ok = lk.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*ok {
+                            ok = cv.wait(ok).unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(Box::new(SlowGainPlugin))
+                    } else {
+                        None
+                    }
+                })
+            })
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut runner = AudioRunner::new(
@@ -1374,9 +1406,18 @@ mod tests {
             .send(AudioCmd::SetEffects { id: 1, effects: vec![AudioEffect::Plugin { slot: 77 }], levels: None })
             .unwrap_or_else(|e| panic!("{e}"));
 
-        // Immediately tick 10 times while the 500 ms ctor runs off-thread: every tick must stay < 10 ms.
+        // Wait until the background builder has started and is blocked on `allow_finish`.
+        runner.tick();
+        let (lk, cv) = &*started;
+        let guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+        let (started_guard, wait_res) =
+            cv.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done).unwrap_or_else(|e| e.into_inner());
+        assert!(!wait_res.timed_out() && *started_guard, "plugin builder never started");
+        drop(started_guard);
+
+        // Immediately tick 10 times while ctor is blocked off-thread: every tick must stay < 50 ms.
         let mut worst_tick = Duration::ZERO;
-        let mut t = t0;
+        let mut t = t0 + STEP_NS;
         for _ in 0..10 {
             prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t).unwrap_or_else(|e| panic!("{e:?}"));
             let s = Instant::now();
@@ -1392,20 +1433,29 @@ mod tests {
         }
         assert!(initial_samples.iter().any(|v| (*v - 0.8).abs() < 1e-4), "passthrough while building");
 
-        // Wait for the 500 ms background ctor to finish and deliver AttachPlugins.
-        std::thread::sleep(Duration::from_millis(600));
-        prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t).unwrap_or_else(|e| panic!("{e:?}"));
-        runner.tick();
-        t += STEP_NS;
-        prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t).unwrap_or_else(|e| panic!("{e:?}"));
-        runner.tick();
-
-        let mut last = None;
-        while let Ok(b) = bridge_rx.try_recv() {
-            last = Some(b);
+        // Unblock background ctor and tick until AttachPlugins is processed and mixed.
+        {
+            let (lk, cv) = &*allow_finish;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
         }
-        let b = last.unwrap_or_else(|| panic!("expected mixed block after plugin attach"));
-        assert!((b.tracks[0][0] - 0.2).abs() < 1e-4, "attached SlowGainPlugin scaled 0.8 -> 0.2: {}", b.tracks[0][0]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut scaled = None;
+        while Instant::now() < deadline {
+            prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t).unwrap_or_else(|e| panic!("{e:?}"));
+            runner.tick();
+            t += STEP_NS;
+            while let Ok(b) = bridge_rx.try_recv() {
+                if (b.tracks[0][0] - 0.2).abs() < 1e-4 {
+                    scaled = Some(b.tracks[0][0]);
+                }
+            }
+            if scaled.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(scaled.is_some(), "attached SlowGainPlugin should scale 0.8 -> 0.2 once background build completes");
 
         drop(runner);
         drop(cmd_tx);
@@ -1416,8 +1466,8 @@ mod tests {
     /// the build matched by `build_id` and retunes/attaches cleanly without spawning redundant builds.
     #[test]
     fn slider_drag_and_reorder_during_plugin_build_attaches_and_retunes() {
+        use std::sync::Condvar;
         use std::sync::atomic::AtomicU32;
-        static BUILDS: AtomicU32 = AtomicU32::new(0);
 
         #[derive(Debug)]
         struct RetunableDenoise(u32);
@@ -1440,20 +1490,19 @@ mod tests {
             }
         }
 
-        fn build_denoise(effect: AudioEffect, _rate: u32) -> Option<Box<dyn SoundPlugin>> {
-            if let AudioEffect::Denoise { strength } = effect {
-                BUILDS.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(80));
-                Some(Box::new(RetunableDenoise(strength)))
-            } else {
-                None
-            }
-        }
         fn needs(effect: AudioEffect, rate: u32) -> bool {
             rate == 48_000 && matches!(effect, AudioEffect::Denoise { .. })
         }
 
-        BUILDS.store(0, Ordering::SeqCst);
+        let builds = Arc::new(AtomicU32::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_finish = Arc::new((Mutex::new(false), Condvar::new()));
+        // If an assertion fails first, the blocked builder is let go as the test unwinds.
+        let _release = ReleaseOnDrop(Arc::clone(&allow_finish));
+        let builds_bg = Arc::clone(&builds);
+        let entered_bg = Arc::clone(&entered);
+        let allow_bg = Arc::clone(&allow_finish);
+
         let t0 = 2_000_000_000u64;
         let clock = SimClock::at(t0);
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1463,7 +1512,26 @@ mod tests {
         let afx_cmd = cmd_tx.clone();
         let afx_thread = std::thread::Builder::new()
             .name("test-afx-retune".into())
-            .spawn(move || run_afx_bg(afx_rx, afx_cmd, build_denoise))
+            .spawn(move || {
+                run_afx_bg(afx_rx, afx_cmd, move |effect, _rate| {
+                    if let AudioEffect::Denoise { strength } = effect {
+                        builds_bg.fetch_add(1, Ordering::SeqCst);
+                        {
+                            let (lk, cv) = &*entered_bg;
+                            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            cv.notify_all();
+                        }
+                        let (lk, cv) = &*allow_bg;
+                        let mut ok = lk.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*ok {
+                            ok = cv.wait(ok).unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(Box::new(RetunableDenoise(strength)))
+                    } else {
+                        None
+                    }
+                })
+            })
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut runner = AudioRunner::new(clock, RATE, 0, cmd_rx, recycle_rx, Some(bridge_tx), Some(afx_tx), needs);
@@ -1476,7 +1544,17 @@ mod tests {
             .send(AudioCmd::SetEffects { id: 1, effects: vec![AudioEffect::Denoise { strength: 50 }], levels: None })
             .unwrap_or_else(|e| panic!("{e}"));
         runner.tick();
-        // Drag slider to 25 and reorder behind a Gain filter before the 80 ms build finishes.
+
+        // Wait until the initial Denoise(50) build is deterministically in flight.
+        {
+            let (lk, cv) = &*entered;
+            let guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+            let (g, res) =
+                cv.wait_timeout_while(guard, Duration::from_secs(5), |v| !*v).unwrap_or_else(|e| e.into_inner());
+            assert!(!res.timed_out() && *g, "denoise builder never entered");
+        }
+
+        // Drag slider to 25 and reorder behind Gain while the build is still paused.
         cmd_tx
             .send(AudioCmd::SetEffects {
                 id: 1,
@@ -1486,23 +1564,38 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         runner.tick();
 
-        std::thread::sleep(Duration::from_millis(160));
-        prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t0 + STEP_NS * 2).unwrap_or_else(|e| panic!("{e:?}"));
-        runner.tick();
-        prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t0 + STEP_NS * 3).unwrap_or_else(|e| panic!("{e:?}"));
-        runner.tick();
-
-        assert_eq!(BUILDS.load(Ordering::SeqCst), 1, "slider drag + reorder reused the in-flight build");
-        let mut last = None;
-        while let Ok(b) = bridge_rx.try_recv() {
-            last = Some(b);
+        // Release the in-flight build and drive audio ticks until retuned output (0.2) arrives.
+        {
+            let (lk, cv) = &*allow_finish;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
         }
-        let b = last.unwrap_or_else(|| panic!("expected block"));
-        assert!((b.tracks[0][0] - 0.2).abs() < 1e-4, "retuned to strength 25 (0.8 * 0.25 = 0.2): {}", b.tracks[0][0]);
+        let mut t = t0 + STEP_NS * 2;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut retuned = None;
+        while Instant::now() < deadline {
+            prod.push(&[0.8f32; BLOCK * 2], 2, RATE, t).unwrap_or_else(|e| panic!("{e:?}"));
+            runner.tick();
+            t += STEP_NS;
+            while let Ok(b) = bridge_rx.try_recv() {
+                if (b.tracks[0][0] - 0.2).abs() < 1e-4 {
+                    retuned = Some(b.tracks[0][0]);
+                }
+            }
+            if retuned.is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        assert!(retuned.is_some(), "expected retuned block scaling 0.8 * 0.25 = 0.2");
 
         drop(runner);
         drop(cmd_tx);
         afx_thread.join().unwrap_or_else(|_| panic!("afx thread panicked"));
+        // Counted after the worker has drained its queue: a second build queued by a regression
+        // can't still be waiting there.
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "slider drag + reorder reused the in-flight build");
     }
 
     /// Master tap (`AttachMasterTap`) and source tap (`AttachTap`) both receive audio directly

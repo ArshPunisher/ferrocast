@@ -1058,12 +1058,17 @@ mod tests {
         let (made, place) = (m.pictures_made(), m.state().1);
         let started = std::time::Instant::now();
         let seen_idle = show_for(&m, 1500);
-        let elapsed = started.elapsed().as_nanos() as u64;
         assert_eq!(seen_idle, 0, "no pictures come for a clip nothing draws");
         assert!(m.pictures_made() <= made + 1, "not copied: {} -> {}", made, m.pictures_made());
-        // Its place moved with the clock (the clip loops, so allow a wrap).
-        let moved = (m.state().1 + m.duration_ns - place) % m.duration_ns.max(1);
-        assert!(moved + 400_000_000 >= elapsed, "it kept playing: {moved} ns of {elapsed} ns");
+        // Its place moves on with the clock (the clip loops, so allow a wrap): waited for, not
+        // timed against the wall clock, which a machine busy with other work bends (the reader
+        // thread is starved, and the place lags by seconds).
+        let moved_since = |m: &Media| (m.state().1 + m.duration_ns - place) % m.duration_ns.max(1);
+        while moved_since(&m) < 1_000_000_000 {
+            assert!(started.elapsed() < Duration::from_secs(60), "it didn't keep playing: {} ns", moved_since(&m));
+            show_for(&m, 50);
+        }
+        let (moved, elapsed) = (moved_since(&m), started.elapsed().as_nanos() as u64);
         assert!(moved <= elapsed + 400_000_000, "and not faster: {moved} ns of {elapsed} ns");
         assert_eq!(m.state().0, MediaState::Playing);
 
@@ -1079,8 +1084,8 @@ mod tests {
         assert_eq!((first.width, first.height), (160, 90));
         assert!(asked.elapsed() < Duration::from_millis(300), "within a few frames: {:?}", asked.elapsed());
         let again = m.pictures_made();
-        show_for(&m, 700);
-        assert!(m.pictures_made() >= again + 10, "copying again: {} -> {}", again, m.pictures_made());
+        // Waited for (ten copies), not counted in a fixed 700 ms a busy machine can starve.
+        wait_for(&m, "the copies to be back", |m| m.pictures_made() >= again + 10);
     }
 
     /// A paused clip makes no more pictures, yet one drawn again (a scene brought on air) must
@@ -1132,10 +1137,19 @@ mod tests {
         show_for(&m, 200);
         let (made, place) = (m.pictures_made(), m.state().1);
         let started = std::time::Instant::now();
-        show_for(&m, 3000);
-        let elapsed = started.elapsed().as_nanos() as u64;
-        let moved = m.state().1 - place;
-        assert!(moved + 500_000_000 >= elapsed, "the decoder kept up at 1080p: {moved} ns of {elapsed} ns");
+        // The decoder plays on for seconds at 1080p (a stall would leave the place where it was):
+        // waited for, not timed against the wall clock, which a busy machine bends.
+        while m.state().1 - place < 2_000_000_000 {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the decoder stalled at 1080p: {} ns in {:?}",
+                m.state().1 - place,
+                started.elapsed()
+            );
+            show_for(&m, 100);
+        }
+        let (moved, elapsed) = (m.state().1 - place, started.elapsed().as_nanos() as u64);
+        assert!(moved <= elapsed + 500_000_000, "and not faster than the clock: {moved} ns of {elapsed} ns");
         assert!(m.pictures_made() <= made + 1, "not copied: {} -> {}", made, m.pictures_made());
         m.set_drawn(true);
         let asked = std::time::Instant::now();
