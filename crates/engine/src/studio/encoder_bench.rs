@@ -767,13 +767,19 @@ impl BenchFrames {
 }
 
 fn gradient_rgba(w: u32, h: u32, shift: u32) -> Picture {
-    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let w_max = w.max(1);
+    let h_max = h.max(1);
+    let row_bytes = (w * 4) as usize;
     for y in 0..h {
-        for x in 0..w {
-            let r = (((x + shift * 17) * 255) / w.max(1)) as u8;
-            let g = (((y + shift * 11) * 255) / h.max(1)) as u8;
-            let b = (((x ^ y).wrapping_add(shift * 29)) & 0xff) as u8;
-            px.extend_from_slice(&[r, g, b, 255]);
+        let g = (((y + shift * 11) * 255) / h_max) as u8;
+        let row = &mut px[y as usize * row_bytes..(y as usize + 1) * row_bytes];
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = x as u32;
+            pixel[0] = (((x + shift * 17) * 255) / w_max) as u8;
+            pixel[1] = g;
+            pixel[2] = (((x ^ y).wrapping_add(shift * 29)) & 0xff) as u8;
+            pixel[3] = 255;
         }
     }
     Picture { width: w, height: h, rgba: px, premultiplied: false }
@@ -795,7 +801,10 @@ fn render_compositor_frames(
     c.upload(4, &gradient_rgba(logo_sz, logo_sz, 3)).map_err(|e| e.to_string())?;
     let cam_w = (width * 2 / 3).max(64) & !1;
     let cam_h = (height * 2 / 3).max(64) & !1;
-    let cams: Vec<Picture> = (0..count).map(|k| gradient_rgba(cam_w, cam_h, k + 2)).collect();
+    // Rotate across 4 pre-built camera textures so unoptimized test builds do not spend seconds
+    // synthesizing 24 separate CPU buffers before GPU encoding even starts.
+    let cam_count = count.clamp(1, 4);
+    let cams: Vec<Picture> = (0..cam_count).map(|k| gradient_rgba(cam_w, cam_h, k + 2)).collect();
 
     let up = |id: u64, w: u32, h: u32| Content::Uploaded { id, width: w, height: h, premultiplied: false };
     let plain = |content: Content, placement: Placement| Item {
@@ -813,11 +822,11 @@ fn render_compositor_frames(
     let mut y_stride = width as usize;
     let mut uv_stride = width as usize;
 
-    for (i, cam) in cams.iter().enumerate() {
+    for i in 0..count as usize {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        c.upload(3, cam).map_err(|e| e.to_string())?;
+        c.upload(3, &cams[i % cams.len()]).map_err(|e| e.to_string())?;
         let offset = (i as f32) * 18.0;
         let scene = Scene {
             width,
@@ -1494,6 +1503,15 @@ impl Engine {
         self.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner()).set_timing_for_test(timing);
     }
 
+    #[cfg(test)]
+    fn auto_config_worker_done(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let slot = self.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner());
+        match &slot.state {
+            MachineState::Running(r) => Some(r.worker_done.clone()),
+            _ => None,
+        }
+    }
+
     fn emit_auto_config_frame(&self, view: &AutoConfigView) {
         self.studio_frame("auto_config", view);
     }
@@ -1762,6 +1780,7 @@ impl Engine {
             }
         }
 
+        // The whole benchmark's wall-clock cap counts from here (`max_seconds`), discovery included.
         let start_encode = Instant::now();
         let engine_ref = self.clone();
         let job_clone = job_id.clone();
@@ -1813,7 +1832,10 @@ impl Engine {
             let sampler =
                 BackgroundLoadSampler::start(host_cpu_supported, rt_handle, engine_ref.clone(), cancel_clone.clone());
             let ladder = candidate_ladder_for_mode(canvas, fps_pref, mode);
-            let deadline = start_encode + timing.total_encode_budget;
+            // The cap is the one asked for, from the start; but a slow discovery (Windows probes
+            // several FFmpeg encoders, then starts the GPU) never leaves it with no time at all:
+            // one step is always allowed.
+            let deadline = (start_encode + timing.total_encode_budget).max(Instant::now() + timing.step_duration);
             let mut results: Vec<BenchCandidate> = Vec::new();
             let mut hw_encoders = Vec::new();
             let mut sw_encoders = Vec::new();
@@ -4037,16 +4059,14 @@ mod tests {
                 max_seconds: Some(3),
             })
             .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let final_view = loop {
-            let v = engine.auto_config_status();
-            if v.state != AutoConfigStateKind::Running {
-                break v;
-            }
-            assert!(Instant::now() < deadline, "benchmark did not finish in time");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+            .unwrap_or_else(|e| panic!("auto_config_benchmark: {e}"));
+        if let Some(mut done_rx) = engine.auto_config_worker_done() {
+            within("m2 upload-failure benchmark finished", async {
+                let _ = done_rx.wait_for(|done| *done).await;
+            })
+            .await;
+        }
+        let final_view = engine.auto_config_status();
         assert_eq!(
             final_view.state,
             AutoConfigStateKind::Done,
