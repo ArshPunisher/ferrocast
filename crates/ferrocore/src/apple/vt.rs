@@ -11,7 +11,7 @@ use super::{
     OSStatus, Owned, array, data_bytes, float, int, kCFBooleanFalse, kCFBooleanTrue, string,
 };
 use crate::AvError;
-use crate::video::{Frame, PixelFormat, RateControl, VideoCodec, VideoConfig, VideoPacket};
+use crate::video::{Frame, PixelFormat, RateControl, VideoCodec, VideoConfig, VideoPacket, effective_video_kbps};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -381,12 +381,6 @@ const REBUILD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 // sessions may be used from any thread, and the sink is behind a mutex.
 unsafe impl Send for Encoder {}
 
-/// What a platform's limit leaves the video once the sound (up to ~160 kbps) and the container
-/// (~1.5%) are counted: the most the capped rate control lets the video average and burst to.
-pub(crate) fn capped_video_kbps(kbps: u32) -> u32 {
-    kbps - (kbps / 10).min(200)
-}
-
 /// The bitrate, as OBS's own VideoToolbox encoder sets it; also on a running session (a new
 /// bitrate while live, as OBS's dynamic bitrate does).
 fn set_rate(session: &Owned, kbps: u32, rate: RateControl) -> Result<(), AvError> {
@@ -431,7 +425,7 @@ fn set_rate(session: &Owned, kbps: u32, rate: RateControl) -> Result<(), AvError
             // A platform's rate counts the sound and the container too: the video is held that much
             // under, so the stream as measured stays under the platform's limit (29 Nov: a "6,000"
             // encode plus 160 kbps of sound read over Twitch's 6,400 in busy scenes).
-            let held = capped_video_kbps(kbps);
+            let held = effective_video_kbps(kbps, RateControl::CappedCbr);
             let held_bits = int(i32::try_from(u64::from(held) * 1000).unwrap_or(i32::MAX)).ok_or_else(none)?;
             let s = set(avg, held_bits.0);
             if s != 0 {
@@ -1058,14 +1052,18 @@ mod tests {
         assert_eq!(capped_video_kbps(6_000), 5_800);
         assert_eq!(capped_video_kbps(8_000), 7_800, "never more than 200 kbps held back");
         assert_eq!(capped_video_kbps(2_000), 1_800);
-        assert_eq!(capped_video_kbps(1_000), 900, "a tenth at most on a small rate");
+        assert_eq!(capped_video_kbps(1_000), 825, "the sound and the container, on a small rate");
         assert_eq!(capped_video_kbps(0), 0);
         for k in [3_000, 6_000, 9_000] {
             assert!(capped_video_kbps(k) + 160 <= k, "{k}: the sound still fits");
         }
+        assert_eq!(effective_video_kbps(6_000, RateControl::CappedCbr), 5_800);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Cbr), 6_000);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Crf(20)), 6_000);
     }
 
     use super::*;
+    use crate::video::capped_video_kbps;
 
     fn config() -> VideoConfig {
         VideoConfig {

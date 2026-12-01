@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::AvError;
 use crate::audio::{AAC_FRAME, AudioConfig};
-use crate::video::{Frame, PixelFormat, RateControl, VideoCodec, VideoConfig, VideoPacket};
+use crate::video::{Frame, PixelFormat, RateControl, VideoCodec, VideoConfig, VideoPacket, effective_video_kbps};
 
 static FFMPEG: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ENCODER: OnceLock<Option<String>> = OnceLock::new();
@@ -688,7 +688,9 @@ impl Video {
             .or_else(|| self.starting.as_ref().map(|s| s.1.bitrate_kbps))
             .or_else(|| self.next.as_ref().map(|h| h.cfg.bitrate_kbps))
             .unwrap_or(self.cfg.bitrate_kbps);
-        if kbps == target {
+        // Compared as the encoder gets them: a limit that changes by a kbps the headroom takes
+        // back is not another encoder.
+        if effective_video_kbps(kbps, self.cfg.rate) == effective_video_kbps(target, self.cfg.rate) {
             return Ok(());
         }
         self.wanted_kbps = Some(kbps);
@@ -774,7 +776,7 @@ fn frame_bytes(cfg: &VideoConfig) -> usize {
 fn args(cfg: &VideoConfig, enc: &str) -> Vec<String> {
     {
         let enc = enc.to_string();
-        let kbps = cfg.bitrate_kbps;
+        let kbps = effective_video_kbps(cfg.bitrate_kbps, cfg.rate);
         let gop = (u64::from(cfg.gop_secs()) * u64::from(cfg.fps_num) / u64::from(cfg.fps_den.max(1))).max(1);
         let mut a: Vec<String> = vec![
             "-f".into(),
@@ -1234,6 +1236,7 @@ fn should_log_lag(now_ms: u64, prev_ms: Option<u64>, dropped: bool, depth: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::capped_video_kbps;
 
     /// An FFmpeg that never ends (stuck, or its input held open elsewhere: GitHub's Windows
     /// runner, 18-19 Nov) is stopped at the deadline: Stop never hangs.
@@ -1359,7 +1362,65 @@ mod tests {
         assert!(has(&cbr, ["-maxrate", "6000k"]) && has(&cbr, ["-bufsize", "6000k"]));
         assert!(!has(&cbr, ["-bufsize", "12000k"]));
         let x264 = args(&cfg(RateControl::CappedCbr), "libx264");
-        assert!(has(&x264, ["-maxrate", "6000k"]) && has(&x264, ["-bufsize", "6000k"]));
+        assert!(
+            has(&x264, ["-b:v", "5800k"]) && has(&x264, ["-maxrate", "5800k"]) && has(&x264, ["-bufsize", "5800k"]),
+            "{x264:?}"
+        );
+    }
+
+    #[test]
+    fn capped_cbr_matches_vt_headroom_while_cbr_crf_and_vertical_are_unchanged() {
+        let mut capped_8k = cfg(RateControl::CappedCbr);
+        capped_8k.bitrate_kbps = 8_000;
+        let expected_6k = format!("{}k", capped_video_kbps(6_000));
+        let expected_8k = format!("{}k", capped_video_kbps(8_000));
+        assert_eq!(expected_6k, "5800k");
+        assert_eq!(expected_8k, "7800k");
+
+        for enc in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "h264_videotoolbox"] {
+            let a = args(&cfg(RateControl::CappedCbr), enc);
+            assert!(
+                has(&a, ["-b:v", &expected_6k])
+                    && has(&a, ["-maxrate", &expected_6k])
+                    && has(&a, ["-bufsize", &expected_6k]),
+                "{enc}: {a:?}"
+            );
+            let b = args(&capped_8k, enc);
+            assert!(
+                has(&b, ["-b:v", &expected_8k])
+                    && has(&b, ["-maxrate", &expected_8k])
+                    && has(&b, ["-bufsize", &expected_8k]),
+                "{enc} 8000k: {b:?}"
+            );
+        }
+
+        // Plain CBR is unchanged.
+        for enc in ["libx264", "h264_nvenc"] {
+            let cbr = args(&cfg(RateControl::Cbr), enc);
+            assert!(
+                has(&cbr, ["-b:v", "6000k"]) && has(&cbr, ["-maxrate", "6000k"]) && has(&cbr, ["-bufsize", "6000k"]),
+                "{enc}: {cbr:?}"
+            );
+        }
+
+        // CRF is unchanged (uses -crf, no -b:v or -maxrate).
+        let crf = args(&cfg(RateControl::Crf(20)), "libx264");
+        assert!(has(&crf, ["-crf", "20"]), "{crf:?}");
+        assert!(!crf.iter().any(|s| s == "-b:v" || s == "-maxrate" || s == "-bufsize"), "{crf:?}");
+
+        // Vertical plain CBR is unchanged.
+        let mut vertical = cfg(RateControl::Cbr);
+        (vertical.width, vertical.height) = (1080, 1920);
+        for enc in ["libx264", "h264_nvenc"] {
+            let v = args(&vertical, enc);
+            assert!(
+                has(&v, ["-video_size", "1080x1920"])
+                    && has(&v, ["-b:v", "6000k"])
+                    && has(&v, ["-maxrate", "6000k"])
+                    && has(&v, ["-bufsize", "6000k"]),
+                "{enc}: {v:?}"
+            );
+        }
     }
 
     /// FFmpeg a whole queue behind (here: reading one frame a second) never holds the caller up:

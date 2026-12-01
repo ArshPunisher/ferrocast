@@ -87,6 +87,26 @@ impl VideoConfig {
     }
 }
 
+/// What a platform's limit leaves the video once the sound (up to ~160 kbps) and the container
+/// (~1.5%) are counted: the most a strictly capped rate control (`RateControl::CappedCbr`)
+/// lets the video average and burst to. A tenth of the limit, at most 200 kbps, is held back; a
+/// limit under 2,000 kbps holds back what the sound and the container really take (a tenth of
+/// 1,500 is less than the sound alone), never more than half. Shared by VideoToolbox and FFmpeg.
+pub(crate) fn capped_video_kbps(kbps: u32) -> u32 {
+    let held = if kbps >= 2_000 { (kbps / 10).min(200) } else { (160 + kbps * 15 / 1_000).min(kbps / 2) };
+    kbps - held
+}
+
+/// Returns the encoder target bitrate for `rate`. Only [`RateControl::CappedCbr`] reserves audio
+/// and container headroom (any stream that sets it: a vertical one with a strict rate too); plain
+/// CBR, CRF, VBR and Quality keep `kbps`.
+pub(crate) fn effective_video_kbps(kbps: u32, rate: RateControl) -> u32 {
+    match rate {
+        RateControl::CappedCbr => capped_video_kbps(kbps),
+        RateControl::Cbr | RateControl::Average | RateControl::Crf(_) | RateControl::Quality(_) => kbps,
+    }
+}
+
 /// H.264's profiles: what the settings' "profile" picks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum H264Profile {
@@ -499,5 +519,40 @@ mod tests {
                 "bounded benchmark VideoToolbox encode must complete synchronously before returning (frame {i})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::{RateControl, capped_video_kbps, effective_video_kbps};
+
+    #[test]
+    fn effective_video_kbps_applies_headroom_only_to_capped_cbr() {
+        assert_eq!(effective_video_kbps(6_000, RateControl::CappedCbr), 5_800);
+        assert_eq!(effective_video_kbps(8_000, RateControl::CappedCbr), 7_800);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Cbr), 6_000);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Average), 6_000);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Crf(20)), 6_000);
+        assert_eq!(effective_video_kbps(6_000, RateControl::Quality(0.69)), 6_000);
+    }
+
+    /// At a low limit the sound (160 kbps) and the container (1.5%) must still fit under it: a
+    /// tenth of 1,500 (150) was less than the sound alone.
+    #[test]
+    fn a_low_limit_leaves_room_for_the_sound_and_the_container() {
+        // (From 2,000 up a tenth, at most 200 kbps, is held back, as it always was: at 6,000 the
+        // sound and the container take a little more than that, which the rate judge's slack covers.)
+        for limit in [500u32, 1_000, 1_500, 1_999] {
+            let video = effective_video_kbps(limit, RateControl::CappedCbr);
+            let whole = u64::from(video) + 160 + u64::from(video) * 15 / 1_000;
+            assert!(whole <= u64::from(limit), "{limit}: video {video} + sound + container = {whole}");
+            assert!(video >= limit / 2, "{limit}: never less than half ({video})");
+        }
+        assert!(effective_video_kbps(300, RateControl::CappedCbr) >= 150, "never less than half of a tiny limit");
+        assert_eq!(capped_video_kbps(1_000), 825);
+        assert_eq!(capped_video_kbps(2_000), 1_800, "from 2,000 up: a tenth, as before");
+        assert_eq!(capped_video_kbps(0), 0);
+        // What `ffenc::set_kbps` compares: two limits one kbps apart can be the same encoder.
+        assert_eq!(capped_video_kbps(1_000), capped_video_kbps(999));
     }
 }
