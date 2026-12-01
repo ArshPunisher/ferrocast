@@ -60,6 +60,9 @@ pub struct Pipeline {
     fail_video_once: bool,
     #[cfg(test)]
     video_calls: u64,
+    /// Tests: keeps a pending split waiting for its first frame until released.
+    #[cfg(test)]
+    hold_split: bool,
     /// Time spent paused so far, taken off every later frame's time (no gap in the file).
     paused_ns: u64,
     /// The next frame is made a keyframe (after a pause, or to start a split file on).
@@ -443,6 +446,8 @@ impl Pipeline {
             fail_video_once: false,
             #[cfg(test)]
             video_calls: 0,
+            #[cfg(test)]
+            hold_split: false,
             paused_ns: 0,
             key_next: false,
             split_to: None,
@@ -855,7 +860,11 @@ impl Pipeline {
         }
         let start = *self.start_ns.get_or_insert(ts_ns);
         let first = !self.sent_video_header && self.video.header().is_none();
-        let key = first || std::mem::take(&mut self.key_next);
+        #[cfg(test)]
+        let keep_key = self.hold_split && self.split_to.is_some();
+        #[cfg(not(test))]
+        let keep_key = false;
+        let key = first || (!keep_key && std::mem::take(&mut self.key_next));
         let pts = (ts_ns.saturating_sub(start).saturating_sub(self.paused_ns) / 1000) as i64;
         self.last_in_us = pts;
         let packets = self.video.encode(frame, pts, key)?;
@@ -1297,7 +1306,12 @@ impl Pipeline {
             return;
         }
         // A split waiting: the old file is closed and the new one starts on this keyframe.
+        #[cfg(test)]
+        let split_held = self.hold_split;
+        #[cfg(not(test))]
+        let split_held = false;
         if p.key
+            && !split_held
             && let Some(next) = self.split_to.take()
         {
             if let Some(Recording::On(w)) = self.recording.take()
@@ -1442,6 +1456,16 @@ impl Pipeline {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn fail_video_for_test(&mut self) {
         self.fail_video = true;
+    }
+
+    /// Tests: keeps a pending split waiting for its first frame until released.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn hold_split_for_test(&mut self, hold: bool) {
+        self.hold_split = hold;
+        if !hold && self.split_to.is_some() {
+            self.key_next = true;
+        }
     }
 
     /// Records into `file` (tests: a file that fails when it is told to).

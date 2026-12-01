@@ -4286,6 +4286,17 @@ impl Engine {
         }
     }
 
+    /// Tests: keeps a pending split waiting for its first frame until released.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn hold_split_for_test(&self, id: u64, hold: bool) {
+        let mut st = self.lock();
+        if let Some((_, pipe, ..)) = st.outputs.iter_mut().find(|(i, ..)| *i == id) {
+            pipe.hold_split_for_test(hold);
+        }
+        self.show(&st);
+    }
+
     /// What captures opened by this engine want said on the dashboard, since the last call.
     pub fn take_notices(&self) -> Vec<crate::notices::Notice> {
         self.lock().notices.take()
@@ -10593,9 +10604,11 @@ mod tests {
         sleep(1000);
         let written = e.output_record_state(id).map(|s| s.bytes).unwrap_or(0);
         assert!(written > 10_000, "the first file grows: {written} bytes");
+        e.hold_split_for_test(id, true);
         e.split_output(id, &two).unwrap_or_else(|x| panic!("{x}"));
         // One split at a time: another waits until this one has its first frame.
         assert!(e.split_output(id, &dir.join("ferrocore-split-3.mp4")).is_err());
+        e.hold_split_for_test(id, false);
         sleep(2000);
         assert_eq!(e.output_record_state(id).map(|s| s.splitting).ok(), Some(false));
         e.stop_output(id).unwrap_or_else(|x| panic!("{x}"));
@@ -13170,8 +13183,8 @@ mod tests {
         wait_idle();
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0 + 1);
         assert_eq!(backend.active_sessions.load(Ordering::Acquire), 0, "old session dropped without leak");
-        assert_eq!(e.waiting_cameras(), vec!["iPhone".to_string()]);
-        assert_eq!(e.source_load().into_iter().find(|l| l.name == "iPhone").map(|l| l.waiting), Some(true));
+        assert_eq!(waiting_cameras_of(&e.lock()), vec!["iPhone".to_string()]);
+        assert_eq!(loads_of(&e.lock()).into_iter().find(|l| l.name == "iPhone").map(|l| l.waiting), Some(true));
 
         // Drive past 3 failures confirming 1 s -> 2 s -> 4 s -> 5 s backoff (never hammering, never stopping).
         for step_ns in [1_050_000_000u64, 2_050_000_000, 4_050_000_000, 5_050_000_000, 5_050_000_000] {
@@ -13211,7 +13224,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(&px_after[0..4], &[0, 255, 0, 255], "resumed green frames automatically");
-        assert!(e.waiting_cameras().is_empty(), "waiting state clears once frames resume");
+        assert!(waiting_cameras_of(&e.lock()).is_empty(), "waiting state clears once frames resume");
 
         // Removing the source drops the session and stops retrying permanently.
         e.remove_source(1);
@@ -13318,7 +13331,7 @@ mod tests {
             watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, t);
             wait_idle();
         }
-        assert_eq!(e.camera_status("Card").map(|s| s.state), Some("live"));
+        assert_eq!(camera_status_of(&e.lock(), "Card").map(|s| s.state), Some("live"));
         assert!(
             e.is_camera_holding_session("Card"),
             "healthy no_signal capture card holds an open session and must block competing probes"
@@ -13387,7 +13400,7 @@ mod tests {
         wait_idle();
         assert_eq!(backend.active_sessions.load(Ordering::Acquire), 1, "must keep interrupted session alive");
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0, "must not reopen during grace");
-        assert_eq!(e.waiting_cameras(), vec!["iPhone".to_string()]);
+        assert_eq!(waiting_cameras_of(&e.lock()), vec!["iPhone".to_string()]);
 
         // Interruption ends: same session resumes delivering green frames with zero reopen churn.
         backend.interrupted.store(false, Ordering::Release);
@@ -13403,7 +13416,7 @@ mod tests {
         }
         assert_eq!(&px[0..4], &[0, 255, 0, 255]);
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0);
-        assert!(e.waiting_cameras().is_empty());
+        assert!(waiting_cameras_of(&e.lock()).is_empty());
 
         // An interruption that never ends past the grace window falls back to reopening cleanly.
         backend.interrupted.store(true, Ordering::Release);
