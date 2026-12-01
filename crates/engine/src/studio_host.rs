@@ -4389,6 +4389,7 @@ mod tests {
         acts: std::sync::Mutex<Vec<StudioAct>>,
         outputs: std::sync::Mutex<Vec<String>>,
         streaming: std::sync::atomic::AtomicBool,
+        vstreaming: std::sync::atomic::AtomicBool,
         said: std::sync::Mutex<Vec<(String, String, String)>>,
         /// What `stats` answers (null when none), and the delay's tail being sent.
         stats: std::sync::Mutex<Option<Value>>,
@@ -4512,13 +4513,17 @@ mod tests {
         }
         async fn stream_stop(&self) -> Result<(), String> {
             self.streaming.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.vstreaming.store(false, std::sync::atomic::Ordering::Release);
             Ok(())
         }
         async fn vertical_stream_start(&self, _server: String, key: String) -> Result<bool, String> {
-            self.outputs.lock().unwrap_or_else(|p| p.into_inner()).push(format!("vstream on {}", key.len()));
+            if !self.vstreaming.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                self.outputs.lock().unwrap_or_else(|p| p.into_inner()).push(format!("vstream on {}", key.len()));
+            }
             Ok(true)
         }
         async fn vertical_stream_stop(&self) -> Result<(), String> {
+            self.vstreaming.store(false, std::sync::atomic::Ordering::Release);
             self.outputs.lock().unwrap_or_else(|p| p.into_inner()).push("vstream off".into());
             Ok(())
         }
@@ -4805,21 +4810,35 @@ mod tests {
         e.set_studio_host(fake.clone());
         let taken = || std::mem::take(&mut *fake.outputs.lock().unwrap_or_else(|p| p.into_inner()));
         let sent = |o: &Vec<String>| o.iter().any(|o| o.starts_with("vstream on"));
+        let mut reconciles = e.golive().run_reconciles();
         // No vertical platform ticked: only the wide stream.
+        let seen = *reconciles.borrow_and_update();
         e.studio_stream(true).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), reconciles.wait_for(|&n| n > seen))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!sent(&taken()));
         // Ticked while live: the vertical stream starts then (Go live's platforms changed).
         e.add_golive_destination("Phone test", "rtmp://127.0.0.1:1/live", "k", crate::golive::Canvas::Vertical)
             .await
             .unwrap();
         assert!(sent(&taken()));
+        // A second reconcile while the vertical stream already runs sends nothing new.
+        e.reconcile().await;
+        assert!(taken().is_empty());
         // Cut from the stream instead, while live: Ferrocast makes it, the Studio's stops.
         e.set_vertical_source(crate::golive::VerticalSource::Cut).await.unwrap();
         let out = taken();
         assert!(!sent(&out) && out.iter().any(|o| o == "vstream off"), "{out:?}");
         // Not streaming: nothing is sent, whatever is ticked.
         e.set_vertical_source(crate::golive::VerticalSource::Canvas).await.unwrap();
+        let seen = *reconciles.borrow_and_update();
         e.studio_stream(false).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), reconciles.wait_for(|&n| n > seen))
+            .await
+            .unwrap()
+            .unwrap();
         taken();
         e.studio_sync_vertical().await;
         assert!(!sent(&taken()));

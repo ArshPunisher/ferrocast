@@ -1314,7 +1314,7 @@ impl KeyintJudge {
             return None;
         };
         let Some(seq) = key_seq else { return self.over.then_some(k) };
-        if self.last_key_seq != Some(seq) {
+        if self.last_key_seq.is_none_or(|prev| seq > prev) {
             self.last_key_seq = Some(seq);
             if k > max_keyint_ms.saturating_add(Self::SLACK_MS) {
                 self.consecutive_over = self.consecutive_over.saturating_add(1);
@@ -2132,5 +2132,20 @@ mod tests {
             assert_eq!(unknown.judge(None, Some(2_600), 2_000), None);
         }
         assert_eq!(unknown.judge(Some(1), Some(2_600), 2_000), None, "only one real one so far");
+    }
+
+    #[test]
+    fn keyint_judge_ignores_stale_or_out_of_order_sequences() {
+        let mut kj = KeyintJudge::default();
+        assert_eq!(kj.judge(Some(4), Some(2_600), 2_000), None);
+        assert_eq!(kj.judge(Some(5), Some(2_000), 2_000), None);
+        // Stale sequence <= 5 arriving out of order must not rewind `last_key_seq` or count.
+        assert_eq!(kj.judge(Some(4), Some(2_600), 2_000), None);
+        // One fresh outlier at seq 6 must not trip Keyint because seq 4 was ignored.
+        assert_eq!(kj.judge(Some(6), Some(2_600), 2_000), None);
+        assert_eq!(kj.judge(Some(7), Some(2_600), 2_000), Some(2_600));
+        // Normal recovery clears over, and stale seq 7 does not re-trigger it.
+        assert_eq!(kj.judge(Some(8), Some(2_000), 2_000), None);
+        assert_eq!(kj.judge(Some(7), Some(2_600), 2_000), None);
     }
 }
