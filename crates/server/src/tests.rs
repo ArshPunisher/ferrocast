@@ -161,6 +161,140 @@ async fn overlays_validate_and_revoke_old_urls() {
     assert_eq!(r.get("/o/not-a-token/").await.status(), StatusCode::NOT_FOUND);
 }
 
+/// The error body's `{ code, message }` of a refused request.
+async fn error_body(res: reqwest::Response) -> (StatusCode, String, String) {
+    let status = res.status();
+    let v: Value = res.json().await.unwrap_or(Value::Null);
+    let text = |k: &str| v["error"][k].as_str().unwrap_or("<missing>").to_string();
+    (status, text("code"), text("message"))
+}
+
+#[tokio::test]
+async fn a_new_overlay_without_a_size_is_1920_by_1080_as_before() {
+    let r = start().await;
+    let o: Value = r.post("/api/v1/overlays", json!({ "name": "Main" })).await.json().await.unwrap();
+    assert_eq!((o["width"].as_i64(), o["height"].as_i64()), (Some(1920), Some(1080)));
+    let ids: Vec<&str> = o["widgets"].as_array().unwrap().iter().map(|w| w["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["alerts", "chat", "events"], "no preset means starter");
+    assert_eq!(o["widgets"][1]["x"], 40, "the starter layout is untouched");
+    assert_eq!(o["widgets"][1]["w"], 520);
+}
+
+#[tokio::test]
+async fn a_new_overlay_takes_a_custom_size_and_scales_its_preset() {
+    let r = start().await;
+    let res = r
+        .post("/api/v1/overlays", json!({ "name": "Phone", "preset": "starter", "width": 1080, "height": 1920 }))
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let o: Value = res.json().await.unwrap();
+    assert_eq!((o["width"].as_i64(), o["height"].as_i64()), (Some(1080), Some(1920)));
+    // chat: (40, 560, 520, 480) on 1920×1080 → x and w by 1080/1920, y and h by 1920/1080.
+    let chat = &o["widgets"][1];
+    assert_eq!(chat["id"], "chat");
+    assert_eq!((chat["x"].as_i64(), chat["w"].as_i64()), (Some(23), Some(292)));
+    assert_eq!((chat["y"].as_i64(), chat["h"].as_i64()), (Some(996), Some(853)));
+    // It was saved: reading it back gives the same size and a layout that fits.
+    let again: Value = r.get(&format!("/api/v1/overlays/{}", o["id"].as_str().unwrap())).await.json().await.unwrap();
+    assert_eq!((again["width"].as_i64(), again["height"].as_i64()), (Some(1080), Some(1920)));
+    assert_eq!(again["widgets"], o["widgets"]);
+    // A size with a blank preset is just a blank canvas that size.
+    let blank: Value = r
+        .post("/api/v1/overlays", json!({ "name": "Wide", "preset": "blank", "width": 3840, "height": 2160 }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (blank["width"].as_i64(), blank["height"].as_i64(), blank["widgets"].as_array().map(Vec::len)),
+        (Some(3840), Some(2160), Some(0))
+    );
+}
+
+#[tokio::test]
+async fn a_new_overlay_with_a_size_out_of_range_or_half_given_is_a_400_with_a_message() {
+    let r = start().await;
+    for (w, h) in [(100, 100), (319, 1080), (1920, 179), (7681, 1080), (1920, 4321), (0, 0), (-5, 1080)] {
+        let res = r.post("/api/v1/overlays", json!({ "name": "Bad", "width": w, "height": h })).await;
+        let (status, code, message) = error_body(res).await;
+        assert_eq!((status, code.as_str()), (StatusCode::BAD_REQUEST, "invalid"), "{w}x{h}");
+        assert!(message.contains("320×180 and 7680×4320"), "{w}x{h}: {message}");
+    }
+    let (status, _, message) =
+        error_body(r.post("/api/v1/overlays", json!({ "name": "Bad", "width": 1280 })).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.contains("width and height go together"), "{message}");
+    let (status, ..) =
+        error_body(r.post("/api/v1/overlays", json!({ "name": "Bad", "width": "wide", "height": 1080 })).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a size that isn't a number");
+    let list: Value = r.get("/api/v1/overlays").await.json().await.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 0, "a refused request makes nothing");
+    // The edges themselves are fine.
+    for (w, h) in [(320, 180), (7680, 4320)] {
+        let res =
+            r.post("/api/v1/overlays", json!({ "name": "Edge", "preset": "starter", "width": w, "height": h })).await;
+        assert_eq!(res.status(), StatusCode::CREATED, "{w}x{h}");
+    }
+}
+
+#[tokio::test]
+async fn copying_an_overlay_scales_its_widgets_and_gets_its_own_url() {
+    let r = start().await;
+    let src: Value =
+        r.post("/api/v1/overlays", json!({ "name": "Source", "preset": "starter" })).await.json().await.unwrap();
+    let src_id = src["id"].as_str().unwrap();
+    // Same size: a straight copy.
+    let same: Value =
+        r.post("/api/v1/overlays", json!({ "name": "Same", "copy_from_id": src_id })).await.json().await.unwrap();
+    assert_eq!((same["width"].as_i64(), same["height"].as_i64()), (Some(1920), Some(1080)));
+    assert_eq!(same["widgets"], src["widgets"]);
+    assert_ne!(same["id"], src["id"]);
+    assert_ne!(same["url"], src["url"], "a copy never shares the secret URL");
+    // Half the size: every box halves, the settings stay.
+    let half: Value = r
+        .post(
+            "/api/v1/overlays",
+            json!({ "name": "Half", "copy_from_id": src_id, "preset": "blank", "width": 960, "height": 540 }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!((half["width"].as_i64(), half["height"].as_i64()), (Some(960), Some(540)));
+    let widgets = half["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 3, "a copy ignores the preset");
+    let chat = &half["widgets"][1];
+    assert_eq!(
+        (chat["x"].as_i64(), chat["y"].as_i64(), chat["w"].as_i64(), chat["h"].as_i64()),
+        (Some(20), Some(280), Some(260), Some(240))
+    );
+    assert_eq!(chat["config"], src["widgets"][1]["config"]);
+    // Vertical: the copy still fits its canvas (the engine would refuse it otherwise).
+    let tall = r
+        .post("/api/v1/overlays", json!({ "name": "Tall", "copy_from_id": src_id, "width": 1080, "height": 1920 }))
+        .await;
+    assert_eq!(tall.status(), StatusCode::CREATED);
+    // The source is untouched.
+    let after: Value = r.get(&format!("/api/v1/overlays/{src_id}")).await.json().await.unwrap();
+    assert_eq!(after["widgets"], src["widgets"]);
+    assert_eq!(r.get("/api/v1/overlays").await.json::<Value>().await.unwrap().as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn copying_an_unknown_overlay_is_a_404_with_a_message() {
+    let r = start().await;
+    let res = r.post("/api/v1/overlays", json!({ "name": "Copy", "copy_from_id": "does-not-exist" })).await;
+    let (status, code, message) = error_body(res).await;
+    assert_eq!((status, code.as_str()), (StatusCode::NOT_FOUND, "overlay_not_found"));
+    assert_eq!(message, "The overlay to copy doesn't exist.");
+    // A bad size is still a 400 first, whatever the id.
+    let res =
+        r.post("/api/v1/overlays", json!({ "name": "Copy", "copy_from_id": "nope", "width": 10, "height": 10 })).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let list: Value = r.get("/api/v1/overlays").await.json().await.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn overlay_socket_gets_snapshot_then_alerts_and_ignores_forged_frames() {
     let r = start().await;

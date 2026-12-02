@@ -142,7 +142,7 @@ type Widget = { id: string; kind: "alerts" | "chat" | "events" | "goal" | "label
 | Method | Path | Body → Response |
 |---|---|---|
 | GET | `/api/v1/overlays` | → `Overlay[]` |
-| POST | `/api/v1/overlays` | `{ name, preset?: "starter" \| "alerts_only" \| "chat_only" \| "blank" }` → `Overlay` |
+| POST | `/api/v1/overlays` | `{ name, preset?: "starter" \| "alerts_only" \| "chat_only" \| "blank", width?: number, height?: number, copy_from_id?: string }` → `Overlay`. `width` and `height` go together (400 if only one): 320×180 to 7680×4320, else 400 with the range in the message; 1920×1080 when left out. A preset is laid out for 1920×1080 and scaled to the size. `copy_from_id` copies that overlay's widgets and layers (a new id and secret URL), scaled to the size, or at its own size when `width`/`height` are left out; `preset` is ignored then; its design link stays but stops following the design. Unknown id: 404 `overlay_not_found`. Old requests work as before. The Studio's saved canvas (`width`, `height`, `fps`) is in `GET /studio/engine/settings` whether or not the Studio runs |
 | GET / PUT / DELETE | `/api/v1/overlays/{id}` | `Overlay` (PUT replaces name, size, widgets) |
 | POST | `/api/v1/overlays/{id}/regenerate-url` | → `Overlay` (old URL stops working at once) |
 | POST | `/api/v1/overlays/{id}/follow-design` | → `Overlay`: takes its design's layout again and `design.follows` turns true (its URL stays). 400 when it wasn't made from a theme or scene design |
