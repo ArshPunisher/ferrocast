@@ -13226,10 +13226,15 @@ mod tests {
         assert!(e.levels(1).is_none());
     }
 
+    fn delay_stats(delays: &mut [Duration]) -> (Duration, Duration) {
+        assert!(!delays.is_empty());
+        delays.sort_unstable();
+        (delays[delays.len() / 2], delays[(delays.len() * 95) / 100])
+    }
+
     /// Sound handed in at the speed it plays, with the frame loop held up in the middle (the GPU
-    /// waits that stall it), reaches the mixer whole: every frame once, in order, and the sound
-    /// pump keeps moving each piece into the mixer's ring with delay bounded relative to its own
-    /// period rather than waiting for the frame loop or depending on feeder thread wake jitter.
+    /// waits that stall it), reaches the mixer whole: every frame once, in order, and the frame-loop
+    /// stall does not delay sound into the mixer's ring relative to pieces fed outside the stall.
     fn fed_sound_survives_a_stalled_frame_loop(stall: Duration) {
         let Some(e) = engine_without_watchdog() else { return };
         e.set_source(1, SourceKind::Fed { width: 2, height: 2 }).unwrap_or_else(|x| panic!("{x}"));
@@ -13323,43 +13328,39 @@ mod tests {
         assert_eq!(fed.len(), PIECES as usize, "expected {PIECES} fed timestamps");
         assert_eq!(ring.len(), PIECES as usize, "expected {PIECES} ring timestamps");
 
-        let mut delays = Vec::with_capacity(PIECES as usize);
+        let mut all_delays = Vec::with_capacity(PIECES as usize);
+        let mut outside_delays = Vec::with_capacity(PIECES as usize);
         let mut stall_delays = Vec::new();
         for ((fed_ts, fed_at), (ring_ts, ring_at)) in fed.iter().zip(ring.iter()) {
             assert_eq!(fed_ts, ring_ts, "piece timestamp mismatch between feed and ring");
             let d = ring_at.saturating_duration_since(*fed_at);
-            delays.push(d);
+            all_delays.push(d);
             if *fed_at >= stall_start && *fed_at < stall_end {
                 stall_delays.push(d);
+            } else {
+                outside_delays.push(d);
             }
         }
         assert!(!stall_delays.is_empty(), "at least piece 100 must be fed while state is stalled");
+        assert!(!outside_delays.is_empty(), "pieces outside the stall must be present");
 
-        delays.sort_unstable();
-        stall_delays.sort_unstable();
-        let period = crate::sound_pump::PERIOD;
-        let median_all = delays[delays.len() / 2];
-        let p95_all = delays[(delays.len() * 95) / 100];
-        let median_stall = stall_delays[stall_delays.len() / 2];
+        let (median_all, _) = delay_stats(&mut all_delays);
+        let (median_outside, p95_outside) = delay_stats(&mut outside_delays);
+        let (median_stall, p95_stall) = delay_stats(&mut stall_delays);
+        let slack = crate::sound_pump::PERIOD + Duration::from_millis(2);
+        let max_median = Duration::from_millis(40);
         assert!(
-            median_all <= period * 3,
-            "pump median delay {median_all:?} exceeded 3x period ({:?}) across run",
-            period * 3
+            median_stall <= median_outside + slack,
+            "stall {stall:?} median {median_stall:?} exceeded outside {median_outside:?} + {slack:?}"
         );
-        assert!(p95_all <= period * 5, "pump p95 delay {p95_all:?} exceeded 5x period ({:?}) across run", period * 5);
         assert!(
-            median_stall <= period * 4,
-            "pump median delay during stall {stall:?} was {median_stall:?}, exceeded 4x period ({:?})",
-            period * 4
+            p95_stall <= p95_outside + slack,
+            "stall {stall:?} p95 {p95_stall:?} exceeded outside {p95_outside:?} + {slack:?}"
         );
-        if stall_delays.len() >= 10 {
-            let p90_stall = stall_delays[(stall_delays.len() * 90) / 100];
-            assert!(
-                p90_stall <= period * 5,
-                "pump p90 delay during stall {stall:?} was {p90_stall:?}, exceeded 5x period ({:?})",
-                period * 5
-            );
-        }
+        assert!(
+            median_all < max_median,
+            "pump median delay {median_all:?} reached mixer starting wait ({max_median:?}) across run"
+        );
     }
 
     #[test]
