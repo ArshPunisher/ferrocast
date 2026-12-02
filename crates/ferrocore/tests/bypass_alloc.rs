@@ -4,7 +4,8 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 use ferrocore::afx::AudioEffect;
 use ferrocore::mix::{Block, Mixer, SourceSettings};
@@ -15,17 +16,48 @@ static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 /// The largest allocation made since the last reset.
 static BIGGEST: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// Set on the test's own thread only while measuring. (Const-initialised: reading it allocates nothing.)
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
+struct CountGuard;
+
+impl CountGuard {
+    fn enter() -> Self {
+        COUNTED.with(|c| c.set(true));
+        compiler_fence(Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        COUNTED.with(|c| c.set(false));
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 // SAFETY: everything is handed straight to the system allocator, which upholds the contract; the
 // counter is an atomic add beside it.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        BIGGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            BIGGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        }
         // SAFETY: the caller's layout, unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -34,8 +66,10 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        BIGGEST.fetch_max(new_size, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            BIGGEST.fetch_max(new_size, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -109,11 +143,13 @@ fn attaching_a_latency_filter_allocates_nothing_large() {
     BIGGEST.store(0, Ordering::SeqCst);
     let from = heard.len();
     let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     let out_ = m.attach_plugins(1, vec![(7, effect, plugin)]);
     assert!(out_.rejected.is_empty());
     for k in 100..400 {
         step(&mut m, &mut heard, k);
     }
+    drop(guard);
     let after = ALLOCATIONS.load(Ordering::SeqCst);
     // The dry bypass played (a constant sound has no silence in it) and it was made without the
     // big allocation only because room was made when the filter was asked for.

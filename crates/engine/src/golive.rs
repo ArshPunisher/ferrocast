@@ -765,11 +765,18 @@ pub(crate) struct GoLive {
     cached_host_budget: RwLock<Option<crate::studio_host::HostBudgetInfo>>,
     /// Latest per-group telemetry from [`StudioHost::group_stats`] while Studio is streaming.
     cached_group_stats: Mutex<Option<serde_json::Value>>,
-    /// Each destination's measured rate, judged on an average with hysteresis (not one reading).
-    rate_judges: Mutex<HashMap<String, probe::RateJudge>>,
+    /// Each destination's measured rate, judged on an average with hysteresis (not one reading),
+    /// keyed by `(destination id, encode group id)` so hub switches start clean.
+    rate_judges: Mutex<HashMap<(String, GroupId), probe::RateJudge>>,
+    /// Each destination's keyframe interval, judged across consecutive keyframes to avoid flapping,
+    /// keyed by `(destination id, encode group id)` so hub switches never collide `keyframe_seq`.
+    keyint_judges: Mutex<HashMap<(String, GroupId), probe::KeyintJudge>>,
     /// Tests: how far the rate judge's clock has been moved on (ms), to judge 10 s of a stream at once.
     #[cfg(test)]
     pub(crate) rate_skew_ms: std::sync::atomic::AtomicU64,
+    /// Tests: fixed clock base for `rate_now` when frozen; `None` keeps wall-clock `Instant::now()`.
+    #[cfg(test)]
+    rate_clock_base: Mutex<Option<std::time::Instant>>,
     /// Direct Hub encode groups currently started on [`StudioHost`].
     active_groups: Mutex<HashMap<GroupId, crate::studio_host::EncodeGroupSpec>>,
     /// Destination IDs currently executing or queued for a mid-stream quality switch (`409` guard + per-dest cancel token).
@@ -803,6 +810,47 @@ pub(crate) struct GoLive {
     /// A platform said the stream ended while the hub still runs (every destination was
     /// switched off, the stream and recording go on): the session record closes with the hub.
     health_end_pending: std::sync::atomic::AtomicBool,
+    /// Guards `start_golive` so an engine restart/re-init never spawns duplicate ingest/run tasks.
+    run_started: std::sync::atomic::AtomicBool,
+    /// Tests: counts how many times `start_golive` spawned `ingest` + `golive::run`.
+    #[cfg(test)]
+    pub(crate) run_spawns: std::sync::atomic::AtomicUsize,
+    /// Tests: how long a platform may take to give its address (ms; 0: the usual).
+    #[cfg(test)]
+    pub(crate) resolve_timeout_ms: std::sync::atomic::AtomicU64,
+    /// In-flight platform ingest asks, keyed by `(Platform, Canvas)`.
+    resolve_asks: Mutex<HashMap<(Platform, Canvas), Arc<ResolveAsk>>>,
+    /// Tests: max age before an in-flight resolve ask stops being joined (120 s in production).
+    #[cfg(test)]
+    resolve_max_age: Mutex<Duration>,
+    /// Tests: monotonic count of reconciles completed by `golive::run`.
+    #[cfg(test)]
+    run_reconciles: watch::Sender<u64>,
+}
+
+/// How long a platform may take to give a destination's address and key before the destination
+/// is said not to have started (a slow answer must not hold the stream's other work).
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an in-flight platform ingest ask stays joinable before a new caller starts a fresh one.
+const RESOLVE_MAX_AGE: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+enum ResolveOutcome {
+    Ok(ferrocast_connector::Ingest),
+    ConnectorErr(ferrocast_connector::ConnectorError),
+    Panicked,
+}
+
+#[derive(Debug)]
+struct ResolveAsk {
+    connector: Arc<dyn ferrocast_connector::Connector>,
+    started_at: std::time::Instant,
+    tx: watch::Sender<Option<ResolveOutcome>>,
+}
+
+enum AskLookup {
+    Wait(watch::Receiver<Option<ResolveOutcome>>),
+    Start,
 }
 
 /// The last title and category pushed count for this stream only when they were pushed lately
@@ -1012,8 +1060,11 @@ impl Default for GoLive {
             cached_host_budget: RwLock::new(None),
             cached_group_stats: Mutex::new(None),
             rate_judges: Mutex::new(HashMap::new()),
+            keyint_judges: Mutex::new(HashMap::new()),
             #[cfg(test)]
             rate_skew_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            rate_clock_base: Mutex::new(None),
             active_groups: Mutex::new(HashMap::new()),
             switching: Mutex::new(HashMap::new()),
             orphaned_groups: Mutex::new(std::collections::HashSet::new()),
@@ -1027,6 +1078,16 @@ impl Default for GoLive {
             applied_limit: Mutex::new(None),
             dest_names: Mutex::new(std::collections::HashMap::new()),
             health_end_pending: std::sync::atomic::AtomicBool::new(false),
+            run_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            run_spawns: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            resolve_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+            resolve_asks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            resolve_max_age: Mutex::new(RESOLVE_MAX_AGE),
+            #[cfg(test)]
+            run_reconciles: watch::channel(0).0,
         }
     }
 }
@@ -1036,13 +1097,58 @@ impl GoLive {
     fn rate_now(&self) -> std::time::Instant {
         #[cfg(test)]
         {
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(self.rate_skew_ms.load(std::sync::atomic::Ordering::Relaxed))
+            let base = (*lock(&self.rate_clock_base)).unwrap_or_else(std::time::Instant::now);
+            base + std::time::Duration::from_millis(self.rate_skew_ms.load(std::sync::atomic::Ordering::Relaxed))
         }
         #[cfg(not(test))]
         {
             std::time::Instant::now()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freeze_rate_clock_for_test(&self) {
+        *lock(&self.rate_clock_base) = Some(std::time::Instant::now());
+        self.rate_skew_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn inspect_resolve_ask(
+        asks: &mut HashMap<(Platform, Canvas), Arc<ResolveAsk>>,
+        key: (Platform, Canvas),
+        connector: &Arc<dyn ferrocast_connector::Connector>,
+        now: std::time::Instant,
+        max_age: Duration,
+    ) -> AskLookup {
+        let Some(existing) = asks.get(&key) else {
+            return AskLookup::Start;
+        };
+        if !std::ptr::addr_eq(Arc::as_ptr(&existing.connector), Arc::as_ptr(connector))
+            || now.saturating_duration_since(existing.started_at) >= max_age
+        {
+            asks.remove(&key);
+            return AskLookup::Start;
+        }
+        AskLookup::Wait(existing.tx.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resolve_max_age_for_test(&self, age: Duration) {
+        *lock(&self.resolve_max_age) = age;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_ask_active_for_test(&self, p: Platform, canvas: Canvas) -> bool {
+        lock(&self.resolve_asks).contains_key(&(p, canvas))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_reconciles(&self) -> watch::Receiver<u64> {
+        self.run_reconciles.subscribe()
+    }
+
+    #[cfg(test)]
+    fn note_run_reconciled(&self) {
+        self.run_reconciles.send_modify(|n| *n = n.saturating_add(1));
     }
 
     pub(crate) fn active_switching_ids(&self) -> std::collections::HashSet<String> {
@@ -1307,6 +1413,13 @@ impl Engine {
     /// taken; 0 picks any, for tests) and the task that runs the forwarders.
     pub async fn start_golive(&self, port: u16) {
         use ferrocast_store::repo::settings::get_or_default;
+        if self.golive().run_started.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _start_guard = self.golive().busy.lock().await;
+        if self.golive().run_started.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         match self.db(|s| Ok(get_or_default::<GoLiveConfig>(s, CONFIG_KEY))).await {
             Ok(Ok(cfg)) => {
                 lock(&self.golive().protector).set_rules(cfg.advanced.rules.clone());
@@ -1348,6 +1461,9 @@ impl Engine {
         tracing::info!(server = %ingest.server_url(), "Go live: OBS can stream here");
         // The ingest runs for the engine's life (it only listens on 127.0.0.1), or until a new
         // key replaces it.
+        self.golive().run_started.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        self.golive().run_spawns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (stop, stop_rx) = watch::channel(false);
         let task = tokio::spawn(ingest.run(stop_rx));
         *lock(&self.golive().ingest_task) = Some((stop, task));
@@ -1732,6 +1848,11 @@ impl Engine {
     }
 
     #[cfg(test)]
+    pub(crate) fn backup_failing_for_test(&self, id: &str) -> bool {
+        lock(&self.golive().backup).failing.contains(id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_light_route_for_test(&self, id: &str) {
         use ferrocast_golive::protect::Sample;
         let t0 = std::time::Instant::now();
@@ -1936,6 +2057,9 @@ impl Engine {
 
     pub(crate) fn set_studio_live(&self, on: bool) {
         self.golive().studio_live.store(on, std::sync::atomic::Ordering::Release);
+        // `golive::run` takes the change in at once and reconciles under `group_ops` alone, outside
+        // the stream start's own locks (a platform's slow answer must not hold those).
+        self.golive().hubs_changed.notify_one();
     }
 
     #[cfg(test)]
@@ -2123,6 +2247,20 @@ impl Engine {
         let running_health: std::collections::HashMap<String, Health> =
             lock(&g.running).iter().map(|(id, r)| (id.clone(), r.health.borrow().clone())).collect();
         let paused = lock(&g.paused).clone();
+        let resolved_hubs: Vec<(GroupId, Arc<Hub>)> =
+            cfg.destinations.iter().map(|d| self.resolve_hub_for_destination(d, Some(&plan))).collect();
+        // A destination taken away, disabled, or switched to another group leaves no stale judge behind.
+        {
+            let active_judges: std::collections::HashSet<(&str, &str)> = cfg
+                .destinations
+                .iter()
+                .zip(&resolved_hubs)
+                .filter(|(d, _)| d.enabled)
+                .map(|(d, (gid, _))| (d.id.as_str(), gid.as_str()))
+                .collect();
+            lock(&g.rate_judges).retain(|(id, gid), _| active_judges.contains(&(id.as_str(), gid.as_str())));
+            lock(&g.keyint_judges).retain(|(id, gid), _| active_judges.contains(&(id.as_str(), gid.as_str())));
+        }
         let studio_streaming = (live || vertical_live) && g.studio_live.load(std::sync::atomic::Ordering::Acquire);
         let multi_encode_ui = !lock(&g.active_groups).is_empty()
             || (!live && !vertical_live && self.studio_host().is_ok_and(|h| h.supports_encode_groups()));
@@ -2171,7 +2309,8 @@ impl Engine {
         let destinations = cfg
             .destinations
             .iter()
-            .map(|d| {
+            .zip(resolved_hubs)
+            .map(|(d, (group_id, hub))| {
                 let (connected, account) = match platform_of(d.kind) {
                     Some(p) => {
                         let c = st.connectors.get(crate::platform_key(p));
@@ -2185,20 +2324,30 @@ impl Engine {
                         }),
                     ),
                 };
-                let mut dest_stats = self.resolve_hub_for_destination(d, Some(&plan)).1.stats();
-                // The bitrate rule judges a 15 s average with hysteresis, so one busy moment
-                // doesn't flash a warning on and off.
-                if let Some(max) = probe::rule_max_kbps(d.kind) {
-                    let mut judges = lock(&g.rate_judges);
-                    if d.enabled {
-                        dest_stats.kbps =
-                            judges.entry(d.id.clone()).or_default().judge(g.rate_now(), dest_stats.kbps, max);
+                // Read `hub.stats_keyed()` inside each judge lock so `golive_view()` and `rate_tick()`
+                // never feed bitrate or keyframe sequences out of order, and key by `(d.id, group_id)`
+                // so switching encode groups starts clean.
+                let mut issues = if d.enabled {
+                    let key = (d.id.clone(), group_id);
+                    let mut dest_stats = if let Some(max) = probe::rule_max_kbps(d.kind) {
+                        let mut judges = lock(&g.rate_judges);
+                        let (mut stats_now, _) = hub.stats_keyed();
+                        stats_now.kbps =
+                            judges.entry(key.clone()).or_default().judge_cached(g.rate_now(), stats_now.kbps, max);
+                        stats_now
                     } else {
-                        judges.remove(&d.id);
+                        hub.stats_keyed().0
+                    };
+                    if let Some(max_keyint) = probe::rule_max_keyint_ms(d.kind) {
+                        let mut judges = lock(&g.keyint_judges);
+                        let (stats_now, key_seq) = hub.stats_keyed();
+                        dest_stats.keyframe_interval_ms =
+                            judges.entry(key).or_default().judge(key_seq, stats_now.keyframe_interval_ms, max_keyint);
                     }
-                }
-                let mut issues =
-                    if d.enabled { probe::rules_structured(&dest_stats, d.kind, d.enhanced) } else { Vec::new() };
+                    probe::rules_structured(&dest_stats, d.kind, d.enhanced)
+                } else {
+                    Vec::new()
+                };
                 let sends = destination_sends(&cfg, &failing, d);
                 let is_whip = d.url.as_deref().and_then(direct_kind) == Some("whip");
                 let can_start = self.can_start_destination(d, &blocked);
@@ -4954,31 +5103,149 @@ impl Engine {
             .collect()
     }
 
+    fn finish_resolve_outcome(p: Platform, outcome: ResolveOutcome) -> Result<ferrocast_connector::Ingest, String> {
+        match outcome {
+            ResolveOutcome::Ok(ingest) => Ok(ingest),
+            ResolveOutcome::ConnectorErr(e) => Err(format_platform_error(p, e, true)),
+            ResolveOutcome::Panicked => {
+                Err(format!("{p} ran into an unexpected error while preparing the stream. Try again in a moment."))
+            }
+        }
+    }
+
+    fn spawn_resolve_ask(
+        &self,
+        p: Platform,
+        canvas: Canvas,
+        c: Arc<dyn ferrocast_connector::Connector>,
+        ask: Arc<ResolveAsk>,
+    ) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            // Run the connector ask inside a dedicated inner task so a panic is caught cleanly
+            // without cancelling or losing the ask's state.
+            let inner = tokio::spawn(async move {
+                match canvas {
+                    Canvas::Main => c.ingest().await,
+                    Canvas::Vertical => c.vertical_ingest().await,
+                }
+            });
+            let outcome = match inner.await {
+                Ok(Ok(ingest)) => ResolveOutcome::Ok(ingest),
+                Ok(Err(err)) => ResolveOutcome::ConnectorErr(err),
+                Err(join_err) => {
+                    if join_err.is_panic() {
+                        tracing::error!(platform = %p, ?canvas, "Go live: connector ingest task panicked");
+                    } else {
+                        tracing::warn!(
+                            platform = %p,
+                            ?canvas,
+                            error = %join_err,
+                            "Go live: connector ingest task cancelled"
+                        );
+                    }
+                    ResolveOutcome::Panicked
+                }
+            };
+            {
+                let mut asks = lock(&engine.golive().resolve_asks);
+                if asks.get(&(p, canvas)).is_some_and(|cur| Arc::ptr_eq(cur, &ask)) {
+                    asks.remove(&(p, canvas));
+                }
+            }
+            ask.tx.send_replace(Some(outcome));
+        });
+    }
+
+    pub(crate) async fn resolve_platform_ingest(
+        &self,
+        p: Platform,
+        canvas: Canvas,
+        c: Arc<dyn ferrocast_connector::Connector>,
+    ) -> Result<ferrocast_connector::Ingest, String> {
+        let g = self.golive();
+        let studio_on = g.studio_live.load(std::sync::atomic::Ordering::Acquire);
+        let stream_cancel = self.current_golive_switch_cancel();
+        if studio_on && stream_cancel.is_cancelled() {
+            return Err("The stream stopped before the platform answered.".into());
+        }
+        #[cfg(test)]
+        let max_age = *lock(&g.resolve_max_age);
+        #[cfg(not(test))]
+        let max_age = RESOLVE_MAX_AGE;
+        let key = (p, canvas);
+        let first = {
+            let mut asks = lock(&g.resolve_asks);
+            GoLive::inspect_resolve_ask(&mut asks, key, &c, std::time::Instant::now(), max_age)
+        };
+        let mut rx = match first {
+            AskLookup::Wait(rx) => rx,
+            AskLookup::Start => {
+                // The keys set by hand for the vertical canvas are never the normal stream's.
+                c.set_vertical_keys(self.vertical_custom_keys());
+                let (rx, to_spawn) = {
+                    let now = std::time::Instant::now();
+                    let mut asks = lock(&g.resolve_asks);
+                    match GoLive::inspect_resolve_ask(&mut asks, key, &c, now, max_age) {
+                        AskLookup::Wait(rx) => (rx, None),
+                        AskLookup::Start => {
+                            let (tx, rx) = watch::channel(None);
+                            let ask = Arc::new(ResolveAsk { connector: c.clone(), started_at: now, tx });
+                            asks.insert(key, ask.clone());
+                            (rx, Some(ask))
+                        }
+                    }
+                };
+                if let Some(ask) = to_spawn {
+                    self.spawn_resolve_ask(p, canvas, c, ask);
+                }
+                rx
+            }
+        };
+        #[cfg(test)]
+        let limit = match g.resolve_timeout_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => RESOLVE_TIMEOUT,
+            ms => Duration::from_millis(ms),
+        };
+        #[cfg(not(test))]
+        let limit = RESOLVE_TIMEOUT;
+        let wait_res = if studio_on {
+            tokio::select! {
+                biased;
+                () = stream_cancel.cancelled() => {
+                    return Err("The stream stopped before the platform answered.".into());
+                }
+                res = tokio::time::timeout(limit, rx.wait_for(|v| v.is_some())) => res,
+            }
+        } else {
+            tokio::time::timeout(limit, rx.wait_for(|v| v.is_some())).await
+        };
+        let outcome = match wait_res {
+            Ok(Ok(v)) => match v.as_ref() {
+                Some(o) => o.clone(),
+                None => ResolveOutcome::Panicked,
+            },
+            Ok(Err(_)) => ResolveOutcome::Panicked,
+            Err(_) => return Err(format!("{p} didn't answer in time. Try again in a moment.")),
+        };
+        Self::finish_resolve_outcome(p, outcome)
+    }
+
     /// A destination's server and key: fetched from its platform (write path, only when actually
     /// going live), or the saved custom one. The error is a clear one-line reason for the streamer.
     pub(crate) async fn resolve(&self, d: &DestinationConfig) -> Result<Destination, String> {
         let (url, key, backup) = match platform_of(d.kind) {
             Some(p) => {
                 let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Accounts first."))?;
-                // The keys set by hand for the vertical canvas are never the normal stream's.
-                c.set_vertical_keys(self.vertical_custom_keys());
-                let got = match d.canvas {
-                    Canvas::Main => c.ingest().await,
-                    Canvas::Vertical => c.vertical_ingest().await,
-                };
+                let i = self.resolve_platform_ingest(p, d.canvas, c).await?;
                 let own_server = self.golive_config().advanced.per.get(&d.id).and_then(|a| a.server.clone());
-                match got {
-                    // A server the person chose themselves has no backup.
-                    Ok(i) => {
-                        let backup = if own_server.is_some() { None } else { i.backup };
-                        match &i.note {
-                            Some(n) => lock(&self.golive().key_notes).insert(d.id.clone(), n.clone()),
-                            None => lock(&self.golive().key_notes).remove(&d.id),
-                        };
-                        (own_server.unwrap_or(i.url), i.key, backup)
-                    }
-                    Err(e) => return Err(format_platform_error(p, e, true)),
-                }
+                // A server the person chose themselves has no backup.
+                let backup = if own_server.is_some() { None } else { i.backup };
+                match &i.note {
+                    Some(n) => lock(&self.golive().key_notes).insert(d.id.clone(), n.clone()),
+                    None => lock(&self.golive().key_notes).remove(&d.id),
+                };
+                (own_server.unwrap_or(i.url), i.key, backup)
             }
             None => {
                 let url = d.url.clone().ok_or_else(|| "This server has no address.".to_string())?;
@@ -5227,7 +5494,11 @@ impl Engine {
         if !want.is_empty() {
             self.sync_stream_cap_locked(group_ops).await;
         }
+        let stream_cancel = self.current_golive_switch_cancel();
         for d in want {
+            if studio_on && stream_cancel.is_cancelled() {
+                break;
+            }
             if switching.contains(&d.id) || lock(&g.running).contains_key(&d.id) || lock(&g.paused).contains_key(&d.id)
             {
                 continue;
@@ -5240,19 +5511,24 @@ impl Engine {
                 continue;
             }
             self.start_destination_locked(group_ops, &d).await;
+            if studio_on && stream_cancel.is_cancelled() {
+                break;
+            }
         }
-        self.reconcile_cut().await;
-        // Clean up any encode groups left unreferenced after stale destinations stopped.
-        if g.studio_live.load(std::sync::atomic::Ordering::Acquire) && self.golive_uses_encode_groups() {
-            let plan = self.plan_golive_encodes(budget);
-            self.reconcile_studio_groups_locked(group_ops, &plan).await;
+        if !(studio_on && stream_cancel.is_cancelled()) {
+            self.reconcile_cut().await;
+            // Clean up any encode groups left unreferenced after stale destinations stopped.
+            if g.studio_live.load(std::sync::atomic::Ordering::Acquire) && self.golive_uses_encode_groups() {
+                let plan = self.plan_golive_encodes(budget);
+                self.reconcile_studio_groups_locked(group_ops, &plan).await;
+            }
+            // Skip legacy vertical/light sync when direct-Hub encode groups already manage those encoders.
+            if !self.golive_uses_encode_groups() {
+                self.studio_sync_vertical_legacy_locked(group_ops).await;
+                self.studio_sync_light_legacy_locked(group_ops).await;
+            }
+            self.sync_stream_cap_locked(group_ops).await;
         }
-        // Skip legacy vertical/light sync when direct-Hub encode groups already manage those encoders.
-        if !self.golive_uses_encode_groups() {
-            self.studio_sync_vertical_legacy_locked(group_ops).await;
-            self.studio_sync_light_legacy_locked(group_ops).await;
-        }
-        self.sync_stream_cap_locked(group_ops).await;
         g.sync_other_live();
         // Which destinations started or stopped sending, for the session record.
         let now_running: std::collections::HashSet<String> = lock(&g.running).keys().cloned().collect();
@@ -5476,8 +5752,12 @@ impl Engine {
                 g.sync_other_live();
             }
             Err(reason) => {
-                tracing::info!(dest = %d.id, %reason, "Go live: a destination can't start");
-                lock(&g.blocked).insert(d.id.clone(), reason);
+                if !(g.studio_live.load(std::sync::atomic::Ordering::Acquire)
+                    && self.current_golive_switch_cancel().is_cancelled())
+                {
+                    tracing::info!(dest = %d.id, %reason, "Go live: a destination can't start");
+                    lock(&g.blocked).insert(d.id.clone(), reason);
+                }
             }
         }
     }
@@ -6069,6 +6349,54 @@ impl Engine {
                 self.studio_sync_light_legacy_locked(group_ops).await;
             }
             self.reconcile_locked(group_ops).await;
+        }
+    }
+
+    /// Feeds bitrate and keyframe rule judges once per 1 s health tick so `golive_view()` reads
+    /// cached tick state rather than letting UI/API poll bursts skew rolling averages.
+    pub(crate) fn rate_tick(&self) {
+        let g = self.golive();
+        let cfg = self.golive_config();
+        let plan = self.plan_golive_encodes(self.cached_pc_budget());
+        let resolved: Vec<_> = cfg
+            .destinations
+            .iter()
+            .map(|d| {
+                let (group_id, hub) = self.resolve_hub_for_destination(d, Some(&plan));
+                (d, group_id, hub)
+            })
+            .collect();
+        let active_judges: std::collections::HashSet<(&str, &str)> =
+            resolved.iter().filter(|(d, _, _)| d.enabled).map(|(d, gid, _)| (d.id.as_str(), gid.as_str())).collect();
+        {
+            let mut rj = lock(&g.rate_judges);
+            rj.retain(|(id, gid), _| active_judges.contains(&(id.as_str(), gid.as_str())));
+            // Read inside the lock, as `golive_view` does, so the two never feed it out of order.
+            let now = g.rate_now();
+            for (d, gid, hub) in &resolved {
+                if d.enabled
+                    && let Some(max) = probe::rule_max_kbps(d.kind)
+                {
+                    let (stats, _) = hub.stats_keyed();
+                    rj.entry((d.id.clone(), gid.clone())).or_default().judge(now, stats.kbps, max);
+                }
+            }
+        }
+        {
+            let mut kj = lock(&g.keyint_judges);
+            kj.retain(|(id, gid), _| active_judges.contains(&(id.as_str(), gid.as_str())));
+            for (d, gid, hub) in &resolved {
+                if d.enabled
+                    && let Some(max_keyint) = probe::rule_max_keyint_ms(d.kind)
+                {
+                    let (stats, key_seq) = hub.stats_keyed();
+                    kj.entry((d.id.clone(), gid.clone())).or_default().judge(
+                        key_seq,
+                        stats.keyframe_interval_ms,
+                        max_keyint,
+                    );
+                }
+            }
         }
     }
 
@@ -6821,12 +7149,14 @@ fn describe_service(s: &StreamService) -> String {
 pub(crate) async fn run(engine: Engine) {
     use futures_util::future::select_all;
     let g = engine.golive();
-    let mut was_live: HashMap<GroupId, (Canvas, bool)> =
-        g.hub_snapshots().into_iter().map(|(id, canvas, hub)| (id, (canvas, hub.live().borrow().on))).collect();
+    // Start empty so any hub or Studio stream already live before `run()`'s first poll fires an edge and reconciles.
+    let mut was_live: HashMap<GroupId, (Canvas, bool)> = HashMap::new();
+    let mut was_studio_live = false;
     loop {
         let mut receivers: Vec<(GroupId, Canvas, watch::Receiver<ferrocast_golive::hub::Live>)> =
             g.hub_snapshots().into_iter().map(|(id, canvas, hub)| (id, canvas, hub.live())).collect();
-        let mut state_changed = false;
+        let now_studio_live = g.studio_live.load(std::sync::atomic::Ordering::Acquire);
+        let mut state_changed = now_studio_live != was_studio_live;
         let mut next_live: HashMap<GroupId, (Canvas, bool)> = HashMap::with_capacity(receivers.len());
         let was_main_any = was_live.iter().any(|(_, (canvas, on))| *on && *canvas == Canvas::Main);
         let was_vertical_any = was_live.values().any(|(canvas, on)| *on && *canvas == Canvas::Vertical);
@@ -6875,22 +7205,31 @@ pub(crate) async fn run(engine: Engine) {
                     *lock(&g.applied_limit) = None;
                     *lock(&g.cached_group_stats) = None;
                     lock(&g.group_start_failed).clear();
+                    lock(&g.rate_judges).clear();
+                    lock(&g.keyint_judges).clear();
                 }
                 was_live = next_live;
+                was_studio_live = g.studio_live.load(std::sync::atomic::Ordering::Acquire);
                 engine.reconcile_locked(&group_ops).await;
                 if ended {
                     engine.wake_viewer_poller();
                 }
+                #[cfg(test)]
+                g.note_run_reconciled();
                 continue;
             }
             was_live = next_live;
+            was_studio_live = now_studio_live;
             engine.reconcile().await;
             if any_edge {
                 engine.wake_viewer_poller();
             }
+            #[cfg(test)]
+            g.note_run_reconciled();
             continue;
         }
         was_live = next_live;
+        was_studio_live = now_studio_live;
         g.sync_other_live();
         let any = was_main_any || was_vertical_any;
         let waited = if receivers.is_empty() {
@@ -6929,6 +7268,7 @@ pub(crate) async fn run(engine: Engine) {
         engine.backup_tick().await;
         engine.quality_tick().await;
         engine.protect_tick().await;
+        engine.rate_tick();
         engine.send_golive();
     }
 }
@@ -7314,5 +7654,63 @@ mod reconnecting_tests {
         assert!(reconnecting_reason(&[re(), PushState::Live]).is_none(), "one platform is still live");
         assert!(reconnecting_reason(&[PushState::Connecting]).is_none(), "a first connect isn't a reconnect");
         assert!(reconnecting_reason(&[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod resolve_ask_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct StubConnector(Platform);
+
+    #[async_trait::async_trait]
+    impl ferrocast_connector::Connector for StubConnector {
+        fn platform(&self) -> Platform {
+            self.0
+        }
+        fn capabilities(&self) -> ferrocast_core::moderation::Capabilities {
+            Default::default()
+        }
+        async fn send_chat(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+        async fn delete_message(&self, _: &str) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+        async fn timeout(&self, _: &str, _: u32, _: Option<&str>) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+        async fn ban(&self, _: &str, _: Option<&str>) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+        async fn unban(&self, _: &str) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+        async fn set_mode(&self, _: ferrocast_core::moderation::ModeChange) -> ferrocast_connector::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn in_flight_ask_expires_at_120_seconds() {
+        let c: Arc<dyn ferrocast_connector::Connector> = Arc::new(StubConnector(Platform::Twitch));
+        let t0 = std::time::Instant::now();
+        let (tx, _) = watch::channel(None);
+        let key = (Platform::Twitch, Canvas::Main);
+        let mut asks = HashMap::new();
+        asks.insert(key, Arc::new(ResolveAsk { connector: c.clone(), started_at: t0, tx }));
+
+        assert!(matches!(
+            GoLive::inspect_resolve_ask(&mut asks, key, &c, t0 + Duration::from_secs(119), RESOLVE_MAX_AGE),
+            AskLookup::Wait(_)
+        ));
+        assert!(asks.contains_key(&key));
+
+        assert!(matches!(
+            GoLive::inspect_resolve_ask(&mut asks, key, &c, t0 + Duration::from_secs(120), RESOLVE_MAX_AGE),
+            AskLookup::Start
+        ));
+        assert!(!asks.contains_key(&key));
     }
 }

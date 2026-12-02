@@ -20,18 +20,99 @@ pub fn free_disk_mb(dir: &Path) -> u64 {
         .map_or(0, |d| d.available_space() / (1024 * 1024))
 }
 
+const USAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn usage_cache_interval() -> std::time::Duration {
+    sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(USAGE_CACHE_TTL)
+}
+
+/// Refreshes of a process whose CPU figure is not real yet: sysinfo works a CPU share out from the
+/// time between two refreshes, and on Windows the first one after the baseline compares with nothing
+/// (it divides the process's whole life by the computer's uptime). None is better than that, so the
+/// CPU reads 0 until a refresh with a real earlier one to compare with.
+const WARMUP_REFRESHES: u32 = if cfg!(windows) { 2 } else { 1 };
+
+struct UsageCache {
+    sys: sysinfo::System,
+    pid: sysinfo::Pid,
+    updated_at: std::time::Instant,
+    cached: (f64, u64),
+    cores: f64,
+    /// Refreshes made after the baseline one.
+    refreshed: u32,
+    #[cfg(test)]
+    refreshes: u64,
+}
+
+impl UsageCache {
+    fn refresh_kind() -> sysinfo::ProcessRefreshKind {
+        // Only what is read: not the disk, tasks or environment of every refresh.
+        sysinfo::ProcessRefreshKind::nothing().with_cpu().with_memory()
+    }
+
+    fn new(pid: sysinfo::Pid) -> Self {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, Self::refresh_kind());
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f64;
+        let mb = sys.process(pid).map_or(0, |p| p.memory() / (1024 * 1024));
+        Self {
+            sys,
+            pid,
+            // After the refresh: sysinfo's own clock starts there too.
+            updated_at: std::time::Instant::now(),
+            cached: (0.0, mb),
+            cores,
+            refreshed: 0,
+            #[cfg(test)]
+            refreshes: 1,
+        }
+    }
+
+    /// What `usage()` says: the CPU only once it is a real figure.
+    fn reported(cpu: f64, refreshed: u32) -> f64 {
+        if refreshed >= WARMUP_REFRESHES { cpu } else { 0.0 }
+    }
+
+    fn sample_at(&mut self, now: std::time::Instant) -> (f64, u64) {
+        if now.saturating_duration_since(self.updated_at) >= usage_cache_interval() {
+            self.sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[self.pid]),
+                true,
+                Self::refresh_kind(),
+            );
+            // After the refresh, as sysinfo's clock is (a `now` taken before a wait for the lock
+            // or a slow refresh would make the next one come early).
+            self.updated_at = std::time::Instant::now().max(now);
+            self.refreshed = self.refreshed.saturating_add(1);
+            let refreshed = self.refreshed;
+            self.cached = self.sys.process(self.pid).map_or((0.0, 0), |p| {
+                (Self::reported(f64::from(p.cpu_usage()) / self.cores, refreshed), p.memory() / (1024 * 1024))
+            });
+            #[cfg(test)]
+            {
+                self.refreshes += 1;
+            }
+        }
+        self.cached
+    }
+}
+
 /// Ferrocast's CPU use (since the last ask) as a share of the whole computer, as libobs's meter
 /// (and OBS's status bar) gives it: one core busy on a 10-core Mac is 10%. Measured per core it
 /// read ten times OBS's figure for the same work, and the 85%/90% warnings meant the machine.
-/// And its memory (MB).
+/// And its memory (MB). The CPU is 0 until it is a real figure (the first half second, a second
+/// on Windows).
+///
+/// Cached for at least 500 ms so multiple callers (`Stage::stats`, `health_tick`, WS pollers)
+/// do not call `sysinfo::refresh_processes` faster than `MINIMUM_CPU_UPDATE_INTERVAL` and
+/// skew the CPU delta denominator.
 pub fn usage() -> (f64, u64) {
-    static SYS: Mutex<Option<sysinfo::System>> = Mutex::new(None);
+    static SYS: Mutex<Option<UsageCache>> = Mutex::new(None);
     let Ok(pid) = sysinfo::get_current_pid() else { return (0.0, 0) };
     let mut guard = SYS.lock().unwrap_or_else(|e| e.into_inner());
-    let sys = guard.get_or_insert_with(sysinfo::System::new);
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f64;
-    sys.process(pid).map_or((0.0, 0), |p| (f64::from(p.cpu_usage()) / cores, p.memory() / (1024 * 1024)))
+    // The time is taken inside the lock: a caller that waited for it must not use an older one.
+    let cache = guard.get_or_insert_with(|| UsageCache::new(pid));
+    cache.sample_at(std::time::Instant::now())
 }
 
 /// Overall CPU usage across the entire machine (`0..=100` %), for auto-config benchmarking.
@@ -69,6 +150,45 @@ mod tests {
     fn h3_machine_cpu_pct_first_call_samples_real_delta() {
         let cpu = machine_cpu_pct();
         assert!(cpu > 0.0 && cpu <= 100.0, "cold first call to machine_cpu_pct() returned {cpu} (0 ms refresh bug)");
+    }
+
+    /// The cache is asked on synthetic times (no sleeping): polls inside 500 ms use the cached
+    /// value, one after refreshes once, and the CPU reads 0 until it is a real figure.
+    #[test]
+    fn usage_caches_for_at_least_500ms_and_reports_cpu_only_when_it_is_real() {
+        use std::time::Duration;
+
+        let Ok(pid) = sysinfo::get_current_pid() else {
+            panic!("current pid unavailable");
+        };
+        let mut cache = UsageCache::new(pid);
+        let t0 = cache.updated_at;
+        assert_eq!(cache.refreshes, 1);
+        let (cpu, mem) = cache.sample_at(t0 + Duration::from_millis(300));
+        assert_eq!((cpu, cache.refreshes), (0.0, 1), "inside 500 ms: the cache");
+        assert!(mem > 0);
+        cache.sample_at(t0 + Duration::from_millis(520));
+        assert_eq!(cache.refreshes, 2);
+        // The next poll is counted from the refresh, not from before it: 100 ms later is still cached.
+        let after = cache.updated_at;
+        cache.sample_at(after + Duration::from_millis(100));
+        assert_eq!(cache.refreshes, 2, "a poll soon after a refresh uses it");
+        cache.sample_at(after + Duration::from_millis(520));
+        assert_eq!(cache.refreshes, 3);
+        // The public call works, and says no CPU outside 0..=100.
+        let (cpu, mem) = usage();
+        assert!((0.0..=100.0).contains(&cpu) && mem > 0, "{cpu} {mem}");
+    }
+
+    /// The first refreshes' CPU is not a figure (on Windows the first compares with nothing):
+    /// reported as 0 until `WARMUP_REFRESHES` have been made.
+    #[test]
+    fn the_cpu_reads_zero_until_a_real_figure() {
+        assert_eq!(UsageCache::reported(37.5, 0), 0.0);
+        assert_eq!(UsageCache::reported(37.5, WARMUP_REFRESHES), 37.5);
+        if cfg!(windows) {
+            assert_eq!(UsageCache::reported(37.5, 1), 0.0, "Windows needs a second refresh");
+        }
     }
 }
 

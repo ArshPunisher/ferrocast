@@ -85,6 +85,9 @@ pub struct Hub {
     prev_key_ts: AtomicU64,
     /// Newest main-track keyframe timestamp (ms), or `NO_TS` before the first keyframe.
     newest_key_ts: AtomicU64,
+    /// Counts keyframe intervals measured (never reset: a stream that starts again goes on from it),
+    /// moved with `StreamStats::keyframe_interval_ms` under the hub's lock.
+    keyframe_seq: AtomicU64,
     /// Monotonic counter bumped whenever the source encoder emits a main-track coded IDR frame,
     /// including while a stream delay holds packets before [`Self::start`].
     encoded_idr: watch::Sender<u64>,
@@ -131,6 +134,7 @@ impl Hub {
             newest_video_ts: AtomicU64::new(NO_TS),
             prev_key_ts: AtomicU64::new(NO_TS),
             newest_key_ts: AtomicU64::new(NO_TS),
+            keyframe_seq: AtomicU64::new(0),
             encoded_idr,
         })
     }
@@ -176,7 +180,10 @@ impl Hub {
 
     /// The incoming stream's measured numbers (all empty while nothing streams).
     pub fn stats(&self) -> StreamStats {
-        let st = self.lock();
+        Self::stats_of(&self.lock())
+    }
+
+    fn stats_of(st: &State) -> StreamStats {
         if !st.live.on {
             return StreamStats::default();
         }
@@ -188,6 +195,16 @@ impl Hub {
             stats.kbps = 0;
         }
         stats
+    }
+
+    /// [`Self::stats`] and which keyframe's interval it carries (a number that only goes up; None
+    /// before any interval was measured), read together under the hub's lock so a judge can't pair
+    /// one keyframe's interval with another's identity.
+    pub fn stats_keyed(&self) -> (StreamStats, Option<u64>) {
+        let st = self.lock();
+        let stats = Self::stats_of(&st);
+        let seq = self.keyframe_seq.load(Ordering::Acquire);
+        (stats, (stats.keyframe_interval_ms.is_some() && seq > 0).then_some(seq))
     }
 
     pub fn subscribe(&self) -> Subscription {
@@ -263,6 +280,7 @@ impl Hub {
             if key {
                 if let Some(prev) = st.last_key {
                     st.stats.keyframe_interval_ms = Some(ts.wrapping_sub(prev));
+                    self.keyframe_seq.fetch_add(1, Ordering::AcqRel);
                     self.prev_key_ts.store(u64::from(prev), Ordering::Release);
                 }
                 st.last_key = Some(ts);
@@ -431,5 +449,27 @@ mod tests {
         assert_eq!(hub.encoded_idr_count(), 1);
         hub.video(0, Bytes::from_static(&[0x17, 0x01, 0, 0, 0]));
         assert_eq!(hub.encoded_idr_count(), 2);
+    }
+
+    /// The interval and which keyframe it is come out together, and the number goes up with every
+    /// keyframe (also over a stream that starts again).
+    #[test]
+    fn the_keyframe_interval_and_its_number_are_read_together() {
+        let hub = Hub::new();
+        hub.start();
+        assert_eq!(hub.stats_keyed().1, None);
+        let key = |ts: u32| hub.video(ts, Bytes::from_static(&[0x17, 0x01, 0x00, 0x00, 0x01]));
+        key(0);
+        assert_eq!(hub.stats_keyed().1, None, "one keyframe has no interval yet");
+        key(2_000);
+        let (stats, first) = hub.stats_keyed();
+        assert_eq!((stats.keyframe_interval_ms, first), (Some(2_000), Some(1)));
+        key(4_500);
+        let (stats, second) = hub.stats_keyed();
+        assert_eq!((stats.keyframe_interval_ms, second), (Some(2_500), Some(2)));
+        hub.start();
+        key(0);
+        key(2_000);
+        assert_eq!(hub.stats_keyed().1, Some(3), "the number is not reused after a restart");
     }
 }

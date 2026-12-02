@@ -620,6 +620,40 @@ impl Compositor {
         self.queue.submit(work)
     }
 
+    /// Sends work to the card and runs `after` (for attaching `on_submitted_work_done` /
+    /// `map_async`, both of which flush pending queue writes in wgpu) under `self.submitting`
+    /// so no concurrent `configure` can see a mid-flight flush (`GpuWaitTimeout`). Never blocks on GPU.
+    pub(crate) fn submit_with<I, F>(&self, work: I, after: F) -> wgpu::SubmissionIndex
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+        F: FnOnce(),
+    {
+        let _turn = self.submitting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = self.queue.submit(work);
+        after();
+        idx
+    }
+
+    /// Stages a texture write. Not under `submitting`: in wgpu-core 30.0.1 `Queue::write_texture`
+    /// and `write_buffer` only record into the queue's pending writes (a staging copy, which for a
+    /// 1080p frame is megabytes); they never submit or wait, so they can't race `configure`, and
+    /// holding the lock for the copy would only make every upload wait for a preview's resize.
+    /// What flushes the pending writes (`submit`, `submit_with`, `present`) takes the lock.
+    pub(crate) fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        self.queue.write_texture(texture, data, data_layout, size);
+    }
+
+    /// Stages a buffer write; not under `submitting` (see [`Self::write_texture`]).
+    pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
     /// Configures a window surface (the preview's). wgpu waits for the card to be idle first
     /// and refuses if another thread submitted meanwhile ("Failed to wait for GPU to come idle
     /// before reconfiguring the Surface", logged on Windows while resizing: the engine's frame
@@ -2066,7 +2100,7 @@ impl Compositor {
         }
         // No buffer free yet (or rows that don't line up): straight from the system's memory.
         let sent = s.with_bytes(|src, stride| {
-            self.queue.write_texture(
+            self.write_texture(
                 texture.as_image_copy(),
                 src,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: Some(h) },
@@ -2127,7 +2161,7 @@ impl Compositor {
         let Some(pl) = planes.get(&id) else { return Err(AvError::NotUploaded(id)) };
         let (y, uv) = p.data.split_at(w as usize * h as usize);
         let write = |tex: &wgpu::Texture, bytes: &[u8], row: u32, size: (u32, u32)| {
-            self.queue.write_texture(
+            self.write_texture(
                 tex.as_image_copy(),
                 bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.1) },
@@ -2254,7 +2288,7 @@ impl Compositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, &rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+        self.write_buffer(&buf, 0, &rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv"),
             layout,
@@ -2354,7 +2388,7 @@ impl Compositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: if format == GAMMA { &[LINEAR] } else { &[] },
         });
-        self.queue.write_texture(
+        self.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
@@ -2522,27 +2556,28 @@ impl Compositor {
                 wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
         }
-        let done_at = self.submit([enc.finish()]);
-        #[cfg(test)]
-        if let Some(hook) = self.after_submit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            (hook.0)(self);
-        }
         let state = Arc::new(Readback::default());
-        if direct {
-            // No buffers to map: the surface is ready when the card says its work is done.
-            let state = state.clone();
-            self.queue.on_submitted_work_done(move || state.mapped.store(2, Ordering::Release));
-        } else {
-            for (buf, _) in &rig.read {
-                let state = state.clone();
-                buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                    if r.is_err() {
-                        state.failed.store(true, Ordering::Release);
-                    }
-                    state.mapped.fetch_add(1, Ordering::AcqRel);
-                });
+        let done_at = self.submit_with([enc.finish()], || {
+            #[cfg(test)]
+            if let Some(hook) = self.after_submit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                (hook.0)(self);
             }
-        }
+            if direct {
+                // No buffers to map: the surface is ready when the card says its work is done.
+                let state = state.clone();
+                self.queue.on_submitted_work_done(move || state.mapped.store(2, Ordering::Release));
+            } else {
+                for (buf, _) in &rig.read {
+                    let state = state.clone();
+                    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                        if r.is_err() {
+                            state.failed.store(true, Ordering::Release);
+                        }
+                        state.mapped.fetch_add(1, Ordering::AcqRel);
+                    });
+                }
+            }
+        });
         PendingNv12 {
             rig,
             state,
@@ -2860,19 +2895,20 @@ impl Compositor {
             texture.as_image_copy(),
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.submit([enc.finish()]);
         let ready = ready.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Write, move |r| {
-            if r.is_ok() {
-                ready.store(true, Ordering::Release);
-            }
+        self.submit_with([enc.finish()], || {
+            buf.slice(..).map_async(wgpu::MapMode::Write, move |r| {
+                if r.is_ok() {
+                    ready.store(true, Ordering::Release);
+                }
+            });
         });
         true
     }
 
     fn write(&self, texture: &wgpu::Texture, p: &Picture) {
         let size = wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 };
-        self.queue.write_texture(
+        self.write_texture(
             texture.as_image_copy(),
             &p.rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width * 4), rows_per_image: Some(p.height) },
@@ -2950,7 +2986,7 @@ impl Compositor {
             usage: usage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, bytes);
+        self.write_buffer(&buf, 0, bytes);
         buf
     }
 
@@ -3000,14 +3036,15 @@ impl Compositor {
             );
             bufs.push((out, row, padded, h));
         }
-        self.submit([enc.finish()]);
         let (tx, rx) = mpsc::channel();
-        for (out, ..) in &bufs {
-            let tx = tx.clone();
-            out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-        }
+        self.submit_with([enc.finish()], || {
+            for (out, ..) in &bufs {
+                let tx = tx.clone();
+                out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+            }
+        });
         drop(tx);
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| AvError::Readback(e.to_string()))?;
         for r in rx {
@@ -3723,9 +3760,11 @@ mod surface_tests {
         let Ok(c) = Compositor::new() else { return };
         c.set_zero_copy(true);
         *c.after_submit.lock().unwrap_or_else(|e| e.into_inner()) = Some(TestHook(Box::new(|c: &Compositor| {
+            // Submit directly to `queue` to simulate another GPU producer racing without
+            // re-entrantly locking `submitting` inside `submit_with`.
             for _ in 0..4 {
                 let e = c.device.create_command_encoder(&Default::default());
-                c.submit([e.finish()]);
+                c.queue.submit([e.finish()]);
             }
         })));
         let scene = Scene { width: 640, height: 360, items: vec![] };

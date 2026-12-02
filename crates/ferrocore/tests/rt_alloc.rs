@@ -4,26 +4,59 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 use ferrocore::mix::Levels;
 use ferrocore::rt::{AtomicLevels, SpscAudioRing};
 
-/// The system allocator, counting every allocation, reallocation and zeroed allocation.
+/// The system allocator, counting every allocation, reallocation and zeroed allocation on the
+/// measured test thread.
 struct Counting;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Set on the test's own thread only while measuring. (Const-initialised: reading it allocates nothing.)
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
+struct CountGuard;
+
+impl CountGuard {
+    fn enter() -> Self {
+        COUNTED.with(|c| c.set(true));
+        compiler_fence(Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        COUNTED.with(|c| c.set(false));
+        compiler_fence(Ordering::SeqCst);
+    }
+}
 
 // SAFETY: everything is handed straight to the system allocator, which upholds the contract;
 // the counter is only an atomic add beside it.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's layout, passed on unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -32,7 +65,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -51,6 +86,7 @@ fn pushing_popping_and_metering_allocate_nothing() {
     let l = Levels { peak: [-3.0, -4.0], rms: [-20.0, -21.0], input_peak: [-1.0, -2.0], gated: false, speech: true };
 
     let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     for n in 0..20_000u64 {
         producer.push(&pcm, 2, 48_000, n).unwrap();
         assert!(consumer.peek().is_some());
@@ -62,6 +98,7 @@ fn pushing_popping_and_metering_allocate_nothing() {
     while producer.push(&pcm, 2, 48_000, 0).is_ok() {}
     assert!(producer.push(&pcm, 2, 48_000, 0).is_err());
     consumer.clear();
+    drop(guard);
     let after = ALLOCATIONS.load(Ordering::SeqCst);
 
     assert_eq!(after - before, 0, "{} allocations in 20,000 pushes and pops", after - before);

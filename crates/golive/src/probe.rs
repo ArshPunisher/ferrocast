@@ -1161,50 +1161,172 @@ pub fn rules_structured(stats: &StreamStats, s: Service, enhanced: bool) -> Vec<
     out
 }
 
-/// Judges whether a stream is over its platform's rate from a rolling average, not one reading:
-/// a two-second window of a busy scene can read 500 kbps over while the stream is fine. The
-/// average is over [`RateJudge::WINDOW`]; it says "over" once that average is more than
-/// [`RateJudge::SLACK_KBPS`] over the limit (after at least [`RateJudge::MIN_SPAN`] of readings)
-/// and keeps saying it until the average is back within [`RateJudge::CLEAR_KBPS`] of it, so a
-/// rate hovering at the line does not flap.
+/// The keyframe interval ceiling (ms) a platform's rule checks before encoder rounding slack.
+pub fn rule_max_keyint_ms(s: Service) -> Option<u32> {
+    match s {
+        Service::Twitch => Some(2_000),
+        Service::Youtube => Some(4_000),
+        Service::Kick => Some(2_000),
+        Service::Custom => None,
+    }
+}
+
+/// Judges whether a stream is over its platform's rate from a time-weighted rolling average, not
+/// one reading: a two-second window of a busy scene can read 500 kbps over while the stream is
+/// fine. Samples are integrated over wall-clock time within [`RateJudge::WINDOW`], keeping one
+/// anchor before the window start so infrequent pollers don't lose history. It says "over" once
+/// that average is more than [`RateJudge::SLACK_KBPS`] over the limit (after at least
+/// [`RateJudge::MIN_SPAN`] of readings) and keeps saying it until the average falls back within
+/// [`RateJudge::CLEAR_KBPS`] of the limit, preventing flapping.
 #[derive(Debug, Clone, Default)]
 pub struct RateJudge {
     samples: std::collections::VecDeque<(std::time::Instant, u32)>,
     over: bool,
+    /// The last judgment: when, against which limit, and what it said.
+    last: Option<(std::time::Instant, u32, u32)>,
+    /// The average it last said while over (what stays said while too little is measured).
+    over_kbps: u32,
 }
 
 impl RateJudge {
     pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
     pub const MIN_SPAN: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Minimum interval between re-evaluating [`Self::judge_cached`] on poll bursts.
+    pub const POLL_CACHE: std::time::Duration = std::time::Duration::from_secs(1);
     /// How far over the limit the average must be to say over (the measured rate counts audio
     /// and the container, as [`rules_structured`] does).
     pub const SLACK_KBPS: u32 = 400;
     /// How close to the limit the average must fall to stop saying it.
     pub const CLEAR_KBPS: u32 = 200;
+    /// The most time one reading counts for. A reading is the last 2 s of the stream, so a gap
+    /// between readings (a slow poll, a sleeping PC) is missing history, not 15 s of that rate.
+    pub const MAX_CREDIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// Returns the cached judgment when called within [`Self::POLL_CACHE`] (< 1 s) of the last
+    /// evaluation, or evaluates [`Self::judge`] otherwise.
+    pub fn judge_cached(&mut self, now: std::time::Instant, kbps: u32, max_kbps: u32) -> u32 {
+        if kbps == 0 {
+            return self.judge(now, 0, max_kbps);
+        }
+        if let Some((at, limit, cached)) = self.last
+            && limit == max_kbps
+            && now >= at
+            && now.duration_since(at) < Self::POLL_CACHE
+        {
+            return cached;
+        }
+        self.judge(now, kbps, max_kbps)
+    }
 
     /// One reading (`kbps` 0 means nothing is being sent: the history starts again). Returns the
-    /// rate to judge against `max_kbps`: the average while it counts as over, else the average
-    /// held at the limit, so nothing over is reported until it really is.
+    /// rate to judge against `max_kbps`: the time-weighted average while it counts as over, else
+    /// the average held at the limit, so nothing over is reported until it really is.
     pub fn judge(&mut self, now: std::time::Instant, kbps: u32, max_kbps: u32) -> u32 {
         if kbps == 0 {
             self.samples.clear();
             self.over = false;
+            self.last = None;
+            self.over_kbps = 0;
             return 0;
         }
-        self.samples.push_back((now, kbps));
-        while self.samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Self::WINDOW) {
-            self.samples.pop_front();
+        let now = self.samples.back().map_or(now, |(prev, _)| now.max(*prev));
+        // A reading at the same moment as the last (or from a clock that stepped back) replaces
+        // it: a second sample at no distance would weigh nothing and be lost.
+        match self.samples.back_mut() {
+            Some(back) if back.0 == now => back.1 = kbps,
+            _ => self.samples.push_back((now, kbps)),
         }
-        let avg = (self.samples.iter().map(|(_, k)| u64::from(*k)).sum::<u64>() / self.samples.len() as u64) as u32;
-        let span = self.samples.front().map_or(std::time::Duration::ZERO, |(t, _)| now.duration_since(*t));
+        // Keep one anchor sample at or before `window_start` so long gaps (> WINDOW) still
+        // yield a time-weighted span across the full window rather than resetting to zero.
+        let window_start = now.checked_sub(Self::WINDOW);
+        if let Some(ws) = window_start {
+            while self.samples.len() >= 2 && self.samples[1].0 <= ws {
+                self.samples.pop_front();
+            }
+        }
+        let mut weighted_sum: u128 = 0;
+        let mut total_ns: u128 = 0;
+        for pair in self.samples.make_contiguous().windows(2) {
+            let t0 = match window_start {
+                Some(ws) => pair[0].0.max(ws),
+                None => pair[0].0,
+            };
+            let dt_ns = pair[1].0.saturating_duration_since(t0).as_nanos().min(Self::MAX_CREDIT.as_nanos());
+            if dt_ns > 0 {
+                weighted_sum += dt_ns * u128::from(pair[1].1);
+                total_ns += dt_ns;
+            }
+        }
+        let avg = if let Some(q) = weighted_sum.checked_div(total_ns) {
+            u32::try_from(q).unwrap_or(u32::MAX)
+        } else {
+            u32::try_from(self.samples.iter().map(|(_, k)| u64::from(*k)).sum::<u64>() / self.samples.len() as u64)
+                .unwrap_or(u32::MAX)
+        };
+        // Only time that was really measured counts, and no single reading, whatever came before
+        // it, raises the warning or takes it away: that needs MIN_SPAN of readings.
+        let measured = total_ns >= Self::MIN_SPAN.as_nanos();
         if self.over {
-            if avg <= max_kbps + Self::CLEAR_KBPS {
+            if measured && avg <= max_kbps + Self::CLEAR_KBPS {
                 self.over = false;
             }
-        } else if avg > max_kbps + Self::SLACK_KBPS && span >= Self::MIN_SPAN {
+        } else if measured && avg > max_kbps + Self::SLACK_KBPS {
             self.over = true;
         }
-        if self.over { avg } else { avg.min(max_kbps) }
+        let out = if !self.over {
+            avg.min(max_kbps)
+        } else if measured {
+            self.over_kbps = avg;
+            avg
+        } else {
+            // Too little measured to say it is better: what was said stays.
+            self.over_kbps.max(avg)
+        };
+        self.last = Some((now, max_kbps, out));
+        out
+    }
+}
+
+/// Requires consecutive distinct keyframes with oversized gaps before reporting
+/// `RuleCode::Keyint`, preventing one delayed frame from flashing a false warning.
+#[derive(Debug, Clone, Default)]
+pub struct KeyintJudge {
+    last_key_seq: Option<u64>,
+    consecutive_over: u32,
+    over: bool,
+}
+
+impl KeyintJudge {
+    /// Number of consecutive oversized keyframe intervals required to raise a Keyint notice.
+    pub const CONSECUTIVE: u32 = 2;
+    /// Rounding slack (ms) matching [`rules_structured`].
+    pub const SLACK_MS: u32 = 250;
+
+    /// Filters `interval_ms` for live rule checks, returning `interval_ms` only once at least
+    /// [`Self::CONSECUTIVE`] distinct keyframes exceeded `max_keyint_ms + SLACK_MS`. `key_seq` is
+    /// which keyframe's interval it is (`Hub::stats_keyed`: it only ever goes up, and is read
+    /// together with the interval); with none known nothing is counted and the verdict stays.
+    pub fn judge(&mut self, key_seq: Option<u64>, interval_ms: Option<u32>, max_keyint_ms: u32) -> Option<u32> {
+        let Some(k) = interval_ms else {
+            self.last_key_seq = None;
+            self.consecutive_over = 0;
+            self.over = false;
+            return None;
+        };
+        let Some(seq) = key_seq else { return self.over.then_some(k) };
+        if self.last_key_seq.is_none_or(|prev| seq > prev) {
+            self.last_key_seq = Some(seq);
+            if k > max_keyint_ms.saturating_add(Self::SLACK_MS) {
+                self.consecutive_over = self.consecutive_over.saturating_add(1);
+                if self.consecutive_over >= Self::CONSECUTIVE {
+                    self.over = true;
+                }
+            } else {
+                self.consecutive_over = 0;
+                self.over = false;
+            }
+        }
+        if self.over { Some(k) } else { None }
     }
 }
 
@@ -1885,5 +2007,145 @@ mod tests {
         assert!(!was);
         // Nothing sent: the history starts again.
         assert_eq!(j.judge(at(130), 0, max), 0);
+    }
+
+    #[test]
+    fn rate_judge_time_weighted_resists_poll_burst_and_survives_long_poll_gap() {
+        let t0 = std::time::Instant::now();
+        let at_ms = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let max = 6_000;
+
+        // Burst of 50 rapid polls at 7,000 kbps within 1 s followed by 1 poll at 5,800 kbps 10 s later
+        // must not let burst sample count outweigh time weight.
+        let mut j = RateJudge::default();
+        for i in 0..50u64 {
+            assert!(j.judge(at_ms(i * 20), 7_000, max) <= max, "burst alone must stay under min span");
+        }
+        let after = j.judge(at_ms(11_000), 5_800, max);
+        assert!(after <= max, "50 burst polls within 1 s must not keep weighted avg over limit: {after}");
+
+        // Poll bursts fed via `judge_cached` within < 1 s reuse the cached judgment without skewing.
+        let mut jc = RateJudge::default();
+        let baseline = jc.judge(t0, 5_800, max);
+        for i in 1..=50u64 {
+            assert_eq!(jc.judge_cached(at_ms(i * 15), 9_500, max), baseline);
+        }
+        assert!(jc.judge(at_ms(11_000), 5_800, max) <= max);
+
+        // A long gap (> WINDOW = 15 s) is missing history, not 15 s of the reading after it: one
+        // reading over the limit after it does not raise the warning.
+        let mut long_gap = RateJudge::default();
+        assert!(long_gap.judge(at_ms(0), 5_800, max) <= max);
+        let after_gap = long_gap.judge(at_ms(20_000), 7_000, max);
+        assert!(after_gap <= max, "one reading after a long gap is not 'over': {after_gap}");
+        // It takes MIN_SPAN of readings to raise it ...
+        let mut raised_at = None;
+        for s in 1..=14u64 {
+            if long_gap.judge(at_ms(20_000 + s * 1_000), 7_000, max) > max + RateJudge::SLACK_KBPS {
+                raised_at = Some(s);
+                break;
+            }
+        }
+        assert!(
+            raised_at.is_some_and(|s| (5..=9).contains(&s)),
+            "steady readings over the limit raise it in time: {raised_at:?}"
+        );
+        // ... and one reading, after a gap again, does not take it away either.
+        let kept = long_gap.judge(at_ms(80_000), 5_000, max);
+        assert!(kept > max + RateJudge::SLACK_KBPS, "one low reading after a gap doesn't clear it: {kept}");
+        // Steady normal readings do.
+        let cleared = (1..=14u64).map(|s| long_gap.judge(at_ms(80_000 + s * 1_000), 5_800, max)).last();
+        assert!(cleared.is_some_and(|c| c <= max), "{cleared:?}");
+    }
+
+    /// A reading at the moment of the last one (a clock read just before another thread's) replaces
+    /// it instead of adding a sample that weighs nothing; and a cached judgment is only for the
+    /// same limit, and never outlives a clock that moved back.
+    #[test]
+    fn rate_judge_same_moment_replaces_and_the_cache_follows_the_limit_and_the_clock() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut j = RateJudge::default();
+        for s in 0..12u64 {
+            j.judge(at(s), 7_000, 6_000);
+        }
+        // Two readings at the same second: the later one counts (7,000 → 5,000 at 12 s).
+        let mut same = j.clone();
+        same.judge(at(12), 7_000, 6_000);
+        let replaced = same.judge(at(12), 1_000, 6_000);
+        let plain = j.judge(at(12), 1_000, 6_000);
+        assert_eq!(replaced, plain, "the second reading at one moment replaces the first");
+        // The limit changed within the cache's second: judged again, not the old answer.
+        let mut c = RateJudge::default();
+        let low = c.judge(t0, 5_000, 4_000);
+        assert_eq!(low, 4_000, "held at the limit");
+        assert_eq!(c.judge_cached(t0 + std::time::Duration::from_millis(100), 5_000, 9_000), 5_000);
+        // A clock that stepped back is not "just now" for ever.
+        let mut b = RateJudge::default();
+        b.judge(at(10), 5_000, 6_000);
+        assert_eq!(b.judge_cached(at(5), 5_500, 6_000), 5_500, "judged again");
+    }
+
+    #[test]
+    fn keyint_judge_requires_consecutive_oversized_gaps() {
+        let mut kj = KeyintJudge::default();
+        // Single 2.4 s outlier followed by normal 2.0 s keyframes must not emit RuleCode::Keyint.
+        assert_eq!(kj.judge(Some(1), Some(2_400), 2_000), None);
+        // Repeated polls while still on the same keyframe must not double-count it.
+        assert_eq!(kj.judge(Some(1), Some(2_400), 2_000), None);
+        // Normal 2.0 s keyframe resets the streak cleanly.
+        assert_eq!(kj.judge(Some(2), Some(2_000), 2_000), None);
+        assert!(
+            rules_structured(
+                &StreamStats {
+                    kbps: 5_800,
+                    keyframe_interval_ms: kj.judge(Some(3), Some(2_400), 2_000),
+                    video_codec: Some(VideoCodec::H264),
+                    ..Default::default()
+                },
+                Service::Twitch,
+                false,
+            )
+            .is_empty()
+        );
+
+        // Two consecutive distinct oversized keyframes trigger Keyint.
+        assert_eq!(kj.judge(Some(4), Some(2_600), 2_000), Some(2_600));
+        let issues = rules_structured(
+            &StreamStats {
+                kbps: 5_800,
+                keyframe_interval_ms: Some(2_600),
+                video_codec: Some(VideoCodec::H264),
+                ..Default::default()
+            },
+            Service::Twitch,
+            false,
+        );
+        assert!(issues.iter().any(|i| i.code == RuleCode::Keyint), "{issues:?}");
+
+        // Stream recovery clears Keyint notice.
+        assert_eq!(kj.judge(Some(5), Some(2_000), 2_000), None);
+        // A keyframe that isn't known (none read with the interval) counts for nothing, however
+        // many times it is asked.
+        let mut unknown = KeyintJudge::default();
+        for _ in 0..5 {
+            assert_eq!(unknown.judge(None, Some(2_600), 2_000), None);
+        }
+        assert_eq!(unknown.judge(Some(1), Some(2_600), 2_000), None, "only one real one so far");
+    }
+
+    #[test]
+    fn keyint_judge_ignores_stale_or_out_of_order_sequences() {
+        let mut kj = KeyintJudge::default();
+        assert_eq!(kj.judge(Some(4), Some(2_600), 2_000), None);
+        assert_eq!(kj.judge(Some(5), Some(2_000), 2_000), None);
+        // Stale sequence <= 5 arriving out of order must not rewind `last_key_seq` or count.
+        assert_eq!(kj.judge(Some(4), Some(2_600), 2_000), None);
+        // One fresh outlier at seq 6 must not trip Keyint because seq 4 was ignored.
+        assert_eq!(kj.judge(Some(6), Some(2_600), 2_000), None);
+        assert_eq!(kj.judge(Some(7), Some(2_600), 2_000), Some(2_600));
+        // Normal recovery clears over, and stale seq 7 does not re-trigger it.
+        assert_eq!(kj.judge(Some(8), Some(2_000), 2_000), None);
+        assert_eq!(kj.judge(Some(7), Some(2_600), 2_000), None);
     }
 }

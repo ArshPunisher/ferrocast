@@ -7,7 +7,8 @@
 #![allow(unsafe_code, clippy::unwrap_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 use ferrocore::mix::{Mixer, SourceSettings};
 
@@ -15,11 +16,41 @@ struct Counting;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// Set on the test's own thread only while measuring. (Const-initialised: reading it allocates nothing.)
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
+struct CountGuard;
+
+impl CountGuard {
+    fn enter() -> Self {
+        COUNTED.with(|c| c.set(true));
+        compiler_fence(Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        COUNTED.with(|c| c.set(false));
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 // SAFETY: everything is handed straight to the system allocator; the counter is an atomic add.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        if CAPTURE.swap(false, Ordering::SeqCst) {
+        let mine = counted();
+        if mine {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        if mine && CAPTURE.swap(false, Ordering::SeqCst) {
             // Where the first allocation in the mixer came from (the capture allocates too).
             eprintln!("{}", std::backtrace::Backtrace::force_capture());
         }
@@ -27,7 +58,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.alloc_zeroed(l) }
     }
@@ -36,7 +69,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.realloc(p, l, n) }
     }
@@ -88,6 +123,7 @@ fn a_44k_source_added_to_a_48k_mix_allocates_nothing_and_is_heard_soon() {
             })
             .collect();
         let before = ALLOCATIONS.load(Ordering::SeqCst);
+        let guard = CountGuard::enter();
         CAPTURE.store(trace && k >= start_piece, Ordering::SeqCst);
         m.push(1, &a, 2, OUT, ts);
         if k >= start_piece {
@@ -96,6 +132,7 @@ fn a_44k_source_added_to_a_48k_mix_allocates_nothing_and_is_heard_soon() {
         }
         m.mix_until_into(ts + 10_000_000, &mut out);
         CAPTURE.store(false, Ordering::SeqCst);
+        drop(guard);
         let in_mixer = ALLOCATIONS.load(Ordering::SeqCst) - before;
         assert_eq!(in_mixer, 0, "the mixer allocated {in_mixer} times at piece {k}");
         // The background thread's part: what was asked for is made (not counted) and handed in
@@ -149,10 +186,9 @@ fn a_short_44k_sound_that_beats_its_resampler_keeps_its_start() {
     let mut asked_at = None;
     for k in 0..300u64 {
         let ts = t0 + k * 10_000_000;
-        let mut before = ALLOCATIONS.load(Ordering::SeqCst);
-        if (100..106).contains(&k) {
+        let b = (100..106).contains(&k).then(|| {
             // A cosine: it starts at its peak, so a missing start is a missing loud part.
-            let b: Vec<f32> = (0..441)
+            let piece: Vec<f32> = (0..441)
                 .flat_map(|i| {
                     let v =
                         0.5 * (2.0 * std::f64::consts::PI * 440.0 * (frame_in + i) as f64 / f64::from(IN)).cos() as f32;
@@ -161,11 +197,16 @@ fn a_short_44k_sound_that_beats_its_resampler_keeps_its_start() {
                 })
                 .collect();
             frame_in += 441;
-            before = ALLOCATIONS.load(Ordering::SeqCst);
+            piece
+        });
+        let before = ALLOCATIONS.load(Ordering::SeqCst);
+        let guard = CountGuard::enter();
+        if let Some(b) = b {
             m.push(2, &b, 2, IN, ts);
         }
         m.mix_until_into(ts + 10_000_000, &mut out);
         m.release_held();
+        drop(guard);
         let in_mixer = ALLOCATIONS.load(Ordering::SeqCst) - before;
         assert_eq!(in_mixer, 0, "the mixer allocated {in_mixer} times at piece {k}");
         // The background thread: the request is answered 3 pieces (30 ms) later.
@@ -205,14 +246,18 @@ fn a_mono_44k_source_held_over_half_second_allocates_nothing_on_release() {
     // Pre-build the resampler outside the measured window.
     let rs = Mixer::make_spare_resampler(IN, OUT).unwrap();
     let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     for k in 0..45u64 {
         m.push(1, &mono, 1, IN, t0 + k * 20_000_000);
     }
+    drop(guard);
     let after_push = ALLOCATIONS.load(Ordering::SeqCst);
     assert_eq!(after_push - before, 0, "mono hold allocated during push");
     m.add_spare_resampler(rs);
     let before_rel = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     m.release_held();
+    drop(guard);
     let after_rel = ALLOCATIONS.load(Ordering::SeqCst);
     assert_eq!(after_rel - before_rel, 0, "mono release_held allocated {} times", after_rel - before_rel);
 }

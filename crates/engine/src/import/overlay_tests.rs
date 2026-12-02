@@ -334,6 +334,36 @@ impl Drop for MockFontServer {
     }
 }
 
+async fn read_http_head(sock: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = [0u8; 4096];
+    let mut total = 0;
+    while total < buf.len() {
+        let n = sock.read(&mut buf[total..]).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        total += n;
+        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&buf[..total]).into_owned());
+        }
+    }
+    None
+}
+
+async fn write_http_close(sock: &mut tokio::net::TcpStream, status: &str, content_type: Option<&str>, body: &[u8]) {
+    use std::fmt::Write as _;
+
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    if let Some(ct) = content_type {
+        let _ = write!(head, "Content-Type: {ct}\r\n");
+    }
+    let _ = write!(head, "Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let mut buf = head.into_bytes();
+    buf.extend_from_slice(body);
+    let _ = sock.write_all(&buf).await;
+    let _ = sock.shutdown().await;
+}
+
 async fn start_mock_google_fonts(mode: &'static str) -> MockFontServer {
     let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let other_addr = other_listener.local_addr().unwrap();
@@ -341,10 +371,11 @@ async fn start_mock_google_fonts(mode: &'static str) -> MockFontServer {
     let other_hits_c = other_hits.clone();
     let other_handle = tokio::spawn(async move {
         while let Ok((mut sock, _)) = other_listener.accept().await {
+            if read_http_head(&mut sock).await.is_none() {
+                continue;
+            }
             other_hits_c.fetch_add(1, Ordering::Relaxed);
-            let mut tmp = [0u8; 1024];
-            let _ = sock.read(&mut tmp).await;
-            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil").await;
+            write_http_close(&mut sock, "200 OK", None, b"evil").await;
         }
     });
 
@@ -360,50 +391,33 @@ async fn start_mock_google_fonts(mode: &'static str) -> MockFontServer {
 
     let handle = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let mut req_buf = [0u8; 4096];
-            let n = sock.read(&mut req_buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let Some(req) = read_http_head(&mut sock).await else {
+                continue;
+            };
             let first_line = req.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
             if path.starts_with("/css2") {
                 css_hits_c.fetch_add(1, Ordering::Relaxed);
                 if mode == "404" || path.contains("UnknownCommercialFont") {
-                    let body = b"/* missing */";
-                    let hdr = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n", body.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(body).await;
+                    write_http_close(&mut sock, "404 Not Found", None, b"/* missing */").await;
                 } else if mode == "single_weight" && path.contains("wght") {
                     // What Google answers for a family that has no bold: a 400.
-                    let body = b"Invalid selector";
-                    let hdr = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n", body.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(body).await;
+                    write_http_close(&mut sock, "400 Bad Request", None, b"Invalid selector").await;
                 } else if mode == "ssrf" {
                     let css = format!("@font-face {{ src: url(http://{other_addr}/steal.ttf) format('truetype'); }}");
-                    let hdr =
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\n\r\n", css.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(css.as_bytes()).await;
+                    write_http_close(&mut sock, "200 OK", Some("text/css"), css.as_bytes()).await;
                 } else {
                     let css = format!(
                         "@font-face {{ font-family: 'FerroMockFont'; src: url({base_c}/font.ttf) format('truetype'); }}"
                     );
-                    let hdr =
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\n\r\n", css.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(css.as_bytes()).await;
+                    write_http_close(&mut sock, "200 OK", Some("text/css"), css.as_bytes()).await;
                 }
             } else if path.starts_with("/font.ttf") {
                 ttf_hits_c.fetch_add(1, Ordering::Relaxed);
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\n\r\n",
-                    font_bytes.len()
-                );
-                let _ = sock.write_all(hdr.as_bytes()).await;
-                let _ = sock.write_all(&font_bytes).await;
+                write_http_close(&mut sock, "200 OK", Some("font/ttf"), &font_bytes).await;
             } else {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                write_http_close(&mut sock, "404 Not Found", None, b"").await;
             }
         }
     });

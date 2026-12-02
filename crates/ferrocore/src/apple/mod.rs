@@ -80,6 +80,8 @@ unsafe extern "C" {
     fn mach_thread_self() -> u32;
     /// Gives back a send right (here the one `mach_thread_self` added).
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    /// Human-readable description of a Mach `kern_return_t`.
+    fn mach_error_string(error_value: i32) -> *const c_char;
 }
 
 /// The Mac's tick-to-nanosecond ratio, asked once (it never changes while the machine runs): every
@@ -124,12 +126,22 @@ pub(crate) fn wait_until_ns(target_ns: u64) {
     unsafe { mach_wait_until(ticks) };
 }
 
+fn mach_error_reason(code: i32) -> String {
+    // SAFETY: `mach_error_string` returns either null or a static NUL-terminated string.
+    let ptr = unsafe { mach_error_string(code) };
+    if ptr.is_null() {
+        return format!("kern_return {code}");
+    }
+    // SAFETY: non-null `mach_error_string` pointer is a static NUL-terminated C string.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
 /// Puts the calling thread on the real-time scheduling class (`THREAD_TIME_CONSTRAINT_POLICY`, what
 /// CoreAudio's own I/O threads use): it runs `computation_ns` of work every `period_ns`, within
 /// `constraint_ns` of waking. The system also stops coalescing its timers: at the user-interactive
 /// QoS alone a `mach_wait_until` woke 4.6 ms late at the median for a 21.3 ms block, on this class
-/// 0 µs. Whether it took.
-pub(crate) fn make_realtime(period_ns: u64, computation_ns: u64, constraint_ns: u64) -> bool {
+/// 0 µs. Returns `Err((kern_return, reason))` if the kernel rejected the policy.
+pub(crate) fn make_realtime(period_ns: u64, computation_ns: u64, constraint_ns: u64) -> Result<(), (i32, String)> {
     let ticks = |ns: u64| -> u32 {
         let t = match timebase() {
             Some((numer, denom)) if numer != denom => u128::from(ns) * u128::from(denom) / u128::from(numer),
@@ -157,7 +169,7 @@ pub(crate) fn make_realtime(period_ns: u64, computation_ns: u64, constraint_ns: 
     };
     // SAFETY: gives back the send right `mach_thread_self` added.
     unsafe { mach_port_deallocate(mach_task_self_, thread) };
-    r == 0
+    if r == 0 { Ok(()) } else { Err((r, mach_error_reason(r))) }
 }
 
 /// A Core Foundation object this code owns (one retain), released when dropped.
@@ -276,5 +288,17 @@ mod clock_tests {
         );
         assert_eq!(ticks_to_ns(777, Some((1, 1))), 777);
         assert_eq!(ticks_to_ns(777, None), 777, "no ratio known: the ticks as they are, as before");
+    }
+
+    #[test]
+    fn make_realtime_returns_reason_when_rejected() {
+        let res = std::thread::spawn(|| make_realtime(10_000_000, 20_000_000, 5_000_000))
+            .join()
+            .unwrap_or_else(|e| panic!("thread join: {e:?}"));
+        let Err((code, reason)) = res else {
+            panic!("invalid computation > constraint must fail with Mach error");
+        };
+        assert_ne!(code, 0);
+        assert!(!reason.trim().is_empty(), "expected non-empty Mach reason for code {code}");
     }
 }

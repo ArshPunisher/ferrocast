@@ -5,7 +5,8 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 use ferrocore::afx::AudioEffect;
 use ferrocore::mix::{Block, Mixer, SourceSettings};
@@ -14,16 +15,47 @@ struct Counting;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// Set on the test's own thread only while measuring. (Const-initialised: reading it allocates nothing.)
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
+struct CountGuard;
+
+impl CountGuard {
+    fn enter() -> Self {
+        COUNTED.with(|c| c.set(true));
+        compiler_fence(Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        COUNTED.with(|c| c.set(false));
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 // SAFETY: everything is handed straight to the system allocator, which upholds the contract; the
 // counter is an atomic add beside it.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's layout, unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -32,7 +64,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -153,9 +187,11 @@ fn a_steady_mix_allocates_nothing() {
         step(&mut m, k);
     }
     let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     for k in 200..1200 {
         step(&mut m, k);
     }
+    drop(guard);
     let after = ALLOCATIONS.load(Ordering::SeqCst);
     assert_eq!(after - before, 0, "{} allocations in 1,000 steady blocks of three sources", after - before);
 
@@ -172,11 +208,13 @@ fn a_steady_mix_allocates_nothing() {
     let (evicted, missing) = m.set_effects_nonblocking(4, &fx_a, &mut next_id, &|_, _| false);
     assert!(evicted.is_empty() && missing.is_empty());
     let before_fx = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     for round in 0..20 {
         let fx = if round % 2 == 0 { &fx_b } else { &fx_a };
         let (evicted, missing) = m.set_effects_nonblocking(4, fx, &mut next_id, &|_, _| false);
         assert!(evicted.is_empty() && missing.is_empty());
     }
+    drop(guard);
     let after_fx = ALLOCATIONS.load(Ordering::SeqCst);
     assert_eq!(after_fx - before_fx, 0, "effect retune/reorder allocated {} times", after_fx - before_fx);
 }

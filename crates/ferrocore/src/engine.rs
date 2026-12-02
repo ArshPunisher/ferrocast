@@ -2201,6 +2201,20 @@ fn forward_device_sound(
 impl Engine {
     /// Starts the engine and its frame loop.
     pub fn new(config: EngineConfig, video: VideoConfig, audio_cfg: AudioConfig) -> Result<Self, AvError> {
+        Self::new_inner(config, video, audio_cfg, true)
+    }
+
+    #[cfg(test)]
+    fn new_without_watchdog(config: EngineConfig, video: VideoConfig, audio_cfg: AudioConfig) -> Result<Self, AvError> {
+        Self::new_inner(config, video, audio_cfg, false)
+    }
+
+    fn new_inner(
+        config: EngineConfig,
+        video: VideoConfig,
+        audio_cfg: AudioConfig,
+        spawn_watchdog: bool,
+    ) -> Result<Self, AvError> {
         if config.fps == 0 || config.fps > 240 || !config.width.is_multiple_of(2) || !config.height.is_multiple_of(2) {
             return Err(AvError::BadSize(config.width, config.height));
         }
@@ -2283,13 +2297,15 @@ impl Engine {
                 .map_err(|e| AvError::Source(format!("the engine's thread didn't start ({e})")))?
         };
         let watchdog_done = Arc::new((Mutex::new(false), Condvar::new()));
-        let watchdog = {
+        let watchdog = if spawn_watchdog {
             let (state, audio_cmd, stop, done) =
                 (state.clone(), audio_cmd.clone(), stop.clone(), watchdog_done.clone());
             std::thread::Builder::new()
                 .name("ferrocast-watchdog".into())
                 .spawn(move || watchdog(config, state, audio_cmd, stop, done))
                 .ok()
+        } else {
+            None
         };
         Ok(Self {
             config,
@@ -4270,6 +4286,17 @@ impl Engine {
         }
     }
 
+    /// Tests: keeps a pending split waiting for its first frame until released.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn hold_split_for_test(&self, id: u64, hold: bool) {
+        let mut st = self.lock();
+        if let Some((_, pipe, ..)) = st.outputs.iter_mut().find(|(i, ..)| *i == id) {
+            pipe.hold_split_for_test(hold);
+        }
+        self.show(&st);
+    }
+
     /// What captures opened by this engine want said on the dashboard, since the last call.
     pub fn take_notices(&self) -> Vec<crate::notices::Notice> {
         self.lock().notices.take()
@@ -5914,6 +5941,19 @@ impl Drop for AudioThreadGuard {
     }
 }
 
+/// Logs `make_realtime` failure at `warn` once per thread start, with its Mach code and reason.
+#[cfg(target_os = "macos")]
+fn warn_realtime_once(code: i32, reason: &str) -> bool {
+    thread_local! {
+        static WARNED_REALTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if WARNED_REALTIME.with(|w| w.replace(true)) {
+        return false;
+    }
+    tracing::warn!(code, reason = %reason, "audio thread kept the timeshare class");
+    true
+}
+
 /// Prepares the dedicated real-time audio thread (`ferrocast-audio`): enables x86 FTZ/DAZ, sets
 /// `QOS_CLASS_USER_INTERACTIVE` on macOS, or registers MMCSS `"Audio"` + disables EcoQoS on Windows.
 #[allow(dead_code, unsafe_code)]
@@ -5929,8 +5969,8 @@ pub fn raise_audio_thread() -> AudioThreadGuard {
         }
         // The real-time class, as CoreAudio's own threads: precise wakes for a 21.3 ms block's
         // clock (about 4 ms of work, due within 10 ms of waking).
-        if !crate::apple::make_realtime(21_333_333, AUDIO_COMPUTATION_NS, 10_000_000) {
-            tracing::debug!("audio thread kept the timeshare class");
+        if let Err((code, reason)) = crate::apple::make_realtime(21_333_333, AUDIO_COMPUTATION_NS, 10_000_000) {
+            warn_realtime_once(code, &reason);
         }
         AudioThreadGuard {}
     }
@@ -8026,7 +8066,15 @@ mod tests {
         engine_with(EngineConfig { width: 640, height: 360, fps: 30, ..Default::default() })
     }
 
+    fn engine_without_watchdog() -> Option<Engine> {
+        engine_with_watchdog(EngineConfig { width: 640, height: 360, fps: 30, ..Default::default() }, false)
+    }
+
     fn engine_with(config: EngineConfig) -> Option<Engine> {
+        engine_with_watchdog(config, true)
+    }
+
+    fn engine_with_watchdog(config: EngineConfig, spawn_watchdog: bool) -> Option<Engine> {
         let video = VideoConfig {
             codec: VideoCodec::H264,
             input: PixelFormat::Nv12,
@@ -8044,7 +8092,11 @@ mod tests {
             tune: None,
         };
         let audio = AudioConfig { sample_rate: 48_000, channels: 2, bitrate_kbps: 128 };
-        Engine::new(config, video, audio).ok()
+        if spawn_watchdog {
+            Engine::new(config, video, audio).ok()
+        } else {
+            Engine::new_without_watchdog(config, video, audio).ok()
+        }
     }
 
     /// The frame loop's thread runs high and isn't throttled (Windows 11's EcoQoS).
@@ -8738,7 +8790,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn watchdog_clears_stalled_reopen_worker_after_deadline() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             st.sources.insert(1, Src::new(Live::Still, None, Some(SourceKind::Microphone("hung".into()))));
@@ -8798,7 +8850,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn a_mic_that_worked_is_retried_within_seconds_after_a_failed_reopen_too() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             let mut src = Src::new(Live::Still, None, Some(SourceKind::Microphone("usb".into())));
@@ -8825,7 +8877,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn watchdog_caps_concurrent_reopen_workers_and_recovers_from_drop_panic() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             for id in 1..=4 {
@@ -8866,7 +8918,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn watchdog_restarts_each_source_independently_and_honors_removal() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             st.sources.insert(1, Src::new(Live::Still, None, Some(SourceKind::Camera("dead".into()))));
@@ -10552,9 +10604,11 @@ mod tests {
         sleep(1000);
         let written = e.output_record_state(id).map(|s| s.bytes).unwrap_or(0);
         assert!(written > 10_000, "the first file grows: {written} bytes");
+        e.hold_split_for_test(id, true);
         e.split_output(id, &two).unwrap_or_else(|x| panic!("{x}"));
         // One split at a time: another waits until this one has its first frame.
         assert!(e.split_output(id, &dir.join("ferrocore-split-3.mp4")).is_err());
+        e.hold_split_for_test(id, false);
         sleep(2000);
         assert_eq!(e.output_record_state(id).map(|s| s.splitting).ok(), Some(false));
         e.stop_output(id).unwrap_or_else(|x| panic!("{x}"));
@@ -13082,7 +13136,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn fake_camera_backend_recovers_through_drop_backoff_visibility_and_removal() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let backend = FakeCameraBackend::new([255, 0, 0, 255]);
         {
             let live = backend.open().unwrap_or_else(|x| panic!("{x}"));
@@ -13129,8 +13183,8 @@ mod tests {
         wait_idle();
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0 + 1);
         assert_eq!(backend.active_sessions.load(Ordering::Acquire), 0, "old session dropped without leak");
-        assert_eq!(e.waiting_cameras(), vec!["iPhone".to_string()]);
-        assert_eq!(e.source_load().into_iter().find(|l| l.name == "iPhone").map(|l| l.waiting), Some(true));
+        assert_eq!(waiting_cameras_of(&e.lock()), vec!["iPhone".to_string()]);
+        assert_eq!(loads_of(&e.lock()).into_iter().find(|l| l.name == "iPhone").map(|l| l.waiting), Some(true));
 
         // Drive past 3 failures confirming 1 s -> 2 s -> 4 s -> 5 s backoff (never hammering, never stopping).
         for step_ns in [1_050_000_000u64, 2_050_000_000, 4_050_000_000, 5_050_000_000, 5_050_000_000] {
@@ -13170,7 +13224,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(&px_after[0..4], &[0, 255, 0, 255], "resumed green frames automatically");
-        assert!(e.waiting_cameras().is_empty(), "waiting state clears once frames resume");
+        assert!(waiting_cameras_of(&e.lock()).is_empty(), "waiting state clears once frames resume");
 
         // Removing the source drops the session and stops retrying permanently.
         e.remove_source(1);
@@ -13184,7 +13238,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn no_signal_capture_card_keeps_healthy_session_open_and_wakes_on_signal() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let backend = FakeCameraBackend::new([0, 200, 100, 255]);
         backend.streaming.store(false, Ordering::Release);
         {
@@ -13248,7 +13302,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn is_camera_holding_session_tracks_no_signal_and_uses_shown_when_render_lock_held() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let backend = FakeCameraBackend::new([0, 200, 100, 255]);
         backend.streaming.store(false, Ordering::Release);
         {
@@ -13277,7 +13331,7 @@ mod tests {
             watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, t);
             wait_idle();
         }
-        assert_eq!(e.camera_status("Card").map(|s| s.state), Some("live"));
+        assert_eq!(camera_status_of(&e.lock(), "Card").map(|s| s.state), Some("live"));
         assert!(
             e.is_camera_holding_session("Card"),
             "healthy no_signal capture card holds an open session and must block competing probes"
@@ -13307,7 +13361,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn interrupted_camera_keeps_session_open_during_grace_and_resumes_without_reopen() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let backend = FakeCameraBackend::new([255, 0, 0, 255]);
         {
             let live = backend.open().unwrap_or_else(|x| panic!("{x}"));
@@ -13346,7 +13400,7 @@ mod tests {
         wait_idle();
         assert_eq!(backend.active_sessions.load(Ordering::Acquire), 1, "must keep interrupted session alive");
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0, "must not reopen during grace");
-        assert_eq!(e.waiting_cameras(), vec!["iPhone".to_string()]);
+        assert_eq!(waiting_cameras_of(&e.lock()), vec!["iPhone".to_string()]);
 
         // Interruption ends: same session resumes delivering green frames with zero reopen churn.
         backend.interrupted.store(false, Ordering::Release);
@@ -13362,7 +13416,7 @@ mod tests {
         }
         assert_eq!(&px[0..4], &[0, 255, 0, 255]);
         assert_eq!(backend.open_attempts.load(Ordering::Acquire), attempts0);
-        assert!(e.waiting_cameras().is_empty());
+        assert!(waiting_cameras_of(&e.lock()).is_empty());
 
         // An interruption that never ends past the grace window falls back to reopening cleanly.
         backend.interrupted.store(true, Ordering::Release);
@@ -13466,7 +13520,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn watchdog_caps_stalled_reopen_workers_and_resumes_after_drain() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             st.sources.insert(1, Src::new(Live::Still, None, Some(SourceKind::Camera(CameraSpec::from("wedged-cam")))));
@@ -13537,7 +13591,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn watchdog_caps_total_stalled_reopen_workers_across_sources() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         {
             let mut st = e.lock();
             for id in 1..=5u64 {
@@ -13849,7 +13903,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn load_obs_waiting_camera_and_unpark_preserve_worker_cap() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (exited_tx, exited_rx) = std::sync::mpsc::channel();
@@ -13996,7 +14050,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn remove_source_and_watchdog_prune_idle_source_reopen_workers() {
-        let Some(e) = engine() else { return };
+        let Some(e) = engine_without_watchdog() else { return };
         let kind = SourceKind::Camera(CameraSpec::from("cam-prune"));
         e.open_soon(77, Some(kind.clone()), Box::new(|| Ok((Live::Still, false)))).unwrap();
         while e.lock().source_reopen_workers.get(&77).is_some_and(|(_, w)| w.load(Ordering::Acquire) > 0) {
@@ -14287,5 +14341,19 @@ mod tests {
         );
         let check_ns = now_ns().saturating_add(MISS_LOG_EVERY_NS + 1);
         assert_eq!(s.miss_monitor.record(check_ns, 0, frame_ns, &mut s.stats, crate::video::dropped_frames()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn warn_realtime_once_logs_once_per_thread_start() {
+        let first_a =
+            std::thread::spawn(|| (warn_realtime_once(4, "invalid argument"), warn_realtime_once(4, "again")))
+                .join()
+                .unwrap_or_else(|e| panic!("thread join: {e:?}"));
+        assert_eq!(first_a, (true, false), "must warn once per thread start");
+        let first_b = std::thread::spawn(|| warn_realtime_once(4, "invalid argument"))
+            .join()
+            .unwrap_or_else(|e| panic!("thread join: {e:?}"));
+        assert!(first_b, "fresh thread must warn once on its first failure");
     }
 }
