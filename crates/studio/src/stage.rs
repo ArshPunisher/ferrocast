@@ -4678,7 +4678,11 @@ impl Stage {
         // If `missed_render + missed_encode` hasn't covered legacy lagged counts, count remainder as render.
         let accounted = missed_render.saturating_add(missed_encode);
         let missed_render = missed_render.saturating_add(lagged.saturating_sub(accounted));
-        let (missed_reason, missed_detail) = crate::describe_missed_frames(missed_render, missed_encode, skipped);
+        let missed_gpu = s.missed_gpu.min(u64::from(missed_render)) as u32;
+        let (missed_reason, missed_detail) =
+            crate::describe_missed_frames(missed_render, missed_encode, skipped, missed_gpu);
+        // Asked only while an engine runs (a stopped Studio has nothing to say about the card).
+        let gpu_pct = self.engine.borrow().is_some().then(crate::system::gpu_percent).flatten();
         crate::EngineStats {
             cpu,
             fps: self.fps_now(s.frames, s.skipped, std::time::Instant::now()),
@@ -4703,6 +4707,9 @@ impl Stage {
             encoding_ms: s.encoding_us / 1000,
             missed_render,
             missed_encode,
+            missed_gpu,
+            gpu_pct,
+            gpu_warning: crate::gpu_warning(gpu_pct),
             missed_reason,
             missed_detail,
             missed_recent,

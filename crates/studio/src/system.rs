@@ -115,6 +115,323 @@ pub fn usage() -> (f64, u64) {
     cache.sample_at(std::time::Instant::now())
 }
 
+// ----- GPU use -----
+//
+// How busy the graphics card is is not something the process can ask for in a moment: a Mac
+// answers through the registry (a tool run for the purpose), Windows through performance
+// counters, an NVIDIA card through its own tool. So a thread of its own looks every couple of
+// seconds, and only while someone has asked in the last little while; `gpu_percent` reads what it
+// found and never waits for it. A computer that can't say (no tool, another make of card, a
+// refusal) gives None, always.
+
+/// How long between two looks, how long to wait after repeated misses, and how long after the last
+/// ask they go on.
+const GPU_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const GPU_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const GPU_WHILE_ASKED: std::time::Duration = std::time::Duration::from_secs(20);
+/// Looks that find nothing before switching to [`GPU_RETRY_AFTER`].
+const GPU_GIVE_UP_AFTER: u32 = 3;
+/// What the cell holds before the first look, and when it can't say.
+const GPU_UNKNOWN: u64 = u64::MAX;
+
+struct AskState {
+    /// When it was last asked for (ms since the sampler started; 0 means never asked).
+    asked_ms: u64,
+    /// True while the background thread is parked waiting to be asked again.
+    parked: bool,
+    #[cfg(test)]
+    stop: bool,
+}
+
+struct GpuSampler {
+    /// The last look, as `f64` bits (`GPU_UNKNOWN` when there was none).
+    value: std::sync::atomic::AtomicU64,
+    started: std::time::Instant,
+    /// Set when the sampler thread failed to spawn.
+    gave_up: std::sync::atomic::AtomicBool,
+    ask: (Mutex<AskState>, std::sync::Condvar),
+}
+
+impl GpuSampler {
+    fn new(asked_ms: u64) -> Self {
+        Self {
+            value: std::sync::atomic::AtomicU64::new(GPU_UNKNOWN),
+            started: std::time::Instant::now(),
+            gave_up: std::sync::atomic::AtomicBool::new(false),
+            ask: (
+                Mutex::new(AskState {
+                    asked_ms,
+                    parked: false,
+                    #[cfg(test)]
+                    stop: false,
+                }),
+                std::sync::Condvar::new(),
+            ),
+        }
+    }
+
+    fn start(read: fn() -> Option<f64>) -> std::sync::Arc<Self> {
+        use std::sync::atomic::Ordering;
+        // Initialize `asked_ms` before spawning so the sampler reads at once instead of parking.
+        let s = std::sync::Arc::new(Self::new(1));
+        let t = s.clone();
+        // No thread (a refusal): the sampler stays with no look, so None.
+        if std::thread::Builder::new().name("ferrocast-gpu-use".into()).spawn(move || gpu_loop(&t, read)).is_err() {
+            s.gave_up.store(true, Ordering::Relaxed);
+        }
+        s
+    }
+
+    fn record_ask(&self, now_ms: u64) {
+        let mut guard = self.ask.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.asked_ms = now_ms;
+        if guard.parked {
+            guard.parked = false;
+            self.ask.1.notify_one();
+        }
+    }
+
+    fn current(&self) -> Option<f64> {
+        let bits = self.value.load(std::sync::atomic::Ordering::Acquire);
+        (bits != GPU_UNKNOWN).then(|| f64::from_bits(bits))
+    }
+
+    fn percent(&self) -> Option<f64> {
+        if self.gave_up.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.record_ask(self.started.elapsed().as_millis() as u64 + 1);
+        self.current()
+    }
+}
+
+/// The graphics card's use now, in % (0 to 100), as last looked at: None while there is no look
+/// yet (the first ask starts the thread) or when this computer can't say. Never blocks.
+pub fn gpu_percent() -> Option<f64> {
+    static SAMPLER: std::sync::OnceLock<std::sync::Arc<GpuSampler>> = std::sync::OnceLock::new();
+    SAMPLER.get_or_init(|| GpuSampler::start(read_gpu_percent)).percent()
+}
+
+fn wait_step(s: &GpuSampler, delay: std::time::Duration) -> bool {
+    if delay.is_zero() {
+        #[cfg(test)]
+        return !s.ask.0.lock().unwrap_or_else(|e| e.into_inner()).stop;
+        #[cfg(not(test))]
+        return true;
+    }
+    let deadline = std::time::Instant::now() + delay;
+    let mut guard = s.ask.0.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        #[cfg(test)]
+        if guard.stop {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let (g, res) = s.ask.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+        guard = g;
+        if res.timed_out() {
+            return true;
+        }
+    }
+}
+
+fn gpu_loop(s: &GpuSampler, read: fn() -> Option<f64>) {
+    gpu_loop_with(
+        s,
+        (GPU_EVERY, GPU_RETRY_AFTER),
+        GPU_WHILE_ASKED,
+        || s.started.elapsed().as_millis() as u64,
+        || {},
+        |d| wait_step(s, d),
+        read,
+    );
+}
+
+fn gpu_loop_with(
+    s: &GpuSampler,
+    (every, retry_after): (std::time::Duration, std::time::Duration),
+    while_asked: std::time::Duration,
+    now_ms: impl Fn() -> u64,
+    on_park: impl Fn(),
+    mut wait: impl FnMut(std::time::Duration) -> bool,
+    mut read: impl FnMut() -> Option<f64>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut misses = 0u32;
+    let while_ms = while_asked.as_millis() as u64;
+    loop {
+        {
+            let mut guard = s.ask.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                #[cfg(test)]
+                if guard.stop {
+                    return;
+                }
+                let recent = guard.asked_ms > 0 && now_ms() <= guard.asked_ms.saturating_add(while_ms);
+                if recent {
+                    break;
+                }
+                // Clear any stale percentage before parking so a later session waits for a fresh read.
+                s.value.store(GPU_UNKNOWN, Ordering::Release);
+                guard.parked = true;
+                on_park();
+                guard = s.ask.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard.parked = false;
+                misses = 0;
+            }
+        }
+        match read() {
+            Some(v) if v.is_finite() => {
+                misses = 0;
+                s.value.store(v.clamp(0.0, 100.0).to_bits(), Ordering::Release);
+            }
+            _ => {
+                misses = misses.saturating_add(1);
+                s.value.store(GPU_UNKNOWN, Ordering::Release);
+            }
+        }
+        let delay = if misses >= GPU_GIVE_UP_AFTER { retry_after } else { every };
+        if !wait(delay) {
+            return;
+        }
+    }
+}
+
+/// One look at the card, on this computer's own way; None when it can't be told.
+#[allow(clippy::needless_return)] // each system's block ends in its own `return`
+fn read_gpu_percent() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+            .output()
+            .ok()?;
+        return out.status.success().then(|| parse_macos_gpu(&String::from_utf8_lossy(&out.stdout))).flatten();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // The counters Task Manager reads: every 3D engine, summed per card, the busiest card.
+        // `typeperf` uses English counter names, so non-English Windows without `nvidia-smi` shows
+        // no GPU percentage (we leave that out rather than adding PDH bindings).
+        let ours = hidden(std::process::Command::new("typeperf").args([
+            "\\GPU Engine(*engtype_3D)\\Utilization Percentage",
+            "-sc",
+            "1",
+        ]))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_typeperf_gpu(&String::from_utf8_lossy(&o.stdout)));
+        return ours.or_else(read_nvidia_smi);
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        read_nvidia_smi().or_else(read_amd_sysfs)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_nvidia_smi() -> Option<f64> {
+    let out = hidden(
+        std::process::Command::new("nvidia-smi").args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]),
+    )
+    .output()
+    .ok()?;
+    out.status.success().then(|| parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout))).flatten()
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn read_amd_sysfs() -> Option<f64> {
+    read_amd_sysfs_in(Path::new("/sys/class/drm"))
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn read_amd_sysfs_in(drm: &Path) -> Option<f64> {
+    // `gpu_busy_percent` of the busiest card that has one (AMD's driver).
+    std::fs::read_dir(drm)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("card") && !n.contains('-'))
+                .then(|| std::fs::read_to_string(e.path().join("device/gpu_busy_percent")).ok())
+                .flatten()
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .filter(|v| (0.0..=100.0).contains(v))
+        })
+        .max_by(f64::total_cmp)
+}
+
+/// A tool run for a look at the card must not flash a console window on Windows (the stream
+/// would show it).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn hidden(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// `ioreg -r -d 1 -w 0 -c IOAccelerator`: the busiest card's "Device Utilization %" (an Apple
+/// GPU's), else the busiest renderer's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_gpu(out: &str) -> Option<f64> {
+    for key in ["\"Device Utilization %\"=", "\"Renderer Utilization %\"="] {
+        if let Some(v) = out
+            .split(key)
+            .skip(1)
+            .filter_map(|part| {
+                let digits: String = part.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                digits.parse::<f64>().ok()
+            })
+            .filter(|v| (0.0..=100.0).contains(v))
+            .max_by(f64::total_cmp)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// `nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits`: one number a line (a
+/// card each); the busiest.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn parse_nvidia_smi(out: &str) -> Option<f64> {
+    out.lines()
+        .filter_map(|l| l.trim().parse::<f64>().ok())
+        .filter(|v| (0.0..=100.0).contains(v))
+        .max_by(f64::total_cmp)
+}
+
+/// `typeperf "\GPU Engine(*engtype_3D)\Utilization Percentage" -sc 1`: a CSV with the counters'
+/// names (each has its card, `luid_0x…_0x…`) and a line of values. Summed per card (each process
+/// has an engine of its own), the busiest card, at most 100.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_typeperf_gpu(out: &str) -> Option<f64> {
+    let mut lines = out.lines().map(str::trim).filter(|l| l.starts_with('"'));
+    let names = lines.next()?;
+    let values = lines.next()?;
+    let cells = |l: &str| -> Vec<String> { l.trim_matches('"').split("\",\"").map(str::to_string).collect() };
+    let (names, values) = (cells(names), cells(values));
+    let mut per_card: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for (name, v) in names.iter().zip(&values).skip(1) {
+        let Ok(v) = v.trim().parse::<f64>() else { continue };
+        if !v.is_finite() || v < 0.0 {
+            continue;
+        }
+        let Some(i) = name.find("luid_") else { continue };
+        let rest = &name[i..];
+        let card = rest.split("_phys").next().unwrap_or(rest).to_string();
+        *per_card.entry(card).or_insert(0.0) += v;
+    }
+    per_card.into_values().max_by(f64::total_cmp).map(|v| v.clamp(0.0, 100.0))
+}
+
 /// Overall CPU usage across the entire machine (`0..=100` %), for auto-config benchmarking.
 pub fn machine_cpu_pct() -> f64 {
     static SYS: Mutex<Option<(sysinfo::System, std::time::Instant, f64)>> = Mutex::new(None);
@@ -144,6 +461,191 @@ mod tests {
         assert!(free_disk_mb(&std::env::temp_dir()) > 0, "the temp folder's disk has room");
         let (_, mb) = usage();
         assert!(mb > 0, "this process uses some memory");
+    }
+
+    #[test]
+    fn the_cards_use_is_read_from_each_ones_own_words() {
+        let mac = "+-o AGXAcceleratorG14X  <class AGXAcceleratorG14X>\n    {\n      \"PerformanceStatistics\" = {\"Renderer Utilization %\"=12,\"Device Utilization %\"=37,\"Tiler Utilization %\"=9}\n    }\n";
+        assert_eq!(parse_macos_gpu(mac), Some(37.0));
+        assert_eq!(parse_macos_gpu("{\"Renderer Utilization %\"=12}"), Some(12.0), "the renderer's when no device's");
+        assert_eq!(
+            parse_macos_gpu("{\"Device Utilization %\"=3}\n{\"Device Utilization %\"=94}"),
+            Some(94.0),
+            "the busiest Mac GPU wins"
+        );
+        assert_eq!(
+            parse_macos_gpu("{\"Renderer Utilization %\"=5}\n{\"Renderer Utilization %\"=82}"),
+            Some(82.0),
+            "the busiest renderer wins when no device utilization is reported"
+        );
+        assert_eq!(parse_macos_gpu("nothing here"), None);
+        assert_eq!(parse_macos_gpu("{\"Device Utilization %\"=250}"), None, "not a percentage");
+
+        assert_eq!(parse_nvidia_smi("41\n"), Some(41.0));
+        assert_eq!(parse_nvidia_smi("12\n88\n"), Some(88.0), "the busiest card");
+        assert_eq!(parse_nvidia_smi("[N/A]\n"), None);
+        assert_eq!(parse_nvidia_smi(""), None);
+
+        let typeperf = "\"(PDH-CSV 4.0)\",\"\\\\PC\\GPU Engine(pid_10_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_20_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_30_luid_0x00000000_0x0000BBBB_phys_0_eng_0_engtype_3D)\\Utilization Percentage\"\n\"12/01/2026 10:00:00.000\",\"30.5\",\"20.5\",\"9.0\"\n\nThe command completed successfully.\n";
+        assert_eq!(parse_typeperf_gpu(typeperf), Some(51.0), "per card summed, the busiest");
+        let typeperf_bad = "\"(PDH-CSV 4.0)\",\"\\\\PC\\GPU Engine(pid_10_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_20_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_30_luid_0x00000000_0x0000BBBB_phys_0_eng_0_engtype_3D)\\Utilization Percentage\"\n\"12/01/2026 10:00:00.000\",\"40.0\",\"-1.0\",\"NaN\"\n";
+        assert_eq!(parse_typeperf_gpu(typeperf_bad), Some(40.0), "non-finite and negative PDH sentinels are ignored");
+        let typeperf_only_bad = "\"(PDH-CSV 4.0)\",\"\\\\PC\\GPU Engine(pid_10_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_20_luid_0x00000000_0x0000BBBB_phys_0_eng_0_engtype_3D)\\Utilization Percentage\"\n\"12/01/2026 10:00:00.000\",\"-1.0\",\"NaN\"\n";
+        assert_eq!(parse_typeperf_gpu(typeperf_only_bad), None);
+        let typeperf_zero = "\"(PDH-CSV 4.0)\",\"\\\\PC\\GPU Engine(pid_10_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D)\\Utilization Percentage\"\n\"12/01/2026 10:00:00.000\",\"0.0\"\n";
+        assert_eq!(parse_typeperf_gpu(typeperf_zero), Some(0.0));
+        assert_eq!(parse_typeperf_gpu("Error: no counters"), None);
+
+        let drm = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(drm.path().join("card0/device")).unwrap();
+        std::fs::create_dir_all(drm.path().join("card1/device")).unwrap();
+        std::fs::create_dir_all(drm.path().join("card0-DP-1/device")).unwrap();
+        std::fs::write(drm.path().join("card0/device/gpu_busy_percent"), "4\n").unwrap();
+        std::fs::write(drm.path().join("card1/device/gpu_busy_percent"), "91\n").unwrap();
+        std::fs::write(drm.path().join("card0-DP-1/device/gpu_busy_percent"), "99\n").unwrap();
+        assert_eq!(read_amd_sysfs_in(drm.path()), Some(91.0), "the busiest AMD sysfs card wins");
+    }
+
+    /// The sampler's thread reads what it is given, only while asked, clears stale figures on
+    /// pause and parks without waking, and backs off to a 5-minute retry after repeated misses
+    /// instead of stopping for good; the reader never waits for it.
+    #[test]
+    fn the_sampler_loop_keeps_the_last_look_and_backs_off_on_misses() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        // `asked_ms` is set to 1 before the loop starts so the first read happens immediately.
+        let s = Arc::new(GpuSampler::new(1));
+        assert_eq!(s.ask.0.lock().unwrap().asked_ms, 1);
+
+        let clock = Arc::new(AtomicU64::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (step_tx, step_rx) = std::sync::mpsc::channel();
+        let (park_tx, park_rx) = std::sync::mpsc::channel();
+
+        let t = s.clone();
+        let c = clock.clone();
+        let r = reads.clone();
+        let h = std::thread::spawn(move || {
+            gpu_loop_with(
+                &t,
+                (Duration::ZERO, GPU_RETRY_AFTER),
+                GPU_WHILE_ASKED,
+                || c.load(Ordering::Acquire),
+                || {
+                    let _ = park_tx.send(());
+                },
+                |d| wait_step(&t, d),
+                || {
+                    let n = r.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = done_tx.send(n);
+                    step_rx.recv().unwrap_or(None)
+                },
+            );
+        });
+
+        let wait = Duration::from_secs(5);
+        assert_eq!(done_rx.recv_timeout(wait).unwrap(), 1);
+        step_tx.send(Some(95.0)).unwrap();
+        // Wait for read #2 to begin so read #1's store has definitely completed.
+        assert_eq!(done_rx.recv_timeout(wait).unwrap(), 2);
+        assert_eq!(s.current(), Some(95.0), "keeps the last look while asked");
+
+        // Advance past GPU_WHILE_ASKED: after read #2 finishes, the sampler clears stale value and parks.
+        clock.store(GPU_WHILE_ASKED.as_millis() as u64 + 100, Ordering::Release);
+        step_tx.send(Some(95.0)).unwrap();
+        park_rx.recv_timeout(wait).unwrap();
+        assert_eq!(s.current(), None, "stale reading must clear after an idle pause");
+        assert!(done_rx.try_recv().is_err(), "parked sampler must not wake while nobody asks");
+        assert_eq!(reads.load(Ordering::Acquire), 2);
+
+        // Asking again wakes the parked thread and reads a fresh percentage.
+        s.record_ask(clock.load(Ordering::Acquire));
+        assert_eq!(done_rx.recv_timeout(wait).unwrap(), 3);
+        step_tx.send(Some(42.0)).unwrap();
+        assert_eq!(done_rx.recv_timeout(wait).unwrap(), 4);
+        assert_eq!(s.current(), Some(42.0));
+
+        {
+            let mut g = s.ask.0.lock().unwrap();
+            g.stop = true;
+            s.ask.1.notify_one();
+        }
+        step_tx.send(Some(42.0)).unwrap();
+        h.join().unwrap();
+
+        // Repeated misses switch to a 5-minute retry interval without giving up, and recover on a good read.
+        let s2 = GpuSampler::new(1);
+        let mut sequence = VecDeque::from([None, Some(f64::NAN), None, None, Some(64.0)]);
+        let mut waits = Vec::new();
+        gpu_loop_with(
+            &s2,
+            (GPU_EVERY, GPU_RETRY_AFTER),
+            GPU_WHILE_ASKED,
+            || 0,
+            || {},
+            |d| {
+                waits.push(d);
+                waits.len() < 5
+            },
+            || sequence.pop_front().flatten(),
+        );
+        assert!(!s2.gave_up.load(Ordering::Relaxed), "misses must not permanently stop sampling");
+        assert_eq!(s2.current(), Some(64.0));
+        assert_eq!(GPU_RETRY_AFTER, Duration::from_secs(5 * 60));
+        assert_eq!(waits, vec![GPU_EVERY, GPU_EVERY, GPU_RETRY_AFTER, GPU_RETRY_AFTER, GPU_EVERY]);
+    }
+
+    #[test]
+    fn gpu_sampler_resets_misses_when_waking_from_park() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        let s = Arc::new(GpuSampler::new(1));
+        let clock = Arc::new(AtomicU64::new(0));
+        let (park_tx, park_rx) = std::sync::mpsc::channel();
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+
+        let t = s.clone();
+        let c = clock.clone();
+        let h = std::thread::spawn(move || {
+            let mut reads = VecDeque::from([None, None, None, None, None]);
+            let mut seen_waits = 0usize;
+            gpu_loop_with(
+                &t,
+                (GPU_EVERY, GPU_RETRY_AFTER),
+                GPU_WHILE_ASKED,
+                || c.load(Ordering::Acquire),
+                || {
+                    let _ = park_tx.send(());
+                },
+                |d| {
+                    seen_waits += 1;
+                    let _ = wait_tx.send(d);
+                    if seen_waits == 2 {
+                        c.store(GPU_WHILE_ASKED.as_millis() as u64 + 100, Ordering::Release);
+                    }
+                    seen_waits < 5
+                },
+                || reads.pop_front().flatten(),
+            );
+        });
+
+        let timeout = Duration::from_secs(5);
+        assert_eq!(wait_rx.recv_timeout(timeout).unwrap(), GPU_EVERY);
+        assert_eq!(wait_rx.recv_timeout(timeout).unwrap(), GPU_EVERY);
+        park_rx.recv_timeout(timeout).unwrap();
+
+        s.record_ask(clock.load(Ordering::Acquire));
+        assert_eq!(wait_rx.recv_timeout(timeout).unwrap(), GPU_EVERY);
+        assert_eq!(wait_rx.recv_timeout(timeout).unwrap(), GPU_EVERY);
+        assert_eq!(wait_rx.recv_timeout(timeout).unwrap(), GPU_RETRY_AFTER);
+        h.join().unwrap();
     }
 
     #[test]

@@ -667,7 +667,7 @@
             ],
             "type": "object"
           },
-          "summary": "Engine status notice or panic warning (`account:*` notices suppressed for API keys).",
+          "summary": "Engine status notice or panic warning (`account:*` notices suppressed for API keys); key `mic-link` says a live microphone disconnected or came back.",
           "x-ferrocast-scopes": "read_only, alerts, studio_control, go_live (chat sees panic only)"
         },
         "obs_health": {

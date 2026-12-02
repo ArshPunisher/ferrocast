@@ -3,6 +3,10 @@
 //! Serves the dashboard at `/app`, its API at `/api/v1`, overlays at `/o/<token>/`, all on
 //! 127.0.0.1 by default. The desktop window and a paired browser use exactly the same API.
 
+// The API's own description (`spec.rs`) is one large `json!` literal, and the Stats reply's part
+// of it has grown past the default depth.
+#![recursion_limit = "256"]
+
 mod assets;
 mod auth;
 mod error;
