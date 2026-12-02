@@ -825,6 +825,66 @@
         ],
         "type": "object"
       },
+      "ChannelTotal": {
+        "description": "One total. `value` is the last good number (null when hidden or unavailable). `rounded`: the platform shows 3 digits above 1,000 (YouTube). `since_connected`: counted by Ferrocast from the follows and subs it saw (Kick followers), not read from the platform.",
+        "properties": {
+          "reason": {
+            "description": "Why it is not `ok`: `hidden`, `needs_affiliate`, `not_available`, `reconnect` or `failed`.",
+            "type": "string"
+          },
+          "rounded": {
+            "type": "boolean"
+          },
+          "since_connected": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "hidden",
+              "unavailable",
+              "error"
+            ],
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "Unix ms of the platform's last answer; for a `since_connected` count, when it last moved.",
+            "type": "integer"
+          },
+          "value": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "value",
+          "status",
+          "rounded",
+          "since_connected"
+        ],
+        "type": "object"
+      },
+      "ChannelTotalsResponse": {
+        "description": "Platform (`twitch`, `youtube`, `kick`), then total (`followers`, `paid_subs`). Only connected platforms appear; YouTube has no `paid_subs`.",
+        "properties": {
+          "totals": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/ChannelTotal"
+              },
+              "type": "object"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "totals"
+        ],
+        "type": "object"
+      },
       "ChatSendRequest": {
         "properties": {
           "platforms": {
@@ -3516,6 +3576,14 @@
               "frames": {
                 "type": "integer"
               },
+              "gpu_pct": {
+                "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling.",
+                "type": "number"
+              },
+              "gpu_warning": {
+                "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise.",
+                "type": "string"
+              },
               "lagged": {
                 "type": "integer"
               },
@@ -3532,16 +3600,8 @@
                 "type": "integer"
               },
               "missed_gpu": {
-                "type": "integer",
-                "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0."
-              },
-              "gpu_pct": {
-                "type": "number",
-                "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling."
-              },
-              "gpu_warning": {
-                "type": "string",
-                "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise."
+                "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0.",
+                "type": "integer"
               },
               "missed_reason": {
                 "type": [
@@ -3556,6 +3616,10 @@
                     "description": "Frames missed while the encoders held the frame loop back.",
                     "type": "integer"
                   },
+                  "gpu": {
+                    "description": "Of render, the frames missed waiting for the graphics card.",
+                    "type": "integer"
+                  },
                   "per_second": {
                     "description": "Missed plus skipped frames in each of the last 60 seconds, oldest first, now last.",
                     "items": {
@@ -3566,10 +3630,6 @@
                   "render": {
                     "description": "Frames missed because drawing fell behind.",
                     "type": "integer"
-                  },
-                  "gpu": {
-                    "type": "integer",
-                    "description": "Of render, the frames missed waiting for the graphics card."
                   },
                   "resize": {
                     "description": "Of render + encode, the frames missed while a window or divider was being resized.",
@@ -5561,6 +5621,65 @@
         ],
         "x-ferrocast-scopes": [],
         "x-pc-only": true
+      }
+    },
+    "/api/v1/channel-totals": {
+      "get": {
+        "operationId": "get_channel_totals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelTotalsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Last follower and paid-subscriber totals of each connected channel (the Counter widget), with how far to trust each number.",
+        "tags": [
+          "Core"
+        ],
+        "x-ferrocast-scopes": [
+          "read_only"
+        ]
       }
     },
     "/api/v1/chat": {

@@ -110,6 +110,9 @@ impl Engine {
         if o.widgets.iter().any(|w| w.kind == WidgetKind::ChatHighlight) {
             patch.insert("chat_highlight".into(), json!(self.chat_highlight()));
         }
+        if o.widgets.iter().any(|w| w.kind == WidgetKind::Counter) {
+            patch.insert("channel_totals".into(), json!(self.channel_totals()));
+        }
         if !patch.is_empty() {
             self.send_overlay(OverlayFrame::new(
                 Audience::Overlay(o.id.clone()),
@@ -194,6 +197,7 @@ impl Engine {
         let has = |k: WidgetKind| o.widgets.iter().any(|w| w.kind == k);
         let credits = if has(WidgetKind::EndCredits) { Some(self.credits().await?) } else { None };
         let chat_highlight = if has(WidgetKind::ChatHighlight) { self.chat_highlight() } else { None };
+        let channel_totals = if has(WidgetKind::Counter) { Some(self.channel_totals()) } else { None };
         let view = self.overlay_view(o);
         let links = self.resolved_links().await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, overlay_id = %o.id, "failed to load resolved links for snapshot; falling back to empty links");
@@ -203,7 +207,7 @@ impl Engine {
             "overlay": view_public(&view),
             "state": { "goals": goals, "labels": labels, "label_trains": label_trains, "viewers": viewers, "events": events, "chat": chat,
                        "poll": self.poll(), "giveaway": self.giveaway_card().await,
-                       "credits": credits, "chat_highlight": chat_highlight,
+                       "credits": credits, "chat_highlight": chat_highlight, "channel_totals": channel_totals,
                        "show": self.show_overlay_state(), "music": self.music_now(),
                        "links": links },
         }))

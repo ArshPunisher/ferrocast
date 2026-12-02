@@ -27,6 +27,12 @@ pub async fn themes() -> Json<Value> {
     Json(json!(list))
 }
 
+/// The last follower and paid-subscriber totals of each connected channel (the Counter widget).
+/// Only connected platforms appear; `status` and `reason` say when a number can't be shown.
+pub async fn channel_totals(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({ "totals": app.engine.channel_totals() }))
+}
+
 /// This stream so far (API-REQUESTS R7). `started_at` stays set after the stream ends so the
 /// numbers can still be read; `live` says whether it is still going.
 pub async fn session_stats(State(app): State<AppState>) -> Json<Value> {

@@ -28,6 +28,8 @@ pub enum WidgetKind {
     EmoteWall,
     /// One pinned chat message shown until dismissed or timed out.
     ChatHighlight,
+    /// Follower or paid-subscriber totals from the connected channels (`config.preset`).
+    Counter,
     /// A static piece of the scene: image, text, shape, frame, webcam frame or the brand
     /// mark of a built-in design (`config.type`).
     Layer,
@@ -533,6 +535,13 @@ pub const EMOTE_CDN_HOSTS: &[&str] = &[
 
 pub const CREDITS_SECTIONS: &[&str] = &["followers", "subs", "gifters", "tippers", "raiders", "mods"];
 pub const EMOTE_WALL_PHYSICS: &[&str] = &["bounce", "rain", "fountain"];
+pub const COUNTER_PRESETS: &[&str] = &["followers", "paid_subs", "custom"];
+pub const COUNTER_LOOKS: &[&str] = &["big_number", "compact_pill", "flip", "per_platform"];
+pub const COUNTER_MOTIONS: &[&str] = &["roll", "pop", "none"];
+pub const COUNTER_PLATFORMS: &[&str] = &["twitch", "youtube", "kick"];
+pub const COUNTER_METRICS: &[&str] = &["followers", "paid_subs"];
+/// The most a counter's goal can be set to.
+pub const COUNTER_MAX_GOAL: u64 = 100_000_000;
 pub const WIDGET_THEMES: &[&str] = &["molten", "daylight", "arcade", "minimal", "sticker"];
 pub const EMOTE_WALL_MAX_CAP: u64 = 120;
 
@@ -626,7 +635,8 @@ fn check_optional_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Check
 /// Validates widget `config` for interactive widget kinds (`end_credits`, `emote_wall`,
 /// `chat_highlight`). Existing widget kinds keep backward-compatible validation here.
 pub fn validate_widget_config(kind: WidgetKind, config: &Value) -> Check {
-    if !matches!(kind, WidgetKind::EndCredits | WidgetKind::EmoteWall | WidgetKind::ChatHighlight) {
+    if !matches!(kind, WidgetKind::EndCredits | WidgetKind::EmoteWall | WidgetKind::ChatHighlight | WidgetKind::Counter)
+    {
         return Ok(());
     }
     let obj = config.as_object().ok_or_else(|| "config: must be an object.".to_string())?;
@@ -751,7 +761,65 @@ pub fn validate_widget_config(kind: WidgetKind, config: &Value) -> Check {
             check_optional_bool(obj, "show_badges")?;
             check_optional_bool(obj, "show_platform")?;
         }
+        WidgetKind::Counter => check_counter(obj)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn check_counter_choice(obj: &serde_json::Map<String, Value>, key: &str, allowed: &[&str]) -> Check {
+    if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+        let s = v.as_str().ok_or_else(|| format!("config.{key}: must be text."))?;
+        if !allowed.contains(&s) {
+            return Err(format!("config.{key}: choose {}.", allowed.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// A list of distinct names from `allowed` (1 to all of them).
+fn check_counter_list(obj: &serde_json::Map<String, Value>, key: &str, allowed: &[&str]) -> Check {
+    let Some(v) = obj.get(key).filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let arr = v.as_array().ok_or_else(|| format!("config.{key}: must be a list."))?;
+    if arr.is_empty() || arr.len() > allowed.len() {
+        return Err(format!("config.{key}: choose at least one of {}.", allowed.join(", ")));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| format!("config.{key}: each entry must be text."))?;
+        if !allowed.contains(&s) {
+            return Err(format!("config.{key}: choose from {}.", allowed.join(", ")));
+        }
+        if seen.contains(&s) {
+            return Err(format!("config.{key}: '{s}' is listed twice."));
+        }
+        seen.push(s);
+    }
+    Ok(())
+}
+
+/// `counter` config: `preset` (followers, paid_subs or custom), for custom the `platforms` and
+/// `metrics` to add up, `look`, `label`, an optional `goal` and the digit `motion`. (`style` is
+/// the widget's own appearance object, so the counter's look is `look`.)
+fn check_counter(obj: &serde_json::Map<String, Value>) -> Check {
+    check_counter_choice(obj, "preset", COUNTER_PRESETS)?;
+    check_counter_choice(obj, "look", COUNTER_LOOKS)?;
+    check_counter_choice(obj, "motion", COUNTER_MOTIONS)?;
+    check_counter_list(obj, "platforms", COUNTER_PLATFORMS)?;
+    check_counter_list(obj, "metrics", COUNTER_METRICS)?;
+    if let Some(label) = obj.get("label").filter(|v| !v.is_null()) {
+        let t = label.as_str().ok_or_else(|| "config.label: must be text.".to_string())?;
+        if t.chars().count() > 40 || t.chars().any(char::is_control) {
+            return Err("config.label: keep the label on one line up to 40 characters.".into());
+        }
+    }
+    if let Some(goal) = obj.get("goal").filter(|v| !v.is_null()) {
+        let n = goal.as_u64().ok_or_else(|| "config.goal: must be a whole number, or empty for none.".to_string())?;
+        if !(1..=COUNTER_MAX_GOAL).contains(&n) {
+            return Err(format!("config.goal: must be between 1 and {COUNTER_MAX_GOAL}, or empty for none."));
+        }
     }
     Ok(())
 }
@@ -947,6 +1015,41 @@ mod tests {
             "https://static-cdn.jtvnw.net#x",
         ] {
             assert!(!is_trusted_emote_cdn(bad), "expected rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn validates_counter_configs() {
+        let counter = |config: Value| Widget::new("c", WidgetKind::Counter, (0, 0, 300, 100), config);
+        let ok = |config: Value| overlay(vec![counter(config)]).validate();
+        ok(json!({})).unwrap();
+        ok(json!({ "preset": "followers", "look": "flip", "motion": "roll", "label": "Followers", "goal": 5000 }))
+            .unwrap();
+        ok(json!({ "preset": "custom", "platforms": ["twitch", "kick"], "metrics": ["followers", "paid_subs"],
+                   "look": "per_platform", "motion": "none", "goal": null, "theme": "sticker" }))
+        .unwrap();
+        for bad in [
+            json!({ "preset": "everyone" }),
+            json!({ "look": "ticker" }),
+            json!({ "motion": "spin" }),
+            json!({ "platforms": [] }),
+            json!({ "platforms": ["twitch", "twitch"] }),
+            json!({ "platforms": ["facebook"] }),
+            json!({ "platforms": "twitch" }),
+            json!({ "metrics": ["tips"] }),
+            json!({ "label": "x".repeat(41) }),
+            json!({ "label": "a\nb" }),
+            json!({ "goal": 0 }),
+            json!({ "goal": -5 }),
+            json!({ "goal": 1.5 }),
+            json!({ "goal": COUNTER_MAX_GOAL + 1 }),
+            json!({ "theme": "neon" }),
+        ] {
+            assert!(
+                matches!(ok(bad.clone()), Err(OverlayError::Style { .. })),
+                "{bad} should be refused, got {:?}",
+                ok(bad.clone())
+            );
         }
     }
 }

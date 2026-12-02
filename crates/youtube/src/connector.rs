@@ -8,6 +8,7 @@ use ferrocast_connector::{Connector, ConnectorError, NativePollSpec, NativePollT
 use ferrocast_core::event::Platform;
 use ferrocast_core::moderation::{Capabilities, ModeChange};
 use ferrocast_core::poll::{PlatformPollCapability, PollCapabilityMode};
+use ferrocast_core::totals::{TotalMetric, TotalReading};
 
 use crate::api::{Api, YOUTUBE_POLL_LIMITS};
 use crate::stream::LiveChat;
@@ -175,6 +176,17 @@ impl Connector for YoutubeConnector {
             }
         }
         Ok(None)
+    }
+
+    async fn channel_total(&self, metric: TotalMetric) -> Result<TotalReading> {
+        // YouTube gives out subscribers (its free audience); a channel can't read its member count.
+        if metric != TotalMetric::Followers {
+            return Err(ConnectorError::NotSupported { platform: Platform::Youtube, what: "give out a paid total" });
+        }
+        if let Some(retry_after) = self.api.quota_retry_after() {
+            return Err(ConnectorError::RateLimited { platform: Platform::Youtube, retry_after });
+        }
+        self.api.subscriber_total().await.map_err(|e| self.map_err(e))
     }
 
     async fn poll_capability(&self) -> Option<PlatformPollCapability> {

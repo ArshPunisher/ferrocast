@@ -39,5 +39,6 @@ pub mod show;
 pub mod starter;
 pub mod stream_info;
 pub mod template;
+pub mod totals;
 pub mod tts;
 pub mod welcome;

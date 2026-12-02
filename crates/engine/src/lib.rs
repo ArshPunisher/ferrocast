@@ -24,6 +24,7 @@ mod crash_report_tests;
 mod golive_tests;
 pub use cloud_backup::KEY_FILE_NAME as CLOUD_BACKUP_KEY_FILE;
 pub mod automation;
+mod channel_totals;
 mod chat_tts;
 pub mod designs;
 pub mod diagnostics;
@@ -103,6 +104,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 
 pub use accounts::{BROWSER_NOTICE, ConnectFlow, PlatformApps};
 pub use actions::TestOptions;
+pub use channel_totals::ChannelTotalsView;
 pub use discord::{DiscordFailure, DiscordView};
 pub use error::EngineError;
 use frames::{LiveFrame, OverlayFrame};
@@ -158,6 +160,11 @@ struct Inner {
     youtube_wake: Mutex<Option<Arc<Notify>>>,
     viewer_wake: tokio::sync::watch::Sender<u64>,
     viewer_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The last follower and subscriber totals of each connected channel (Counter widget).
+    totals: Mutex<channel_totals::Totals>,
+    totals_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// One total write at a time, and none while an account's totals are being removed.
+    totals_io: tokio::sync::Mutex<()>,
     live_epoch: [AtomicU64; 3],
     /// The Ferrocast account sign-in in progress (or its last problem).
     account_flow: Mutex<ferro_account::Flow>,
@@ -368,6 +375,9 @@ impl Engine {
                 youtube_wake: Mutex::new(None),
                 viewer_wake: tokio::sync::watch::Sender::new(0),
                 viewer_task: Mutex::new(None),
+                totals: Mutex::new(Default::default()),
+                totals_task: Mutex::new(None),
+                totals_io: tokio::sync::Mutex::new(()),
                 live_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
                 account_flow: Mutex::new(Default::default()),
                 relay_link: Mutex::new(None),
@@ -432,6 +442,9 @@ impl Engine {
         tokio::spawn(pipeline::run(engine.clone(), rx));
         let vh = tokio::spawn(viewers::run(engine.clone()));
         *engine.inner.viewer_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(vh.abort_handle());
+        engine.load_channel_totals().await;
+        let th = tokio::spawn(channel_totals::run(engine.clone()));
+        *engine.inner.totals_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(th.abort_handle());
         tokio::spawn(dispatcher::run(engine.clone()));
         tokio::spawn(chat_tts::run(engine.clone()));
         tokio::spawn(timers::run(engine.clone()));
@@ -556,6 +569,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn stop_viewer_poller(&self) {
         if let Some(h) = self.inner.viewer_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            h.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_channel_totals_poller(&self) {
+        if let Some(h) = self.inner.totals_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
             h.abort();
         }
     }

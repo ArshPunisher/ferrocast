@@ -5,6 +5,7 @@ use ferrocast_connector::{CategoryHit, Connector, Ingest, NativePollSpec, Native
 use ferrocast_core::event::{ChatMode, Platform};
 use ferrocast_core::moderation::{Capabilities, ModeChange};
 use ferrocast_core::poll::{PlatformPollCapability, PollCapabilityMode};
+use ferrocast_core::totals::{TotalMetric, TotalReading};
 use serde_json::json;
 
 use crate::auth::POLL_MANAGE_SCOPE;
@@ -93,6 +94,22 @@ impl Connector for TwitchConnector {
 
     async fn viewer_count(&self) -> Result<Option<u64>> {
         Ok(self.helix.stream_viewers(&self.user_id).await?)
+    }
+
+    async fn channel_total(&self, metric: TotalMetric) -> Result<TotalReading> {
+        match metric {
+            TotalMetric::Followers => {
+                self.need_scope("moderator:read:followers").await?;
+                Ok(TotalReading::Count { value: self.helix.follower_total(&self.user_id).await?, rounded: false })
+            }
+            TotalMetric::PaidSubs => {
+                self.need_scope("channel:read:subscriptions").await?;
+                Ok(match self.helix.subscriber_total(&self.user_id).await? {
+                    Some(value) => TotalReading::Count { value, rounded: false },
+                    None => TotalReading::Unavailable { reason: "needs_affiliate" },
+                })
+            }
+        }
     }
 
     async fn poll_capability(&self) -> Option<PlatformPollCapability> {

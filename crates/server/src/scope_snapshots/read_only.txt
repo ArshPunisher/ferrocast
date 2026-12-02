@@ -3,6 +3,7 @@ GET /asyncapi.json
 GET /automations
 GET /autoreplies
 GET /autoreplies/starters
+GET /channel-totals
 GET /chat
 GET /chat/highlight
 GET /commands

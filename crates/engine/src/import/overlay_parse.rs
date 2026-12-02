@@ -882,6 +882,7 @@ fn widget_default_size(kind: WidgetKind) -> (i32, i32) {
         WidgetKind::EndCredits => (800, 700),
         WidgetKind::EmoteWall => (1920, 1080),
         WidgetKind::ChatHighlight => (620, 220),
+        WidgetKind::Counter => (420, 120),
         WidgetKind::Layer => (400, 200),
     }
 }
@@ -943,6 +944,7 @@ fn widget_default_config(kind: WidgetKind, label_text: Option<&str>, font_family
         WidgetKind::ChatHighlight => {
             json!({ "theme": "molten", "duration_s": 30, "font_size": 24, "show_badges": true, "show_platform": true })
         }
+        WidgetKind::Counter => json!({ "theme": "molten", "preset": "followers", "look": "big_number" }),
         WidgetKind::Layer => json!({ "type": "text", "text": label_text.unwrap_or("") }),
     };
     if kind != WidgetKind::Layer

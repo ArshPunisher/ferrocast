@@ -528,6 +528,7 @@ fn widget_key(k: WidgetKind) -> &'static str {
         WidgetKind::EndCredits => "end_credits",
         WidgetKind::EmoteWall => "emote_wall",
         WidgetKind::ChatHighlight => "chat_highlight",
+        WidgetKind::Counter => "counter",
         WidgetKind::Layer => "layer",
     }
 }

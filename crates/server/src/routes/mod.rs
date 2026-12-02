@@ -173,6 +173,7 @@ pub(crate) fn api() -> Router<AppState> {
         .route("/diagnostics/pending-report/send", post(diagnostics::send_pending_report))
         .route("/themes", get(app::themes))
         .route("/stats/session", get(app::session_stats))
+        .route("/channel-totals", get(app::channel_totals))
         .route("/recap", get(recap::recap))
         .route("/credits", get(recap::credits))
         .route("/chat/highlight", get(highlight::current).post(highlight::pin).delete(highlight::clear))

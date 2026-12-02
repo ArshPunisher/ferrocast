@@ -2776,6 +2776,89 @@ async fn viewer_count_uses_active_broadcasts_batches_videos_and_respects_quota()
     assert_eq!(st.calls.lock().unwrap().len(), calls_at_quota + 1);
 }
 
+#[test]
+fn subscriber_statistics_are_read_leniently_and_big_numbers_are_marked_rounded() {
+    use crate::api::parse_subscriber_total;
+    use ferrocast_core::totals::TotalReading::{Count, Hidden};
+    assert_eq!(parse_subscriber_total(&json!({ "subscriberCount": "4250" })), Count { value: 4250, rounded: true });
+    assert_eq!(parse_subscriber_total(&json!({ "subscriberCount": "999" })), Count { value: 999, rounded: false });
+    assert_eq!(parse_subscriber_total(&json!({ "subscriberCount": "1000" })), Count { value: 1000, rounded: true });
+    assert_eq!(parse_subscriber_total(&json!({ "subscriberCount": 12 })), Count { value: 12, rounded: false });
+    assert_eq!(parse_subscriber_total(&json!({ "subscriberCount": "0" })), Count { value: 0, rounded: false });
+    assert_eq!(parse_subscriber_total(&json!({ "hiddenSubscriberCount": true, "subscriberCount": "4250" })), Hidden);
+    assert_eq!(parse_subscriber_total(&json!({ "hiddenSubscriberCount": false })), Hidden, "no count at all");
+}
+
+#[tokio::test]
+async fn channel_total_reads_subscribers_hidden_counts_and_stops_when_the_quota_is_gone() {
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    use ferrocast_connector::{Connector, ConnectorError};
+    use ferrocast_core::event::Platform;
+    use ferrocast_core::totals::{TotalMetric, TotalReading};
+    use std::collections::HashMap;
+
+    #[derive(Clone, Default)]
+    struct MockSt {
+        calls: Arc<Mutex<Vec<String>>>,
+        stats: Arc<Mutex<serde_json::Value>>,
+        quota_gone: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    let st = MockSt::default();
+    *st.stats.lock().unwrap() = json!({ "subscriberCount": "4250", "hiddenSubscriberCount": false });
+    let app = axum::Router::new()
+        .route(
+            "/api/channels",
+            axum::routing::get(|State(st): State<MockSt>, Query(q): Query<HashMap<String, String>>| async move {
+                st.calls.lock().unwrap().push(format!(
+                    "part={} mine={}",
+                    q.get("part").cloned().unwrap_or_default(),
+                    q.get("mine").cloned().unwrap_or_default()
+                ));
+                if st.quota_gone.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (StatusCode::FORBIDDEN, axum::Json(google_error("quotaExceeded")));
+                }
+                let stats = st.stats.lock().unwrap().clone();
+                (StatusCode::OK, axum::Json(json!({ "items": [{ "id": "UC1", "statistics": stats }] })))
+            }),
+        )
+        .with_state(st.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let ep =
+        Endpoints { authorize: String::new(), token: String::new(), api: format!("{base}/api"), grpc: String::new() };
+    let c = crate::YoutubeConnector { api: Arc::new(video_api(ep)), live: Arc::default() };
+
+    assert_eq!(
+        c.channel_total(TotalMetric::Followers).await.unwrap(),
+        TotalReading::Count { value: 4250, rounded: true },
+        "YouTube's rounded subscribers, marked"
+    );
+    assert_eq!(*st.calls.lock().unwrap(), vec!["part=statistics mine=true"]);
+
+    *st.stats.lock().unwrap() = json!({ "hiddenSubscriberCount": true });
+    assert_eq!(c.channel_total(TotalMetric::Followers).await.unwrap(), TotalReading::Hidden);
+
+    // A channel can't read its members: not an error to retry, not supported.
+    let calls = st.calls.lock().unwrap().len();
+    let err = c.channel_total(TotalMetric::PaidSubs).await.unwrap_err();
+    assert!(matches!(err, ConnectorError::NotSupported { platform: Platform::Youtube, .. }), "{err:?}");
+    assert_eq!(st.calls.lock().unwrap().len(), calls, "no request for a total YouTube doesn't give");
+
+    // The day's quota gone: told once, then no request until it resets.
+    st.quota_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = c.channel_total(TotalMetric::Followers).await.unwrap_err();
+    assert!(
+        matches!(err, ConnectorError::RateLimited { platform: Platform::Youtube, retry_after } if !retry_after.is_zero())
+    );
+    let calls = st.calls.lock().unwrap().len();
+    let err = c.channel_total(TotalMetric::Followers).await.unwrap_err();
+    assert!(matches!(err, ConnectorError::RateLimited { .. }));
+    assert_eq!(st.calls.lock().unwrap().len(), calls, "no request while the quota pause lasts");
+}
+
 #[tokio::test]
 async fn viewer_count_rediscovers_broadcasts_after_cached_broadcast_ends() {
     use axum::extract::{Query, State};

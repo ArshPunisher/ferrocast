@@ -330,6 +330,7 @@ pub const READ_ONLY_ALLOWED: &[Rule] = &[
     ("GET", "/themes"),
     ("GET", "/updates"),
     ("GET", "/stats/session"),
+    ("GET", "/channel-totals"),
     ("GET", "/recap"),
     ("GET", "/recap/summary"),
     ("GET", "/credits"),

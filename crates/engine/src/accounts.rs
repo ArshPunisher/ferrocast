@@ -416,10 +416,9 @@ impl Engine {
         if platform == Platform::Youtube {
             self.inner.youtube_handle_checked.store(false, std::sync::atomic::Ordering::Release);
         }
-        let key = crate::platform_key(platform).to_string();
-        self.db(move |s| repo::settings::remove_account(s, &key)).await?;
-        // Emit `status` only after DB + secrets removal so `GET /links` listeners never see a stale account.
-        self.unregister_connector(platform);
+        // The account and its totals go in one transaction, then the connector; `status` is emitted only
+        // after DB + secrets removal so `GET /links` listeners never see a stale account.
+        self.remove_account_and_totals(platform).await?;
         self.push_overlay_links_locked().await;
         Ok(())
     }
