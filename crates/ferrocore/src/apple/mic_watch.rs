@@ -8,9 +8,9 @@
 //! watchdog is woken and starts it again), and a device that appeared is reported as connected
 //! (the watchdog is woken for the microphones waiting for it). The ones still there are left alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -20,9 +20,21 @@ use cpal::traits::{DeviceTrait, HostTrait};
 /// What an open microphone shares with the watch.
 #[derive(Debug)]
 pub(crate) struct Open {
+    id: u64,
     pub uid: String,
     /// Its device is not in CoreAudio's list any more.
     pub lost: AtomicBool,
+}
+
+impl Open {
+    fn new(uid: &str) -> Arc<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            uid: uid.to_string(),
+            lost: AtomicBool::new(false),
+        })
+    }
 }
 
 static OPEN: Mutex<Vec<Weak<Open>>> = Mutex::new(Vec::new());
@@ -31,18 +43,13 @@ static WAKE: OnceLock<Sender<()>> = OnceLock::new();
 /// Registers an open microphone (and starts listening to the device list the first time).
 pub(crate) fn register(uid: &str) -> Arc<Open> {
     ensure_listener();
-    let open = Arc::new(Open { uid: uid.to_string(), lost: AtomicBool::new(false) });
+    let open = Open::new(uid);
     if let Ok(mut all) = OPEN.lock() {
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&open));
     }
     open
 }
-
-/// How many consecutive reads with the same positive number of unreadable devices are seen
-/// before counting only the readable ones (so one permanently unreadable device never keeps
-/// `present()` `None` forever).
-const UNREADABLE_TOLERATE_AFTER: u32 = 3;
 
 /// Result of scanning CoreAudio's input device list once.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,58 +58,6 @@ enum ScanIds {
     ListError,
     /// Enumerating succeeded; `unreadable` devices lacked a readable UID.
     Ok { readable: HashSet<String>, unreadable: usize },
-}
-
-/// Tracks consecutive reads with the same number of unreadable devices across looks.
-#[derive(Debug, Default)]
-struct UnreadableStreak {
-    count: usize,
-    reads: u32,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Look {
-    /// Usable device UIDs (either every device was readable, or `UNREADABLE_TOLERATE_AFTER`
-    /// consecutive reads saw the same number of unreadable devices).
-    Ids(HashSet<String>),
-    /// Whole-list enumeration failed (or a single-shot `Option` look returned `None`).
-    ListError,
-    /// At least one device UID was unreadable and the streak has not reached
-    /// `UNREADABLE_TOLERATE_AFTER` yet.
-    SettlingUnreadable,
-}
-
-impl Look {
-    fn into_ids(self) -> Option<HashSet<String>> {
-        match self {
-            Self::Ids(ids) => Some(ids),
-            Self::ListError | Self::SettlingUnreadable => None,
-        }
-    }
-}
-
-impl UnreadableStreak {
-    fn step(&mut self, scan: ScanIds) -> Look {
-        match scan {
-            ScanIds::ListError => {
-                *self = Self::default();
-                Look::ListError
-            }
-            ScanIds::Ok { readable, unreadable: 0 } => {
-                *self = Self::default();
-                Look::Ids(readable)
-            }
-            ScanIds::Ok { readable, unreadable } => {
-                if self.count == unreadable {
-                    self.reads = self.reads.saturating_add(1);
-                } else {
-                    self.count = unreadable;
-                    self.reads = 1;
-                }
-                if self.reads >= UNREADABLE_TOLERATE_AFTER { Look::Ids(readable) } else { Look::SettlingUnreadable }
-            }
-        }
-    }
 }
 
 /// Extracts readable device UIDs and counts unreadable entries from CoreAudio's input device list.
@@ -136,14 +91,13 @@ fn parse_ids<E, DE>(devices: Result<impl Iterator<Item = Result<String, DE>>, E>
     }
 }
 
-/// Reads CoreAudio's input devices now, counting only the readable UIDs once
-/// `UNREADABLE_TOLERATE_AFTER` consecutive reads report the same number of unreadable devices;
-/// a whole-list error always stays `ListError`.
-fn present(streak: &mut UnreadableStreak) -> Look {
-    streak.step(scan_ids(cpal::default_host().input_devices().map(|ds| ds.map(|d| d.id().map(|i| i.to_string())))))
+/// Reads CoreAudio's input devices now.
+fn present() -> ScanIds {
+    scan_ids(cpal::default_host().input_devices().map(|ds| ds.map(|d| d.id().map(|i| i.to_string()))))
 }
 
 /// The open microphones whose device is not in `present`.
+#[cfg(test)]
 pub(crate) fn absent(open: &[Arc<Open>], present: &HashSet<String>) -> Vec<Arc<Open>> {
     open.iter().filter(|o| !present.contains(&o.uid)).cloned().collect()
 }
@@ -168,15 +122,19 @@ const CONFIRM_RETRY_MAX: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 struct WatchState {
     before: HashSet<String>,
-    pending: HashSet<String>,
+    /// Total input devices (readable + unreadable) in the scan when each UID was last seen.
+    seen_total: HashMap<String, usize>,
+    /// Open microphone instances (by `Open::id`) awaiting a confirming omission.
+    pending: HashSet<u64>,
     retries: u32,
-    unreadable: UnreadableStreak,
 }
 
 impl WatchState {
     #[cfg(test)]
     fn new(before: HashSet<String>) -> Self {
-        Self { before, ..Self::default() }
+        let total = before.len();
+        let seen_total = before.iter().map(|uid| (uid.clone(), total)).collect();
+        Self { before, seen_total, ..Self::default() }
     }
 }
 
@@ -185,14 +143,11 @@ fn retry_backoff(retries: u32) -> Duration {
 }
 
 fn on_list_changed(state: &mut WatchState) -> Option<Duration> {
-    let WatchState { before, pending, retries, unreadable } = state;
     on_list_changed_step(
-        before,
-        pending,
-        retries,
+        state,
         || OPEN.lock().map(|all| all.iter().filter_map(Weak::upgrade).collect()).unwrap_or_default(),
         || std::thread::sleep(CONFIRM_AFTER),
-        || present(unreadable),
+        present,
         super::camera::record_connected,
         crate::engine::wake_watchdog,
     )
@@ -210,17 +165,7 @@ fn on_list_changed_devices<E, DE, I>(
 where
     I: Iterator<Item = Result<String, DE>>,
 {
-    let WatchState { before, pending, retries, unreadable } = state;
-    on_list_changed_step(
-        before,
-        pending,
-        retries,
-        open_now,
-        wait,
-        || unreadable.step(scan_ids(devices())),
-        on_connected,
-        on_lost,
-    )
+    on_list_changed_step(state, open_now, wait, || scan_ids(devices()), on_connected, on_lost)
 }
 
 #[cfg(test)]
@@ -232,103 +177,175 @@ fn on_list_changed_with(
     on_connected: impl FnMut(&str),
     on_lost: impl FnMut(),
 ) -> Option<Duration> {
-    let WatchState { before, pending, retries, .. } = state;
     on_list_changed_step(
-        before,
-        pending,
-        retries,
+        state,
         open_now,
         wait,
         || match look() {
-            Some(ids) => Look::Ids(ids),
-            None => Look::ListError,
+            Some(ids) => ScanIds::Ok { readable: ids, unreadable: 0 },
+            None => ScanIds::ListError,
         },
         on_connected,
         on_lost,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whether a scan (`readable`, `unreadable`) counts as omitting `uid`: only when every device
+/// could be read, or when the total device count fell below the count when `uid` was last seen.
+fn omits_uid(uid: &str, readable: &HashSet<String>, unreadable: usize, seen_total: &HashMap<String, usize>) -> bool {
+    if readable.contains(uid) {
+        return false;
+    }
+    if unreadable == 0 {
+        return true;
+    }
+    let total = readable.len() + unreadable;
+    seen_total.get(uid).is_some_and(|&seen| total < seen)
+}
+
 fn on_list_changed_step(
-    before: &mut HashSet<String>,
-    pending: &mut HashSet<String>,
-    retries: &mut u32,
+    state: &mut WatchState,
     open_now: impl FnOnce() -> Vec<Arc<Open>>,
     wait: impl FnOnce(),
-    mut look: impl FnMut() -> Look,
+    mut look: impl FnMut() -> ScanIds,
     mut on_connected: impl FnMut(&str),
     mut on_lost: impl FnMut(),
 ) -> Option<Duration> {
     let open = open_now();
-    pending.retain(|uid| open.iter().any(|o| o.uid == *uid && !o.lost.load(Ordering::Acquire)));
+    state.pending.retain(|id| open.iter().any(|o| o.id == *id && !o.lost.load(Ordering::Acquire)));
 
     // A list that couldn't be had says nothing: preserve any pending removal and retry with backoff.
-    // An unreadable UID streak that hasn't settled yet retries with backoff even before `pending`
-    // is populated so an unplugged mic is still noticed after 3 consistent reads.
-    let now = match look() {
-        Look::Ids(ids) => ids,
-        Look::SettlingUnreadable => {
-            let delay = retry_backoff(*retries);
-            *retries = retries.saturating_add(1);
-            return Some(delay);
-        }
-        Look::ListError => {
-            if pending.is_empty() {
-                *retries = 0;
+    let (now_readable, now_unreadable) = match look() {
+        ScanIds::Ok { readable, unreadable } => (readable, unreadable),
+        ScanIds::ListError => {
+            if state.pending.is_empty() {
+                state.retries = 0;
                 return None;
             }
-            let delay = retry_backoff(*retries);
-            *retries = retries.saturating_add(1);
+            let delay = retry_backoff(state.retries);
+            state.retries = state.retries.saturating_add(1);
             return Some(delay);
         }
     };
 
-    let missing: Vec<Arc<Open>> = absent(&open, &now).into_iter().filter(|o| !o.lost.load(Ordering::Acquire)).collect();
-    let (confirmed_missing, fresh_missing): (Vec<Arc<Open>>, Vec<Arc<Open>>) =
-        missing.into_iter().partition(|o| pending.contains(&o.uid));
+    let live_open: Vec<Arc<Open>> = open.into_iter().filter(|o| !o.lost.load(Ordering::Acquire)).collect();
+    for o in &live_open {
+        if now_readable.contains(&o.uid) {
+            state.pending.remove(&o.id);
+        }
+    }
 
-    pending.clear();
-    let confirmed_lost = mark_lost(&confirmed_missing, &now);
+    let omitted: Vec<Arc<Open>> = live_open
+        .iter()
+        .filter(|o| omits_uid(&o.uid, &now_readable, now_unreadable, &state.seen_total))
+        .cloned()
+        .collect();
+    let (confirmed_missing, fresh_missing): (Vec<Arc<Open>>, Vec<Arc<Open>>) =
+        omitted.into_iter().partition(|o| state.pending.contains(&o.id));
+
+    for o in &confirmed_missing {
+        state.pending.remove(&o.id);
+    }
+    let confirmed_lost = mark_lost(&confirmed_missing, &now_readable);
     if !confirmed_lost.is_empty() {
+        for uid in &confirmed_lost {
+            state.before.remove(uid);
+            state.seen_total.remove(uid);
+        }
         tracing::warn!(devices = ?confirmed_lost, "a microphone's device left CoreAudio's list");
         on_lost();
     }
 
     let mut lost = Vec::new();
-    let (latest, next_retry) = if !fresh_missing.is_empty() {
+    let (latest_readable, latest_unreadable, next_retry) = if !fresh_missing.is_empty() {
         // The list is rebuilt in steps (a camera coming back rebuilds it): a microphone is lost
-        // only when it is still missing from a second look.
+        // only when it is still omitted on a second look.
         wait();
         match look() {
-            Look::Ids(again) => {
-                let still: Vec<Arc<Open>> = absent(&fresh_missing, &again);
-                lost = mark_lost(&still, &again);
-                *retries = 0;
-                (again, None)
-            }
-            Look::SettlingUnreadable | Look::ListError => {
+            ScanIds::Ok { readable: again, unreadable: again_unreadable } => {
+                for o in &live_open {
+                    if again.contains(&o.uid) {
+                        state.pending.remove(&o.id);
+                    }
+                }
+                let pending_still: Vec<Arc<Open>> = live_open
+                    .iter()
+                    .filter(|o| {
+                        state.pending.contains(&o.id) && omits_uid(&o.uid, &again, again_unreadable, &state.seen_total)
+                    })
+                    .cloned()
+                    .collect();
+                for o in &pending_still {
+                    state.pending.remove(&o.id);
+                }
+                lost.extend(mark_lost(&pending_still, &again));
+
                 for o in &fresh_missing {
-                    pending.insert(o.uid.clone());
+                    if again.contains(&o.uid) {
+                        continue;
+                    }
+                    if omits_uid(&o.uid, &again, again_unreadable, &state.seen_total) {
+                        if !o.lost.swap(true, Ordering::AcqRel) {
+                            lost.push(o.uid.clone());
+                        }
+                    } else {
+                        state.pending.insert(o.id);
+                    }
+                }
+                let unverified = live_open.iter().any(|o| !o.lost.load(Ordering::Acquire) && !again.contains(&o.uid));
+                if !state.pending.is_empty() || unverified {
+                    let delay = retry_backoff(0);
+                    state.retries = 1;
+                    (again, again_unreadable, Some(delay))
+                } else {
+                    state.retries = 0;
+                    (again, again_unreadable, None)
+                }
+            }
+            ScanIds::ListError => {
+                for o in &fresh_missing {
+                    state.pending.insert(o.id);
                 }
                 let delay = retry_backoff(0);
-                *retries = 1;
-                (now, Some(delay))
+                state.retries = 1;
+                (now_readable, now_unreadable, Some(delay))
             }
         }
+    } else if !state.pending.is_empty()
+        || live_open.iter().any(|o| !o.lost.load(Ordering::Acquire) && !now_readable.contains(&o.uid))
+    {
+        let delay = retry_backoff(state.retries);
+        state.retries = state.retries.saturating_add(1);
+        (now_readable, now_unreadable, Some(delay))
     } else {
-        *retries = 0;
-        (now, None)
+        state.retries = 0;
+        (now_readable, now_unreadable, None)
     };
 
-    let added: Vec<String> = latest.difference(before).cloned().collect();
+    let latest_total = latest_readable.len() + latest_unreadable;
+    let added: Vec<String> = latest_readable.difference(&state.before).cloned().collect();
     for uid in &added {
         on_connected(uid);
+    }
+    for uid in &latest_readable {
+        state.seen_total.insert(uid.clone(), latest_total);
+    }
+    if latest_unreadable == 0 {
+        state.before = latest_readable;
+        state.seen_total.retain(|uid, _| {
+            state.before.contains(uid) || live_open.iter().any(|o| state.pending.contains(&o.id) && o.uid == *uid)
+        });
+    } else {
+        state.before.extend(latest_readable);
+        for uid in &lost {
+            state.before.remove(uid);
+            state.seen_total.remove(uid);
+        }
     }
     if !lost.is_empty() {
         tracing::warn!(devices = ?lost, "a microphone's device left CoreAudio's list");
         on_lost();
     }
-    *before = latest;
     next_retry
 }
 
@@ -339,7 +356,13 @@ fn ensure_listener() {
         let _ = WAKE.set(tx);
         let started = std::thread::Builder::new().name("ferrocast-mic-watch".into()).spawn(move || {
             let mut state = WatchState::default();
-            state.before = present(&mut state.unreadable).into_ids().unwrap_or_default();
+            if let ScanIds::Ok { readable, unreadable } = present() {
+                let total = readable.len() + unreadable;
+                for uid in &readable {
+                    state.seen_total.insert(uid.clone(), total);
+                }
+                state.before = readable;
+            }
             let mut retry_in: Option<Duration> = None;
             loop {
                 match retry_in {
@@ -414,7 +437,7 @@ mod tests {
     use super::*;
 
     fn open(uid: &str) -> Arc<Open> {
-        Arc::new(Open { uid: uid.into(), lost: AtomicBool::new(false) })
+        Open::new(uid)
     }
 
     /// A camera dropping or an iPhone's camera coming back rebuilds the device list; the
@@ -576,7 +599,7 @@ mod tests {
         assert_eq!(d0, Some(CONFIRM_AFTER));
         assert!(!mic.lost.load(Ordering::Acquire));
         assert_eq!(woke, 0);
-        assert!(state.pending.contains("usb-a"));
+        assert!(state.pending.contains(&mic.id));
 
         // Retry reads fail: backoff grows and remains bounded.
         let d1 = on_list_changed_with(
@@ -600,7 +623,7 @@ mod tests {
         assert_eq!(retry_backoff(100), CONFIRM_RETRY_MAX);
         assert!(!mic.lost.load(Ordering::Acquire));
         assert_eq!(woke, 0);
-        assert!(state.pending.contains("usb-a"));
+        assert!(state.pending.contains(&mic.id));
 
         // Second successful observation still omits usb-a: confirmed lost without waiting again.
         let done = on_list_changed_with(
@@ -662,7 +685,7 @@ mod tests {
         );
         assert_eq!(retry, Some(CONFIRM_AFTER));
         assert!(!mic.lost.load(Ordering::Acquire));
-        assert!(state.pending.contains("usb-a"));
+        assert!(state.pending.contains(&mic.id));
 
         let done = on_list_changed_with(
             &mut state,
@@ -680,19 +703,107 @@ mod tests {
     }
 
     #[test]
-    fn persistent_unreadable_uid_counts_readable_devices_after_three_consistent_reads() {
+    fn unreadable_scans_alone_never_confirm_loss_and_still_report_new_devices() {
         use std::collections::VecDeque;
 
         let mic = open("usb-a");
         let mut state = WatchState::new(["usb-a", "other"].map(String::from).into());
         let mut reads: VecDeque<Result<Vec<Result<String, ()>>, ()>> = VecDeque::from([
-            // Read 1 & 2 with 1 unreadable device: stay SettlingUnreadable (None), retry with backoff.
+            // Even with 4+ consecutive scans having the same unreadable count (total stays >= 2),
+            // an unreadable scan never confirms loss of `usb-a`, while new readable devices report.
+            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+            Ok(vec![
+                Ok("AppleUSBAudioEngine:other".to_string()),
+                Ok("AppleUSBAudioEngine:usb-new".to_string()),
+                Err(()),
+            ]),
             Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
             Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
-            // Read 3 with the same unreadable count (1): counts readable ones (usb-a is missing),
-            // then Read 4 (confirmation look) still sees 1 unreadable and omits usb-a -> lost.
             Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+        ]);
+        let mut connected = Vec::new();
+        let mut woke = 0usize;
+
+        while let Some(read) = reads.pop_front() {
+            let mut next = Some(read);
+            assert!(
+                on_list_changed_devices(
+                    &mut state,
+                    || vec![mic.clone()],
+                    || panic!("unreadable scan without total drop must not start removal confirmation"),
+                    || next.take().unwrap().map(Vec::into_iter),
+                    |uid| connected.push(uid.to_string()),
+                    || woke += 1,
+                )
+                .is_some()
+            );
+            assert!(!mic.lost.load(Ordering::Acquire), "unreadable scan must never mark open mic lost");
+            assert!(state.pending.is_empty(), "unreadable scan must not enter pending removal");
+            assert_eq!(woke, 0);
+        }
+        assert_eq!(connected, vec!["usb-new".to_string()], "new readable device must still be reported once");
+
+        // An existing pending removal is also not confirmed by an unreadable scan without a total drop.
+        let mut pending_reads: VecDeque<Result<Vec<Result<String, ()>>, ()>> = VecDeque::from([
+            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string())]),
+            Err(()),
             Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+            Ok(vec![Ok("AppleUSBAudioEngine:usb-a".to_string()), Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+        ]);
+        let d0 = on_list_changed_devices(
+            &mut state,
+            || vec![mic.clone()],
+            || {},
+            || pending_reads.pop_front().unwrap().map(Vec::into_iter),
+            |uid| connected.push(uid.to_string()),
+            || woke += 1,
+        );
+        assert_eq!(d0, Some(CONFIRM_AFTER));
+        assert!(state.pending.contains(&mic.id));
+
+        let d1 = on_list_changed_devices(
+            &mut state,
+            || vec![mic.clone()],
+            || {},
+            || pending_reads.pop_front().unwrap().map(Vec::into_iter),
+            |uid| connected.push(uid.to_string()),
+            || woke += 1,
+        );
+        assert_eq!(d1, Some(CONFIRM_AFTER * 2));
+        assert!(!mic.lost.load(Ordering::Acquire), "unreadable scan without total drop must not confirm pending loss");
+        assert!(state.pending.contains(&mic.id));
+        assert_eq!(woke, 0);
+
+        let done = on_list_changed_devices(
+            &mut state,
+            || vec![mic.clone()],
+            || {},
+            || pending_reads.pop_front().unwrap().map(Vec::into_iter),
+            |uid| connected.push(uid.to_string()),
+            || woke += 1,
+        );
+        assert_eq!(done, None);
+        assert!(!mic.lost.load(Ordering::Acquire));
+        assert!(state.pending.is_empty());
+        assert_eq!(woke, 0);
+    }
+
+    #[test]
+    fn unreadable_scan_confirms_loss_only_when_total_devices_fall_below_last_seen() {
+        use std::collections::VecDeque;
+
+        let mic = open("usb-a");
+        let mut state = WatchState::default();
+        let mut reads: VecDeque<Result<Vec<Result<String, ()>>, ()>> = VecDeque::from([
+            // Initial scan sees usb-a among 3 total devices (2 readable + 1 unreadable).
+            Ok(vec![Ok("AppleUSBAudioEngine:usb-a".to_string()), Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+            // Look 1 drops to 2 (< 3), Look 2 jumps back to 3 (usb-c arrived) -> pending, not lost.
+            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Ok("AppleUSBAudioEngine:usb-c".to_string()), Err(())]),
+            // Next scan drops to 2 (< 3, usb-a was still last seen at 3) -> confirmed lost!
+            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
+            // Replugging usb-a while the unreadable device persists still reports usb-a connected.
+            Ok(vec![Ok("AppleUSBAudioEngine:usb-a".to_string()), Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
         ]);
         let mut connected = Vec::new();
         let mut woke = 0usize;
@@ -706,29 +817,52 @@ mod tests {
                 |uid| connected.push(uid.to_string()),
                 || woke += 1,
             ),
-            Some(CONFIRM_AFTER)
+            None
         );
+        let initial_connected: HashSet<String> = connected.drain(..).collect();
+        assert_eq!(initial_connected, ["usb-a", "other"].map(String::from).into());
         assert!(!mic.lost.load(Ordering::Acquire));
-        assert_eq!(woke, 0);
 
+        let mut waits = 0usize;
         assert_eq!(
             on_list_changed_devices(
                 &mut state,
                 || vec![mic.clone()],
-                || {},
+                || waits += 1,
                 || reads.pop_front().unwrap().map(Vec::into_iter),
                 |uid| connected.push(uid.to_string()),
                 || woke += 1,
             ),
-            Some(CONFIRM_AFTER * 2)
+            Some(CONFIRM_AFTER)
         );
-        assert!(!mic.lost.load(Ordering::Acquire));
+        assert_eq!(waits, 1);
+        assert!(!mic.lost.load(Ordering::Acquire), "Look 2 jumped back to total 3 -> cannot confirm loss");
+        assert!(state.pending.contains(&mic.id));
         assert_eq!(woke, 0);
+        assert_eq!(connected, vec!["usb-c".to_string()]);
+        connected.clear();
 
         assert_eq!(
             on_list_changed_devices(
                 &mut state,
                 || vec![mic.clone()],
+                || panic!("already pending; second total drop confirms immediately"),
+                || reads.pop_front().unwrap().map(Vec::into_iter),
+                |uid| connected.push(uid.to_string()),
+                || woke += 1,
+            ),
+            None
+        );
+        assert!(mic.lost.load(Ordering::Acquire), "total fell below last seen on two observations -> lost");
+        assert!(state.pending.is_empty());
+        assert_eq!(woke, 1);
+        assert!(connected.is_empty());
+
+        let replugged = open("usb-a");
+        assert_eq!(
+            on_list_changed_devices(
+                &mut state,
+                || vec![replugged.clone()],
                 || {},
                 || reads.pop_front().unwrap().map(Vec::into_iter),
                 |uid| connected.push(uid.to_string()),
@@ -736,95 +870,58 @@ mod tests {
             ),
             None
         );
-        assert!(mic.lost.load(Ordering::Acquire), "unplugged mic must be noticed after 3 reads + confirmation look");
-        assert_eq!(woke, 1);
-        assert!(connected.is_empty());
-        assert_eq!(state.before, ["other".to_string()].into());
+        assert!(!replugged.lost.load(Ordering::Acquire));
+        assert_eq!(connected, vec!["usb-a".to_string()]);
     }
 
     #[test]
-    fn unreadable_streak_requires_same_count_two_good_looks_and_whole_list_error_stays_none() {
+    fn pending_removal_belongs_to_open_instance_not_uid() {
         use std::collections::VecDeque;
 
-        let mut streak = UnreadableStreak::default();
-        let one_bad = || scan_ids::<(), ()>(Ok([Ok("AppleUSBAudioEngine:other".to_string()), Err(())].into_iter()));
-        let two_bad =
-            || scan_ids::<(), ()>(Ok([Ok("AppleUSBAudioEngine:other".to_string()), Err(()), Err(())].into_iter()));
-        let all_good = || scan_ids::<(), ()>(Ok([Ok("AppleUSBAudioEngine:other".to_string())].into_iter()));
-
-        // Whole-list errors stay None forever and never settle.
-        for _ in 0..5 {
-            assert_eq!(
-                streak.step(scan_ids::<(), ()>(Err::<std::iter::Empty<Result<String, ()>>, _>(()))),
-                Look::ListError
-            );
-        }
-
-        // Changing unreadable count resets the 3-in-a-row requirement.
-        assert_eq!(streak.step(one_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(one_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(two_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(two_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(two_bad()), Look::Ids(["other".to_string()].into()));
-
-        // Whole-list error breaks the streak again.
-        assert_eq!(streak.step(ScanIds::ListError), Look::ListError);
-        assert_eq!(streak.step(one_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(one_bad()), Look::SettlingUnreadable);
-        assert_eq!(streak.step(one_bad()), Look::Ids(["other".to_string()].into()));
-
-        // Recovering to 0 unreadable resets the streak so a later unreadable device waits 3 reads again.
-        assert_eq!(streak.step(all_good()), Look::Ids(["other".to_string()].into()));
-        assert_eq!(streak.step(one_bad()), Look::SettlingUnreadable);
-
-        // A loss still needs two successful looks: if confirmation read sees a new unreadable count,
-        // it goes pending rather than marking lost after one look.
-        let mic = open("usb-a");
-        let mut state = WatchState::new(["usb-a", "other"].map(String::from).into());
-        let mut reads: VecDeque<Result<Vec<Result<String, ()>>, ()>> = VecDeque::from([
-            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
-            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
-            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(())]),
-            // Confirmation read right after sees 2 unreadable devices (streak resets -> SettlingUnreadable).
-            Ok(vec![Ok("AppleUSBAudioEngine:other".to_string()), Err(()), Err(())]),
+        let mic_a = open("usb-a");
+        let mut state = WatchState::new(["usb-a"].map(String::from).into());
+        let mut looks: VecDeque<Option<HashSet<String>>> = VecDeque::from([
+            // Instance A sees an omission and confirmation fails -> A goes pending.
+            Some(HashSet::new()),
+            None,
+            // A closes and B opens with the same UID; B sees one transient omission then returns.
+            Some(HashSet::new()),
+            Some(["usb-a"].map(String::from).into()),
         ]);
+        let mut connected = Vec::new();
         let mut woke = 0usize;
+
         assert_eq!(
-            on_list_changed_devices(
+            on_list_changed_with(
                 &mut state,
-                || vec![mic.clone()],
+                || vec![mic_a.clone()],
                 || {},
-                || reads.pop_front().unwrap().map(Vec::into_iter),
-                |_| {},
+                || looks.pop_front().flatten(),
+                |uid| connected.push(uid.to_string()),
                 || woke += 1,
             ),
             Some(CONFIRM_AFTER)
         );
+        assert!(state.pending.contains(&mic_a.id));
+        assert!(!mic_a.lost.load(Ordering::Acquire));
+        drop(mic_a);
+
+        let mic_b = open("usb-a");
+        let mut waits = 0usize;
         assert_eq!(
-            on_list_changed_devices(
+            on_list_changed_with(
                 &mut state,
-                || vec![mic.clone()],
-                || {},
-                || reads.pop_front().unwrap().map(Vec::into_iter),
-                |_| {},
+                || vec![mic_b.clone()],
+                || waits += 1,
+                || looks.pop_front().flatten(),
+                |uid| connected.push(uid.to_string()),
                 || woke += 1,
             ),
-            Some(CONFIRM_AFTER * 2)
+            None
         );
-        // 3rd read sees missing usb-a (1st good look), 4th read resets streak (2 unreadable) -> pending, not lost!
-        assert_eq!(
-            on_list_changed_devices(
-                &mut state,
-                || vec![mic.clone()],
-                || {},
-                || reads.pop_front().unwrap().map(Vec::into_iter),
-                |_| {},
-                || woke += 1,
-            ),
-            Some(CONFIRM_AFTER)
-        );
-        assert!(!mic.lost.load(Ordering::Acquire), "one successful look must not confirm loss");
-        assert!(state.pending.contains("usb-a"));
+        assert_eq!(waits, 1, "new instance with same uid must start clean and take a confirmation look");
+        assert!(!mic_b.lost.load(Ordering::Acquire), "transient omission must not mark newly opened mic lost");
         assert_eq!(woke, 0);
+        assert!(state.pending.is_empty());
     }
 }

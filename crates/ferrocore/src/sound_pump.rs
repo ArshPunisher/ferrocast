@@ -294,6 +294,7 @@ fn run(rx: &mpsc::Receiver<Msg>, audio_cmd: &mpsc::Sender<AudioCmd>, stop: &Atom
             pass(e, audio_cmd);
         }
     }
+    let_go(take_where(&mut entries, |e| e.alive.strong_count() == 0));
 }
 
 fn handle(msg: Msg, entries: &mut Vec<Entry>, audio_cmd: &mpsc::Sender<AudioCmd>) {
@@ -322,7 +323,9 @@ fn handle(msg: Msg, entries: &mut Vec<Entry>, audio_cmd: &mpsc::Sender<AudioCmd>
         }
         Msg::Flush(id) => {
             if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                drop(e.drain.take());
+                if e.alive.strong_count() > 0 {
+                    drop(e.drain.take());
+                }
                 if let Some(d) = &mut e.delay {
                     d.clear();
                 }
@@ -339,6 +342,14 @@ fn take_where(entries: &mut Vec<Entry>, pick: impl Fn(&Entry) -> bool) -> Vec<En
     out
 }
 
+/// Drops `gone` on a thread of its own (`ferrocast-sound-drop`) so the pump thread never waits
+/// on a capture's teardown or thread join.
+pub(crate) fn drop_off_thread<T: Send + 'static>(gone: T) {
+    if let Err(e) = std::thread::Builder::new().name("ferrocast-sound-drop".into()).spawn(move || drop(gone)) {
+        tracing::warn!(error = %e, "couldn't let a sound go off the pump's thread");
+    }
+}
+
 /// Lets the entries go on a thread of their own: what one holds may be the last reference to a
 /// file's player or a restarting sound, whose drop waits for its own threads, and every other
 /// source's sound would wait with it.
@@ -346,14 +357,18 @@ fn let_go(gone: Vec<Entry>) {
     if gone.is_empty() {
         return;
     }
-    if let Err(e) = std::thread::Builder::new().name("ferrocast-sound-drop".into()).spawn(move || drop(gone)) {
-        tracing::warn!(error = %e, "couldn't let a sound go off the pump's thread");
-    }
+    drop_off_thread(gone);
 }
 
 /// One look at a source: what came is made ready and put in its ring.
 fn pass(e: &mut Entry, audio_cmd: &mpsc::Sender<AudioCmd>) {
+    if e.alive.strong_count() == 0 {
+        return;
+    }
     let pieces = e.drain.take();
+    if e.alive.strong_count() == 0 {
+        return;
+    }
     if !e.feeds
         && let Some(d) = &mut e.delay
     {
@@ -705,5 +720,40 @@ mod tests {
         let held = 100 * 48 * 2;
         assert!(got[..held - 200].iter().all(|v| v.abs() < 1e-6), "delay applied before post-flush audio");
         assert!(got[held + 200..].iter().all(|v| (*v - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn in_flight_removed_source_does_not_drain_after_link_drop() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let pump = SoundPump::spawn(cmd_tx).unwrap_or_else(|e| panic!("{e}"));
+        let tx = pump.sender();
+        let mut gate_link = None;
+        let (entered_rx, go_tx, armed) = gate(&tx, 99, &mut gate_link);
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_c = drained.clone();
+        let owner = Arc::new(());
+        let drain = SoundDrain::at_48k(&owner, move || {
+            drained_c.store(true, Ordering::Release);
+            Vec::new()
+        });
+        let mut link = None;
+        tx.link(1, &mut link, drain, false, true, None);
+
+        // Advance one tick so `Attach(1)` is queued into `entries` behind `99`, then pause inside `pass(99)`.
+        armed.store(true, Ordering::Release);
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!drained.load(Ordering::Acquire));
+
+        // Remove source 1's link while the pump is mid-tick in `pass(99)` before reaching `pass(1)`.
+        drop(link);
+        armed.store(true, Ordering::Release);
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+        drop(go_tx);
+
+        assert!(!drained.load(Ordering::Acquire), "a source whose link dropped mid-tick must not drain");
     }
 }
