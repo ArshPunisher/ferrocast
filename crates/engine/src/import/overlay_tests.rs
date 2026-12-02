@@ -1901,3 +1901,29 @@ async fn overlay_import_and_undo_complete_when_caller_future_dropped() {
     assert!(!studio_library::file(dir.path(), studio_library::Kind::Collections, "drop-neon").exists());
     assert!(files_under(&dir.path().join("studio").join("packs")).is_empty());
 }
+
+#[tokio::test]
+async fn read_http_head_rejects_incomplete_or_overlong_headers_and_accepts_split_reads() {
+    async fn send_and_read(chunks: Vec<Vec<u8>>) -> Option<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            for chunk in chunks {
+                sock.write_all(&chunk).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let _ = sock.shutdown().await;
+        });
+        let (mut server_sock, _) = listener.accept().await.unwrap();
+        let res = read_http_head(&mut server_sock).await;
+        client.await.unwrap();
+        res
+    }
+
+    assert_eq!(send_and_read(vec![b"GET /css2 HTTP/1.1\r\nHost: x\r\n".to_vec()]).await, None);
+    assert_eq!(send_and_read(vec![vec![b'a'; 4096]]).await, None);
+    let split = send_and_read(vec![b"GET /css2 HTTP/1.1\r\n".to_vec(), b"Host: x\r\n\r\n".to_vec()]).await;
+    assert_eq!(split.as_deref(), Some("GET /css2 HTTP/1.1\r\nHost: x\r\n\r\n"));
+}
