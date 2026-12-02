@@ -5,6 +5,21 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 3.8.5
+
+Steadier going live, and dialogs that no longer freeze.
+
+- **Going live**: a stream that started before Ferrocast had looked for it now reaches your
+  platforms. A platform that answers slowly no longer holds up starting or stopping your stream.
+- **No false warnings**: the bitrate and keyframe advice waits for steady readings, so one busy
+  moment doesn't raise it or clear it, and it starts fresh after a quality change.
+- **Bitrate limits on every encoder**: the room kept for your sound now also counts on Windows, and
+  at low bitrates too.
+- **CPU figure**: Stats shows a steady figure instead of jumping when several screens ask for it.
+- **Faster dialogs**: choosing themes and scenes no longer freezes on a Mac, and the scene tabs
+  always answer your click.
+- **Small windows**: the overlay editor fits a short window at once.
+
 ## 3.8.4
 
 A much lighter load on your graphics card while you stream, so frames don't drop when you look at
