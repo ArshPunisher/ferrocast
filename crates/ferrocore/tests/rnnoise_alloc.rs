@@ -4,22 +4,54 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
 
 struct Counting;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// Set on the test's own thread only while measuring. (Const-initialised: reading it allocates nothing.)
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
+struct CountGuard;
+
+impl CountGuard {
+    fn enter() -> Self {
+        COUNTED.with(|c| c.set(true));
+        compiler_fence(Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        COUNTED.with(|c| c.set(false));
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 // SAFETY: everything is handed straight to the system allocator, which upholds the contract; the
 // counter is an atomic add beside it.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the caller's layout, unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -28,7 +60,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if counted() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: as above.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -45,7 +79,8 @@ fn rnnoise_process_allocates_nothing() {
     f.install_plugin(Box::new(Rnnoise::new(100)));
     let (mut l, mut r) = (vec![0.3f32; 1000], vec![-0.2f32; 1000]);
     f.process([&mut l, &mut r]);
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let guard = CountGuard::enter();
     for i in 0..400 {
         for (k, v) in l.iter_mut().enumerate() {
             *v = ((i * 1000 + k) as f32 * 0.05).sin() * 0.9;
@@ -58,6 +93,8 @@ fn rnnoise_process_allocates_nothing() {
         let n = 100 + (i % 7) * 131;
         f.process([&mut l[..n], &mut r[..n]]);
     }
-    assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0, "audio-thread allocations");
+    drop(guard);
+    let after = ALLOCATIONS.load(Ordering::SeqCst);
+    assert_eq!(after - before, 0, "audio-thread allocations");
     assert_eq!(f.latency_frames(), 480);
 }
