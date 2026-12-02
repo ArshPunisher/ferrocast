@@ -13341,22 +13341,27 @@ mod tests {
                 outside_delays.push(d);
             }
         }
-        assert!(!stall_delays.is_empty(), "at least piece 100 must be fed while state is stalled");
-        assert!(!outside_delays.is_empty(), "pieces outside the stall must be present");
+        let Some(max_stall) = stall_delays.iter().copied().max() else {
+            panic!("at least piece 100 must be fed while state is stalled");
+        };
+        let Some(max_outside) = outside_delays.iter().copied().max() else {
+            panic!("pieces outside the stall must be present");
+        };
 
         let (median_all, _) = delay_stats(&mut all_delays);
-        let (median_outside, p95_outside) = delay_stats(&mut outside_delays);
-        let (median_stall, p95_stall) = delay_stats(&mut stall_delays);
         let slack = crate::sound_pump::PERIOD + Duration::from_millis(2);
         let max_median = Duration::from_millis(40);
         assert!(
-            median_stall <= median_outside + slack,
-            "stall {stall:?} median {median_stall:?} exceeded outside {median_outside:?} + {slack:?}"
+            max_stall <= max_outside + slack,
+            "stall {stall:?} max delay {max_stall:?} exceeded outside max {max_outside:?} + {slack:?}"
         );
-        assert!(
-            p95_stall <= p95_outside + slack,
-            "stall {stall:?} p95 {p95_stall:?} exceeded outside {p95_outside:?} + {slack:?}"
-        );
+        if stall >= Duration::from_secs(1) {
+            let cap = stall / 4;
+            assert!(
+                max_stall < cap,
+                "stall {stall:?} max delay {max_stall:?} was not under a quarter of stall ({cap:?})"
+            );
+        }
         assert!(
             median_all < max_median,
             "pump median delay {median_all:?} reached mixer starting wait ({max_median:?}) across run"
