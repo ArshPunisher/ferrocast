@@ -33,6 +33,10 @@ const RATE: u32 = 48_000;
 pub enum Which {
     /// A microphone by name (None, "" or "default": the system's).
     Input(Option<String>),
+    /// A microphone by its CoreAudio unique id (what AVFoundation calls its `uniqueID`): two
+    /// of the same make have the same name and different ids.
+    #[cfg(target_os = "macos")]
+    InputId(String),
     /// What the computer plays (Windows: the default speakers, as WASAPI loopback).
     Loopback,
     /// One app's sound, by its process id (its child processes too).
@@ -247,6 +251,14 @@ impl SoundIn {
         self.sound.pieces.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
     }
 
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> crate::sound_pump::SoundDrain {
+        let kept = Arc::clone(&self.sound);
+        crate::sound_pump::SoundDrain::at_48k(&self.sound, move || {
+            kept.pieces.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+        })
+    }
+
     /// Pieces received since the start: a microphone sends all the time, so a count that stops
     /// growing means it stopped.
     pub fn received(&self) -> u64 {
@@ -280,6 +292,10 @@ pub struct Heal {
     /// What the first sound was (leaves us out, its device), for while a restart is under way.
     first: (bool, Option<String>),
     slot: Mutex<Slot>,
+    #[cfg(test)]
+    heal_started: Arc<AtomicBool>,
+    #[cfg(test)]
+    dropped_on: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -294,22 +310,113 @@ struct Slot {
     before: u64,
 }
 
+thread_local! {
+    static OFF_THREAD_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Drop for Heal {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(tx) = self.dropped_on.get_mut().ok().and_then(Option::take) {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            let _ = tx.send(name);
+        }
+        if OFF_THREAD_DROP.with(std::cell::Cell::get) {
+            let slot = match self.slot.get_mut() {
+                Ok(s) => s,
+                Err(e) => e.into_inner(),
+            };
+            let old = slot.now.take();
+            let starting = slot.starting.take();
+            if old.is_some() || starting.is_some() {
+                crate::sound_pump::drop_off_thread((old, starting));
+            }
+        }
+    }
+}
+
+fn release_heal(h: Arc<Heal>) {
+    match Arc::try_unwrap(h) {
+        Ok(owned) => crate::sound_pump::drop_off_thread(owned),
+        Err(shared) => {
+            struct Reset(bool);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    OFF_THREAD_DROP.with(|f| f.set(self.0));
+                }
+            }
+            let prev = OFF_THREAD_DROP.with(|f| f.replace(true));
+            let _reset = Reset(prev);
+            drop(shared);
+        }
+    }
+}
+
 impl Heal {
     pub fn new(sound: SoundIn, which: Which, heals: bool) -> Self {
         let first = (sound.excludes_self(), sound.device_id().map(str::to_string));
-        Heal { which, heals, first, slot: Mutex::new(Slot { now: Some(sound), ..Slot::default() }) }
+        Heal {
+            which,
+            heals,
+            first,
+            slot: Mutex::new(Slot { now: Some(sound), ..Slot::default() }),
+            #[cfg(test)]
+            heal_started: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            dropped_on: Mutex::new(None),
+        }
+    }
+
+    /// What the sound pump takes the sound with (it also looks, each time, at whether the sound
+    /// must start again, as `take_sound` does). Holds a weak reference so dropping the capture
+    /// ends `Heal` at once and nothing restarts sound for it; any last-reference release goes to
+    /// `ferrocast-sound-drop` rather than dropping or joining on the pump thread.
+    pub fn sound_drain(self: &Arc<Self>) -> crate::sound_pump::SoundDrain {
+        self.sound_drain_with(|| {})
+    }
+
+    fn sound_drain_with(
+        self: &Arc<Self>,
+        after_upgrade: impl Fn() + Send + Sync + 'static,
+    ) -> crate::sound_pump::SoundDrain {
+        let heal = Arc::downgrade(self);
+        crate::sound_pump::SoundDrain::at_48k(self, move || {
+            let Some(h) = heal.upgrade() else {
+                return Vec::new();
+            };
+            after_upgrade();
+            let out = h.take_sound_inner(Some(&h));
+            release_heal(h);
+            out
+        })
     }
 
     /// Sound since the last call; first a look at whether it must start again.
     pub fn take_sound(&self) -> Vec<(Vec<f32>, u64)> {
+        self.take_sound_inner(None)
+    }
+
+    fn take_sound_inner(&self, owner: Option<&Arc<Self>>) -> Vec<(Vec<f32>, u64)> {
+        if owner.is_some_and(|h| Arc::strong_count(h) <= 1) {
+            return Vec::new();
+        }
         let Ok(mut slot) = self.slot.lock() else { return Vec::new() };
+        if owner.is_some_and(|h| Arc::strong_count(h) <= 1) {
+            return Vec::new();
+        }
         if self.heals {
-            self.tend(&mut slot, now_ns());
+            self.tend(&mut slot, now_ns(), owner);
+        }
+        if owner.is_some_and(|h| Arc::strong_count(h) <= 1) {
+            return Vec::new();
         }
         slot.now.as_ref().map(SoundIn::take_sound).unwrap_or_default()
     }
 
-    fn tend(&self, slot: &mut Slot, now: u64) {
+    fn tend(&self, slot: &mut Slot, now: u64, owner: Option<&Arc<Self>>) {
+        if owner.is_some_and(|h| Arc::strong_count(h) <= 1) {
+            return;
+        }
         if slot.starting.as_ref().is_some_and(JoinHandle::is_finished) {
             match slot.starting.take().map(JoinHandle::join) {
                 Some(Ok(Ok(s))) => {
@@ -330,6 +437,11 @@ impl Heal {
         }
         let stopped = slot.now.as_ref().is_none_or(|s| s.ended().is_some());
         if stopped && slot.starting.is_none() && now >= slot.next_try {
+            if owner.is_some_and(|h| Arc::strong_count(h) <= 1) {
+                return;
+            }
+            #[cfg(test)]
+            self.heal_started.store(true, Ordering::Release);
             let old = slot.now.take();
             if let Some(o) = &old {
                 slot.before += o.received();
@@ -382,10 +494,16 @@ fn retry_ns(n: u32) -> u64 {
 
 /// Notes why the sound stopped (the first reason is kept).
 fn fault(sound: &Kept, why: String) {
-    if let Ok(mut f) = sound.fault.lock()
-        && f.is_none()
-    {
-        *f = Some(why);
+    let first = sound.fault.lock().is_ok_and(|mut f| {
+        let first = f.is_none();
+        if first {
+            *f = Some(why);
+        }
+        first
+    });
+    // A device that stopped is looked at now by the watchdog, not at its next turn.
+    if first {
+        crate::engine::wake_watchdog();
     }
 }
 
@@ -425,6 +543,16 @@ fn open(which: &Which, sound: Pieces) -> Result<(cpal::Stream, Option<String>), 
             .ok()
             .and_then(|mut ds| ds.find(|d| d.description().is_ok_and(|x| x.to_string() == *name)))
             .ok_or_else(|| format!("the microphone \"{name}\" isn't connected"))?,
+        #[cfg(target_os = "macos")]
+        Which::InputId(uid) => host
+            .input_devices()
+            .ok()
+            .and_then(|mut ds| {
+                ds.find(|d| {
+                    d.id().is_ok_and(|i| i.to_string().split_once(':').is_some_and(|(_, id)| id == uid.as_str()))
+                })
+            })
+            .ok_or_else(|| "the microphone isn't connected".to_string())?,
         #[cfg(target_os = "windows")]
         Which::Process(_) => return Err("one app's sound doesn't come through cpal".into()),
     };
@@ -595,5 +723,138 @@ mod tests {
             Some("the computer's sound stopped"),
             "unexpected exit reports a fault so Heal/watchdog restarts desktop audio"
         );
+    }
+
+    #[test]
+    fn heal_drain_does_not_keep_dropped_capture_alive_or_restart_it() {
+        let gone = Which::Input(Some("ferrocast-test-no-such-device".into()));
+        let heal = Arc::new(Heal::new(faulted(), gone, true));
+        let weak = Arc::downgrade(&heal);
+        let drain = heal.sound_drain();
+        drop(heal);
+        assert_eq!(weak.strong_count(), 0, "the drain must not keep Heal alive after drop");
+        assert!(drain.take().is_empty(), "a dropped Heal yields nothing and never restarts");
+    }
+
+    type Queue = Arc<Mutex<Vec<(Vec<f32>, u64)>>>;
+
+    #[test]
+    fn in_flight_capture_drop_runs_off_the_sound_pump_thread() {
+        use std::sync::mpsc;
+
+        let (cap_release_tx, cap_release_rx) = mpsc::sync_channel::<()>(1);
+        let (cap_exited_tx, cap_exited_rx) = mpsc::sync_channel::<()>(1);
+        let thread = std::thread::Builder::new()
+            .name("fake-sound-in".into())
+            .spawn(move || {
+                let _ = cap_release_rx.recv();
+                let _ = cap_exited_tx.send(());
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sound = SoundIn {
+            sound: Arc::default(),
+            stop: Arc::default(),
+            thread: Some(thread),
+            excludes_self: false,
+            device_id: None,
+        };
+        let gone = Which::Input(Some("ferrocast-test-no-such-device".into()));
+        let heal = Arc::new(Heal::new(sound, gone, false));
+        let (drop_tx, drop_rx) = mpsc::sync_channel::<String>(1);
+        *heal.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(drop_tx);
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+        let armed = AtomicBool::new(true);
+        let entered_tx = Mutex::new(entered_tx);
+        let go_rx = Mutex::new(go_rx);
+        let drain = heal.sound_drain_with(move || {
+            if armed.swap(false, Ordering::AcqRel) {
+                if let Ok(tx) = entered_tx.lock() {
+                    let _ = tx.send(());
+                }
+                if let Ok(rx) = go_rx.lock() {
+                    let _ = rx.recv();
+                }
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let pump = crate::sound_pump::SoundPump::spawn(cmd_tx).unwrap_or_else(|e| panic!("{e}"));
+        let tx = pump.sender();
+        let q2: Queue = Arc::default();
+        let q2_c = Arc::clone(&q2);
+        let drain2 = crate::sound_pump::SoundDrain::at_48k(&q2, move || {
+            std::mem::take(&mut *q2_c.lock().unwrap_or_else(|e| e.into_inner()))
+        });
+        let mut link1 = None;
+        let mut link2 = None;
+        tx.link(1, &mut link1, drain, false, false, None);
+        tx.link(2, &mut link2, drain2, false, true, None);
+
+        // Wait until `ferrocast-sound` holds the upgraded `Arc<Heal>` inside `drain.take()`.
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+        drop(heal);
+        drop(link1);
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+
+        // While the fake capture thread is still blocked (any `SoundIn::drop` -> `join` would block),
+        // `ferrocast-sound` must keep servicing source 2 and offload `Heal` to `ferrocast-sound-drop`.
+        q2.lock().unwrap_or_else(|e| e.into_inner()).push((vec![0.4; 960], 1_000_000));
+        let cmd = cmd_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(cmd, crate::audio_thread::AudioCmd::AttachRing { id: 2, .. }));
+        assert_eq!(
+            drop_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}")),
+            "ferrocast-sound-drop"
+        );
+
+        cap_release_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+        cap_exited_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn in_flight_drain_after_capture_removal_does_nothing_and_does_not_heal() {
+        use std::sync::mpsc;
+
+        let gone = Which::Input(Some("ferrocast-test-no-such-device".into()));
+        let sound_in = faulted();
+        keep(&sound_in.sound, vec![vec![0.5; 2048]]);
+        let heal = Arc::new(Heal::new(sound_in, gone, true));
+        let healed = Arc::clone(&heal.heal_started);
+        let weak = Arc::downgrade(&heal);
+        let (drop_tx, drop_rx) = mpsc::sync_channel::<String>(1);
+        *heal.dropped_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(drop_tx);
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+        let entered_tx = Mutex::new(entered_tx);
+        let go_rx = Mutex::new(go_rx);
+        let drain = heal.sound_drain_with(move || {
+            if let Ok(tx) = entered_tx.lock() {
+                let _ = tx.send(());
+            }
+            if let Ok(rx) = go_rx.lock() {
+                let _ = rx.recv();
+            }
+        });
+
+        let handle = std::thread::Builder::new()
+            .name("test-pump".into())
+            .spawn(move || drain.take())
+            .unwrap_or_else(|e| panic!("{e}"));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
+
+        // Remove the capture owner while the drain is in flight after upgrading `Arc<Heal>`.
+        drop(heal);
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
+
+        let out = handle.join().unwrap_or_else(|_| panic!("drain thread panicked"));
+        assert!(out.is_empty(), "in-flight drain whose capture was removed must yield nothing");
+        assert!(!healed.load(Ordering::Acquire), "in-flight drain must not start healing after removal");
+        assert_eq!(
+            drop_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}")),
+            "ferrocast-sound-drop"
+        );
+        assert_eq!(weak.strong_count(), 0);
     }
 }

@@ -29,6 +29,10 @@ pub mod system;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod virtualcam;
+/// A web page drawn as a source, for `tests/web_minimised.rs` (not for use elsewhere).
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub mod web_probe;
 pub mod webfetch;
 // The virtual camera on Windows: Ferrocast Camera (DirectShow, and Windows 11's for every app).
 #[cfg(target_os = "windows")]
@@ -933,6 +937,16 @@ pub struct EngineStats {
     pub missed_render: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub missed_encode: u32,
+    /// Of `missed_render`, the frames missed because the loop was waiting for the graphics card.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub missed_gpu: u32,
+    /// How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s);
+    /// left out when this computer can't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_pct: Option<f64>,
+    /// Said when the card is nearly full (90% or more): what that costs and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_warning: Option<String>,
     /// Few-word explanation of why frames were missed or skipped, shown on Stats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed_reason: Option<String>,
@@ -951,6 +965,8 @@ pub struct MissedRecent {
     pub window_s: u32,
     /// Frames missed because drawing fell behind.
     pub render: u64,
+    /// Of `render`, the frames missed waiting for the graphics card.
+    pub gpu: u64,
     /// Frames missed while the encoders held the frame loop back.
     pub encode: u64,
     /// Frames an encoder left out (its queue was full).
@@ -975,6 +991,7 @@ impl From<ferrocore::miss_window::RecentMisses> for MissedRecent {
         Self {
             window_s: ferrocore::miss_window::WINDOW_S as u32,
             render: r.render,
+            gpu: r.gpu,
             encode: r.held,
             skipped: r.skipped,
             resize: r.resize,
@@ -989,10 +1006,19 @@ pub fn describe_missed_frames(
     missed_render: u32,
     missed_encode: u32,
     skipped_encode: u32,
+    missed_gpu: u32,
 ) -> (Option<String>, Option<String>) {
     let encode_total = missed_encode.saturating_add(skipped_encode);
     match (missed_render > 0, encode_total > 0) {
         (false, false) => (None, None),
+        // Most of the render misses waited for the graphics card: that is what to say.
+        (true, false) if missed_gpu.saturating_mul(2) >= missed_render => (
+            Some("waiting for the GPU".into()),
+            Some(format!(
+                "{missed_gpu} of {missed_render} missed frames waited for the graphics card. Use fewer or smaller \
+                 blurs and shadows, hide a preview, or lower the canvas size or frame rate."
+            )),
+        ),
         (true, false) => (
             Some("render fell behind".into()),
             Some(format!(
@@ -1022,6 +1048,19 @@ pub fn describe_missed_frames(
             )),
         ),
     }
+}
+
+/// The card's use (in %) at which Stats warns.
+pub const GPU_WARN_PCT: f64 = 90.0;
+
+/// What to say when the graphics card is nearly full (None below [`GPU_WARN_PCT`], or unknown).
+pub fn gpu_warning(gpu_pct: Option<f64>) -> Option<String> {
+    gpu_pct.filter(|p| *p >= GPU_WARN_PCT).map(|p| {
+        format!(
+            "The graphics card is {p:.0}% busy: frames can be missed. Close a preview, use fewer or smaller blurs \
+             and shadows, or lower the canvas size or frame rate."
+        )
+    })
 }
 
 /// How a source's picture looks now (`Stage::look`): for catching a black or frozen camera.
@@ -1442,16 +1481,26 @@ mod tests {
 
     #[test]
     fn missed_frame_reasons_explain_render_vs_encode_with_counts() {
-        assert_eq!(describe_missed_frames(0, 0, 0), (None, None));
-        let (r, d) = describe_missed_frames(42, 0, 0);
+        assert_eq!(describe_missed_frames(0, 0, 0, 0), (None, None));
+        let (r, d) = describe_missed_frames(42, 0, 0, 0);
         assert_eq!(r.as_deref(), Some("render fell behind"));
         assert!(d.as_deref().is_some_and(|s| s.contains("42 missed in render")), "{d:?}");
 
-        let (r, d) = describe_missed_frames(0, 7, 12);
+        let (r, d) = describe_missed_frames(0, 7, 12, 0);
         assert_eq!(r.as_deref(), Some("encoder fell behind"));
         assert!(d.as_deref().is_some_and(|s| s.contains("7 held") && s.contains("12 skipped")), "{d:?}");
 
-        let (r, d) = describe_missed_frames(5, 3, 2);
+        // Frames that waited for the card are said so (when most of the render misses did).
+        let (r, d) = describe_missed_frames(10, 0, 0, 7);
+        assert_eq!(r.as_deref(), Some("waiting for the GPU"));
+        assert!(d.as_deref().is_some_and(|s| s.contains("7 of 10")), "{d:?}");
+        let (r, _) = describe_missed_frames(10, 0, 0, 2);
+        assert_eq!(r.as_deref(), Some("render fell behind"), "a few waits among slow drawing");
+        assert_eq!(gpu_warning(None), None);
+        assert_eq!(gpu_warning(Some(89.4)), None);
+        assert!(gpu_warning(Some(93.0)).is_some_and(|w| w.contains("93% busy")));
+
+        let (r, d) = describe_missed_frames(5, 3, 2, 0);
         assert_eq!(r.as_deref(), Some("render and encoder fell behind"));
         assert!(
             d.as_deref().is_some_and(|s| s.contains("5 missed in render") && s.contains("5 missed or skipped")),

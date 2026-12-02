@@ -3518,3 +3518,207 @@ fn poll_spec_max_length_and_asyncapi_status_tts_stop_match_runtime() {
         "AsyncAPI tts_stop payload must document ids"
     );
 }
+
+#[tokio::test]
+async fn oversized_body_always_reads_413_over_real_socket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let r = start().await;
+    let payload = json!({ "text": "x".repeat(2 * 1024 * 1024), "platforms": "all" });
+    for attempt in 0..20 {
+        let res = r.post("/api/v1/chat/send", payload.clone()).await;
+        assert_eq!(
+            error_code(res).await,
+            (StatusCode::PAYLOAD_TOO_LARGE, "too_large".into()),
+            "attempt {attempt} must read 413 instead of TCP reset"
+        );
+    }
+
+    // Early 401 rejection while a 2 MB body is sent must also deliver the JSON error, not RST.
+    let unauth = r.client.post(format!("{}/api/v1/chat/send", r.base)).json(&payload).send().await.unwrap();
+    assert_eq!(error_code(unauth).await, (StatusCode::UNAUTHORIZED, "unauthorized".into()));
+
+    // Expect: 100-continue over a real socket must reject immediately with 413, not 100 Continue.
+    let mut sock = tokio::net::TcpStream::connect(r.base.strip_prefix("http://").unwrap()).await.unwrap();
+    let port = sock.peer_addr().unwrap().port();
+    let req = format!(
+        "POST /api/v1/chat/send HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Expect: 100-continue\r\n\r\n",
+        r.token,
+        2 * 1024 * 1024
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), sock.read_to_end(&mut resp))
+        .await
+        .expect("Expect: 100-continue oversized POST must complete promptly")
+        .unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 413 "), "expected immediate 413, got: {resp_str}");
+    assert!(resp_str.contains("\"too_large\""), "expected too_large body, got: {resp_str}");
+}
+
+#[tokio::test]
+async fn client_that_never_sends_body_releases_linger_task_within_limit() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine =
+        Engine::start_with_secrets(dir.path(), std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default()))
+            .await
+            .unwrap();
+    let gate = LingerGate::new();
+    let server =
+        serve_with_gate(engine, ServeOptions { port: 0, lan: false, dev_origins: vec![] }, gate.clone()).await.unwrap();
+    let token = server.sessions.desktop_token().to_string();
+    let headers = format!(
+        "POST /api/v1/chat/send HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        server.addr.port(),
+        2 * 1024 * 1024
+    );
+
+    // Silent client: sends headers for a 2 MB body, never sends body bytes, keeps socket open.
+    let idle_done = gate.finished.notified();
+    let mut silent = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    silent.write_all(headers.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(1), silent.read_to_end(&mut resp))
+        .await
+        .expect("413 + FIN must arrive without waiting for lingering close")
+        .unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 413 "), "expected 413 response, got: {resp_str}");
+    assert!(resp_str.contains("\"too_large\""), "expected too_large JSON body, got: {resp_str}");
+    tokio::time::timeout(LINGER_TOTAL_TIMEOUT, idle_done)
+        .await
+        .expect("silent client must not hold linger task past the idle/total limit");
+    assert_eq!(gate.started.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.permits.available_permits(), LINGER_MAX_CONCURRENT);
+    drop(silent);
+
+    // Trickling client: keeps resetting the 200 ms idle timer; must still be stopped at 1 s total.
+    let trickle_done = gate.finished.notified();
+    let mut trickle = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    trickle.write_all(headers.as_bytes()).await.unwrap();
+    let mut trickle_resp = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(1), trickle.read_to_end(&mut trickle_resp))
+        .await
+        .expect("413 + FIN must arrive immediately before trickled body")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&trickle_resp).starts_with("HTTP/1.1 413 "));
+    let writer = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            if trickle.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::time::timeout(LINGER_TOTAL_TIMEOUT + std::time::Duration::from_secs(1), trickle_done)
+        .await
+        .expect("trickling client must be dropped at the 1 s total limit");
+    writer.abort();
+    assert_eq!(gate.started.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.permits.available_permits(), LINGER_MAX_CONCURRENT);
+
+    // Saturated semaphore: when all 64 permits are taken, closing skips lingering and returns at once.
+    let held = gate.permits.acquire_many(LINGER_MAX_CONCURRENT as u32).await.unwrap();
+    let mut saturated = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    saturated.write_all(headers.as_bytes()).await.unwrap();
+    let mut sat_resp = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(1), saturated.read_to_end(&mut sat_resp))
+        .await
+        .expect("413 + FIN arrives even when linger permits are exhausted")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&sat_resp).starts_with("HTTP/1.1 413 "));
+    tokio::task::yield_now().await;
+    assert_eq!(gate.started.load(Ordering::SeqCst), 2, "must close immediately without spawning when saturated");
+    drop(held);
+    assert_eq!(gate.permits.available_permits(), LINGER_MAX_CONCURRENT);
+}
+
+#[tokio::test]
+async fn normal_request_and_websocket_are_unaffected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let r = start().await;
+    let ok = r.get("/api/v1/status").await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["setup_done"], false);
+
+    // Raw TCP request with Connection: close finishes normally (axum::serve leaves hyper's
+    // half_close=false, so a client cannot FIN before the async response is written).
+    let addr = r.base.strip_prefix("http://").unwrap();
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let port = sock.peer_addr().unwrap().port();
+    let req = format!(
+        "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        r.token
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), sock.read_to_end(&mut raw_resp)).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 200 "));
+    drop(sock);
+
+    // Keep-alive request followed by a clean client FIN while idle sets read_eof and closes cleanly.
+    let mut ka = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let ka_req =
+        format!("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\r\n", r.token);
+    ka.write_all(ka_req.as_bytes()).await.unwrap();
+    let mut ka_resp = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), ka.read(&mut chunk)).await.unwrap().unwrap();
+        assert!(n > 0, "unexpected EOF before response headers");
+        ka_resp.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = ka_resp.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&ka_resp[..header_end]);
+    assert!(head.starts_with("HTTP/1.1 200 "), "expected 200 response, got: {head}");
+    let content_len: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("content-length").then(|| val.trim().parse().ok()).flatten()
+        })
+        .expect("status response must carry Content-Length");
+    while ka_resp.len() < header_end + content_len {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), ka.read(&mut chunk)).await.unwrap().unwrap();
+        assert!(n > 0, "unexpected EOF before response body");
+        ka_resp.extend_from_slice(&chunk[..n]);
+    }
+    ka.shutdown().await.unwrap();
+    let mut tail = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), ka.read_to_end(&mut tail)).await.unwrap().unwrap();
+    assert!(tail.is_empty());
+
+    // WebSocket handshake, live frame delivery, and clean close stay unaffected.
+    let ws_base = r.base.replace("http://", "ws://");
+    let (mut live, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/api/v1/live?session={}", r.token)).await.unwrap();
+    assert_eq!(next_json(&mut live).await["type"], "hello");
+    assert_eq!(r.post("/api/v1/test", json!({ "kind": "follow" })).await.status(), StatusCode::ACCEPTED);
+    loop {
+        let frame = next_json(&mut live).await;
+        if frame["type"] == "event" {
+            assert_eq!(frame["data"]["kind"]["type"], "follow");
+            break;
+        }
+    }
+    live.close(None).await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(2), live.next()).await.is_ok());
+}

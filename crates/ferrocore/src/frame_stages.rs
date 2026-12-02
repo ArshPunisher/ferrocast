@@ -221,11 +221,14 @@ impl Timer {
         Self(std::time::Instant::now())
     }
 
-    /// Adds the time since the start to `stage` (in the running frame) and restarts.
-    pub fn lap(&mut self, stage: Stage) {
+    /// Adds the time since the start to `stage` (in the running frame) and restarts; the time
+    /// it added.
+    pub fn lap(&mut self, stage: Stage) -> Duration {
         let now = std::time::Instant::now();
-        add(stage, now.duration_since(self.0));
+        let took = now.duration_since(self.0);
+        add(stage, took);
         self.0 = now;
+        took
     }
 
     /// Adds the time since the start to `stage` in the running frame, once.

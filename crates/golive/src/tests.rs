@@ -826,22 +826,30 @@ fn a_blocking_call_on_the_senders_runtime_does_not_stop_the_stream() {
 
 /// Kick taking the stream and closing it at once (no multistreaming, 40 ms) has
 /// not shown that it works: the next refusal to connect is an ordinary failure, not a ten-minute wait.
+///
+/// It waits for the end state only. "Live" lasts about 40 ms, three times, and then never comes
+/// again (a refusal stays parked as `Failed`): a test that first waits for `Live` hangs for good
+/// if it is looked at a quarter of a second late, and a `watch` shows only the latest value.
 #[tokio::test]
 async fn a_stream_taken_and_closed_at_once_does_not_earn_the_long_wait() {
     let w = world().await;
     let l = free_listener().await;
     let dport = l.local_addr().unwrap().port();
-    let got = platform_that_drops(l, "k", Duration::from_millis(40)).await;
+    let _got = platform_that_drops(l, "k", Duration::from_millis(40)).await;
     let mut d = destination(dport, "k");
     d.id = "kick".into();
     d.retry = push::Retry { first: Duration::from_millis(20), max: Duration::from_millis(60), max_attempts: 3 };
     let mut health = start(&w, d);
     let _obs = Obs::publish(w.port, "live", OBS_KEY).await.unwrap();
-    state_is(&mut health, |s| *s == PushState::Live).await;
-    // Nothing listens any more after the first take.
-    drop(got);
     match state_is(&mut health, |s| matches!(s, PushState::Failed { .. })).await {
-        PushState::Failed { attempts, .. } => assert!(attempts <= 3, "{attempts}"),
+        PushState::Failed { attempts, refused, detail, .. } => {
+            assert!(attempts <= 3, "{attempts}");
+            // The way it ended: a stream that was taken and closed at once (this stands in for
+            // having seen it go `Live`), not a key that was refused before it ever went live.
+            assert!(refused);
+            let detail = detail.expect("it says why");
+            assert!(detail.contains("took the stream and closed it at once"), "{detail}");
+        }
         s => panic!("{s:?}"),
     }
 }

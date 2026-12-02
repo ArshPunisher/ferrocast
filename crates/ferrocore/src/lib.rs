@@ -76,6 +76,7 @@ mod sleep;
 /// Sound in through cpal: microphones, and the computer's own sound (Windows).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod sound_in;
+pub mod sound_pump;
 pub mod source;
 mod transform;
 pub mod video;

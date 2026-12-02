@@ -4678,7 +4678,11 @@ impl Stage {
         // If `missed_render + missed_encode` hasn't covered legacy lagged counts, count remainder as render.
         let accounted = missed_render.saturating_add(missed_encode);
         let missed_render = missed_render.saturating_add(lagged.saturating_sub(accounted));
-        let (missed_reason, missed_detail) = crate::describe_missed_frames(missed_render, missed_encode, skipped);
+        let missed_gpu = s.missed_gpu.min(u64::from(missed_render)) as u32;
+        let (missed_reason, missed_detail) =
+            crate::describe_missed_frames(missed_render, missed_encode, skipped, missed_gpu);
+        // Asked only while an engine runs (a stopped Studio has nothing to say about the card).
+        let gpu_pct = self.engine.borrow().is_some().then(crate::system::gpu_percent).flatten();
         crate::EngineStats {
             cpu,
             fps: self.fps_now(s.frames, s.skipped, std::time::Instant::now()),
@@ -4703,6 +4707,9 @@ impl Stage {
             encoding_ms: s.encoding_us / 1000,
             missed_render,
             missed_encode,
+            missed_gpu,
+            gpu_pct,
+            gpu_warning: crate::gpu_warning(gpu_pct),
             missed_reason,
             missed_detail,
             missed_recent,
@@ -12097,6 +12104,32 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn poll_until<T>(mut read: impl FnMut() -> T, mut ready: impl FnMut(&T) -> bool) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut value = read();
+        while !ready(&value) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            value = read();
+        }
+        value
+    }
+
+    /// Waits for async opens to settle and for the render loop to publish a fresh `Shown`
+    /// snapshot afterwards, so `now_or_last` readers see the updated camera state even on
+    /// `WouldBlock`.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn wait_camera_published(engine: &ferrocore::engine::Engine) {
+        assert_eq!(poll_until(|| engine.opening(), |n| *n == 0), 0, "camera open did not settle before timeout");
+        let before = engine.stats();
+        let published =
+            poll_until(|| engine.stats(), |st| st.frames > before.frames || st.recovered > before.recovered);
+        assert!(
+            published.frames > before.frames || published.recovered > before.recovered,
+            "engine frame loop did not publish a snapshot before timeout"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn waiting_camera_reports_waiting_status_instead_of_no_picture() {
         let (cam_kind, cam_key) = ferrocore::obs::native_camera_kind_and_key();
@@ -12123,19 +12156,25 @@ mod tests {
         let s = ok(Stage::load(Canvas { width: 320, height: 180, fps: 30 }, &doc, "Main"));
         // Trigger engine load and let any initial async probe finish before reopening.
         let Ok(e) = s.engine() else { return };
-        while e.engine.opening() > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        assert_eq!(poll_until(|| e.engine.opening(), |n| *n == 0), 0, "initial camera open did not settle");
         // Warm second reopen guarantees synchronous open failure reaches waiting camera path.
         s.edit(|_| ());
-        while e.engine.opening() > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(
-            s.camera_status("iPhone Cam").map(|st| (st.state, st.message)),
-            Some(("waiting", Some("Waiting for the camera")))
+        wait_camera_published(&e.engine);
+        let status = poll_until(
+            || s.camera_status("iPhone Cam").map(|st| (st.state, st.message)),
+            |st| *st == Some(("waiting", Some("Waiting for the camera"))),
         );
-        let problems = s.capture_problems();
+        assert_eq!(status, Some(("waiting", Some("Waiting for the camera"))));
+        let problems = poll_until(
+            || s.capture_problems(),
+            |problems| {
+                assert!(
+                    !problems.iter().any(|p| p.source == "iPhone Cam" && p.problem == "no_picture"),
+                    "must not classify waiting camera as dead no_picture: {problems:?}"
+                );
+                problems.iter().any(|p| p.source == "iPhone Cam" && p.kind == cam_kind && p.problem == "waiting")
+            },
+        );
         assert!(
             problems.iter().any(|p| p.source == "iPhone Cam" && p.kind == cam_kind && p.problem == "waiting"),
             "expected waiting problem, got {problems:?}"
@@ -12326,10 +12365,8 @@ mod tests {
         let mut cam_settings = serde_json::Map::new();
         cam_settings.insert(cam_key.to_string(), serde_json::Value::String("fc-missing-cam-h5".into()));
         let cam = ok(s.add_source("Main", cam_kind, "MissingCam", &serde_json::Value::Object(cam_settings), false));
-        while e.engine.opening() > 0 {
-            std::thread::yield_now();
-        }
-        assert!(!super::should_wait_for_item_picture(&e.engine, "MissingCam"));
+        wait_camera_published(&e.engine);
+        assert!(!poll_until(|| super::should_wait_for_item_picture(&e.engine, "MissingCam"), |wait| !*wait));
         let cam_job = ok(s.screenshot_item_job_for(Some("MissingCam"), "Main", cam.id));
         assert!(std::thread::spawn(cam_job).join().unwrap().is_err());
     }
@@ -12360,18 +12397,12 @@ mod tests {
         let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
         let Ok(e) = s.engine() else { return };
         ok(s.add_source("Main", cam_kind, "WaitingCam", &Value::Object(settings), false));
-        while e.engine.opening() > 0 {
-            std::thread::yield_now();
-        }
-        // The engine shows its camera states to other threads once its frame loop has noted them;
-        // a busy runner (Windows CI) can take a while, so wait for it instead of reading once.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while s.matching_camera_wait(cam_kind, cam_key, &val) != super::MatchingCameraWait::WaitingWithoutSession
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(s.matching_camera_wait(cam_kind, cam_key, &val), super::MatchingCameraWait::WaitingWithoutSession);
+        wait_camera_published(&e.engine);
+        let wait = poll_until(
+            || s.matching_camera_wait(cam_kind, cam_key, &val),
+            |w| *w == super::MatchingCameraWait::WaitingWithoutSession,
+        );
+        assert_eq!(wait, super::MatchingCameraWait::WaitingWithoutSession);
         assert_eq!(
             s.matching_camera_wait(cam_kind, cam_key, &Value::String("other-cam".into())),
             super::MatchingCameraWait::LiveOrAbsent

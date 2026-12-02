@@ -1253,6 +1253,14 @@ impl ScreenCapture {
         self.shared.sound.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default()
     }
 
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        let shared = Arc::clone(&self.shared);
+        Some(crate::sound_pump::SoundDrain::at_48k(&self.shared, move || {
+            shared.sound.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default()
+        }))
+    }
+
     /// ScreenCaptureKit sets `excludesCurrentProcessAudio = true`, so captured sound excludes
     /// Ferrocast's own monitor playback.
     pub fn excludes_self_audio(&self) -> bool {

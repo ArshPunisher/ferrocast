@@ -18,7 +18,7 @@ use crate::{AvError, Picture};
 /// Sound kept before it's taken (about 5 s of 1024-frame pieces).
 const MAX_SOUND: usize = 240;
 /// Frames of sound per piece.
-const PIECE: usize = 1024;
+pub(crate) const PIECE: usize = 1024;
 /// How far ahead the media reader decodes (matches macOS AVFoundation reader).
 const AHEAD_NS: u64 = 300_000_000;
 /// Buffered video frames kept at most.
@@ -378,6 +378,20 @@ enum Out {
     Sound,
 }
 
+fn read_sound(s: &Shared, mut stdout: impl Read) {
+    let mut buf = vec![0u8; PIECE * 2 * 4];
+    while !s.stop.load(Ordering::Acquire) && stdout.read_exact(&mut buf).is_ok() {
+        let pcm: Vec<f32> = buf.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        if let Ok(mut q) = s.sound.lock() {
+            q.push_back((pcm, now_ns()));
+            while q.len() > MAX_SOUND {
+                q.pop_front();
+            }
+        }
+        s.frames.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl Reader {
     fn start(ffmpeg: &Path, input: &[String], out: Out, fps: u32, shared: Arc<Shared>) -> Result<Self, AvError> {
         let mut cmd = Command::new(ffmpeg);
@@ -438,18 +452,7 @@ impl Reader {
                             s.frames.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Out::Sound => {
-                        let mut buf = vec![0u8; PIECE * 2 * 4];
-                        while !s.stop.load(Ordering::Acquire) && stdout.read_exact(&mut buf).is_ok() {
-                            let pcm: Vec<f32> = buf.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                            if let Ok(mut q) = s.sound.lock() {
-                                q.push_back((pcm, now_ns()));
-                                while q.len() > MAX_SOUND {
-                                    q.pop_front();
-                                }
-                            }
-                        }
-                    }
+                    Out::Sound => read_sound(&s, stdout),
                 }
                 s.ended.store(true, Ordering::Release);
             })
@@ -487,6 +490,26 @@ impl LiveSound {
     /// Sound since the last call, oldest first.
     pub fn take_sound(&self) -> Vec<(Vec<f32>, u64)> {
         self.0.shared.sound.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> crate::sound_pump::SoundDrain {
+        let shared = Arc::clone(&self.0.shared);
+        crate::sound_pump::SoundDrain::at_48k(&self.0.shared, move || {
+            shared.sound.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+        })
+    }
+
+    /// Sound pieces received since the start.
+    pub fn received(&self) -> u64 {
+        self.0.shared.frames.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_pcm_stream_for_test(bytes: &[u8]) -> Self {
+        let shared = Arc::new(Shared::default());
+        read_sound(&shared, bytes);
+        LiveSound(Reader { child: None, threads: Vec::new(), shared })
     }
 
     /// FFmpeg stopped (the device went), and its last words.
@@ -2439,5 +2462,20 @@ mod tests {
                 .to_picture()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn live_sound_counts_received_pieces_and_ignores_incomplete_tail() {
+        let empty = LiveSound::from_pcm_stream_for_test(&[]);
+        assert_eq!(empty.received(), 0);
+        assert!(empty.take_sound().is_empty());
+
+        let one_piece_bytes = PIECE * 2 * 4;
+        let stream = vec![0u8; one_piece_bytes * 2 + 12];
+        let sound = LiveSound::from_pcm_stream_for_test(&stream);
+        assert_eq!(sound.received(), 2);
+        assert_eq!(sound.take_sound().len(), 2);
+        // Count persists after taking buffered audio.
+        assert_eq!(sound.received(), 2);
     }
 }

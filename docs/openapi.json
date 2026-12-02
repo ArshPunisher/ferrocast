@@ -3531,6 +3531,18 @@
               "missed_encode": {
                 "type": "integer"
               },
+              "missed_gpu": {
+                "type": "integer",
+                "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0."
+              },
+              "gpu_pct": {
+                "type": "number",
+                "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling."
+              },
+              "gpu_warning": {
+                "type": "string",
+                "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise."
+              },
               "missed_reason": {
                 "type": [
                   "string",
@@ -3554,6 +3566,10 @@
                   "render": {
                     "description": "Frames missed because drawing fell behind.",
                     "type": "integer"
+                  },
+                  "gpu": {
+                    "type": "integer",
+                    "description": "Of render, the frames missed waiting for the graphics card."
                   },
                   "resize": {
                     "description": "Of render + encode, the frames missed while a window or divider was being resized.",
@@ -3916,7 +3932,7 @@
     "description": "Authenticate using a dashboard pairing token or a scoped local API key (`Authorization: Bearer fc_key_...`). Keys are hashed with SHA-256, rate-limited (120 req/min default), audited without storing the secret, and never permitted on PC-only secret, account, plugin, diagnostics, or key-management endpoints.",
     "summary": "Loopback HTTP API exposed by the local Ferrocast engine and desktop daemon.",
     "title": "Ferrocast Local REST API",
-    "version": "3.8.5"
+    "version": "3.8.6"
   },
   "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
   "openapi": "3.1.0",

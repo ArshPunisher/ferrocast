@@ -3786,6 +3786,9 @@ fn studio_stats_schemas() -> Map<String, Value> {
                         "encoding_ms": { "type": "integer" },
                         "missed_render": { "type": "integer" },
                         "missed_encode": { "type": "integer" },
+                        "missed_gpu": { "type": "integer", "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0." },
+                        "gpu_pct": { "type": "number", "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling." },
+                        "gpu_warning": { "type": "string", "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise." },
                         "missed_reason": { "type": ["string", "null"] },
                         "missed_detail": { "type": ["string", "null"] },
                         "missed_recent": {
@@ -3794,6 +3797,7 @@ fn studio_stats_schemas() -> Map<String, Value> {
                             "properties": {
                                 "window_s": { "type": "integer", "description": "How many seconds this covers (60)." },
                                 "render": { "type": "integer", "description": "Frames missed because drawing fell behind." },
+                                "gpu": { "type": "integer", "description": "Of render, the frames missed waiting for the graphics card." },
                                 "encode": { "type": "integer", "description": "Frames missed while the encoders held the frame loop back." },
                                 "skipped": { "type": "integer", "description": "Frames an encoder left out (its queue was full)." },
                                 "resize": { "type": "integer", "description": "Of render + encode, the frames missed while a window or divider was being resized." },
@@ -3956,7 +3960,7 @@ fn build_asyncapi() -> Value {
                     "status": live_message("status", "Connector and OBS health snapshots.", "read_only, chat, alerts, studio_control, go_live", json!({ "type": "object", "properties": { "connectors": { "type": "object" }, "viewers": { "type": "object", "additionalProperties": { "type": ["integer", "null"] } } } })),
                     "queue": live_message("queue", "Alert queue snapshot (active/paused/muted/pending count).", "read_only, alerts", json!({ "type": "object" })),
                     "event": live_message("event", "Normalized stream event (follow, sub, gift_sub, tip, bits, raid, chat_message, etc.).", "read_only; chat (chat/mod kinds); alerts (stream events)", json!({ "type": "object", "properties": { "id": { "type": "string" }, "platform": { "type": "string" }, "kind": { "type": "object" } } })),
-                    "notice": live_message("notice", "Engine status notice or panic warning (`account:*` notices suppressed for API keys).", "read_only, alerts, studio_control, go_live (chat sees panic only)", json!({ "type": "object", "properties": { "level": { "type": "string" }, "message": { "type": "string" }, "key": { "type": ["string", "null"] } } })),
+                    "notice": live_message("notice", "Engine status notice or panic warning (`account:*` notices suppressed for API keys); key `mic-link` says a live microphone disconnected or came back.", "read_only, alerts, studio_control, go_live (chat sees panic only)", json!({ "type": "object", "properties": { "level": { "type": "string" }, "message": { "type": "string" }, "key": { "type": ["string", "null"] } } })),
                     "goals": live_message("goals", "Updated stream goals array.", "read_only, alerts", json!({ "type": "array" })),
                     "links": live_message("links", "Updated \"My links\" and resolved overlay link state.", "read_only, alerts, settings", json!({ "type": "object" })),
                     "held": live_message("held", "Message/event held by safety filters (`{ event_id, reason }`).", "read_only, chat", json!({ "type": "object" })),

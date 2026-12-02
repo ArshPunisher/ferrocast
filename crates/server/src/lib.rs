@@ -3,6 +3,10 @@
 //! Serves the dashboard at `/app`, its API at `/api/v1`, overlays at `/o/<token>/`, all on
 //! 127.0.0.1 by default. The desktop window and a paired browser use exactly the same API.
 
+// The API's own description (`spec.rs`) is one large `json!` literal, and the Stats reply's part
+// of it has grown past the default depth.
+#![recursion_limit = "256"]
+
 mod assets;
 mod auth;
 mod error;
@@ -13,18 +17,26 @@ mod routes;
 pub mod spec;
 mod ws;
 
+use std::convert::Infallible;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::serve::{IncomingStream, Listener};
 use ferrocast_engine::Engine;
 use ferrocast_engine::api_keys::ApiKeyAuth;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use auth::Sessions;
 pub use error::ApiError;
@@ -157,8 +169,215 @@ where
     unreachable!("the last round returns")
 }
 
+/// Maximum number of connections simultaneously lingering after an early close.
+const LINGER_MAX_CONCURRENT: usize = 64;
+const LINGER_TOTAL_TIMEOUT: Duration = Duration::from_secs(1);
+const LINGER_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Debug)]
+struct LingerGate {
+    permits: Arc<Semaphore>,
+    #[cfg(test)]
+    started: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    finished: Arc<tokio::sync::Notify>,
+}
+
+impl LingerGate {
+    fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(LINGER_MAX_CONCURRENT)),
+            #[cfg(test)]
+            started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            finished: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LingeringListener {
+    inner: TcpListener,
+    gate: LingerGate,
+}
+
+impl Listener for LingeringListener {
+    type Io = LingeringStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = Listener::accept(&mut self.inner).await;
+        (LingeringStream::new(stream, self.gate.clone()), addr)
+    }
+
+    #[inline]
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Listener::local_addr(&self.inner)
+    }
+}
+
+/// Adapts `IntoMakeServiceWithConnectInfo<Router, SocketAddr>` for `LingeringListener` because
+/// Rust's orphan rules forbid implementing `Connected<IncomingStream<'_, LingeringListener>>`
+/// for `SocketAddr` outside `axum`.
+#[derive(Clone, Debug)]
+struct ConnectInfoMakeService(IntoMakeServiceWithConnectInfo<Router, SocketAddr>);
+
+impl<'a> tower::Service<IncomingStream<'a, LingeringListener>> for ConnectInfoMakeService {
+    type Response = <IntoMakeServiceWithConnectInfo<Router, SocketAddr> as tower::Service<SocketAddr>>::Response;
+    type Error = Infallible;
+    type Future = <IntoMakeServiceWithConnectInfo<Router, SocketAddr> as tower::Service<SocketAddr>>::Future;
+
+    #[inline]
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        tower::Service::<SocketAddr>::poll_ready(&mut self.0, cx)
+    }
+
+    #[inline]
+    fn call(&mut self, stream: IncomingStream<'a, LingeringListener>) -> Self::Future {
+        tower::Service::<SocketAddr>::call(&mut self.0, *stream.remote_addr())
+    }
+}
+
+#[derive(Debug)]
+struct LingeringStream {
+    inner: Option<TcpStream>,
+    gate: LingerGate,
+    read_eof: bool,
+    wrote_any: bool,
+}
+
+impl LingeringStream {
+    fn new(stream: TcpStream, gate: LingerGate) -> Self {
+        Self { inner: Some(stream), gate, read_eof: false, wrote_any: false }
+    }
+
+    fn poll_write_inner(
+        &mut self,
+        f: impl FnOnce(Pin<&mut TcpStream>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let Some(stream) = self.inner.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed")));
+        };
+        let poll = f(Pin::new(stream));
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.wrote_any = true;
+        }
+        poll
+    }
+}
+
+impl AsyncRead for LingeringStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(stream) = this.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let had_space = buf.remaining() > 0;
+        let before = buf.filled().len();
+        let poll = Pin::new(stream).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll
+            && had_space
+            && buf.filled().len() == before
+        {
+            this.read_eof = true;
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for LingeringStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_inner(|s| s.poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_inner(|s| s.poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(stream) = self.get_mut().inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(stream) = self.get_mut().inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        Pin::new(stream).poll_shutdown(cx)
+    }
+}
+
+impl Drop for LingeringStream {
+    /// RFC 9112 §9.6 lingering close: closing a socket with unread request bytes triggers a TCP
+    /// RST that can wipe out an early response (e.g. 401/403/413/415/429) before the peer reads
+    /// it. Send FIN and drain unread input briefly when a permit is free; otherwise close at once.
+    fn drop(&mut self) {
+        if !self.wrote_any || self.read_eof {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(permit) = self.gate.permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let Some(stream) = self.inner.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let gate = self.gate.clone();
+        #[cfg(test)]
+        gate.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        handle.spawn(async move {
+            linger_close(stream, permit).await;
+            #[cfg(test)]
+            gate.finished.notify_waiters();
+        });
+    }
+}
+
+async fn linger_close(mut stream: TcpStream, _permit: OwnedSemaphorePermit) {
+    let _ = stream.shutdown().await;
+    let mut buf = [0u8; 4096];
+    let now = tokio::time::Instant::now();
+    let total = tokio::time::sleep_until(now + LINGER_TOTAL_TIMEOUT);
+    let idle = tokio::time::sleep_until(now + LINGER_IDLE_TIMEOUT);
+    tokio::pin!(total);
+    tokio::pin!(idle);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut total => break,
+            _ = &mut idle => break,
+            res = stream.read(&mut buf) => match res {
+                Ok(0) => break,
+                Ok(_) => idle.as_mut().reset(tokio::time::Instant::now() + LINGER_IDLE_TIMEOUT),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// Binds and starts serving. Tries `opts.port`, then the next 20 ports.
 pub async fn serve(engine: Engine, opts: ServeOptions) -> std::io::Result<Server> {
+    serve_with_gate(engine, opts, LingerGate::new()).await
+}
+
+async fn serve_with_gate(engine: Engine, opts: ServeOptions, gate: LingerGate) -> std::io::Result<Server> {
     let ip = if opts.lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
     // About 20 s of patience for a computer short of network buffers (os error 55) before giving up.
     let listener = bind_listener(ip, opts.port, 12, Duration::from_millis(250), TcpListener::bind).await?;
@@ -178,8 +397,10 @@ pub async fn serve(engine: Engine, opts: ServeOptions) -> std::io::Result<Server
     engine.set_remote_handler(remote::handler(app.clone(), engine.clone(), addr.port()));
     // The obs-websocket server, when the owner switched it on.
     engine.start_obsws();
+    let listener = LingeringListener { inner: listener, gate };
+    let make = ConnectInfoMakeService(app.into_make_service_with_connect_info::<SocketAddr>());
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
+        if let Err(e) = axum::serve(listener, make).await {
             tracing::error!(error = %e, "the local server stopped");
         }
     });

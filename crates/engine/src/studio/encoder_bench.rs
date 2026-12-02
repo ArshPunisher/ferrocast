@@ -2732,6 +2732,8 @@ mod tests {
         settings_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
         /// How many `settings()` calls have reached the barrier (waiting there or released).
         settings_at_barrier: AtomicUsize,
+        /// How many `stats()` calls have run (lets tests confirm a background watcher poll ran).
+        stats_count: AtomicU64,
     }
 
     impl Default for BenchMockHost {
@@ -2750,6 +2752,7 @@ mod tests {
                 delay_drain_val: Mutex::new(None),
                 settings_barrier: Mutex::new(None),
                 settings_at_barrier: AtomicUsize::new(0),
+                stats_count: AtomicU64::new(0),
             }
         }
     }
@@ -2802,6 +2805,7 @@ mod tests {
             Ok(Value::Null)
         }
         async fn stats(&self) -> Result<Value, String> {
+            self.stats_count.fetch_add(1, Ordering::SeqCst);
             if let Some(res) = self.stats_override.lock().unwrap().clone() {
                 return res;
             }
@@ -2910,12 +2914,31 @@ mod tests {
         }
     }
 
+    /// Waits until `Instant::now() >= deadline`, measured against the real deadline rather than
+    /// assuming a fixed sleep duration.
+    async fn wait_past(what: &str, deadline: Instant) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            tokio::time::sleep(rem).await;
+        }
+        wait_for(what, || Instant::now() >= deadline).await;
+    }
+
     /// Reads the Applied state's watcher fields (false when nothing is applied).
     fn watch_state(engine: &Engine, read: impl Fn(&AppliedInner) -> bool) -> bool {
         let slot = engine.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner());
         match &slot.state {
             MachineState::Applied(a) => read(a),
             _ => false,
+        }
+    }
+
+    /// Reads timing/deadline fields from the current Applied state (panics if not Applied).
+    fn applied_timing<T>(engine: &Engine, read: impl FnOnce(&AppliedInner, BenchTiming) -> T) -> T {
+        let slot = engine.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner());
+        match &slot.state {
+            MachineState::Applied(a) => read(a, slot.timing),
+            other => panic!("expected Applied state, got {other:?}"),
         }
     }
 
@@ -3071,16 +3094,25 @@ mod tests {
         assert!(kept.confirmed);
 
         // Live stream starts cleanly with 0 encoder drops; watch timer starts now and completes cleanly.
+        let confirm_deadline = applied_timing(&engine, |a, _| a.confirm_deadline);
         host.streaming.store(true, Ordering::Relaxed);
-        // Wait past fast confirm_timeout (180 ms) — still not rolled back because Keep was clicked.
-        tokio::time::sleep(Duration::from_millis(240)).await;
+        // Wait past the real confirm_deadline and confirm the watcher polled past it — still not
+        // rolled back because Keep was clicked.
+        wait_past("the confirm timeout to pass", confirm_deadline).await;
+        let polls_after_confirm = host.stats_count.load(Ordering::SeqCst);
+        wait_for("the watcher to poll past confirm_deadline", || {
+            host.stats_count.load(Ordering::SeqCst) >= polls_after_confirm + 2
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         assert_eq!(host.settings.lock().unwrap().video_kbps, 6000);
         assert_eq!(host.settings.lock().unwrap().fps, 60);
 
-        // Wait past watch_window (400 ms total) — finishes cleanly.
-        tokio::time::sleep(Duration::from_millis(240)).await;
+        // Wait for watch_window (400 ms) to finish cleanly.
+        wait_for("the watch window to finish", || engine.auto_config_status().state == AutoConfigStateKind::Idle).await;
         assert_eq!(engine.auto_config_status().state, AutoConfigStateKind::Idle);
         assert_eq!(host.settings.lock().unwrap().video_kbps, 6000);
+        assert_eq!(host.settings.lock().unwrap().fps, 60);
     }
 
     #[tokio::test]
@@ -3129,7 +3161,10 @@ mod tests {
             .unwrap();
         assert_eq!(host.settings.lock().unwrap().video_kbps, 8000);
 
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        wait_for("the confirm timeout to auto-roll back", || {
+            engine.auto_config_status().state == AutoConfigStateKind::RolledBack
+        })
+        .await;
         let status = engine.auto_config_status();
         assert_eq!(status.state, AutoConfigStateKind::RolledBack);
         assert_eq!(status.rollback_trigger, Some(RollbackTrigger::Timeout));
@@ -3212,8 +3247,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(running.state, AutoConfigStateKind::Running);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let cancelled = engine.auto_config_cancel().await;
+        wait_for("the benchmark to start encoding", || {
+            let st = engine.auto_config_status();
+            (st.phase == Some(AutoConfigPhase::Encoding) && home_dir.join("auto-config-tmp").exists())
+                || st.state != AutoConfigStateKind::Running
+        })
+        .await;
+        let cancelled = within("mid-run benchmark cancel", engine.auto_config_cancel()).await;
         assert_eq!(cancelled.state, AutoConfigStateKind::Idle);
         assert!(!home_dir.join("auto-config-tmp").exists(), "temp folder cleaned after cancel");
 
@@ -3229,14 +3269,11 @@ mod tests {
             .unwrap();
         assert_eq!(start.state, AutoConfigStateKind::Running);
 
-        let mut final_view = engine.auto_config_status();
-        for _ in 0..200 {
-            if final_view.state != AutoConfigStateKind::Running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            final_view = engine.auto_config_status();
-        }
+        wait_for("the real Mac benchmark to finish", || {
+            engine.auto_config_status().state != AutoConfigStateKind::Running
+        })
+        .await;
+        let final_view = engine.auto_config_status();
         assert_eq!(final_view.state, AutoConfigStateKind::Done, "{:?}", final_view.error);
         assert!(!final_view.candidates.is_empty(), "must test at least one encoder candidate");
         assert!(final_view.picked.is_some(), "must pick a recommended config");
@@ -3349,16 +3386,26 @@ mod tests {
                 .await
         });
 
-        // Wait briefly so `bench_handle` reaches the `host.settings()` barrier if it unlocked `output_gate`.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait until `bench_handle` reaches the `host.settings()` barrier (holding `output_gate`).
+        wait_for("the benchmark task to reach host.settings()", || {
+            host.settings_at_barrier.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        let rec_started = Arc::new(AtomicBool::new(false));
+        let rec_started_flag = rec_started.clone();
         let e_rec = engine.clone();
-        let rec_handle = tokio::spawn(async move { e_rec.studio_record(true).await });
+        let rec_handle = tokio::spawn(async move {
+            rec_started_flag.store(true, Ordering::Release);
+            e_rec.studio_record(true).await
+        });
 
-        // Give `rec_handle` a chance to contend on the lock/settings barrier, then release barrier.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait until `rec_handle` enters `studio_record(true)` (contending on `output_gate`, or
+        // hitting the barrier if there were a TOCTOU bug), then release the barrier.
+        wait_for("the record task to enter studio_record(true)", || rec_started.load(Ordering::Acquire)).await;
         *host.settings_barrier.lock().unwrap() = None;
-        // Release whichever task(s) are waiting on the 2-party barrier without deadlocking if serialized.
-        let _ = tokio::time::timeout(Duration::from_millis(100), barrier.wait()).await;
+        if host.settings_at_barrier.load(Ordering::SeqCst) == 1 {
+            within("the parked benchmark task to be released", barrier.wait()).await;
+        }
 
         let bench_res = within("the benchmark task", bench_handle).await.unwrap();
         let rec_res = within("the record task", rec_handle).await.unwrap();
@@ -3366,7 +3413,7 @@ mod tests {
             !(bench_res.is_ok() && rec_res.is_ok()),
             "TOCTOU race: both benchmark ({bench_res:?}) and studio_record(true) ({rec_res:?}) succeeded!"
         );
-        let _ = engine.auto_config_cancel().await;
+        let _ = within("benchmark cancel after TOCTOU test", engine.auto_config_cancel()).await;
     }
 
     #[tokio::test]
@@ -3392,17 +3439,19 @@ mod tests {
         assert_eq!(running.state, AutoConfigStateKind::Running);
 
         // Wait until the worker enters the simulated encoder session.
-        for _ in 0..40 {
-            if session_alive.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for("the worker to enter the simulated encoder session", || session_alive.load(Ordering::Acquire)).await;
         assert!(session_alive.load(Ordering::Acquire), "worker should hold encoder session");
 
         let e_cancel = engine.clone();
         let cancel_task = tokio::spawn(async move { e_cancel.auto_config_cancel().await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_for("auto_config_cancel to enter teardown wait", || {
+            let slot = engine.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner());
+            match &slot.state {
+                MachineState::Running(r) => r.cancelling,
+                _ => true,
+            }
+        })
+        .await;
         assert_eq!(
             engine.auto_config_status().state,
             AutoConfigStateKind::Running,
@@ -3413,7 +3462,7 @@ mod tests {
             "outputs must still be blocked while worker session is tearing down"
         );
 
-        let cancelled = cancel_task.await.unwrap();
+        let cancelled = within("auto_config_cancel to finish after teardown", cancel_task).await.unwrap();
         assert_eq!(cancelled.state, AutoConfigStateKind::Idle);
         assert!(
             !session_alive.load(Ordering::Acquire),
@@ -3470,8 +3519,15 @@ mod tests {
 
         // 1. Offline preview lags + waiting past watch_window offline must NOT expire the live watch
         // or roll back settings before the stream starts.
+        let offline_deadline = applied_timing(&engine, |a, _| a.applied_mono + a.watch_window);
         host.lagged.store(12, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        wait_past("the offline watch window duration to pass", offline_deadline).await;
+        let polls_at_deadline = host.stats_count.load(Ordering::SeqCst);
+        wait_for("the watcher to poll offline past watch_window", || {
+            host.stats_count.load(Ordering::SeqCst) >= polls_at_deadline + 2
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         assert_eq!(
             engine.auto_config_status().state,
             AutoConfigStateKind::Applied,
@@ -3481,9 +3537,12 @@ mod tests {
 
         // 2. Stream goes live; pure network drops (`stream.dropped`) must NOT count as encoder drops
         // and must NEVER mutate live settings.
-        host.streaming.store(true, Ordering::Relaxed);
-        host.dropped.store(25, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        host.dropped.store(25, Ordering::SeqCst);
+        host.streaming.store(true, Ordering::SeqCst);
+        wait_for("the watcher to see the stream live", || {
+            watch_state(&engine, |a| a.was_live) || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         assert_eq!(engine.auto_config_status().first_minute_drops, 0, "network drops must not count");
         assert_eq!(host.settings.lock().unwrap().video_kbps, 6000);
         assert_eq!(host.save_count.load(Ordering::Relaxed), baseline_saves);
@@ -3491,7 +3550,11 @@ mod tests {
         // 3. Encoder-caused drops (`engine.skipped`) occur while live: settings MUST stay untouched
         // on air, and rollback is offered after the stream ends instead.
         host.skipped.store(7, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_for("the watcher to detect encoder-dropped frames", || {
+            watch_state(&engine, |a| a.pending_offer.is_some())
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         assert_eq!(
             host.settings.lock().unwrap().video_kbps,
             6000,
@@ -3501,7 +3564,11 @@ mod tests {
 
         // Stream ends -> rollback is now offered (`RolledBack` is NOT auto-forced, user can Undo).
         host.streaming.store(false, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_for("the rollback offer after the stream ends", || {
+            engine.auto_config_status().rollback_offered
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         let post = engine.auto_config_status();
         assert_eq!(post.state, AutoConfigStateKind::Applied);
         assert!(post.rollback_offered, "rollback_offered should turn true after stream ends");
@@ -3523,10 +3590,18 @@ mod tests {
             .await
             .unwrap();
         host.streaming.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        wait_for("the confirm timeout to queue a rollback offer while live", || {
+            watch_state(&engine, |a| a.pending_offer.is_some())
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         assert_eq!(host.settings.lock().unwrap().video_kbps, 7000, "timeout must not mutate live stream");
         host.streaming.store(false, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for("the timeout rollback offer after the stream ends", || {
+            engine.auto_config_status().rollback_offered
+                || engine.auto_config_status().state != AutoConfigStateKind::Applied
+        })
+        .await;
         let offered2 = engine.auto_config_status();
         assert!(offered2.rollback_offered);
         assert_eq!(offered2.rollback_trigger, Some(RollbackTrigger::Timeout));
@@ -3919,6 +3994,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let (confirm_deadline, poll_interval) = applied_timing(&engine, |a, t| (a.confirm_deadline, t.poll_interval));
         let mut manual_out = engine.studio_settings().await.unwrap();
         manual_out.video_kbps = 4500;
         engine.studio_set_settings(manual_out).await.unwrap();
@@ -3927,7 +4003,7 @@ mod tests {
             AutoConfigStateKind::Idle,
             "editing an output field manually during countdown must disarm pending rollback"
         );
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        wait_past("the original confirm deadline to pass", confirm_deadline + poll_interval * 2).await;
         assert_eq!(
             host.settings.lock().unwrap().video_kbps,
             4500,

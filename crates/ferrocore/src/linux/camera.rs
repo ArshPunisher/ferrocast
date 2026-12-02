@@ -115,9 +115,18 @@ impl Capture {
         self.sound.as_ref().map(LiveSound::take_sound).unwrap_or_default()
     }
 
-    /// Pictures received so far.
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        self.sound.as_ref().map(LiveSound::sound_drain)
+    }
+
+    /// Pictures (a camera) or sound pieces (a microphone) received so far.
     pub fn received(&self) -> u64 {
-        self.live.as_ref().map_or(0, Live::frames)
+        match (&self.live, &self.sound) {
+            (Some(l), _) => l.frames(),
+            (None, Some(s)) => s.received(),
+            (None, None) => 0,
+        }
     }
 
     /// A camera sends all the time (a microphone here has no count to watch).
@@ -182,5 +191,18 @@ mod tests {
     fn only_video_devices_are_cameras() {
         assert!(Capture::camera(&"-f lavfi".into()).is_err());
         assert!(Capture::camera(&"/etc/passwd".into()).is_err());
+    }
+
+    #[test]
+    fn microphone_capture_counts_received_sound_pieces() {
+        let silent = Capture { live: None, sound: Some(LiveSound::from_pcm_stream_for_test(&[])) };
+        assert_eq!(silent.received(), 0);
+        assert!(!silent.steady());
+
+        let stream = vec![0u8; crate::ffsrc::PIECE * 2 * 4 * 2];
+        let mic = Capture { live: None, sound: Some(LiveSound::from_pcm_stream_for_test(&stream)) };
+        assert_eq!(mic.received(), 2);
+        assert!(!mic.steady());
+        assert_eq!(mic.take_sound().len(), 2);
     }
 }

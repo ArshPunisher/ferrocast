@@ -80,10 +80,13 @@ const TRANSITION_PIPELINES: [(&str, bool); 5] =
     [("fs_fade", false), ("fs_fade_to_color", false), ("fs_slide", true), ("fs_swipe", true), ("fs_luma", true)];
 
 /// Every filter's fragment entry in `effects.wgsl`.
-const EFFECT_ENTRIES: [&str; 19] = [
+const EFFECT_ENTRIES: [&str; 22] = [
     "fs_rounded",
     "fs_border",
     "fs_shadow",
+    "fs_shadow_half",
+    "fs_shadow_blur",
+    "fs_shadow_over",
     "fs_shape",
     "fs_blur_area",
     "fs_blur_over",
@@ -413,11 +416,15 @@ pub struct Compositor {
     pub(crate) preview_pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     /// Held to submit and to configure a window surface (see `configure`).
     submitting: Mutex<()>,
-    /// Number of uncaptured GPU errors reported by `device` on this compositor (read by the
-    /// macOS preview tests).
+    /// True once `device` has reported a device-lost event (see `set_device_lost_callback`).
+    pub(crate) device_lost: std::sync::Arc<AtomicBool>,
+    /// Number of GPU errors reported by `device` or caught by `configure` on this compositor.
+    pub(crate) uncaptured_errors: std::sync::Arc<AtomicU64>,
+    /// Tests: draw wide shadows whole, and count the ones drawn small.
     #[cfg(test)]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) uncaptured_errors: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    force_full_shadow: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    small_shadows: std::sync::atomic::AtomicU64,
 }
 
 /// What an item draws: a picture, a texture made on the GPU (filtered), or other items.
@@ -654,13 +661,30 @@ impl Compositor {
         self.queue.write_buffer(buffer, offset, data);
     }
 
-    /// Configures a window surface (the preview's). wgpu waits for the card to be idle first
-    /// and refuses if another thread submitted meanwhile ("Failed to wait for GPU to come idle
-    /// before reconfiguring the Surface", logged on Windows while resizing: the engine's frame
-    /// loop draws the outputs as the main thread resizes the preview). Submits wait for it.
-    pub(crate) fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+    /// Configures a window surface (the preview's) and returns whether configuring succeeded
+    /// without a GPU error or device loss. Uses thread-local wgpu error scopes around
+    /// `surface.configure` so unrelated errors on other threads never falsely fail a resize, and
+    /// forwards any caught error to the compositor's log and error counter. wgpu waits for the card
+    /// to be idle first and refuses if another thread submitted meanwhile ("Failed to wait for GPU
+    /// to come idle before reconfiguring the Surface"). Submits and presents wait for it.
+    pub(crate) fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) -> bool {
         let _turn = self.submitting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.device_lost.load(Ordering::Acquire) {
+            return false;
+        }
+        let s_validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let s_oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let s_internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         surface.configure(&self.device, config);
+        // Pop in strict reverse push order so nested thread-local error scopes always balance.
+        let e_internal = pollster::block_on(s_internal.pop());
+        let e_oom = pollster::block_on(s_oom.pop());
+        let e_validation = pollster::block_on(s_validation.pop());
+        if let Some(err) = e_internal.or(e_oom).or(e_validation) {
+            record_gpu_error(&self.uncaptured_errors, &self.gpu_error, &err);
+            return false;
+        }
+        !self.device_lost.load(Ordering::Acquire)
     }
 
     /// Presents an acquired preview frame while holding `submitting`: `wgpu::Queue::present`
@@ -724,26 +748,27 @@ impl Compositor {
         // A graphics card error is logged, never the end of the app: the frame it hit is lost,
         // the engine draws the next (wgpu would otherwise panic on the thread it happened on).
         let gpu_error = std::sync::Arc::new(Mutex::new(None::<String>));
-        let error_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let error_count = std::sync::Arc::new(AtomicU64::new(0));
+        let device_lost = std::sync::Arc::new(AtomicBool::new(false));
         {
             let gpu_error = gpu_error.clone();
             let error_count = error_count.clone();
             device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
-                // Count per Compositor so a Studio restart logs from error #1 again rather than
-                // inheriting an old power-of-two count from before the restart.
-                let n = error_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let summary = format_wgpu_error(&e);
-                if n.is_power_of_two() {
-                    tracing::error!(times = n, "the graphics card refused something: {summary}");
-                }
-                // Out of memory (or worse) is said where the Studio shows the engine's errors.
-                if let wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } = e {
-                    *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
-                        "The graphics card had a problem ({summary}). Stop and start the Studio; if it keeps happening, \
-                         use fewer or smaller sources."
-                    ));
-                }
+                record_gpu_error(&error_count, &gpu_error, &e);
             }));
+        }
+        {
+            let device_lost = device_lost.clone();
+            let gpu_error = gpu_error.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                device_lost.store(true, Ordering::Release);
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    let summary = collapse_whitespace(&message);
+                    tracing::error!(?reason, "the graphics card device was lost: {summary}");
+                    *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("The graphics card stopped ({summary}). Stop and start the Studio."));
+                }
+            });
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("draw"),
@@ -918,8 +943,12 @@ impl Compositor {
             adapter,
             preview_pipelines: Mutex::new(HashMap::new()),
             submitting: Mutex::new(()),
-            #[cfg(test)]
+            device_lost,
             uncaptured_errors: error_count,
+            #[cfg(test)]
+            force_full_shadow: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            small_shadows: std::sync::atomic::AtomicU64::new(0),
             uploads: Mutex::new(HashMap::new()),
             upload_rev: AtomicU64::new(0),
             kept: Mutex::new(Vec::new()),
@@ -1611,15 +1640,22 @@ impl Compositor {
                 },
                 _ => None,
             };
+            let pad = e.pad();
+            let (ow, oh) = e.out_size(cur.width, cur.height);
+            check_size(ow, oh)?;
             let small = match e {
                 Effect::BlurArea { pixelate: false, strength, .. } if blur_halvings(*strength) > 0 => {
                     Some(self.blurred_small(enc, &cur, *strength, in_linear(e)))
                 }
                 _ => None,
             };
-            let pad = e.pad();
-            let (ow, oh) = e.out_size(cur.width, cur.height);
-            check_size(ow, oh)?;
+            // A wide shadow, as a wide blur, is made at a smaller size (the same look).
+            let small_shadow = match e {
+                Effect::Shadow { blur, .. } if blur_halvings(*blur) > 0 && !self.full_shadow() => {
+                    Some(self.shadow_small(enc, &cur, pad, *blur, in_linear(e)))
+                }
+                _ => None,
+            };
             let next = self.pooled_target(ow, oh);
             self.clear(enc, &next);
             let lin = in_linear(e);
@@ -1638,6 +1674,10 @@ impl Compositor {
                 Effect::RoundedCorners { radius } => ("fs_rounded", [*radius, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4]),
                 Effect::Border { width, rgba, radius } => {
                     ("fs_border", [*width, *radius, 0.0, 0.0, 0.0, 0.0], picked(rgba))
+                }
+                Effect::Shadow { rgba, x, y, .. } if small_shadow.is_some() => {
+                    second = small_shadow.as_ref().map(|t| t.texture.clone());
+                    ("fs_shadow_over", [0.0, *x, *y, 0.0, 0.0, 0.0], picked(rgba))
                 }
                 Effect::Shadow { rgba, blur, x, y, .. } => ("fs_shadow", [*blur, *x, *y, 0.0, 0.0, 0.0], picked(rgba)),
                 Effect::Shape { shape, feather, stretch } => {
@@ -1866,6 +1906,44 @@ impl Compositor {
         let small = strength / f32::from(1u8 << n);
         self.plain_effect(enc, "fs_blur_area", lin, src, &out, [0.0, small, 0.0, 0.0, 100.0, 100.0]);
         out
+    }
+
+    /// The shadow's picture for a wide `blur`: `from`'s see-through-ness grown by `pad`, made a
+    /// half or a quarter of its size and blurred there (the radius shrunk with it), in the grown
+    /// picture's uv. `fs_shadow_over` puts it under the crisp picture.
+    fn shadow_small(&self, enc: &mut wgpu::CommandEncoder, from: &Target, pad: u32, blur: f32, lin: bool) -> Target {
+        let n = blur_halvings(blur).max(1);
+        let (pw, ph) = (from.width + 2 * pad, from.height + 2 * pad);
+        let mut cur = self.pooled_target(pw.div_ceil(2), ph.div_ceil(2));
+        self.clear(enc, &cur);
+        self.plain_effect(enc, "fs_shadow_half", lin, from, &cur, [pw as f32, ph as f32, pad as f32, 0.0, 0.0, 0.0]);
+        for _ in 1..n {
+            let next = self.pooled_target(cur.width.div_ceil(2), cur.height.div_ceil(2));
+            self.clear(enc, &next);
+            self.plain_effect(enc, "fs_half", lin, &cur, &next, [0.0; 6]);
+            cur = next;
+        }
+        let out = self.pooled_target(cur.width, cur.height);
+        self.clear(enc, &out);
+        self.plain_effect(
+            enc,
+            "fs_shadow_blur",
+            lin,
+            &cur,
+            &out,
+            [blur / f32::from(1u8 << n), 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        #[cfg(test)]
+        self.small_shadows.fetch_add(1, Ordering::Relaxed);
+        out
+    }
+
+    /// Whether wide shadows are drawn whole, as before they were made small (tests compare).
+    fn full_shadow(&self) -> bool {
+        #[cfg(test)]
+        return self.force_full_shadow.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
     }
 
     /// One pass of a filter that needs nothing but its picture and six numbers.
@@ -3238,6 +3316,25 @@ fn mask_mapping(source: (u32, u32), mask: (u32, u32), stretch: bool) -> [f32; 4]
     [sx / mx, sy / my, -(sx / 2.0 - mx / 2.0) / mx, -(sy / 2.0 - my / 2.0) / my]
 }
 
+/// Records a GPU error from either `on_uncaptured_error` or a scoped `configure` call into the
+/// compositor's counter, power-of-two error log, and fatal `gpu_error` banner.
+fn record_gpu_error(error_count: &AtomicU64, gpu_error: &Mutex<Option<String>>, e: &wgpu::Error) {
+    // Count per Compositor so a Studio restart logs from error #1 again rather than inheriting an
+    // old power-of-two count from before the restart.
+    let n = error_count.fetch_add(1, Ordering::Relaxed) + 1;
+    let summary = format_wgpu_error(e);
+    if n.is_power_of_two() {
+        tracing::error!(times = n, "the graphics card refused something: {summary}");
+    }
+    // Out of memory (or worse) is said where the Studio shows the engine's errors.
+    if let wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } = e {
+        *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+            "The graphics card had a problem ({summary}). Stop and start the Studio; if it keeps happening, use fewer \
+             or smaller sources."
+        ));
+    }
+}
+
 /// Collapses a multi-line `wgpu::Error` onto one log line so callers and log greps see the cause,
 /// not only `"Validation Error"`.
 pub(crate) fn format_wgpu_error(e: &wgpu::Error) -> String {
@@ -3744,6 +3841,77 @@ mod shared_drawing_tests {
                 assert!(mean < 3.0 && worst < 40, "linear {lin}, {strength}: mean {mean:.2}, worst {worst}");
             }
         }
+    }
+
+    /// The wide shadow is made small too: through the whole drawing (the grown picture, the
+    /// offset, both ways of placing it) it must look as the whole one did.
+    #[test]
+    fn a_wide_shadow_made_small_looks_the_same_both_outside_and_inside() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        // A box with soft colour and a see-through corner, on a canvas with room round it.
+        let (w, h) = (64u32, 48u32);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                if x < 12 && y < 12 { [0u8, 0, 0, 0] } else { [(x * 4) as u8, (y * 5) as u8, 90, 255] }
+            })
+            .collect();
+        let pic = Picture { width: w, height: h, rgba, premultiplied: false };
+        for linear in [false, true] {
+            for outside in [false, true] {
+                for (blur, x, y) in [(16.0f32, 0.0f32, 0.0f32), (24.0, 6.0, -4.0), (40.0, 10.0, 8.0), (48.0, 0.0, 12.0)]
+                {
+                    let item = Item {
+                        content: Content::Picture(pic.clone()),
+                        effects: vec![Effect::Shadow { rgba: [0.1, 0.0, 0.3, 0.8], blur, x, y, outside }],
+                        placement: Placement::default(),
+                        filter: Filter::Disable,
+                        blend: Blend::Normal,
+                        srgb_off: false,
+                        linear,
+                        opacity: 1.0,
+                    };
+                    let scene = Scene { width: 320, height: 240, items: vec![item] };
+                    c.force_full_shadow.store(true, Ordering::Relaxed);
+                    let whole = c.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                    let made = c.small_shadows.load(Ordering::Relaxed);
+                    c.force_full_shadow.store(false, Ordering::Relaxed);
+                    let small = c.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                    assert!(c.small_shadows.load(Ordering::Relaxed) > made, "the small path ran (blur {blur})");
+                    let n = whole.len() as f64;
+                    let mean = whole.iter().zip(&small).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / n;
+                    let worst = whole.iter().zip(&small).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                    assert!(
+                        mean < 1.5 && worst < 40,
+                        "linear {linear}, outside {outside}, blur {blur} ({x},{y}): mean {mean:.2}, worst {worst}"
+                    );
+                    // And the shadow is really there: it covers more than the picture does.
+                    let covered = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[3] > 24).count();
+                    assert!(covered(&whole) > (w * h) as usize, "outside {outside}: no shadow drawn");
+                    assert!(covered(&small).abs_diff(covered(&whole)) < (covered(&whole) / 20).max(64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_shadow_checks_output_size_before_shadow_passes() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let item = Item {
+            content: Content::Picture(Picture::solid(16_384, 16, [0, 0, 0, 255])),
+            effects: vec![Effect::Shadow { rgba: [0.0, 0.0, 0.0, 1.0], blur: 40.0, x: 0.0, y: 0.0, outside: false }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let res = c.render(&Scene { width: 32, height: 32, items: vec![item] });
+        assert!(matches!(res, Err(AvError::BadSize(16_464, 96))), "expected BadSize, got {res:?}");
+        assert_eq!(c.small_shadows.load(Ordering::Relaxed), 0, "shadow passes must not run for an out-of-range size");
     }
 }
 

@@ -273,7 +273,7 @@ pub struct ScreenCapture {
     live: Option<Pictures>,
     /// With a picture, its sound starts itself again when it stops (the picture goes on); sound
     /// alone says it stopped and the watchdog starts it again.
-    sound: Option<Heal>,
+    sound: Option<std::sync::Arc<Heal>>,
 }
 
 fn args(a: &[&str]) -> Vec<String> {
@@ -386,7 +386,7 @@ impl ScreenCapture {
             (true, Target::Display(_)) => Some((SoundIn::start(Which::Loopback)?, Which::Loopback)),
         };
         let picture = width > 2 || height > 2;
-        let sound = sound.map(|(s, which)| Heal::new(s, which, picture));
+        let sound = sound.map(|(s, which)| std::sync::Arc::new(Heal::new(s, which, picture)));
         if width <= 2 && height <= 2 {
             return Ok(ScreenCapture { live: None, sound });
         }
@@ -464,7 +464,7 @@ impl ScreenCapture {
     /// display or window enumeration so headless and monitor-off Windows PCs still work.
     pub fn start_desktop_sound() -> Result<Self, AvError> {
         let sound = SoundIn::start(Which::Loopback)?;
-        Ok(ScreenCapture { live: None, sound: Some(Heal::new(sound, Which::Loopback, false)) })
+        Ok(ScreenCapture { live: None, sound: Some(std::sync::Arc::new(Heal::new(sound, Which::Loopback, false))) })
     }
 
     /// One app's sound only (OBS's Application Audio Capture), by its program's name ("chrome"):
@@ -476,7 +476,7 @@ impl ScreenCapture {
             .ok_or_else(|| AvError::Source(format!("{app} has no window open")))?;
         let which = Which::Process(super::app_sound::process_of(w.id));
         let sound = SoundIn::start(which.clone())?;
-        Ok(ScreenCapture { live: None, sound: Some(Heal::new(sound, which, false)) })
+        Ok(ScreenCapture { live: None, sound: Some(std::sync::Arc::new(Heal::new(sound, which, false))) })
     }
 
     /// The newest frame (taken).
@@ -497,12 +497,17 @@ impl ScreenCapture {
 
     /// The computer's sound since the last call (when started with sound).
     pub fn take_sound(&self) -> Vec<(Vec<f32>, u64)> {
-        self.sound.as_ref().map(Heal::take_sound).unwrap_or_default()
+        self.sound.as_ref().map(|h| h.take_sound()).unwrap_or_default()
+    }
+
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        self.sound.as_ref().map(Heal::sound_drain)
     }
 
     /// Whether captured sound excludes Ferrocast's own monitor playback.
     pub fn excludes_self_audio(&self) -> bool {
-        self.sound.as_ref().is_none_or(Heal::excludes_self)
+        self.sound.as_ref().is_none_or(|h| h.excludes_self())
     }
 
     /// Output device id captured when using legacy device loopback (`None` when process-excluded).
@@ -518,7 +523,7 @@ impl ScreenCapture {
             // Sound alone: its pieces are its sign of life, so a source that came back resets
             // the watchdog's waits (else they stayed at a minute; the review). Not steady:
             // quiet speakers send nothing, which isn't a stop.
-            None => self.sound.as_ref().map_or(0, Heal::received),
+            None => self.sound.as_ref().map_or(0, |h| h.received()),
         }
     }
 
