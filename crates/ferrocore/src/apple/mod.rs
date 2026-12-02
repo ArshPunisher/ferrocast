@@ -5,6 +5,7 @@
 pub(crate) mod aac;
 pub mod camera;
 pub mod media;
+pub(crate) mod mic_watch;
 pub(crate) mod power;
 pub mod screen;
 pub mod surface;
