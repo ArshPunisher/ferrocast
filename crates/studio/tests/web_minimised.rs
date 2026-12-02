@@ -10,8 +10,116 @@
 //! microphone or screen.
 #![allow(unsafe_code)]
 
+const TEST_NAME: &str = "web_minimised";
+const NO_ARG_FLAGS: &[&str] = &[
+    "--include-ignored",
+    "--nocapture",
+    "--show-output",
+    "--ensure-time",
+    "--force-run-in-process",
+    "--exclude-should-panic",
+    "--quiet",
+    "-q",
+    "--shuffle",
+    "--report-time",
+];
+const VALUE_FLAGS: &[&str] = &["--format", "--color", "--test-threads", "--logfile", "--shuffle-seed", "-Z"];
+
+#[derive(Debug, Default)]
+struct Options {
+    list: bool,
+    ignored: bool,
+    exact: bool,
+    help: bool,
+    test: bool,
+    bench: bool,
+    filters: Vec<String>,
+    skips: Vec<String>,
+}
+
+fn is_ignored_value_flag_eq(arg: &str) -> bool {
+    arg.starts_with("-Z")
+        || arg.starts_with("--report-time=")
+        || VALUE_FLAGS.iter().any(|flag| arg.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut opts = Options::default();
+    let mut after_double_dash = false;
+    while let Some(arg) = args.next() {
+        if after_double_dash || arg == "-" || !arg.starts_with('-') {
+            opts.filters.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_double_dash = true,
+            "-h" | "--help" => opts.help = true,
+            "--list" => opts.list = true,
+            "--ignored" => opts.ignored = true,
+            "--exact" => opts.exact = true,
+            "--test" => opts.test = true,
+            "--bench" => opts.bench = true,
+            "--skip" => {
+                let val = args.next().ok_or_else(|| "argument to option 'skip' missing".to_owned())?;
+                opts.skips.push(val);
+            }
+            s if NO_ARG_FLAGS.contains(&s) => {}
+            s if VALUE_FLAGS.contains(&s) => {
+                let name = s.trim_start_matches('-');
+                if args.next().is_none() {
+                    return Err(format!("argument to option '{name}' missing"));
+                }
+            }
+            s => {
+                if let Some(val) = s.strip_prefix("--skip=") {
+                    opts.skips.push(val.to_owned());
+                } else if !is_ignored_value_flag_eq(s) {
+                    return Err(format!("unrecognized option: '{s}'"));
+                }
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn matches_filter(filter: &str, exact: bool) -> bool {
+    if exact { TEST_NAME == filter } else { TEST_NAME.contains(filter) }
+}
+
+fn should_run(opts: &Options) -> bool {
+    let run_tests = opts.test || !opts.bench;
+    if !run_tests || opts.ignored {
+        return false;
+    }
+    let matches = opts.filters.is_empty() || opts.filters.iter().any(|f| matches_filter(f, opts.exact));
+    let skipped = opts.skips.iter().any(|s| matches_filter(s, opts.exact));
+    matches && !skipped
+}
+
+fn main() -> std::process::ExitCode {
+    let opts = match parse_args(std::env::args().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if opts.help {
+        println!("Usage: {TEST_NAME} [OPTIONS] [FILTERS...]");
+        return std::process::ExitCode::SUCCESS;
+    }
+    if should_run(&opts) {
+        if opts.list {
+            println!("{TEST_NAME}: test");
+        } else {
+            run_test();
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
 #[cfg(target_os = "macos")]
-fn main() {
+fn run_test() {
     use std::time::{Duration, Instant};
 
     use ferrocast_studio::web_probe::WebProbe;
@@ -96,6 +204,6 @@ fn main() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn main() {
+fn run_test() {
     println!("web_minimised: skipped (a Mac's WebKit page)");
 }
