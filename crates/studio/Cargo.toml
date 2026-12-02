@@ -121,3 +121,9 @@ expect_used = "warn"
 dbg_macro = "deny"
 todo = "warn"
 undocumented_unsafe_blocks = "deny"
+
+# Asks a real WebKit page and window server, on the main thread: no test harness (it runs only
+# with FERROCAST_UI_TESTS=1).
+[[test]]
+name = "web_minimised"
+harness = false
