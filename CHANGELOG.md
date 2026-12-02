@@ -5,9 +5,9 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
-## 3.8.6-beta.1
+## 3.8.6
 
-A test build of 3.8.6: steadier sound, microphones and capture cards.
+Steadier sound, microphones and capture cards, and clearer messages.
 
 - **Sound on its own path**: sound no longer waits while the picture is being drawn, so it
   doesn't come late or make the delay grow after a busy moment.
@@ -15,7 +15,11 @@ A test build of 3.8.6: steadier sound, microphones and capture cards.
   On the vertical picture you can use the mic you already have, with its filters.
 - **Capture cards and cameras**: a card or camera keeps its full picture size, and comes back at it
   after a reconnect.
-- **Stats**: shows how busy the graphics card is, and warns when it is nearly full.
+- **Messages at the bottom right**: notices now show as small messages in the corner. Problems stay
+  until they are fixed or you close them; the rest close by themselves.
+- **Stats**: four equal charts for CPU, graphics card, drawing a frame and missed frames, with a
+  warning when the graphics card is nearly full.
+- **Dialogs**: every dialog now dims the page behind it, in light mode too.
 - **Shadows and previews**: wide shadows cost much less, and a preview that fails to resize recovers.
 
 ## 3.8.5
