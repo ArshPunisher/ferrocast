@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::compose::Target;
 use crate::{AvError, Compositor, Scene, Transition};
@@ -175,6 +176,11 @@ impl PendingResize {
         self.packed.store(Self::pack(width, height), Ordering::Release);
     }
 
+    /// Re-queues `(width, height)` if no newer resize was stored while applying an update.
+    fn requeue(&self, width: u32, height: u32) {
+        let _ = self.packed.compare_exchange(0, Self::pack(width, height), Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Marks whether an OS live-resize drag is active.
     pub fn set_live_resizing(&self, active: bool) {
         if self.live_resizing.swap(active, Ordering::AcqRel) != active {
@@ -210,16 +216,93 @@ impl PendingResize {
     }
 }
 
+/// Initial and maximum backoff between failed `surface.configure` retries so persistent surface
+/// errors never spin at 60 Hz under `submitting`.
+const CONFIGURE_BACKOFF_BASE: Duration = Duration::from_millis(100);
+const CONFIGURE_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// Backoff state for repeated `surface.configure` failures.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ConfigureRetry {
+    failures: u32,
+    next_at: Option<Instant>,
+}
+
+impl ConfigureRetry {
+    fn delay_for(failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(5);
+        CONFIGURE_BACKOFF_BASE.saturating_mul(1u32 << shift).min(CONFIGURE_BACKOFF_MAX)
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.next_at.is_none_or(|at| now >= at)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_at = Some(now + Self::delay_for(self.failures));
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_at = None;
+    }
+}
+
+/// Pure configuration + retry state used by `apply_pending_resize_with`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceResizeState {
+    size: (u32, u32),
+    configured: bool,
+    retry: ConfigureRetry,
+}
+
+fn apply_pending_resize_with(
+    pending: &PendingResize,
+    state: &mut SurfaceResizeState,
+    now: Instant,
+    clamp: impl FnOnce(u32, u32) -> (u32, u32),
+    try_configure: impl FnOnce(u32, u32) -> bool,
+) -> bool {
+    if !state.retry.ready(now) {
+        return false;
+    }
+    let Some((width, height)) = pending.take_if_ready() else {
+        return false;
+    };
+    let (w, h) = clamp(width, height);
+    if state.configured && state.size == (w, h) {
+        return false;
+    }
+    if try_configure(w, h) {
+        state.size = (w, h);
+        state.configured = true;
+        state.retry.record_success();
+        true
+    } else {
+        state.configured = false;
+        state.retry.record_failure(now);
+        pending.requeue(width, height);
+        false
+    }
+}
+
 /// A window surface the preview is presented to.
 pub struct PreviewSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     pending: Arc<PendingResize>,
+    /// True when the last `surface.configure` succeeded and `wgpu` holds a live presentation.
+    configured: bool,
+    retry: ConfigureRetry,
 }
 
 impl std::fmt::Debug for PreviewSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreviewSurface").field("size", &(self.config.width, self.config.height)).finish()
+        f.debug_struct("PreviewSurface")
+            .field("size", &(self.config.width, self.config.height))
+            .field("configured", &self.configured)
+            .finish()
     }
 }
 
@@ -326,8 +409,16 @@ impl Compositor {
             view_formats: Vec::new(),
             color_space: Default::default(),
         };
-        self.configure(&surface, &config);
-        Ok(PreviewSurface { surface, config, pending: Arc::new(PendingResize::new()) })
+        if !self.configure(&surface, &config) {
+            return Err(AvError::NoGpu("the preview's surface couldn't be configured".into()));
+        }
+        Ok(PreviewSurface {
+            surface,
+            config,
+            pending: Arc::new(PendingResize::new()),
+            configured: true,
+            retry: ConfigureRetry::default(),
+        })
     }
 
     fn clamped_surface_size(&self, width: u32, height: u32) -> (u32, u32) {
@@ -338,33 +429,90 @@ impl Compositor {
     /// The view changed size (device pixels).
     pub fn resize_preview(&self, s: &mut PreviewSurface, width: u32, height: u32) {
         let _ = s.pending.packed.swap(0, Ordering::AcqRel);
+        if self.device_lost.load(Ordering::Acquire) {
+            s.configured = false;
+            return;
+        }
         let (w, h) = self.clamped_surface_size(width, height);
-        if (s.config.width, s.config.height) != (w, h) {
-            (s.config.width, s.config.height) = (w, h);
-            self.configure(&s.surface, &s.config);
+        if !s.configured || (s.config.width, s.config.height) != (w, h) {
+            let mut next = s.config.clone();
+            next.width = w;
+            next.height = h;
+            if self.configure(&s.surface, &next) {
+                s.config = next;
+                s.configured = true;
+                s.retry.record_success();
+            } else {
+                s.configured = false;
+                s.retry.record_failure(Instant::now());
+                s.pending.requeue(width, height);
+            }
         }
     }
 
     /// Applies any queued surface resize when no live resize is active.
-    /// Returns `true` if the surface dimensions changed and `configure` ran.
+    /// Returns `true` if `configure` ran and succeeded.
     pub fn apply_pending_resize(&self, s: &mut PreviewSurface) -> bool {
-        let Some((width, height)) = s.pending.take_if_ready() else {
+        self.apply_pending_resize_at(s, Instant::now())
+    }
+
+    pub(crate) fn apply_pending_resize_at(&self, s: &mut PreviewSurface, now: Instant) -> bool {
+        if self.device_lost.load(Ordering::Acquire) {
+            s.configured = false;
             return false;
-        };
-        let (w, h) = self.clamped_surface_size(width, height);
-        if (s.config.width, s.config.height) != (w, h) {
-            (s.config.width, s.config.height) = (w, h);
-            self.configure(&s.surface, &s.config);
-            return true;
         }
-        false
+        let mut state =
+            SurfaceResizeState { size: (s.config.width, s.config.height), configured: s.configured, retry: s.retry };
+        let configured = apply_pending_resize_with(
+            &s.pending,
+            &mut state,
+            now,
+            |w, h| self.clamped_surface_size(w, h),
+            |w, h| {
+                let mut next = s.config.clone();
+                next.width = w;
+                next.height = h;
+                if self.configure(&s.surface, &next) {
+                    s.config = next;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        s.configured = state.configured;
+        s.retry = state.retry;
+        configured
     }
 
     /// Draws `shown` and presents it in the surface → whether the window took it: a frame it
     /// can't take now (hidden, being resized) is skipped.
     pub fn present(&self, s: &mut PreviewSurface, shown: Shown<'_>, look: &PreviewLook) -> Result<bool, AvError> {
+        self.present_at(s, shown, look, Instant::now())
+    }
+
+    pub(crate) fn present_at(
+        &self,
+        s: &mut PreviewSurface,
+        shown: Shown<'_>,
+        look: &PreviewLook,
+        now: Instant,
+    ) -> Result<bool, AvError> {
+        if self.device_lost.load(Ordering::Acquire) {
+            s.configured = false;
+            return Ok(false);
+        }
+        if !s.configured {
+            if s.pending.is_live_resizing() {
+                return Ok(false);
+            }
+            let _ = self.apply_pending_resize_at(s, now);
+            if !s.configured && !self.reconfigure_current_at(s, now) {
+                return Ok(false);
+            }
+        }
         let got = s.surface.get_current_texture();
-        let Some(frame) = self.finish_surface_acquire(s, got) else {
+        let Some(frame) = self.finish_surface_acquire_at(s, got, now) else {
             return Ok(false);
         };
         let view = frame.texture.create_view(&Default::default());
@@ -381,10 +529,35 @@ impl Compositor {
         Ok(true)
     }
 
+    fn reconfigure_current_at(&self, s: &mut PreviewSurface, now: Instant) -> bool {
+        if self.device_lost.load(Ordering::Acquire) || !s.retry.ready(now) {
+            return false;
+        }
+        if self.configure(&s.surface, &s.config) {
+            s.configured = true;
+            s.retry.record_success();
+            true
+        } else {
+            s.configured = false;
+            s.retry.record_failure(now);
+            false
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     fn finish_surface_acquire(
         &self,
         s: &mut PreviewSurface,
         got: wgpu::CurrentSurfaceTexture,
+    ) -> Option<wgpu::SurfaceTexture> {
+        self.finish_surface_acquire_at(s, got, Instant::now())
+    }
+
+    fn finish_surface_acquire_at(
+        &self,
+        s: &mut PreviewSurface,
+        got: wgpu::CurrentSurfaceTexture,
+        now: Instant,
     ) -> Option<wgpu::SurfaceTexture> {
         match got {
             wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
@@ -392,11 +565,15 @@ impl Compositor {
                 // Drop the acquired swapchain texture before reconfiguring; configuring while it is
                 // still alive raises `PreviousOutputExists` and leaves the surface unconfigured.
                 drop(f);
-                self.configure(&s.surface, &s.config);
+                s.configured = false;
+                let _ = self.reconfigure_current_at(s, now);
                 None
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.configure(&s.surface, &s.config);
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Lost
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                s.configured = false;
+                let _ = self.reconfigure_current_at(s, now);
                 None
             }
             _ => None,
@@ -509,7 +686,7 @@ impl Compositor {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, &bytes);
+        self.write_buffer(&buf, 0, &bytes);
         let pipeline = self.painter(format);
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview"),
@@ -985,11 +1162,9 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     #[allow(unsafe_code)]
-    pub(crate) fn test_metal_surface(
+    fn test_metal_layer_and_raw_surface(
         gpu: &Compositor,
-        width: u32,
-        height: u32,
-    ) -> (objc2::rc::Retained<objc2::runtime::AnyObject>, PreviewSurface) {
+    ) -> (objc2::rc::Retained<objc2::runtime::AnyObject>, wgpu::Surface<'static>) {
         use objc2::msg_send;
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject};
@@ -1003,6 +1178,16 @@ pub(crate) mod tests {
         // SAFETY: `layer` is kept alive by the returned `Retained<AnyObject>`, which callers drop after the surface.
         let raw = unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr)) }
             .unwrap_or_else(|e| panic!("metal surface: {e}"));
+        (layer, raw)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn test_metal_surface(
+        gpu: &Compositor,
+        width: u32,
+        height: u32,
+    ) -> (objc2::rc::Retained<objc2::runtime::AnyObject>, PreviewSurface) {
+        let (layer, raw) = test_metal_layer_and_raw_surface(gpu);
         let surf = gpu.surface_from(raw, width, height).unwrap_or_else(|e| panic!("surface_from: {e}"));
         (layer, surf)
     }
@@ -1164,6 +1349,213 @@ pub(crate) mod tests {
         assert_eq!(gpu.uncaptured_errors.load(Ordering::Relaxed), 0);
         drop(surf);
         drop(layer);
+    }
+
+    #[test]
+    fn apply_pending_resize_keeps_old_size_on_failure_and_backs_off() {
+        let pending = PendingResize::new();
+        let mut state = SurfaceResizeState { size: (320, 180), configured: true, retry: ConfigureRetry::default() };
+        let t0 = Instant::now();
+
+        pending.request(640, 360);
+        assert!(
+            !apply_pending_resize_with(&pending, &mut state, t0, |w, h| (w, h), |_, _| false),
+            "failed configure must return false"
+        );
+        assert_eq!(state.size, (320, 180), "failed configure must not record the new size");
+        assert!(!state.configured, "failed configure must mark surface unconfigured");
+        assert_eq!(state.retry.failures, 1);
+
+        // Before the backoff deadline elapses, ticks must not attempt configure or consume the request.
+        assert!(
+            !apply_pending_resize_with(
+                &pending,
+                &mut state,
+                t0 + CONFIGURE_BACKOFF_BASE - Duration::from_millis(1),
+                |w, h| (w, h),
+                |_, _| panic!("must not configure while backed off"),
+            ),
+            "retry inside backoff window must be skipped"
+        );
+
+        // First backoff expires: configure runs again, and a second failure doubles the delay.
+        let t1 = t0 + CONFIGURE_BACKOFF_BASE;
+        assert!(
+            !apply_pending_resize_with(&pending, &mut state, t1, |w, h| (w, h), |_, _| false),
+            "second failure returns false"
+        );
+        assert_eq!(state.retry.failures, 2);
+        assert!(
+            !apply_pending_resize_with(
+                &pending,
+                &mut state,
+                t1 + CONFIGURE_BACKOFF_BASE * 2 - Duration::from_millis(1),
+                |w, h| (w, h),
+                |_, _| panic!("second failure must back off to 2 * base"),
+            ),
+            "retry inside doubled backoff window must be skipped"
+        );
+
+        // Verify exponential backoff progression and cap.
+        assert_eq!(ConfigureRetry::delay_for(1), CONFIGURE_BACKOFF_BASE);
+        assert_eq!(ConfigureRetry::delay_for(2), CONFIGURE_BACKOFF_BASE * 2);
+        assert_eq!(ConfigureRetry::delay_for(3), CONFIGURE_BACKOFF_BASE * 4);
+        assert_eq!(ConfigureRetry::delay_for(100), CONFIGURE_BACKOFF_MAX);
+
+        // Once backoff expires and configure succeeds, size updates and failure streak resets.
+        let t2 = t1 + CONFIGURE_BACKOFF_BASE * 2;
+        assert!(
+            apply_pending_resize_with(&pending, &mut state, t2, |w, h| (w, h), |w, h| (w, h) == (640, 360)),
+            "retry after backoff must apply queued size"
+        );
+        assert_eq!(state.size, (640, 360));
+        assert!(state.configured);
+        assert_eq!(state.retry, ConfigureRetry::default());
+        assert!(!apply_pending_resize_with(&pending, &mut state, t2, |w, h| (w, h), |_, _| true));
+
+        // A newer resize requested concurrently during a failing configure must not be overwritten.
+        pending.request(800, 600);
+        assert!(!apply_pending_resize_with(
+            &pending,
+            &mut state,
+            t2,
+            |w, h| (w, h),
+            |_, _| {
+                pending.request(1280, 720);
+                false
+            }
+        ));
+        assert_eq!(state.size, (640, 360));
+        assert!(!state.configured);
+        assert!(apply_pending_resize_with(
+            &pending,
+            &mut state,
+            t2 + CONFIGURE_BACKOFF_BASE,
+            |w, h| (w, h),
+            |w, h| (w, h) == (1280, 720),
+        ));
+        assert_eq!(state.size, (1280, 720));
+        assert!(state.configured);
+    }
+
+    #[test]
+    fn same_size_after_a_failure_is_configured_again() {
+        let pending = PendingResize::new();
+        let mut state = SurfaceResizeState { size: (320, 180), configured: true, retry: ConfigureRetry::default() };
+        let t0 = Instant::now();
+
+        pending.request(640, 360);
+        assert!(!apply_pending_resize_with(&pending, &mut state, t0, |w, h| (w, h), |_, _| false));
+        assert_eq!(state.size, (320, 180));
+        assert!(!state.configured);
+
+        // Window resizes back to (320, 180) — matching `state.size`, while the surface is unconfigured.
+        pending.request(320, 180);
+        let mut calls = 0u32;
+        assert!(
+            apply_pending_resize_with(
+                &pending,
+                &mut state,
+                t0 + CONFIGURE_BACKOFF_BASE,
+                |w, h| (w, h),
+                |w, h| {
+                    calls += 1;
+                    assert_eq!((w, h), (320, 180));
+                    true
+                }
+            ),
+            "same size while unconfigured must still run configure"
+        );
+        assert_eq!(calls, 1);
+        assert!(state.configured);
+        assert_eq!(state.size, (320, 180));
+
+        // Now that the surface is configured again, the same size is a no-op.
+        pending.request(320, 180);
+        assert!(!apply_pending_resize_with(
+            &pending,
+            &mut state,
+            t0 + CONFIGURE_BACKOFF_BASE,
+            |w, h| (w, h),
+            |_, _| panic!("already configured at (320, 180)"),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_pending_resize_keeps_size_and_retries_after_surface_configure_failure() {
+        let gpu = match Compositor::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "skipping apply_pending_resize_keeps_size_and_retries_after_surface_configure_failure: no GPU adapter ({e})"
+                );
+                return;
+            }
+        };
+        let (layer, mut surf) = test_metal_surface(&gpu, 320, 180);
+        let t0 = Instant::now();
+        // Holding an acquired swapchain frame causes Metal `surface.configure` to emit
+        // `PreviousOutputExists` cleanly so we exercise the real retry path.
+        let held = match surf.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            _ => panic!("expected acquirable test surface texture"),
+        };
+        surf.request_resize(640, 360);
+        assert!(!gpu.apply_pending_resize_at(&mut surf, t0), "failing configure must report false");
+        assert_eq!(surf.size(), (320, 180), "failing configure must keep previous size");
+        assert!(!surf.configured);
+
+        drop(held);
+        let err_after_fail = gpu.uncaptured_errors.load(Ordering::Relaxed);
+        assert!(err_after_fail > 0, "PreviousOutputExists must have been caught and forwarded");
+
+        // An unconfigured surface must not present or emit Validation errors while backed off.
+        let scene = Scene { width: 640, height: 360, items: Vec::new() };
+        assert_eq!(
+            gpu.present_at(&mut surf, Shown::Scene(&scene), &PreviewLook::default(), t0 + Duration::from_millis(1))
+                .ok(),
+            Some(false)
+        );
+        assert_eq!(gpu.uncaptured_errors.load(Ordering::Relaxed), err_after_fail);
+        assert!(!gpu.apply_pending_resize_at(&mut surf, t0 + Duration::from_millis(1)), "must honor backoff");
+
+        // Once backoff expires, retry succeeds and subsequent present produces zero new errors.
+        assert!(
+            gpu.apply_pending_resize_at(&mut surf, t0 + CONFIGURE_BACKOFF_BASE),
+            "retry after backoff must succeed once frame is released"
+        );
+        assert_eq!(surf.size(), (640, 360));
+        assert!(surf.configured);
+        assert_eq!(
+            gpu.present_at(&mut surf, Shown::Scene(&scene), &PreviewLook::default(), t0 + CONFIGURE_BACKOFF_BASE).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            gpu.uncaptured_errors.load(Ordering::Relaxed),
+            err_after_fail,
+            "retry and subsequent present must produce zero new errors"
+        );
+        drop(surf);
+        drop(layer);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn device_lost_rejects_surface_from_configure_and_skips_present() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let (layer, mut surf) = test_metal_surface(&gpu, 320, 180);
+        gpu.device_lost.store(true, Ordering::Release);
+        assert!(!gpu.configure(&surf.surface, &surf.config));
+        let scene = Scene { width: 320, height: 180, items: Vec::new() };
+        assert_eq!(gpu.present(&mut surf, Shown::Scene(&scene), &PreviewLook::default()).ok(), Some(false));
+        assert!(!surf.configured);
+
+        let (layer2, raw2) = test_metal_layer_and_raw_surface(&gpu);
+        assert!(gpu.surface_from(raw2, 320, 180).is_err(), "failed initial configure must error from surface_from");
+        drop(surf);
+        drop(layer);
+        drop(layer2);
     }
 
     #[test]

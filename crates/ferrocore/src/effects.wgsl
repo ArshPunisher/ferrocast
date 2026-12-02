@@ -111,6 +111,54 @@ fn fs_shadow(i: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb + f.color.rgb * behind, c.a + behind);
 }
 
+// A wide shadow is made at a smaller size, as a wide blur is (`fs_blur_area`). Its three steps:
+//
+// 1. `fs_shadow_half`: the picture's see-through-ness, grown by `pad` on every side and made half
+//    its size, each pixel the even mean of the four it covers. p0, p1: the grown picture's size;
+//    p2: `pad`. (The target is half of p0, p1; its uv covers all of it.)
+// 2. `fs_shadow_blur`: that blurred, as `fs_shadow` does it (48 samples, nearer ones weighed
+//    more), p0 the radius in its own pixels. Its picture is the one before (`size` = `out_size`).
+// 3. `fs_shadow_over`: the crisp picture over its shadow, as `fs_shadow` ends: color, p1 x, p2 y
+//    (the shadow is the blurred one moved by them, in full-size pixels); `second` is step 2's.
+@fragment
+fn fs_shadow_half(i: Out) -> @location(0) vec4<f32> {
+    let p = i.uv * vec2<f32>(f.p0, f.p1) - vec2<f32>(f.p2, f.p2);
+    var a = 0.0;
+    a += src_at(p + vec2<f32>(-0.5, -0.5)).a;
+    a += src_at(p + vec2<f32>(0.5, -0.5)).a;
+    a += src_at(p + vec2<f32>(-0.5, 0.5)).a;
+    a += src_at(p + vec2<f32>(0.5, 0.5)).a;
+    return vec4<f32>(0.0, 0.0, 0.0, a * 0.25);
+}
+
+@fragment
+fn fs_shadow_blur(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    var acc = 0.0;
+    var total = 0.0;
+    for (var n = 0; n < 48; n++) {
+        let t = (f32(n) + 0.5) / 48.0;
+        let ang = f32(n) * 2.39996323;
+        let o = vec2<f32>(cos(ang), sin(ang)) * (sqrt(t) * f.p0);
+        let w = 1.0 - t * 0.5;
+        acc += src_at(p + o).a * w;
+        total += w;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, acc / total);
+}
+
+@fragment
+fn fs_shadow_over(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    let c = src_at(p);
+    // Where the shadow's own picture is, in the grown picture's uv.
+    let uv = (i.uv * f.out_size - vec2<f32>(f.p1, f.p2)) / f.out_size;
+    let inside = step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
+    let sa = textureSampleLevel(second, pick, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a * inside * f.color.a;
+    let behind = sa * (1.0 - c.a);
+    return vec4<f32>(c.rgb + f.color.rgb * behind, c.a + behind);
+}
+
 fn sd_hexagon(p_in: vec2<f32>) -> f32 {
     var p = abs(p_in);
     let k = vec2<f32>(-0.866025404, 0.5);
