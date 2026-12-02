@@ -283,6 +283,15 @@ impl Feed {
         self.handed_in();
     }
 
+    /// The sound handed in and not yet taken, for the sound pump.
+    fn sound_drain(&self) -> crate::sound_pump::SoundDrain {
+        let slot = Arc::clone(&self.0);
+        crate::sound_pump::SoundDrain::new(&self.0, move || {
+            let mut q = slot.sound.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        })
+    }
+
     /// Stereo, interleaved, at `rate` Hz; its first sample at `ts_ns` (`now_ns`'s clock). At
     /// most a few seconds wait (a stalled engine can't grow memory).
     pub fn sound(&self, pcm: Vec<f32>, rate: u32, ts_ns: u64) {
@@ -859,6 +868,11 @@ pub struct Stats {
     /// All the time the encoders took since the start, in µs: against the clock, the share of
     /// the frame loop's time spent encoding (an output encoding every other frame counts half).
     pub encoding_us: u64,
+    /// Of `missed_render`, the frames missed because the loop was waiting for the graphics card
+    /// (its wait in the frame before was most of the time that was missed).
+    pub missed_gpu: u64,
+    /// All the time the loop waited for the graphics card since the start, in µs.
+    pub gpu_wait_us: u64,
 }
 
 const MISS_LOG_EVERY_NS: u64 = 5_000_000_000;
@@ -879,6 +893,9 @@ struct MissLog {
 struct FrameMissMonitor {
     prev_enc_us: u64,
     last_frame_enc_us: u64,
+    prev_gpu_us: u64,
+    last_frame_gpu_us: u64,
+    pending_gpu: u64,
     prev_enc_skipped: u64,
     pending_render: u64,
     pending_encode_held: u64,
@@ -904,7 +921,10 @@ impl FrameMissMonitor {
         let enc_delta_us = stats.encoding_us.saturating_sub(self.prev_enc_us);
         self.prev_enc_us = stats.encoding_us;
 
+        let gpu_delta_us = stats.gpu_wait_us.saturating_sub(self.prev_gpu_us);
+        self.prev_gpu_us = stats.gpu_wait_us;
         let mut render_delta = 0u64;
+        let mut gpu_delta = 0u64;
         let mut encode_held_delta = 0u64;
         if behind > 0 {
             let frame_us = (frame_ns / 1000).max(1);
@@ -919,9 +939,16 @@ impl FrameMissMonitor {
             } else {
                 stats.missed_render += behind;
                 render_delta = behind;
+                // Drawing was quick enough; the loop sat waiting for the card for most of what
+                // was missed: said as waiting for the GPU (still counted as a render miss).
+                if self.last_frame_gpu_us.saturating_mul(10) >= miss_budget_us.saturating_mul(5) {
+                    stats.missed_gpu += behind;
+                    gpu_delta = behind;
+                }
             }
         }
         self.last_frame_enc_us = enc_delta_us;
+        self.last_frame_gpu_us = gpu_delta_us;
 
         let encode_skipped_delta = enc_skipped_total.saturating_sub(self.prev_enc_skipped);
         self.prev_enc_skipped = enc_skipped_total;
@@ -929,7 +956,9 @@ impl FrameMissMonitor {
         if render_delta > 0 || encode_held_delta > 0 || encode_skipped_delta > 0 {
             let resizing = render_delta + encode_held_delta > 0 && crate::preview::live_resize_recent(now_ns);
             self.window.add(now_ns, render_delta, encode_held_delta, encode_skipped_delta, resizing);
+            self.window.add_gpu(now_ns, gpu_delta);
         }
+        self.pending_gpu += gpu_delta;
         self.pending_render += render_delta;
         self.pending_encode_held += encode_held_delta;
         self.pending_encode_skipped += encode_skipped_delta;
@@ -942,6 +971,7 @@ impl FrameMissMonitor {
         let encode_any = self.pending_encode_held > 0 || self.pending_encode_skipped > 0;
         let why = match (self.pending_render > 0, encode_any) {
             (true, true) => "render and encoder fell behind",
+            (true, false) if self.pending_gpu * 2 >= self.pending_render => "waiting for the GPU",
             (true, false) => "render fell behind",
             (false, true) => "encoder fell behind",
             (false, false) => unreachable!(),
@@ -956,6 +986,7 @@ impl FrameMissMonitor {
             frame_ms: stats.frame_ms,
             encode_ms: stats.encode_ms,
         };
+        self.pending_gpu = 0;
         self.pending_render = 0;
         self.pending_encode_held = 0;
         self.pending_encode_skipped = 0;
@@ -1070,7 +1101,7 @@ fn spawn_media_reopen(
                         slot.cleared = false;
                         slot.player = Some(Arc::new(m));
                     }
-                    src.audio_tx = None;
+                    src.sound = None;
                     if has_audio {
                         let atom = ensure_levels_in(&levels, id);
                         let _ = audio_cmd.send(AudioCmd::EnsureSource { id, levels: atom });
@@ -1247,14 +1278,11 @@ struct Src {
     reopen_workers: Arc<AtomicUsize>,
     /// Pictures sent to the card so far (how busy it keeps the engine; Stats shows the rate).
     sent: u64,
-    /// Per-source SPSC audio ring producer attached lazily on the first forwarded audio chunk.
-    audio_tx: Option<AudioProducer>,
+    /// Its link to the sound pump, which takes the sound its capture makes (its own thread, so a
+    /// stalled frame loop never makes it late). Dropped when the capture is replaced.
+    sound: Option<crate::sound_pump::SoundLink>,
     /// A Video Delay filter's held pictures (set while one is on the source).
     video_delay: Option<crate::delay::FrameDelay<Fresh>>,
-    /// Its sound held back too, when the filter says so.
-    audio_delay: Option<crate::delay::AudioDelay>,
-    /// Takes a steady offset out of a device's sound (a capture card with no signal sends one).
-    dc_block: crate::dcblock::DcBlock,
     /// When the memory cap cut a delay short: (the delay asked, the one both picture and sound
     /// keep now), so they stay together.
     delay_cap: Option<(u32, u32)>,
@@ -1369,10 +1397,8 @@ impl Src {
             opening_since: 0,
             reopen_workers: Arc::new(AtomicUsize::new(0)),
             sent: 0,
-            audio_tx: None,
+            sound: None,
             video_delay: None,
-            audio_delay: None,
-            dc_block: crate::dcblock::DcBlock::new(),
             delay_cap: None,
         }
     }
@@ -1467,6 +1493,8 @@ impl Drop for DelayConv {
 /// The watchdog's look at a capture: what it had received last, since when, and its tries.
 #[derive(Debug, Default)]
 struct Watch {
+    /// A live microphone that had been working stopped: since when (said once, with its return).
+    mic_lost: Option<u64>,
     count: u64,
     since: u64,
     tries: u32,
@@ -1596,6 +1624,8 @@ fn backoff_ns(n: u32) -> u64 {
 }
 
 struct State {
+    /// Where a source's sound is taken from its capture (see `sound_pump`).
+    sound_pump: crate::sound_pump::PumpTx,
     sources: BTreeMap<u64, Src>,
     scenes: BTreeMap<String, Vec<SceneItem>>,
     on_air: Option<String>,
@@ -1987,6 +2017,8 @@ pub struct Engine {
     state: Arc<Mutex<State>>,
     gpu: Arc<Compositor>,
     audio: AudioHandle,
+    /// Takes captured sound to the mixer's rings (stopped before `audio`).
+    sound_pump: crate::sound_pump::SoundPump,
     /// Lock-free level mirrors shared with `ferrocast-audio`, keyed by source ID.
     levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>>,
     recycle_tx: mpsc::SyncSender<Block>,
@@ -2138,7 +2170,7 @@ fn vertical_heard(st: &State) -> Vec<u64> {
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-fn forward_audio(
+pub(crate) fn forward_audio(
     id: u64,
     slot: &mut Option<AudioProducer>,
     audio_cmd: &mpsc::Sender<AudioCmd>,
@@ -2174,28 +2206,121 @@ fn forward_audio(
     }
 }
 
-/// Sound from a device an input (a microphone, a line, a capture card; 48 kHz stereo) on its way
-/// to the mixer: a steady offset the device sends is taken out first, so everything after (the
-/// filters, the meters, the mix, the stream and recording) sees silence where there is none.
-/// The offset is followed while the source is off air too (`on_air` false: the sound is dropped,
-/// but the filter keeps up), so the first sound after it is heard again starts from the right
-/// state, not from a step.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn forward_device_sound(
-    id: u64,
-    on_air: bool,
-    slot: &mut Option<AudioProducer>,
-    audio_cmd: &mpsc::Sender<AudioCmd>,
-    mut pcm: Vec<f32>,
-    ts_ns: u64,
-    dc: &mut crate::dcblock::DcBlock,
-    delay: Option<&mut crate::delay::AudioDelay>,
-) {
-    dc.process(&mut pcm, 2, 48_000);
-    if on_air {
-        forward_audio(id, slot, audio_cmd, &pcm, 2, 48_000, ts_ns, delay);
+/// Where a source's capture keeps its sound, for the sound pump, and whether it is a device's
+/// (a microphone: its steady offset is taken out).
+fn sound_drain_of(live: &Live) -> Option<(crate::sound_pump::SoundDrain, bool)> {
+    match live {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        Live::Screen(cap) => cap.sound_drain().map(|d| (d, false)),
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        Live::Microphone(cap) => cap.sound_drain().map(|d| (d, true)),
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        Live::Media(slot) => slot.player.as_ref().map(|m| {
+            let player = Arc::clone(m);
+            (crate::sound_pump::SoundDrain::at_48k(m, move || player.take_sound()), false)
+        }),
+        Live::Fed(feed) | Live::Series { feed, .. } => Some((feed.sound_drain(), false)),
+        #[cfg(test)]
+        Live::FakeMic(q) => {
+            let queue = Arc::clone(q);
+            Some((
+                crate::sound_pump::SoundDrain::at_48k(q, move || {
+                    std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))
+                }),
+                true,
+            ))
+        }
+        _ => None,
     }
+}
+
+fn finish_open(
+    state: &Arc<Mutex<State>>,
+    audio_cmd: &mpsc::Sender<AudioCmd>,
+    levels: &Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>>,
+    stop: &AtomicBool,
+    id: u64,
+    token: u64,
+    opened: Result<(Live, bool), AvError>,
+) -> Result<(), AvError> {
+    let mut leftover = None;
+    let mut discard = false;
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    // Do not accept late captures once Engine shutdown has started.
+    let mine =
+        (!stop.load(Ordering::Acquire)).then(|| st.sources.get_mut(&id).filter(|s| s.opening == Some(token))).flatten();
+    let answer = match (opened, mine) {
+        (Ok((live, heard)), Some(src)) => {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            let oc = output_capture_of(&live, src.kind.as_ref());
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            let oc: Option<crate::mix::OutputCapture> = None;
+            // The one it took over from (when handed over) stops outside the lock.
+            leftover = Some(std::mem::replace(&mut src.live, live));
+            src.opening = None;
+            src.opening_since = 0;
+            src.sound = None;
+            src.watch = Watch::for_kind(src.kind.as_ref(), now_ns());
+            src.camera_retry =
+                is_camera_kind(src.kind.as_ref()).then(|| crate::camera_retry::CameraRetry::new(now_ns()));
+            // Its sound into the mix (a file with sound), under the same lock so a
+            // removal can't slip in between.
+            if heard || oc.is_some() || matches!(src.live, Live::Screen(_)) {
+                if heard {
+                    let atom = ensure_levels_in(levels, id);
+                    let _ = audio_cmd.send(AudioCmd::EnsureSource { id, levels: atom });
+                }
+                let _ = audio_cmd.send(AudioCmd::SetOutputCapture { id, capture: oc });
+            }
+            sync_heard(&mut st, audio_cmd);
+            Ok(())
+        }
+        (Err(e), Some(src)) => {
+            src.opening = None;
+            src.opening_since = 0;
+            // The new one didn't open: the old one handed over stops too (the watchdog
+            // starts what was asked for, not what was there), and no stale picture.
+            leftover = Some(std::mem::replace(&mut src.live, Live::Still));
+            src.sound = None;
+            src.size = None;
+            if src.kind.is_some() {
+                // A capture: the watchdog tries again later (cameras on 1..5 s backoff).
+                let now = now_ns();
+                if let Some(retry) = src.camera_retry.as_mut() {
+                    retry.on_initial_open_failed(now, Some(&e.to_string()));
+                }
+                src.watch.next_try = now + src.watch.backoff(0);
+                src.watch.tries = 1;
+                // Its device came back while this open was looking: again at once.
+                if std::mem::take(&mut src.watch.rewake) {
+                    src.watch.tries = 0;
+                    src.watch.next_try = now + MIC_QUICK_NS[0];
+                    wake_watchdog();
+                }
+            } else {
+                // Nothing restarts a file: let it go, so the next opening of the
+                // collection tries again and says why it's left out (CodeRabbit).
+                discard = true;
+            }
+            Err(e)
+        }
+        // Gone meanwhile: let go below, outside the lock (stopping a camera can wait).
+        (Ok((live, _)), None) => {
+            leftover = Some(live);
+            Ok(())
+        }
+        (Err(e), None) => Err(e),
+    };
+    if discard {
+        st.sources.remove(&id);
+        st.prune_source_workers();
+        levels.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let _ = audio_cmd.send(AudioCmd::RemoveSource(id));
+        sync_heard(&mut st, audio_cmd);
+    }
+    drop(st);
+    drop(leftover);
+    answer
 }
 
 impl Engine {
@@ -2219,12 +2344,17 @@ impl Engine {
             return Err(AvError::BadSize(config.width, config.height));
         }
         let gpu = Arc::new(Compositor::new()?);
+        // The cameras prefer a mode as big as the canvas (up to 1080p) to a faster, smaller one.
+        #[cfg(target_os = "macos")]
+        crate::camera::set_canvas(config.width, config.height);
         let (audio, bridge_rx) =
             AudioHandle::spawn(config.sample_rate, u64::from(config.audio_latency_ms) * 1_000_000)?;
         let levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>> = Arc::new(RwLock::new(HashMap::new()));
         let recycle_tx = audio.recycle_sender();
         let audio_cmd = audio.cmd_sender();
+        let sound_pump = crate::sound_pump::SoundPump::spawn(audio_cmd.clone())?;
         let state = Arc::new(Mutex::new(State {
+            sound_pump: sound_pump.sender(),
             delay_conv: None,
             sources: BTreeMap::new(),
             scenes: BTreeMap::new(),
@@ -2314,6 +2444,7 @@ impl Engine {
             state,
             gpu,
             audio,
+            sound_pump,
             levels,
             recycle_tx,
             text: Arc::new(Mutex::new(TextRenderer::new())),
@@ -2652,84 +2783,7 @@ impl Engine {
             // watchdog tries again (CodeRabbit), instead of a source stuck "opening".
             let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
                 .unwrap_or_else(|p| Err(AvError::Source(format!("opening it failed: {}", panic_text(&*p)))));
-            let mut leftover = None;
-            let mut discard = false;
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            // Do not accept late captures once Engine shutdown has started.
-            let mine = (!stop.load(Ordering::Acquire))
-                .then(|| st.sources.get_mut(&id).filter(|s| s.opening == Some(token)))
-                .flatten();
-            let answer = match (opened, mine) {
-                (Ok((live, heard)), Some(src)) => {
-                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-                    let oc = output_capture_of(&live, src.kind.as_ref());
-                    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-                    let oc: Option<crate::mix::OutputCapture> = None;
-                    // The one it took over from (when handed over) stops outside the lock.
-                    leftover = Some(std::mem::replace(&mut src.live, live));
-                    src.opening = None;
-                    src.opening_since = 0;
-                    src.audio_tx = None;
-                    src.dc_block.reset();
-                    src.watch = Watch::for_kind(src.kind.as_ref(), now_ns());
-                    src.camera_retry =
-                        is_camera_kind(src.kind.as_ref()).then(|| crate::camera_retry::CameraRetry::new(now_ns()));
-                    // Its sound into the mix (a file with sound), under the same lock so a
-                    // removal can't slip in between.
-                    if heard || oc.is_some() || matches!(src.live, Live::Screen(_)) {
-                        if heard {
-                            let atom = ensure_levels_in(&levels, id);
-                            let _ = audio_cmd.send(AudioCmd::EnsureSource { id, levels: atom });
-                        }
-                        let _ = audio_cmd.send(AudioCmd::SetOutputCapture { id, capture: oc });
-                    }
-                    sync_heard(&mut st, &audio_cmd);
-                    Ok(())
-                }
-                (Err(e), Some(src)) => {
-                    src.opening = None;
-                    src.opening_since = 0;
-                    // The new one didn't open: the old one handed over stops too (the watchdog
-                    // starts what was asked for, not what was there), and no stale picture.
-                    leftover = Some(std::mem::replace(&mut src.live, Live::Still));
-                    src.size = None;
-                    if src.kind.is_some() {
-                        // A capture: the watchdog tries again later (cameras on 1..5 s backoff).
-                        let now = now_ns();
-                        if let Some(retry) = src.camera_retry.as_mut() {
-                            retry.on_initial_open_failed(now, Some(&e.to_string()));
-                        }
-                        src.watch.next_try = now + src.watch.backoff(0);
-                        src.watch.tries = 1;
-                        // Its device came back while this open was looking: again at once.
-                        if std::mem::take(&mut src.watch.rewake) {
-                            src.watch.tries = 0;
-                            src.watch.next_try = now + MIC_QUICK_NS[0];
-                            wake_watchdog();
-                        }
-                    } else {
-                        // Nothing restarts a file: let it go, so the next opening of the
-                        // collection tries again and says why it's left out (CodeRabbit).
-                        discard = true;
-                    }
-                    Err(e)
-                }
-                // Gone meanwhile: let go below, outside the lock (stopping a camera can wait).
-                (Ok((live, _)), None) => {
-                    leftover = Some(live);
-                    Ok(())
-                }
-                (Err(e), None) => Err(e),
-            };
-            if discard {
-                st.sources.remove(&id);
-                st.prune_source_workers();
-                levels.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                let _ = audio_cmd.send(AudioCmd::RemoveSource(id));
-                sync_heard(&mut st, &audio_cmd);
-            }
-            drop(st);
-            drop(leftover);
+            let answer = finish_open(&state, &audio_cmd, &levels, &stop, id, token, opened);
             let failed = answer.as_ref().err().map(ToString::to_string);
             // Told to whoever added it when they're still waiting; logged when it came too late
             // for that (otherwise a missing file was logged again at every edit).
@@ -2897,7 +2951,7 @@ impl Engine {
                 c,
                 crate::media::Control::Restart | crate::media::Control::Seek(_) | crate::media::Control::Stop
             ) {
-                self.audio.send(AudioCmd::FlushSource(id));
+                self.sound_pump.sender().flush(id);
             }
         } else if let Some((tok, path, options)) = reopen {
             spawn_media_reopen(
@@ -2975,6 +3029,13 @@ impl Engine {
         let (tx, rx) = mpsc::sync_channel(1);
         self.audio.send(AudioCmd::QuerySettings { id, reply: tx });
         rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mixer_latency_ms(&self) -> u64 {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.audio.send(AudioCmd::QueryLatency(tx));
+        rx.recv_timeout(Duration::from_secs(2)).map_or(u64::MAX, |ns| ns / 1_000_000)
     }
 
     /// A scene's items, bottom first (replacing what it had).
@@ -4928,6 +4989,7 @@ impl Drop for Engine {
         if let Some(t) = self.watchdog.take() {
             join_bounded(t, &self.watchdog_done, WATCHDOG_STOP_TIMEOUT);
         }
+        self.sound_pump.shutdown();
         self.audio.shutdown();
         let (sources, parked) = {
             let mut st = self.lock();
@@ -6621,6 +6683,8 @@ fn watchdog_step(
         let mut in_flight = 0usize;
         let mut ready: Vec<(u32, u64, String)> = Vec::new();
         let mut said: Vec<crate::notices::Notice> = Vec::new();
+        let mut mic_dropped: Vec<u64> = Vec::new();
+        let on_air: std::collections::HashSet<u64> = st.last_heard.iter().copied().collect();
         for (id, src) in st.sources.iter_mut() {
             if src.kind.is_none() {
                 continue;
@@ -6644,6 +6708,13 @@ fn watchdog_step(
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             if let Live::Camera(c) = &src.live
                 && let Some(n) = c.take_notice()
+            {
+                said.push(n);
+            }
+            // A capture card that comes back smaller mid-session is asked for its best mode again.
+            #[cfg(target_os = "macos")]
+            if let Live::Camera(c) = &src.live
+                && let Some(n) = c.watch_mode()
             {
                 said.push(n);
             }
@@ -6684,6 +6755,12 @@ fn watchdog_step(
             #[cfg(target_os = "macos")]
             retry_if_permission_back(w, crate::apple::screen::screen_access_granted);
             let why = look(w, running, live_signs, now);
+            if let Some(why) = &why
+                && mic_dropped_now(w, matches!(src.kind, Some(SourceKind::Microphone(_))), on_air.contains(id), why)
+            {
+                w.mic_lost = Some(now);
+                mic_dropped.push(*id);
+            }
             if let Some(why) = why
                 && now >= w.next_try
             {
@@ -6692,6 +6769,10 @@ fn watchdog_step(
         }
         for n in said {
             st.notices.push(n);
+        }
+        for id in mic_dropped {
+            let name = st.opened.iter().find(|(_, (i, _))| *i == id).map(|(n, _)| n.clone()).unwrap_or_default();
+            st.notices.push(mic_link_notice(&name, None));
         }
         ready.sort_by_key(|(tries, id, _)| (*tries, *id));
         let total_workers = st.reopen_workers.clone();
@@ -6747,6 +6828,7 @@ fn watchdog_step(
             // Taken out now (a camera is let go before it's opened again), dropped on its
             // own reopen worker outside the lock.
             let old = std::mem::replace(&mut src.live, Live::Still);
+            src.sound = None;
             st.source_reopen_workers.entry(id).or_insert_with(|| (Some(kind.clone()), workers));
             let name = st.opened.iter().find(|(_, (i, _))| *i == id).map(|(n, _)| n.clone()).unwrap_or_default();
             todo.push((id, name, kind, why, old, token, prev_tries, worker_guard));
@@ -6806,13 +6888,12 @@ fn watchdog_step(
                             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
                             let oc: Option<crate::mix::OutputCapture> = None;
                             leftover = Some(std::mem::replace(&mut src.live, live));
-                            src.audio_tx = None;
-                            src.dc_block.reset();
-                            // What the old capture left in the delay (its pictures and sound)
-                            // mustn't come out ahead of the new one's: started again, empty.
+                            // Its sound's link goes with the old capture: the new one starts with
+                            // no sound held in the delay, which the pump is told of again.
+                            src.sound = None;
                             src.video_delay = None;
-                            src.audio_delay = None;
                             src.delay_cap = None;
+                            let mic_out = src.watch.mic_lost.take();
                             src.watch.count = 0;
                             src.watch.rewake = false;
                             src.watch.since = now_ns();
@@ -6824,6 +6905,9 @@ fn watchdog_step(
                             }
                             st.stats.restarts += 1;
                             note_restart(&mut st.restarted, &name_w);
+                            if let Some(since) = mic_out {
+                                st.notices.push(mic_link_notice(&name_w, Some(now_ns().saturating_sub(since))));
+                            }
                             let _ = audio_w.send(AudioCmd::SetOutputCapture { id, capture: oc });
                         }
                         Some(Err(e)) => {
@@ -6942,6 +7026,32 @@ const RESTARTED_KEPT: usize = 8;
 
 /// Notes that the watchdog started source `name` again: its count goes up and it moves to the
 /// end (the most recent), and the oldest are forgotten past a handful.
+/// Whether a microphone the watchdog is about to start again is a drop worth saying: it is on
+/// air, it had been working, it is not already said, and it didn't end because the system's
+/// microphone moved to another (that is the app following the default, not a drop). A source the
+/// person removes is not in the engine to be looked at, so it says nothing.
+fn mic_dropped_now(w: &Watch, is_microphone: bool, on_air: bool, why: &str) -> bool {
+    is_microphone && on_air && w.ever_sent && w.mic_lost.is_none() && !why.contains("system's microphone changed")
+}
+
+/// The line for a microphone that dropped (`back` None) or came back (`back` the ns it was out).
+/// One key for all, so the newest replaces the last: the dashboard shows one line.
+fn mic_link_notice(name: &str, back: Option<u64>) -> crate::notices::Notice {
+    let name = if name.is_empty() { "A microphone" } else { name };
+    match back {
+        None => crate::notices::Notice {
+            key: "mic-link",
+            line: format!("Mic disconnected: {name}"),
+            detail: "Ferrocast is trying to open it again. If it stays out, check the cable or the USB hub.".into(),
+        },
+        Some(ns) => crate::notices::Notice {
+            key: "mic-link",
+            line: format!("Mic reconnected: {name}"),
+            detail: format!("It was out for {:.1} s.", ns as f64 / 1e9),
+        },
+    }
+}
+
 fn note_restart(list: &mut Vec<(String, u32)>, name: &str) {
     let name = if name.is_empty() { "a source" } else { name };
     let count = list.iter().position(|(n, _)| n == name).map_or(0, |i| list.remove(i).1);
@@ -7195,7 +7305,8 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             .into_iter()
             .map(|(c, f)| (c, f.and_then(|p| gpu.finish_drawn(p).map_err(|e| e.to_string()))))
             .collect();
-        clock.lap(Stage::GpuWait);
+        let waited = clock.lap(Stage::GpuWait);
+        st.stats.gpu_wait_us += waited.as_micros() as u64;
         let mut failures: Vec<(u64, String)> = Vec::new();
         // Given up on (an error stays) or waiting to be made again: not fed meanwhile.
         let dead: Vec<u64> = st
@@ -7372,49 +7483,12 @@ fn frame(
         }
     }
     let n_pending = uploads.len();
-    // Video Delay: buffers made when a filter is set or changed (not per frame), dropped when
-    // it's gone.
-    let period_ns = 1_000_000_000 * u64::from(config.frame_rate().1) / u64::from(config.frame_rate().0.max(1));
-    for (id, src) in st.sources.iter_mut() {
-        match delayed.get(id) {
-            Some(&(asked, audio)) => {
-                // After the memory cap cut a delay short, picture and sound keep the cut length
-                // together (sound alone at the full delay would be seconds out of step).
-                let ms = match src.delay_cap {
-                    Some((a, cut)) if a == asked => cut,
-                    _ => {
-                        src.delay_cap = None;
-                        asked
-                    }
-                };
-                match &mut src.video_delay {
-                    // Changed in place: what is held keeps coming, the source doesn't freeze.
-                    Some(d) => d.set_delay_ms(ms),
-                    None => src.video_delay = Some(crate::delay::FrameDelay::new(ms, config.fps)),
-                }
-                // A change of the delay fades the held sound out and in (no click).
-                match (audio, &mut src.audio_delay) {
-                    (true, Some(d)) => d.set_delay(ms),
-                    (true, None) => src.audio_delay = Some(crate::delay::AudioDelay::new(ms)),
-                    (false, _) => src.audio_delay = None,
-                }
-                // Off air, its sound isn't taken in: what's held mustn't come back later.
-                if !feeds(id)
-                    && let Some(a) = &mut src.audio_delay
-                {
-                    a.clear();
-                }
-            }
-            None => {
-                src.video_delay = None;
-                src.audio_delay = None;
-                src.delay_cap = None;
-            }
-        }
-    }
+    let pump = st.sound_pump.clone();
     let mut st_recovered = 0;
     for (id, src) in st.sources.iter_mut() {
-        let Src { live, audio_tx, audio_delay, dc_block, .. } = src;
+        let Src { live, sound, .. } = src;
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let _ = &sound;
         let took = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             // Drawn after the frame (`visualize`).
             Live::Still | Live::Visualizer(_) => {}
@@ -7450,11 +7524,6 @@ fn frame(
                 if let Some(p) = cap.take() {
                     uploads.push((*id, Fresh::Pic(p)));
                 }
-                for (pcm, t) in cap.take_sound() {
-                    if feeds(id) {
-                        forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, 48_000, t, audio_delay.as_mut());
-                    }
-                }
             }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Live::Camera(cap) => {
@@ -7475,20 +7544,10 @@ fn frame(
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            Live::Microphone(cap) => {
-                for (pcm, t) in cap.take_sound() {
-                    let on_air = feeds(id);
-                    forward_device_sound(*id, on_air, audio_tx, audio_cmd, pcm, t, dc_block, audio_delay.as_mut());
-                }
-            }
+            // Their sound is the pump's.
+            Live::Microphone(_) => {}
             #[cfg(test)]
-            Live::FakeMic(heard_sound) => {
-                let sound: Vec<_> = heard_sound.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-                for (pcm, t) in sound {
-                    let on_air = feeds(id);
-                    forward_device_sound(*id, on_air, audio_tx, audio_cmd, pcm, t, dc_block, audio_delay.as_mut());
-                }
-            }
+            Live::FakeMic(_) => {}
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Live::Media(slot) => {
                 let is_active = active_set.contains(id);
@@ -7501,7 +7560,7 @@ fn frame(
                     if let Some(m) = &slot.player {
                         if slot.options.restart_on_activate {
                             m.control(crate::media::Control::Restart);
-                            let _ = audio_cmd.send(AudioCmd::FlushSource(*id));
+                            pump.flush(*id);
                         }
                     } else if slot.options.close_when_inactive && slot.reopening.is_none() {
                         let tok = next_reopen_token();
@@ -7513,7 +7572,8 @@ fn frame(
                         slot.reopening = None;
                         if let Some(m) = slot.player.take() {
                             media_drop.push(m);
-                            let _ = audio_cmd.send(AudioCmd::FlushSource(*id));
+                            pump.flush(*id);
+                            *sound = None;
                         }
                         if slot.options.clear_on_media_end {
                             media_clear.push(*id);
@@ -7523,7 +7583,7 @@ fn frame(
                         && let Some(m) = &slot.player
                     {
                         m.control(crate::media::Control::Stop);
-                        let _ = audio_cmd.send(AudioCmd::FlushSource(*id));
+                        pump.flush(*id);
                         if slot.options.clear_on_media_end {
                             media_clear.push(*id);
                             slot.cleared = true;
@@ -7544,11 +7604,6 @@ fn frame(
                         slot.cleared = false;
                         uploads.push((*id, f));
                     }
-                    for (pcm, t) in m.take_sound() {
-                        if feeds(id) {
-                            forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, 48_000, t, audio_delay.as_mut());
-                        }
-                    }
                     // Clear texture / close decoder only after the final queued frame has been shown.
                     if !got_frame && !slot.options.looping && m.ended() {
                         if slot.options.clear_on_media_end && !slot.cleared {
@@ -7562,6 +7617,7 @@ fn frame(
                             && let Some(old) = slot.player.take()
                         {
                             media_drop.push(old);
+                            *sound = None;
                         }
                     }
                 }
@@ -7588,25 +7644,55 @@ fn frame(
                 } else if let Some(p) = feed.0.picture.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     uploads.push((*id, Fresh::Pic(p)));
                 }
-                let sound: Vec<_> = feed.0.sound.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
-                if feeds(id) {
-                    for (pcm, ch_rate, t) in sound {
-                        forward_audio(*id, audio_tx, audio_cmd, &pcm, 2, ch_rate, t, audio_delay.as_mut());
-                    }
-                }
             }
         }));
         if let Err(p) = took {
             // This source alone stops (its last picture stays); the watchdog starts a capture again.
             tracing::error!(source = id, why = panic_text(&*p), "a source faulted: stopped");
             src.live = Live::Still;
-            src.audio_tx = None;
-            src.dc_block.reset();
+            src.sound = None;
             src.watch.faulted = true;
             st_recovered += 1;
         }
     }
     st.stats.recovered += st_recovered;
+    // Video Delay: buffers made when a filter is set or changed (not per frame), dropped when
+    // it's gone. Each capture's link to the sound pump is updated together with its delay (after
+    // any media restart/stop above has queued its flush), so no first or pre-restart chunk
+    // goes out undelayed or before the flush.
+    for (id, src) in st.sources.iter_mut() {
+        let audio_delay = match delayed.get(id) {
+            Some(&(asked, audio)) => {
+                // After the memory cap cut a delay short, picture and sound keep the cut length
+                // together (sound alone at the full delay would be seconds out of step).
+                let ms = match src.delay_cap {
+                    Some((a, cut)) if a == asked => cut,
+                    _ => {
+                        src.delay_cap = None;
+                        asked
+                    }
+                };
+                match &mut src.video_delay {
+                    // Changed in place: what is held keeps coming, the source doesn't freeze.
+                    Some(d) => d.set_delay_ms(ms),
+                    None => src.video_delay = Some(crate::delay::FrameDelay::new(ms, config.fps)),
+                }
+                audio.then_some(ms)
+            }
+            None => {
+                src.video_delay = None;
+                src.delay_cap = None;
+                None
+            }
+        };
+        match sound_drain_of(&src.live) {
+            Some((drain, device)) => {
+                pump.link(*id, &mut src.sound, drain, device, feeds(id), audio_delay);
+            }
+            None => src.sound = None,
+        }
+    }
+    let period_ns = 1_000_000_000 * u64::from(config.frame_rate().1) / u64::from(config.frame_rate().0.max(1));
     let now = now_ns();
     // Pictures of a delayed source go to the conversion thread, and into its queue (with the
     // time they were seen) once converted; the one whose time has come goes on.
@@ -8154,6 +8240,146 @@ mod tests {
         let share = missed as f64 * 100.0 / (drawn + missed).max(1) as f64;
         eprintln!("pacing over {secs} s at 60 fps: {drawn} drawn, {missed} missed ({share:.2}%)");
         assert!(share < 1.0, "{missed} of {} frame times missed", drawn + missed);
+    }
+
+    /// The owner's 1 Dec setup, in four modes, for a regression (and for numbers on a real Mac or
+    /// PC): a 1440p60 canvas, a camera at 30 fps with a wide blur and a shadow on it, and three
+    /// outputs (1440p60, a vertical 1080×1920p60 and a 1080p60 copy), started a few at a time:
+    /// main only, vertical only, main and vertical, and all three. Each must miss no frame; the
+    /// frame time, the loop's wait for the card and the card's use are printed for each.
+    ///
+    /// What it cannot do: the preview windows (the "both previews" and "window minimised" runs of
+    /// the 1 Dec stream) need a window and a person to minimise it, so they are done by hand on the
+    /// stream's Mac: show both previews, minimise the window, and read Stats' Missed and GPU.
+    /// Ignored by default
+    /// (`FERROCAST_BENCH_SECS`, 10 s a mode):
+    /// `cargo test -p ferrocore --release four_output_modes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a GPU benchmark; run by hand on a real Mac or PC"]
+    fn four_output_modes_miss_no_frame() {
+        let secs: u64 = std::env::var("FERROCAST_BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+        let video = |w: u32, h: u32, kbps: u32| VideoConfig {
+            codec: VideoCodec::H264,
+            input: PixelFormat::Nv12,
+            width: w,
+            height: h,
+            fps_num: 60,
+            fps_den: 1,
+            bitrate_kbps: kbps,
+            rate: RateControl::Cbr,
+            keyframe_secs: 2,
+            software: false,
+            profile: crate::video::H264Profile::High,
+            bframes: false,
+            preset: None,
+            tune: None,
+        };
+        let audio = AudioConfig { sample_rate: 48_000, channels: 2, bitrate_kbps: 128 };
+        let config = EngineConfig { width: 2560, height: 1440, fps: 60, ..Default::default() };
+        let Ok(e) = Engine::new(config, video(2560, 1440, 15_000), audio) else { return };
+        e.set_source(1, SourceKind::Fed { width: 1280, height: 720 }).unwrap_or_else(|x| panic!("{x}"));
+        e.set_source(2, SourceKind::Color { width: 2560, height: 1440, rgba: [16, 20, 40, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        let feed = e.fed(1).unwrap_or_else(|| panic!("no feed"));
+        let camera = |k: u32| {
+            let rgba: Vec<u8> = (0..1280 * 720u32)
+                .flat_map(|i| [((i % 1280) * 255 / 1280) as u8, ((i / 1280) * 255 / 720) as u8, (k * 60) as u8, 255])
+                .collect();
+            crate::Picture { width: 1280, height: 720, rgba, premultiplied: false }
+        };
+        let mut look = SceneItem::new(1, Placement::default());
+        look.own_effects = true;
+        look.effects = vec![
+            Effect::BlurArea { pixelate: false, strength: 48.0, area: [0.0, 0.0, 100.0, 100.0] },
+            Effect::Shadow { rgba: [0.0, 0.0, 0.0, 0.6], blur: 24.0, x: 8.0, y: 8.0, outside: true },
+        ];
+        e.set_scene("Main", vec![SceneItem::new(2, Placement::default()), look.clone()]);
+        e.set_scene("Tall", vec![SceneItem::new(2, Placement::default()), look]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        // The camera's pictures, 30 a second, for as long as the benchmark runs.
+        let running = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (running, feed) = (running.clone(), feed.clone());
+            std::thread::spawn(move || {
+                let mut k = 0u32;
+                while running.load(Ordering::Relaxed) {
+                    feed.picture(camera(k % 4));
+                    k += 1;
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+            })
+        };
+        let vertical = Canvas { width: 1080, height: 1920, scene: Some("Tall".into()), ..Canvas::main(config) };
+        let copy = Canvas {
+            width: 1920,
+            height: 1080,
+            scaled_from: Some((2560, 1440, Filter::Bicubic)),
+            ..Canvas::main(config)
+        };
+        let modes: [(&str, bool, bool, bool); 4] = [
+            ("main only", true, false, false),
+            ("vertical only", false, true, false),
+            ("main + vertical", true, true, false),
+            ("main + vertical + 1080p copy", true, true, true),
+        ];
+        let mut failures = Vec::new();
+        for (name, main, tall, small) in modes {
+            let mut ids = Vec::new();
+            let mut start = |canvas: Canvas, v: VideoConfig| {
+                ids.push(
+                    e.start_output_with(OutputKind::Stream(Box::new(|_| {})), canvas, v, audio)
+                        .unwrap_or_else(|x| panic!("{name}: {x}")),
+                );
+            };
+            if main {
+                start(Canvas::main(config), video(2560, 1440, 15_000));
+            }
+            if tall {
+                start(vertical.clone(), video(1080, 1920, 15_000));
+            }
+            if small {
+                start(copy.clone(), video(1920, 1080, 6_000));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            crate::frame_stages::take_report();
+            let before = e.stats();
+            std::thread::sleep(Duration::from_secs(secs));
+            let s = e.stats();
+            let gpu = macos_gpu_percent();
+            let (drawn, missed) = (s.frames - before.frames, s.skipped - before.skipped);
+            let waited_ms = (s.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0 / drawn.max(1) as f64;
+            eprintln!(
+                "{name}: {drawn} drawn, {missed} missed, frame {:.1} ms, waiting for the GPU {waited_ms:.1} ms a frame, GPU {}",
+                s.frame_ms,
+                gpu.map_or("unknown".to_string(), |g| format!("{g:.0}%")),
+            );
+            if missed > 0 {
+                failures.push(format!("{name}: {missed} of {} frame times missed", drawn + missed));
+            }
+            for id in ids {
+                e.stop_output(id).unwrap_or_else(|x| panic!("{x}"));
+            }
+        }
+        running.store(false, Ordering::Relaxed);
+        let _ = feeder.join();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// The card's use on a Mac, for the benchmark's lines (the studio's own reader is in another
+    /// crate): `ioreg`'s "Device Utilization %"; None elsewhere or when it isn't there.
+    fn macos_gpu_percent() -> Option<f64> {
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/usr/sbin/ioreg")
+                .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let rest = text.split("\"Device Utilization %\"=").nth(1)?;
+            rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     /// Frames are read back from the card while the next ones are drawn: a stopped output still
@@ -8872,6 +9098,99 @@ mod tests {
             "next try in {} ms",
             next.saturating_sub(at) / 1_000_000
         );
+    }
+
+    /// A live microphone that worked, dropped and came back is said twice (gone, then back with how
+    /// long); a source that was never heard, never worked, or was taken away says nothing.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn a_live_microphone_that_drops_and_returns_is_reported_and_a_removed_one_is_not() {
+        let (pump, _msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump)));
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, heard, worked) in [(1u64, true, true), (2, false, true), (3, true, false), (4, true, true)] {
+                let mut src = Src::new(Live::Still, None, Some(SourceKind::Microphone(format!("mic-{id}"))));
+                src.watch.ever_sent = worked;
+                st.sources.insert(id, src);
+                st.opened.insert(format!("Mic {id}"), (id, SourceKind::Microphone(format!("mic-{id}"))));
+                if heard {
+                    st.globals.insert(id);
+                }
+            }
+            sync_heard(&mut st, &audio_tx);
+        }
+        // The new capture opens only when the test lets it (one key, so the later line would
+        // replace the first before it is read).
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let reopen: Reopener = {
+            let gate = gate.clone();
+            Arc::new(move |_| {
+                let (lk, cv) = &*gate;
+                let mut open = lk.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(Ok(Live::Still))
+            })
+        };
+        // Source 4 is taken away by the person before the watchdog looks.
+        state.lock().unwrap_or_else(|e| e.into_inner()).sources.remove(&4);
+        watchdog_step(&state, &audio_tx, &stop, &reopen, None, now_ns());
+        let lines = |state: &Arc<Mutex<State>>| {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .notices
+                .take()
+                .into_iter()
+                .map(|n| (n.key, n.line))
+                .collect::<Vec<_>>()
+        };
+        let first = lines(&state);
+        assert_eq!(first, vec![("mic-link", "Mic disconnected: Mic 1".to_string())], "only the live one that worked");
+        {
+            let (lk, cv) = &*gate;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.lock().unwrap_or_else(|e| e.into_inner()).sources[&1].opening.is_some() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let back = lines(&state);
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert_eq!(back[0].0, "mic-link");
+        assert!(back[0].1.starts_with("Mic reconnected: Mic 1"), "{back:?}");
+        assert!(state.lock().unwrap_or_else(|e| e.into_inner()).sources[&1].watch.mic_lost.is_none());
+    }
+
+    #[test]
+    fn a_drop_is_not_reported_for_the_system_microphone_moving() {
+        let mut w = Watch { ever_sent: true, ..Watch::default() };
+        assert!(mic_dropped_now(&w, true, true, "the microphone isn't connected"));
+        assert!(!mic_dropped_now(&w, true, true, "the system's microphone changed"));
+        assert!(!mic_dropped_now(&w, false, true, "x"), "not a microphone");
+        w.mic_lost = Some(1);
+        assert!(!mic_dropped_now(&w, true, true, "x"), "said once");
+    }
+
+    #[test]
+    fn sound_only_capture_drop_notice_requires_nonzero_received_count() {
+        let mut quiet = Watch::default();
+        let why = look(&mut quiet, true, Some((0, false, Some("ended".into()))), 1_000_000)
+            .unwrap_or_else(|| panic!("expected ended reason"));
+        assert!(!quiet.ever_sent);
+        assert!(!mic_dropped_now(&quiet, true, true, &why));
+
+        let mut heard_audio = Watch::default();
+        let why = look(&mut heard_audio, true, Some((2, false, Some("ended".into()))), 1_000_000)
+            .unwrap_or_else(|| panic!("expected ended reason"));
+        assert!(heard_audio.ever_sent);
+        assert!(mic_dropped_now(&heard_audio, true, true, &why));
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -12887,6 +13206,74 @@ mod tests {
         assert!(e.levels(1).is_none());
     }
 
+    /// Sound handed in at the speed it plays, with the frame loop held up in the middle (the GPU
+    /// waits that stall it), reaches the mixer whole: every frame once, in order, and the mixer
+    /// doesn't start waiting longer for it. It was taken in by the frame loop itself, so a stall
+    /// made all of it late (its start cut off, the wait ratcheting up).
+    fn fed_sound_survives_a_stalled_frame_loop(stall: Duration) {
+        let Some(e) = engine_without_watchdog() else { return };
+        e.set_source(1, SourceKind::Fed { width: 2, height: 2 }).unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let feed = e.fed(1).unwrap_or_else(|| panic!("no feed"));
+        let tap = e.tap_sound(1);
+        std::thread::sleep(Duration::from_millis(400));
+        let before_ms = e.mixer_latency_ms();
+
+        const PIECES: u64 = 300;
+        const FRAMES: u64 = 480;
+        let state = Arc::clone(&e.state);
+        let begun = Instant::now();
+        let start_ns = now_ns();
+        let mut stalled = None;
+        let mut heard: Vec<f32> = Vec::new();
+        for k in 0..PIECES {
+            let due = Duration::from_millis(k * 10);
+            if let Some(wait) = due.checked_sub(begun.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            // Second 1 of 3: the frame loop is held for `stall`.
+            if k == 100 {
+                let state = Arc::clone(&state);
+                let (locked_tx, locked_rx) = mpsc::channel();
+                stalled = Some(std::thread::spawn(move || {
+                    let _guard = state.lock().unwrap_or_else(|x| x.into_inner());
+                    let _ = locked_tx.send(());
+                    std::thread::sleep(stall);
+                }));
+                locked_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|x| panic!("{x}"));
+            }
+            // A ramp: frame n is n * 1e-6 on both sides, so a lost frame, a repeated one or one out
+            // of place shows as a step that isn't one.
+            let pcm: Vec<f32> = (0..FRAMES).flat_map(|i| [((k * FRAMES + i + 1) as f32) * 1e-6; 2]).collect();
+            feed.sound(pcm, 48_000, start_ns + k * 10_000_000);
+            heard.extend(tap.take());
+        }
+        if let Some(t) = stalled {
+            let _ = t.join();
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        heard.extend(tap.take());
+
+        let total = (PIECES * FRAMES) as usize;
+        // Whatever the tap holds starts at the first frame: a ramp with no step but one.
+        let bad_steps = heard.windows(2).filter(|w| !(0.5e-6..1.5e-6).contains(&(w[1] - w[0]))).count();
+        assert_eq!(heard.len(), total, "frames lost or repeated (stall {stall:?})");
+        assert_eq!(bad_steps, 0, "frames out of order, repeated or cut (stall {stall:?})");
+        let after_ms = e.mixer_latency_ms();
+        assert!(after_ms <= before_ms + 10, "the mixer started waiting longer: {before_ms} -> {after_ms} ms");
+    }
+
+    #[test]
+    fn fed_sound_survives_a_40_ms_stall_of_the_frame_loop() {
+        fed_sound_survives_a_stalled_frame_loop(Duration::from_millis(40));
+    }
+
+    #[test]
+    fn fed_sound_survives_a_one_second_stall_of_the_frame_loop() {
+        fed_sound_survives_a_stalled_frame_loop(Duration::from_secs(1));
+    }
+
     /// A capture card with no signal sends one steady number for every sample (the owner's
     /// "USB2 Digital Audio": -50 dB, peak equal to RMS to four decimals, for ever). That is not
     /// sound: the levels, in both windows and before the filters too, must settle to silence.
@@ -12920,27 +13307,6 @@ mod tests {
                 assert!(v.iter().all(|x| *x <= -100.0), "{window} {what} still reads {v:?} dB");
             }
         }
-    }
-
-    /// While a microphone is off air its sound is dropped, but the offset filter keeps following
-    /// it: when it comes back on air a steady offset is silent at once, not a step the size of
-    /// the offset (CodeRabbit).
-    #[test]
-    fn the_offset_filter_keeps_up_while_a_device_is_off_air() {
-        let (tx, _rx) = mpsc::channel();
-        let (mut slot, mut dc) = (None, crate::dcblock::DcBlock::new());
-        forward_device_sound(1, true, &mut slot, &tx, vec![0.1; 960], 0, &mut dc, None);
-        assert!(slot.is_some(), "on air: the sound goes on");
-        let mut off = None;
-        forward_device_sound(1, false, &mut off, &tx, vec![0.0; 48_000 * 2], 0, &mut dc, None);
-        assert!(off.is_none(), "off air: nothing is sent");
-        // The offset is back, and now heard: the first sample is silent, not -0.1 or +0.1.
-        let mut probe = vec![0.0f32; 4];
-        dc.process(&mut probe, 2, 48_000);
-        assert!(probe.iter().all(|v| *v == 0.0));
-        let mut back = vec![0.1f32; 4];
-        dc.process(&mut back, 2, 48_000);
-        assert!(back[0].abs() > 0.09, "a real step is still passed: {}", back[0]);
     }
 
     /// A source nobody keeps meters for (its device gone, its sound stopped being mixed) reads
@@ -14285,6 +14651,31 @@ mod tests {
         assert_eq!((second.total_missed, second.total_encode_skipped), (5, 5));
     }
 
+    /// A frame missed while the loop sat waiting for the card is said so; one that was slow to
+    /// draw is not. Both stay render misses.
+    #[test]
+    fn frame_miss_monitor_names_waiting_for_the_gpu() {
+        let frame_ns = 33_333_333u64;
+        let sec = 1_000_000_000u64;
+        let mut mon = FrameMissMonitor::default();
+        let mut st = Stats::default();
+        // Drawing: a frame that took its time, no waiting for the card.
+        mon.record(100 * sec, 0, frame_ns, &mut st, 0);
+        let log = mon.record(101 * sec, 3, frame_ns, &mut st, 0).unwrap_or_else(|| panic!("a log line"));
+        assert_eq!((st.missed_render, st.missed_gpu), (3, 0));
+        assert_eq!(log.why, "render fell behind");
+        // The frame before waited 70 ms for the card, then 2 frames were missed.
+        st.gpu_wait_us += 70_000;
+        mon.record(110 * sec, 0, frame_ns, &mut st, 0);
+        st.gpu_wait_us += 70_000;
+        mon.record(111 * sec, 0, frame_ns, &mut st, 0);
+        let log = mon.record(120 * sec, 2, frame_ns, &mut st, 0).unwrap_or_else(|| panic!("a log line"));
+        assert_eq!((st.missed_render, st.missed_gpu), (5, 2), "a render miss, and one of them waited for the GPU");
+        assert_eq!(log.why, "waiting for the GPU");
+        let r = mon.window.recent(120 * sec);
+        assert_eq!((r.render, r.gpu), (5, 2));
+    }
+
     #[test]
     fn frame_miss_monitor_keeps_the_last_minute_by_cause() {
         let frame_ns = 33_333_333u64;
@@ -14355,5 +14746,249 @@ mod tests {
             .join()
             .unwrap_or_else(|e| panic!("thread join: {e:?}"));
         assert!(first_b, "fresh thread must warn once on its first failure");
+    }
+
+    fn test_state(sound_pump: crate::sound_pump::PumpTx) -> State {
+        State {
+            sound_pump,
+            delay_conv: None,
+            sources: BTreeMap::new(),
+            scenes: BTreeMap::new(),
+            on_air: None,
+            top: None,
+            moving: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            stinger: None,
+            started: std::collections::HashMap::new(),
+            groups: Vec::new(),
+            globals: std::collections::HashSet::new(),
+            globals_vertical: std::collections::HashSet::new(),
+            opened: HashMap::new(),
+            missing: HashMap::new(),
+            loaded_at: None,
+            loaded: None,
+            lingering: Vec::new(),
+            outputs: Vec::new(),
+            next_output: 1,
+            taps: Vec::new(),
+            video: VideoConfig {
+                codec: VideoCodec::H264,
+                input: PixelFormat::Nv12,
+                width: 640,
+                height: 360,
+                fps_num: 30,
+                fps_den: 1,
+                bitrate_kbps: 2000,
+                rate: RateControl::Cbr,
+                keyframe_secs: 1,
+                software: false,
+                profile: crate::video::H264Profile::High,
+                bframes: false,
+                preset: None,
+                tune: None,
+            },
+            audio: AudioConfig { sample_rate: 48_000, channels: 2, bitrate_kbps: 128 },
+            last_heard: Vec::new(),
+            last_vertical: Vec::new(),
+            vertical_scene: None,
+            last_vertical_meter: Vec::new(),
+            restarted: Vec::new(),
+            stats: Stats::default(),
+            miss_monitor: FrameMissMonitor::default(),
+            errors: HashMap::new(),
+            heal: HashMap::new(),
+            encode_ms: HashMap::new(),
+            notices: Default::default(),
+            previews: HashMap::new(),
+            in_flight: std::collections::VecDeque::new(),
+            shown_canvases: Vec::new(),
+            pressure: Pressure::default(),
+            parked: Vec::new(),
+            sleep_want: false,
+            sleep_epoch: 0,
+            reopen_workers: Arc::new(AtomicUsize::new(0)),
+            source_reopen_workers: HashMap::new(),
+            draining_workers: Vec::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watchdog_reopen_clears_sound_link_immediately() {
+        let (pump, _msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump.clone())));
+        let q: FakeMicSound = Arc::default();
+        let drain = crate::sound_pump::SoundDrain::at_48k(&q, Vec::new);
+        let mut src = Src::new(Live::FakeMic(q), None, Some(SourceKind::Microphone("usb".into())));
+        src.watch.faulted = true;
+        pump.link(1, &mut src.sound, drain, true, true, None);
+        assert!(src.sound.is_some());
+        state.lock().unwrap_or_else(|e| e.into_inner()).sources.insert(1, src);
+
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (exited_tx, exited_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_c = gate.clone();
+        let reopen: Reopener = Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let (lk, cv) = &*gate_c;
+            let mut open = lk.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = exited_tx.send(());
+            Some(Ok(Live::Still))
+        });
+
+        watchdog_step(&state, &audio_tx, &stop, &reopen, None, now_ns());
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            state.lock().unwrap_or_else(|e| e.into_inner()).sources[&1].sound.is_none(),
+            "watchdog_step must clear src.sound when taking out the old capture"
+        );
+
+        {
+            let (lk, cv) = &*gate;
+            *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn failed_open_clears_sound_link_immediately() {
+        let (pump, _msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump.clone())));
+        let q: FakeMicSound = Arc::default();
+        let drain = crate::sound_pump::SoundDrain::at_48k(&q, Vec::new);
+        let mut src = Src::new(Live::FakeMic(q), None, Some(SourceKind::Microphone("usb".into())));
+        src.opening = Some(42);
+        pump.link(1, &mut src.sound, drain, true, true, None);
+        assert!(src.sound.is_some());
+        state.lock().unwrap_or_else(|e| e.into_inner()).sources.insert(1, src);
+
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>> = Arc::default();
+        let stop = AtomicBool::new(false);
+        let res = finish_open(&state, &audio_tx, &levels, &stop, 1, 42, Err(AvError::Source("no mic".into())));
+        assert!(res.is_err());
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(st.sources[&1].live, Live::Still));
+        assert!(st.sources[&1].sound.is_none(), "failed open must clear src.sound when dropping old capture");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn media_control_flushes_through_sound_pump() {
+        let Some(ff) = test_ffmpeg() else { return };
+        let Some(mut e) = engine_without_watchdog() else { return };
+        let clip = std::env::temp_dir().join(format!("ferrocore-media-ctrl-flush-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=30:d=0.3"])
+            .args(["-f", "lavfi", "-i", "sine=duration=0.3", "-c:v", "libx264", "-c:a", "aac", "-shortest"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg made clip");
+        let opts = crate::ffsrc::MediaOptions::default();
+        let m = open_video_with(&clip, opts, false).unwrap_or_else(|err| panic!("{err}"));
+
+        let (tap_tx, tap_rx) = mpsc::channel();
+        let test_pump = crate::sound_pump::SoundPump::spawn(tap_tx).unwrap_or_else(|err| panic!("{err}"));
+        let pump_tx = test_pump.sender();
+        let old_pump = std::mem::replace(&mut e.sound_pump, test_pump);
+        drop(old_pump);
+        {
+            let mut st = e.lock();
+            st.sound_pump = pump_tx;
+            st.sources.insert(1, Src::new(Live::Media(MediaSlot::open(clip.clone(), opts, m)), None, None));
+        }
+
+        e.media_control(1, crate::media::Control::Seek(0)).unwrap_or_else(|err| panic!("{err}"));
+        let flushed = tap_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            matches!(flushed, AudioCmd::FlushSource(1)),
+            "expected FlushSource(1) from sound_pump, got {flushed:?}"
+        );
+        drop(e);
+        let _ = std::fs::remove_file(&clip);
+    }
+
+    #[test]
+    fn frame_attaches_video_delay_together_with_sound_link() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let config = EngineConfig { width: 640, height: 360, fps: 30, ..Default::default() };
+        let (pump, msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump)));
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sources.insert(1, Src::new(Live::Fed(Feed::default()), None, None));
+            let mut item = SceneItem::new(1, Placement::default());
+            item.effects = vec![Effect::Delay { ms: 120, audio: true }];
+            st.scenes.insert("Main".into(), vec![item]);
+            st.on_air = Some("Main".into());
+        }
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>> = Arc::default();
+        let (_bridge_tx, bridge_rx) = mpsc::channel();
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel(1);
+        let seen = Seen::default();
+
+        frame(&config, &state, &gpu, &audio_tx, &levels, &bridge_rx, &recycle_tx, 1_000_000, 0, Instant::now(), &seen);
+        assert_eq!(msg_rx.take(), vec![crate::sound_pump::TestMsg::Attach { id: 1, feeds: true, delay_ms: Some(120) }]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn frame_flushes_restart_on_activate_media_before_allowing_feed() {
+        let Some(ff) = test_ffmpeg() else { return };
+        let Ok(gpu) = Compositor::new() else { return };
+        let clip = std::env::temp_dir().join(format!("ferrocore-frame-activate-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x64:r=30:d=0.3"])
+            .args(["-f", "lavfi", "-i", "sine=duration=0.3", "-c:v", "libx264", "-c:a", "aac", "-shortest"])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg made clip");
+        let opts = crate::ffsrc::MediaOptions { restart_on_activate: true, ..crate::ffsrc::MediaOptions::default() };
+        let m = open_video_with(&clip, opts, true).unwrap_or_else(|err| panic!("{err}"));
+
+        let config = EngineConfig { width: 640, height: 360, fps: 30, ..Default::default() };
+        let (pump, msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump)));
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sources.insert(1, Src::new(Live::Media(MediaSlot::open(clip.clone(), opts, m)), None, None));
+            let mut item = SceneItem::new(1, Placement::default());
+            item.effects = vec![Effect::Delay { ms: 120, audio: true }];
+            st.scenes.insert("Off".into(), Vec::new());
+            st.scenes.insert("Main".into(), vec![item]);
+            st.on_air = Some("Off".into());
+        }
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>> = Arc::default();
+        let (_bridge_tx, bridge_rx) = mpsc::channel();
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel(1);
+        let seen = Seen::default();
+
+        frame(&config, &state, &gpu, &audio_tx, &levels, &bridge_rx, &recycle_tx, 1_000_000, 0, Instant::now(), &seen);
+        assert_eq!(msg_rx.take(), vec![crate::sound_pump::TestMsg::Attach { id: 1, feeds: false, delay_ms: None }]);
+
+        state.lock().unwrap_or_else(|e| e.into_inner()).on_air = Some("Main".into());
+        frame(&config, &state, &gpu, &audio_tx, &levels, &bridge_rx, &recycle_tx, 34_333_333, 0, Instant::now(), &seen);
+        assert_eq!(
+            msg_rx.take(),
+            vec![
+                crate::sound_pump::TestMsg::Flush(1),
+                crate::sound_pump::TestMsg::Delay { id: 1, ms: Some(120) },
+                crate::sound_pump::TestMsg::Feeds { id: 1, feeds: true },
+            ]
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&clip);
     }
 }

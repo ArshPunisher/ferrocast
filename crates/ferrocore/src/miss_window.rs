@@ -22,6 +22,8 @@ pub struct MissBucket {
     pub skipped: u32,
     /// Of `render + held`, the frames missed while a window or divider was being resized.
     pub resize: u32,
+    /// Of `render`, the frames missed because the loop was waiting for the graphics card.
+    pub gpu: u32,
 }
 
 impl MissBucket {
@@ -52,13 +54,15 @@ pub struct RecentMisses {
     pub held: u64,
     pub skipped: u64,
     pub resize: u64,
+    /// Of `render`, the frames missed waiting for the graphics card.
+    pub gpu: u64,
     /// Missed plus skipped frames in each of the last `WINDOW_S` seconds, oldest first.
     pub per_second: [u32; WINDOW_S],
 }
 
 impl Default for RecentMisses {
     fn default() -> Self {
-        Self { render: 0, held: 0, skipped: 0, resize: 0, per_second: [0; WINDOW_S] }
+        Self { render: 0, held: 0, skipped: 0, resize: 0, gpu: 0, per_second: [0; WINDOW_S] }
     }
 }
 
@@ -91,6 +95,17 @@ impl MissWindow {
         }
     }
 
+    /// Notes that `gpu` of the render frames missed at `now_ns` were missed waiting for the graphics
+    /// card (they are counted in `render` by [`Self::add`] too).
+    pub fn add_gpu(&mut self, now_ns: u64, gpu: u64) {
+        if gpu == 0 {
+            return;
+        }
+        self.advance(now_ns / NS_PER_S);
+        let b = &mut self.buckets[(self.second % WINDOW_S as u64) as usize];
+        b.gpu = b.gpu.saturating_add(u32::try_from(gpu).unwrap_or(u32::MAX));
+    }
+
     /// The last minute as of `now_ns`: seconds older than the window have fallen out.
     pub fn recent(&self, now_ns: u64) -> RecentMisses {
         let now = (now_ns / NS_PER_S).max(self.second);
@@ -108,6 +123,7 @@ impl MissWindow {
             out.held += u64::from(b.held);
             out.skipped += u64::from(b.skipped);
             out.resize += u64::from(b.resize);
+            out.gpu += u64::from(b.gpu);
         }
         out
     }

@@ -123,6 +123,9 @@ pub enum AudioCmd {
         id: u64,
         reply: mpsc::SyncSender<Option<SourceSettings>>,
     },
+    /// How far behind the clock the mixer makes its blocks now, in ns (tests).
+    #[cfg(test)]
+    QueryLatency(mpsc::SyncSender<u64>),
 }
 
 impl std::fmt::Debug for AudioCmd {
@@ -170,6 +173,8 @@ impl std::fmt::Debug for AudioCmd {
             }
             #[cfg(test)]
             Self::QuerySettings { id, .. } => f.debug_struct("QuerySettings").field("id", id).finish(),
+            #[cfg(test)]
+            Self::QueryLatency(_) => f.write_str("QueryLatency"),
         }
     }
 }
@@ -701,6 +706,10 @@ impl<C: AudioClock> AudioRunner<C> {
             #[cfg(test)]
             AudioCmd::QuerySettings { id, reply } => {
                 let _ = reply.send(self.mixer.settings(id));
+            }
+            #[cfg(test)]
+            AudioCmd::QueryLatency(reply) => {
+                let _ = reply.send(self.mixer.latency_ns());
             }
         }
     }

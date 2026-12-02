@@ -33,6 +33,10 @@ const RATE: u32 = 48_000;
 pub enum Which {
     /// A microphone by name (None, "" or "default": the system's).
     Input(Option<String>),
+    /// A microphone by its CoreAudio unique id (what AVFoundation calls its `uniqueID`): two
+    /// of the same make have the same name and different ids.
+    #[cfg(target_os = "macos")]
+    InputId(String),
     /// What the computer plays (Windows: the default speakers, as WASAPI loopback).
     Loopback,
     /// One app's sound, by its process id (its child processes too).
@@ -247,6 +251,14 @@ impl SoundIn {
         self.sound.pieces.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
     }
 
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> crate::sound_pump::SoundDrain {
+        let kept = Arc::clone(&self.sound);
+        crate::sound_pump::SoundDrain::at_48k(&self.sound, move || {
+            kept.pieces.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+        })
+    }
+
     /// Pieces received since the start: a microphone sends all the time, so a count that stops
     /// growing means it stopped.
     pub fn received(&self) -> u64 {
@@ -298,6 +310,14 @@ impl Heal {
     pub fn new(sound: SoundIn, which: Which, heals: bool) -> Self {
         let first = (sound.excludes_self(), sound.device_id().map(str::to_string));
         Heal { which, heals, first, slot: Mutex::new(Slot { now: Some(sound), ..Slot::default() }) }
+    }
+
+    /// What the sound pump takes the sound with (it also looks, each time, at whether the sound
+    /// must start again, as `take_sound` does). Holds a weak reference so dropping the capture
+    /// ends `Heal` at once and nothing restarts sound for it.
+    pub fn sound_drain(self: &Arc<Self>) -> crate::sound_pump::SoundDrain {
+        let heal = Arc::downgrade(self);
+        crate::sound_pump::SoundDrain::at_48k(self, move || heal.upgrade().map_or_else(Vec::new, |h| h.take_sound()))
     }
 
     /// Sound since the last call; first a look at whether it must start again.
@@ -382,10 +402,16 @@ fn retry_ns(n: u32) -> u64 {
 
 /// Notes why the sound stopped (the first reason is kept).
 fn fault(sound: &Kept, why: String) {
-    if let Ok(mut f) = sound.fault.lock()
-        && f.is_none()
-    {
-        *f = Some(why);
+    let first = sound.fault.lock().is_ok_and(|mut f| {
+        let first = f.is_none();
+        if first {
+            *f = Some(why);
+        }
+        first
+    });
+    // A device that stopped is looked at now by the watchdog, not at its next turn.
+    if first {
+        crate::engine::wake_watchdog();
     }
 }
 
@@ -425,6 +451,16 @@ fn open(which: &Which, sound: Pieces) -> Result<(cpal::Stream, Option<String>), 
             .ok()
             .and_then(|mut ds| ds.find(|d| d.description().is_ok_and(|x| x.to_string() == *name)))
             .ok_or_else(|| format!("the microphone \"{name}\" isn't connected"))?,
+        #[cfg(target_os = "macos")]
+        Which::InputId(uid) => host
+            .input_devices()
+            .ok()
+            .and_then(|mut ds| {
+                ds.find(|d| {
+                    d.id().is_ok_and(|i| i.to_string().split_once(':').is_some_and(|(_, id)| id == uid.as_str()))
+                })
+            })
+            .ok_or_else(|| "the microphone isn't connected".to_string())?,
         #[cfg(target_os = "windows")]
         Which::Process(_) => return Err("one app's sound doesn't come through cpal".into()),
     };
@@ -595,5 +631,16 @@ mod tests {
             Some("the computer's sound stopped"),
             "unexpected exit reports a fault so Heal/watchdog restarts desktop audio"
         );
+    }
+
+    #[test]
+    fn heal_drain_does_not_keep_dropped_capture_alive_or_restart_it() {
+        let gone = Which::Input(Some("ferrocast-test-no-such-device".into()));
+        let heal = Arc::new(Heal::new(faulted(), gone, true));
+        let weak = Arc::downgrade(&heal);
+        let drain = heal.sound_drain();
+        drop(heal);
+        assert_eq!(weak.strong_count(), 0, "the drain must not keep Heal alive after drop");
+        assert!(drain.take().is_empty(), "a dropped Heal yields nothing and never restarts");
     }
 }
