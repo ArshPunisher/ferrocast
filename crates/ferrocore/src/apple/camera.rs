@@ -27,15 +27,15 @@ use objc2_core_media::{
     kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_video::{
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32ARGB,
-    kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8,
-    kCVPixelFormatType_422YpCbCr8_yuvs, kCVPixelFormatType_422YpCbCr8FullRange,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_32ARGB, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_422YpCbCr8, kCVPixelFormatType_422YpCbCr8_yuvs, kCVPixelFormatType_422YpCbCr8FullRange,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSString};
 
-use crate::engine::CameraSpec;
+use crate::engine::{CameraSpec, now_ns};
 use crate::{AvError, Picture};
 
 /// A camera or microphone.
@@ -190,8 +190,15 @@ struct Shared {
     surface: Mutex<Option<(super::screen::Surface, u64)>>,
     sound: Mutex<VecDeque<(Vec<f32>, u64)>>,
     count: AtomicU64,
+    /// The size of the newest picture the camera delivered (width << 32 | height; 0: none yet)
+    /// and its pixel format (a FourCC), as the camera holds it.
+    delivered: AtomicU64,
+    delivered_format: std::sync::atomic::AtomicU32,
     /// Why AVFoundation reported this capture ended (device disconnected, stopped running, or error).
     stopped: Mutex<Option<String>>,
+    /// Serializes session configuration (`beginConfiguration`..`commitConfiguration`) with
+    /// `Capture::drop` (`stopRunning` + teardown) so stop never runs inside an open transaction.
+    config_lock: Mutex<()>,
 }
 
 /// Process-wide hotplug sequence + recently connected unique device ids for `engine::watchdog`.
@@ -307,6 +314,11 @@ define_class!(
             // Video frames carry an image; sound pieces don't.
             // SAFETY: the sample buffer is live for this call.
             if let Some(image) = unsafe { sample.image_buffer() } {
+                self.ivars().delivered.store(
+                    ((CVPixelBufferGetWidth(&image) as u64) << 32) | CVPixelBufferGetHeight(&image) as u64,
+                    Ordering::Release,
+                );
+                self.ivars().delivered_format.store(CVPixelBufferGetPixelFormatType(&image), Ordering::Relaxed);
                 // Kept as the camera holds it and handed to the card with no copy (as a screen's
                 // frames are); non-BGRA or non-zerocopy frames convert safely via copy_video_frame.
                 if super::zerocopy::enabled()
@@ -315,7 +327,7 @@ define_class!(
                     if let Ok(mut f) = self.ivars().surface.lock() {
                         *f = Some((s, ts));
                     }
-                    self.ivars().count.fetch_add(1, Ordering::Relaxed);
+                    self.ivars().count.fetch_add(1, Ordering::Release);
                     return;
                 }
                 let bt709 = is_bt709(sample, &image);
@@ -323,7 +335,7 @@ define_class!(
                     if let Ok(mut f) = self.ivars().frame.lock() {
                         *f = Some((p, ts));
                     }
-                    self.ivars().count.fetch_add(1, Ordering::Relaxed);
+                    self.ivars().count.fetch_add(1, Ordering::Release);
                 }
                 return;
             }
@@ -664,17 +676,364 @@ pub(crate) fn take_hotplug_connected(since_seq: &mut u64) -> Option<Vec<String>>
     Some(ids)
 }
 
+/// Why a microphone couldn't be opened through CoreAudio.
+enum AuOpenFailed {
+    /// Not there, or not allowed: what AVFoundation would say too.
+    Final(AvError),
+    /// CoreAudio couldn't (a device it has no input for): AVFoundation may.
+    Other(String),
+}
+
 /// A running camera or microphone; dropping it stops.
 pub struct Capture {
+    /// The AVFoundation session of a camera, or of a microphone opened the old way.
+    av: Option<AvParts>,
+    /// A microphone opened through CoreAudio (see [`MicBackend`]).
+    au: Option<AuMic>,
+    /// How a camera was asked to open, and what to do when what it delivers falls short of it.
+    mode: Option<Arc<CameraMode>>,
+    shared: Arc<Shared>,
+    /// The device opened for "the system's microphone": when the system's changes, this one
+    /// has ended and the watchdog opens the new one (OBS's input follows the default too).
+    follows: Option<String>,
+}
+
+/// A camera's asked mode and the watch over what it delivers (see [`ModeWatch`]).
+struct CameraMode {
+    spec: CameraSpec,
+    /// Original active or picked size from open, used on re-ask when `OWN` has no saved entry.
+    preferred_size: Option<(u32, u32)>,
+    watch: Mutex<ModeWatch>,
+    /// Last logged delivery time and frame count, and when the next log is due.
+    log: Mutex<DeliveryLog>,
+}
+
+/// Tracks actual elapsed time between delivery rate logs so sleep/watchdog stalls or a 0-frame
+/// first look never skew the reported FPS.
+#[derive(Debug)]
+struct DeliveryLog {
+    last_at: u64,
+    next_at: u64,
+    frames: u64,
+}
+
+impl DeliveryLog {
+    fn new(opened_at: u64) -> Self {
+        Self { last_at: opened_at, next_at: opened_at.saturating_add(FIRST_LOG_NS), frames: 0 }
+    }
+
+    fn step(&mut self, now: u64, frames: u64) -> Option<f64> {
+        if now < self.next_at {
+            return None;
+        }
+        let elapsed = now.saturating_sub(self.last_at).max(1);
+        let fps = frames.saturating_sub(self.frames) as f64 * 1e9 / elapsed as f64;
+        self.last_at = now;
+        self.next_at = now.saturating_add(LOG_EVERY_NS);
+        self.frames = frames;
+        Some(fps)
+    }
+}
+
+/// How long what a camera delivers must be smaller than the mode picked before it is asked again.
+const BELOW_FOR_NS: u64 = 2_000_000_000;
+/// The least time between two such requests (a card that really sends less isn't asked in a loop).
+const REASK_COOLDOWN_NS: u64 = 30_000_000_000;
+
+/// Asking a camera for its best mode again, off the watchdog's thread (see `Capture::watch_mode`).
+struct ReaskJob {
+    session: Retained<AVCaptureSession>,
+    device: Retained<AVCaptureDevice>,
+    mode: Arc<CameraMode>,
+    shared: Arc<Shared>,
+    delivered: (u32, u32),
+}
+
+// SAFETY: as `Capture`: an AVCaptureSession and its device may be configured from any thread
+// (Apple asks for it to be off the main one); the rest is behind mutexes and atomics.
+unsafe impl Send for ReaskJob {}
+
+fn try_objc<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match objc2::exception::catch(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("{what}: {}", e.map(|e| e.to_string()).unwrap_or_default());
+            None
+        }
+    }
+}
+
+struct CommitGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> CommitGuard<F> {
+    fn commit(mut self) -> bool {
+        match self.0.take() {
+            Some(commit) => try_objc("the camera wouldn't commit configuration", commit).is_some(),
+            None => true,
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for CommitGuard<F> {
+    fn drop(&mut self) {
+        if let Some(commit) = self.0.take() {
+            try_objc("the camera wouldn't commit configuration", commit);
+        }
+    }
+}
+
+struct ReaskInFlightGuard<'a>(&'a CameraMode, bool);
+
+impl<'a> ReaskInFlightGuard<'a> {
+    fn new(mode: &'a CameraMode) -> Self {
+        Self(mode, true)
+    }
+
+    fn finish(mut self, size: (u32, u32), count_after: u64) {
+        self.1 = false;
+        if let Ok(mut w) = self.0.watch.lock() {
+            w.finish_reask(Some(size), count_after);
+        }
+    }
+}
+
+impl Drop for ReaskInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.1
+            && let Ok(mut w) = self.0.watch.lock()
+        {
+            w.finish_reask(None, 0);
+        }
+    }
+}
+
+fn run_reask<L>(
+    shared: &Shared,
+    mode: &CameraMode,
+    delivered: (u32, u32),
+    acquire_lock: impl FnOnce() -> Option<L>,
+    begin_config: impl FnOnce(),
+    apply: impl FnOnce() -> (Option<crate::notices::Notice>, Option<(u32, u32)>),
+    commit_config: impl FnOnce(),
+) {
+    let guard = ReaskInFlightGuard::new(mode);
+    if shared.dropping.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(lock) = acquire_lock() else {
+        return;
+    };
+    let Ok(cfg_guard) = shared.config_lock.lock() else {
+        return;
+    };
+    if shared.dropping.load(Ordering::Acquire) {
+        return;
+    }
+    if try_objc("the camera wouldn't begin configuration", begin_config).is_none() {
+        return;
+    }
+    let commit = CommitGuard(Some(commit_config));
+    if shared.dropping.load(Ordering::Acquire) {
+        return;
+    }
+    let applied = try_objc("the camera wouldn't take its mode again", apply);
+    let committed = commit.commit();
+    drop(cfg_guard);
+    drop(lock);
+    let Some((notice, Some(size))) = applied else {
+        return;
+    };
+    if !committed {
+        return;
+    }
+    let count_after = shared.count.load(Ordering::Acquire);
+    tracing::warn!(
+        delivered = ?delivered,
+        picked = ?size,
+        "the camera sends less than it was set to: asking for its best mode again"
+    );
+    guard.finish(size, count_after);
+    if let Some(n) = notice
+        && let Ok(mut slot) = shared.pending_notice.lock()
+    {
+        *slot = Some(n);
+    }
+}
+
+impl ReaskJob {
+    fn run(self) {
+        run_reask(
+            &self.shared,
+            &self.mode,
+            self.delivered,
+            || DeviceLock::acquire(&self.device),
+            // SAFETY: the session is live (`self` retains it); paired with `commitConfiguration`.
+            || unsafe { self.session.beginConfiguration() },
+            || {
+                // SAFETY: live session and device; `beginConfiguration` succeeded above and `DeviceLock` is held.
+                unsafe {
+                    if self.session.canSetSessionPreset(AVCaptureSessionPresetInputPriority) {
+                        self.session.setSessionPreset(AVCaptureSessionPresetInputPriority);
+                    }
+                }
+                apply_format_with_own(&self.device, &self.mode.spec, self.mode.preferred_size)
+            },
+            // SAFETY: paired 1-to-1 with `beginConfiguration` after it succeeded.
+            || unsafe { self.session.commitConfiguration() },
+        );
+    }
+}
+
+/// How long after a camera opens its delivered rate and format are first logged, and how often after.
+const FIRST_LOG_NS: u64 = 10_000_000_000;
+const LOG_EVERY_NS: u64 = 60_000_000_000;
+
+/// The one line for a source that really sends less than the canvas wants (and could not be
+/// asked into more), or None when it is big enough.
+fn below_canvas_notice(name: &str, got: (u32, u32), floor: u64) -> Option<crate::notices::Notice> {
+    (u64::from(got.0) * u64::from(got.1) < floor).then(|| crate::notices::Notice {
+        key: "camera-below-canvas",
+        line: format!("{name} is sending {}×{}: smaller than the canvas.", got.0, got.1),
+        detail: "The device sends fewer pixels than the canvas has, so the picture may look soft. \
+                 If it is a console or camera on an HDMI capture card, set its output to 1080p."
+            .into(),
+    })
+}
+
+/// What one look at a camera's delivered size says.
+#[derive(Debug, PartialEq, Eq)]
+enum ModeStep {
+    Fine,
+    /// It has sent less than the mode picked for a while: ask for the best mode again.
+    Rerequest,
+    /// Asked again and it still sends this size: the source really is that, said once.
+    Below((u32, u32)),
+}
+
+/// Whether a camera still delivers the size it was set to. A capture card that renegotiates
+/// (a console switching modes, a replug) can come back at 640×480 inside a session that was set
+/// to 1080p; the mode is asked for again, after a cooldown, and a source that really is smaller is
+/// accepted after one try, not asked for over and over.
+#[derive(Debug, Default)]
+struct ModeWatch {
+    picked: Option<(u32, u32)>,
+    below_since: Option<u64>,
+    last_ask: u64,
+    /// The smaller size a re-request was dispatched for (`None` once the worker finishes).
+    in_flight: Option<(u32, u32)>,
+    /// The smaller size after a successful re-request and the frame count at apply time, so
+    /// stale pre-apply deliveries never confirm the smaller mode.
+    asked_at: Option<((u32, u32), u64)>,
+    accepted: Option<(u32, u32)>,
+}
+
+impl ModeWatch {
+    fn step(&mut self, now: u64, delivered: (u32, u32), count: u64) -> ModeStep {
+        let area = |d: (u32, u32)| u64::from(d.0) * u64::from(d.1);
+        let Some(picked) = self.picked else { return ModeStep::Fine };
+        // Within a tenth of the area is the size it was set to (a crop, an odd line).
+        if area(delivered) * 10 >= area(picked) * 9 {
+            self.below_since = None;
+            self.asked_at = None;
+            self.accepted = None;
+            return ModeStep::Fine;
+        }
+        if self.in_flight.is_some() {
+            return ModeStep::Fine;
+        }
+        if let Some((_, applied_count)) = self.asked_at
+            && count <= applied_count
+        {
+            return ModeStep::Fine;
+        }
+        if self.accepted == Some(delivered) {
+            return ModeStep::Fine;
+        }
+        let since = *self.below_since.get_or_insert(now);
+        if now.saturating_sub(since) < BELOW_FOR_NS {
+            return ModeStep::Fine;
+        }
+        if let Some((asked, _)) = self.asked_at
+            && asked == delivered
+        {
+            self.accepted = Some(delivered);
+            self.asked_at = None;
+            return ModeStep::Below(delivered);
+        }
+        if self.last_ask != 0 && now.saturating_sub(self.last_ask) < REASK_COOLDOWN_NS {
+            return ModeStep::Fine;
+        }
+        self.last_ask = now;
+        self.in_flight = Some(delivered);
+        self.below_since = None;
+        ModeStep::Rerequest
+    }
+
+    fn finish_reask(&mut self, applied: Option<(u32, u32)>, count: u64) {
+        let asked = self.in_flight.take();
+        self.below_since = None;
+        if let Some(size) = applied {
+            self.picked = Some(size);
+            self.asked_at = asked.map(|s| (s, count));
+        } else {
+            self.asked_at = None;
+        }
+    }
+}
+
+fn fourcc_text(f: u32) -> String {
+    let b = f.to_be_bytes();
+    if b.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+        String::from_utf8_lossy(&b).into_owned()
+    } else {
+        format!("{f:#x}")
+    }
+}
+
+struct AvParts {
     session: Retained<AVCaptureSession>,
     device: Retained<AVCaptureDevice>,
     _observer: NotificationGuard,
     _output: Retained<Output>,
     _queue: dispatch2::DispatchRetained<DispatchQueue>,
-    shared: Arc<Shared>,
-    /// The device opened for "the system's microphone": when the system's changes, this one
-    /// has ended and the watchdog opens the new one (OBS's input follows the default too).
-    follows: Option<String>,
+}
+
+// SAFETY: `AvParts` is exclusively owned by `Capture` until moved once into teardown; its
+// AVFoundation handles may be stopped and released off the creating thread, and its other
+// fields hold thread-safe shared state.
+unsafe impl Send for AvParts {}
+
+/// A microphone that runs on its own CoreAudio unit (AUHAL, through cpal) per device.
+struct AuMic {
+    sound: crate::sound_in::SoundIn,
+    watch: Arc<super::mic_watch::Open>,
+}
+
+/// What a microphone is opened with. CoreAudio gives each device its own unit, so one device's
+/// trouble (or an AVFoundation session beside it being interrupted) does not stop another;
+/// AVFoundation shares its audio routing between the sessions of an app. The old way stays as
+/// the one switch to go back to: `FERROCAST_MIC_BACKEND=avfoundation`, and it is used by itself
+/// when a device can't be opened through CoreAudio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MicBackend {
+    CoreAudio,
+    AvFoundation,
+}
+
+pub(crate) fn mic_backend() -> MicBackend {
+    mic_backend_from(std::env::var("FERROCAST_MIC_BACKEND").ok().as_deref())
+}
+
+fn mic_backend_from(setting: Option<&str>) -> MicBackend {
+    match setting.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("avfoundation") || s.eq_ignore_ascii_case("avf") => MicBackend::AvFoundation,
+        _ => MicBackend::CoreAudio,
+    }
+}
+
+/// Reports a device that appeared on CoreAudio's list, as AVFoundation's own hotplug does.
+pub(super) fn record_connected(uid: &str) {
+    record_hotplug_connected(uid.to_string());
 }
 
 impl std::fmt::Debug for Capture {
@@ -813,27 +1172,69 @@ fn fourcc_rank(f: &Format, usb: bool) -> u8 {
     2
 }
 
-fn compare_fps_and_fourcc(a: &Format, b: &Format, usb: bool) -> std::cmp::Ordering {
-    // Treat nominal rate steps within 0.1 fps (e.g. 59.94 vs 60.0) as equivalent so USB2 MJPEG
-    // beats uncompressed YUY2/422 even when the MJPEG entry is NTSC 59.94.
-    if (a.max_fps - b.max_fps).abs() > 0.1 {
-        return a.max_fps.total_cmp(&b.max_fps);
-    }
-    fourcc_rank(a, usb).cmp(&fourcc_rank(b, usb)).then_with(|| a.max_fps.total_cmp(&b.max_fps))
+/// Picks the highest-ranked mode among candidates whose rate is within 0.1 fps of the fastest
+/// candidate in the group (e.g. 59.94 vs 60.0), so USB2 MJPEG beats uncompressed YUY2/422 and
+/// selection never depends on format list order.
+fn best_rate_and_fourcc(candidates: &[(usize, &Format)], usb: bool) -> Option<usize> {
+    let top_fps = candidates.iter().map(|(_, f)| f.max_fps).max_by(f64::total_cmp)?;
+    candidates
+        .iter()
+        .copied()
+        .filter(|(_, f)| !top_fps.is_finite() || f.max_fps + 0.1 >= top_fps)
+        .max_by(|(_, a), (_, b)| {
+            fourcc_rank(a, usb).cmp(&fourcc_rank(b, usb)).then_with(|| a.max_fps.total_cmp(&b.max_fps))
+        })
+        .map(|(i, _)| i)
 }
 
 /// Below this area (1280×720) a device's own mode is taken for a fallback, not a choice.
 const MIN_OWN_AREA: u64 = 1280 * 720;
 
-/// What a capture card on a small mode, when it can do better, says on the dashboard.
-fn low_mode_notice(name: &str, picked: &Format, list: &[Format], want_fps: u32) -> Option<crate::notices::Notice> {
+/// The area a picture should have at least (the owner's rule, 1 Dec): 1080p, or the canvas when
+/// that is smaller (never under 720p). A mode this big beats a faster one that is smaller when a
+/// device can't do both; a size picked by hand always wins over this.
+const FULL_HD_AREA: u64 = 1920 * 1080;
+static CANVAS_AREA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tells the cameras the canvas they feed (so "big enough" means the canvas, up to 1080p).
+pub fn set_canvas(width: u32, height: u32) {
+    CANVAS_AREA.store(u64::from(width) * u64::from(height), Ordering::Relaxed);
+}
+
+fn preferred_floor() -> u64 {
+    floor_for_canvas(CANVAS_AREA.load(Ordering::Relaxed))
+}
+
+fn floor_for_canvas(canvas_area: u64) -> u64 {
+    if canvas_area == 0 { FULL_HD_AREA } else { canvas_area.clamp(MIN_OWN_AREA, FULL_HD_AREA) }
+}
+
+/// Slowest rate a mode may have and still be preferred for its size (a "1080p5" is not).
+const FLOOR_MIN_FPS: f64 = 23.5;
+
+fn big_enough(f: &Format, floor: u64) -> bool {
+    u64::from(f.width) * u64::from(f.height) >= floor && f.max_fps >= FLOOR_MIN_FPS
+}
+
+/// What a capture card on a small mode, when it can do better, says on the dashboard (only when
+/// no size was picked by hand).
+fn low_mode_notice(
+    name: &str,
+    asked_size: Option<(u32, u32)>,
+    picked: &Format,
+    list: &[Format],
+    floor: u64,
+) -> Option<crate::notices::Notice> {
+    if asked_size.is_some() {
+        return None;
+    }
     let area = |f: &Format| u64::from(f.width) * u64::from(f.height);
-    let better = list.iter().any(|f| area(f) >= MIN_OWN_AREA && f.max_fps + 0.5 >= f64::from(want_fps));
-    (area(picked) < MIN_OWN_AREA && better).then(|| crate::notices::Notice {
+    let better = list.iter().any(|f| big_enough(f, floor));
+    (area(picked) < floor && better).then(|| crate::notices::Notice {
         key: "camera-low-mode",
         line: format!("{name} is sending {}×{}: it may look soft.", picked.width, picked.height),
         detail: format!(
-            "The device is on a small picture mode ({}×{}) though it can send more at that frame rate. \
+            "The device is on a small picture mode ({}×{}) though it can send more. \
              Pick a size in its settings, or unplug it and plug it in again.",
             picked.width, picked.height
         ),
@@ -847,30 +1248,41 @@ pub(crate) fn pick_format_for(
     fps: Option<u32>,
     own: Option<(u32, u32)>,
     usb: bool,
+    floor: u64,
 ) -> Option<usize> {
     if size.is_none() && fps.is_none() {
         return None;
     }
+    let area_of = |f: &Format| u64::from(f.width) * u64::from(f.height);
+    let any_big = formats.iter().any(|f| big_enough(f, floor));
+    // If no mode meets the canvas floor, fall back to 720p (`MIN_OWN_AREA`) when any mode meets
+    // that so a larger canvas never downgrades a 720p-max camera to 480p60.
+    let eff_floor =
+        if any_big || !formats.iter().any(|f| big_enough(f, MIN_OWN_AREA)) { floor } else { floor.min(MIN_OWN_AREA) };
     // Only a rate asked: its own size when that reaches it ("Its own" with 30 kept a card's
     // 1080p, not 1440p it only upscales to; review, 18 Nov). Not when "its own" is a small
     // fallback: a capture card plugged in again comes up at 640×480 whatever it did before, and
     // keeping that left the game soft for the rest of the stream (29 Nov).
+    // The size comes before the rate (1 Dec): a card that can't give a full-size picture at the
+    // rate asked gives the full size at the rate it has, not a smaller picture at the rate. Only
+    // when no mode is big enough does the rate come first, as before.
     if size.is_none()
         && let Some((w, h)) = own
-        && (u64::from(w) * u64::from(h) >= MIN_OWN_AREA
-            // A small one is still kept when nothing bigger reaches the rate (a card with no
-            // 720p60 keeps 480p60 rather than a 720p it can only give 30 fps in).
-            || !formats.iter().any(|f| u64::from(f.width) * u64::from(f.height) >= MIN_OWN_AREA && f.max_fps + 0.5 >= f64::from(fps.unwrap_or(0))))
+        && (u64::from(w) * u64::from(h) >= floor
+            || (!any_big
+                && (u64::from(w) * u64::from(h) >= MIN_OWN_AREA
+                    // A small one is still kept when nothing bigger reaches the rate (a card with
+                    // no 720p60 keeps 480p60 rather than a 720p it can only give 30 fps in).
+                    || !formats.iter().any(|f| area_of(f) >= MIN_OWN_AREA && f.max_fps + 0.5 >= f64::from(fps.unwrap_or(0))))))
     {
         let want = f64::from(fps.unwrap_or(0));
-        let best = formats
+        let own_candidates: Vec<(usize, &Format)> = formats
             .iter()
             .enumerate()
             .filter(|(_, f)| f.width == w && f.height == h && f.max_fps + 0.5 >= want)
-            .max_by(|(_, a), (_, b)| compare_fps_and_fourcc(a, b, usb))
-            .map(|(i, _)| i);
-        if best.is_some() {
-            return best;
+            .collect();
+        if let Some(best) = best_rate_and_fourcc(&own_candidates, usb) {
+            return Some(best);
         }
     }
     let want_fps = f64::from(fps.unwrap_or(0));
@@ -881,25 +1293,40 @@ pub(crate) fn pick_format_for(
         let (a, b) = (f64::from(f.width) * f64::from(ah), f64::from(f.height) * f64::from(aw));
         b > 0.0 && (a / b - 1.0).abs() <= 0.02
     };
-    // Closer in size first (never over it when a size was asked), then reaching the frame rate,
-    // then the higher rate / better FourCC.
-    formats
+    let reaches = |f: &Format| f.max_fps + 0.5 >= want_fps;
+
+    // Explicit size asked: keep shape preference first, then closest area at/under it, then rate.
+    if let Some(s) = size {
+        let eligible: Vec<(usize, &Format)> =
+            formats.iter().enumerate().filter(|(_, f)| area_of(f) <= area(s)).collect();
+        let best_key = eligible.iter().map(|(_, f)| (shaped(f), area_of(f), reaches(f))).max()?;
+        let tied: Vec<(usize, &Format)> =
+            eligible.into_iter().filter(|(_, f)| (shaped(f), area_of(f), reaches(f)) == best_key).collect();
+        return best_rate_and_fourcc(&tied, usb);
+    }
+
+    // Rate-only request: enforce the floor first (owner's rule: full size before shape/rate),
+    // keep shape preference within each floor tier, then prefer reaching the requested rate.
+    let best_key = formats.iter().map(|f| (big_enough(f, eff_floor), shaped(f), reaches(f))).max()?;
+    let (best_floor, _, best_reaches) = best_key;
+    let mut tier: Vec<(usize, &Format)> = formats
         .iter()
         .enumerate()
-        .filter(|(_, f)| size.is_none_or(|s| area((f.width, f.height)) <= area(s)))
-        .max_by(|(_, a), (_, b)| {
-            let size_of = |f: &Format| match size {
-                Some(s) => area((f.width, f.height)) as i128 - area(s) as i128,
-                None => area((f.width, f.height)) as i128,
-            };
-            let reaches = |f: &Format| f.max_fps + 0.5 >= want_fps;
-            let (first, second) = match size {
-                Some(_) => (size_of(a).cmp(&size_of(b)), reaches(a).cmp(&reaches(b))),
-                None => (reaches(a).cmp(&reaches(b)), size_of(a).cmp(&size_of(b))),
-            };
-            shaped(a).cmp(&shaped(b)).then(first).then(second).then_with(|| compare_fps_and_fourcc(a, b, usb))
-        })
-        .map(|(i, _)| i)
+        .filter(|(_, f)| (big_enough(f, eff_floor), shaped(f), reaches(f)) == best_key)
+        .collect();
+    if best_floor && !best_reaches {
+        // Fallback among floor-eligible modes when none reaches the rate: take the fastest
+        // eligible rate first, keep modes within 0.1 fps of it, then pick the smallest area.
+        let top_fps = tier.iter().map(|(_, f)| f.max_fps).max_by(f64::total_cmp)?;
+        tier.retain(|(_, f)| !top_fps.is_finite() || f.max_fps + 0.1 >= top_fps);
+    }
+    let best_area = if best_floor {
+        tier.iter().map(|(_, f)| area_of(f)).min()?
+    } else {
+        tier.iter().map(|(_, f)| area_of(f)).max()?
+    };
+    tier.retain(|(_, f)| area_of(f) == best_area);
+    best_rate_and_fourcc(&tier, usb)
 }
 
 /// The camera format to use for a size and frame rate asked: among `formats` (width, height,
@@ -913,7 +1340,7 @@ pub fn pick_format(
 ) -> Option<usize> {
     let mapped: Vec<Format> =
         formats.iter().map(|&(width, height, max_fps)| Format { width, height, max_fps, fourcc: 0 }).collect();
-    pick_format_for(&mapped, size, fps, own, false)
+    pick_format_for(&mapped, size, fps, own, false, FULL_HD_AREA)
 }
 
 /// When a USB capture card defaults to a slow uncompressed format (<24 fps, e.g. MacroSilicon
@@ -964,17 +1391,43 @@ fn device_formats(
     }
 }
 
+fn active_top_fps(device: &AVCaptureDevice) -> f64 {
+    // SAFETY: reading active format frame rate ranges of live device.
+    unsafe {
+        device.activeFormat().videoSupportedFrameRateRanges().iter().map(|r| r.maxFrameRate()).fold(0.0, f64::max)
+    }
+}
+
+fn watch_mode_for_open(
+    spec: &CameraSpec,
+    effective_spec: Option<CameraSpec>,
+    picked: Option<(u32, u32)>,
+    active_dims: Option<(u32, u32)>,
+    active_fps: f64,
+    opened_at: u64,
+) -> CameraMode {
+    let picked = picked.or(active_dims);
+    let watch_spec = effective_spec.unwrap_or_else(|| {
+        // Rate-only spec from the active mode so mid-session drops can re-ask for it without
+        // having touched the format the camera opened in.
+        let fps = if active_fps >= 1.0 { active_fps.round().clamp(1.0, 240.0) as u32 } else { 30 };
+        CameraSpec { id: spec.id.clone(), size: None, fps: Some(fps) }
+    });
+    CameraMode {
+        spec: watch_spec,
+        preferred_size: picked,
+        watch: Mutex::new(ModeWatch { picked, ..ModeWatch::default() }),
+        log: Mutex::new(DeliveryLog::new(opened_at)),
+    }
+}
+
 fn auto_usb_spec_for_device(device: &AVCaptureDevice, id: &str) -> Option<CameraSpec> {
-    // SAFETY: reading transportType and activeFormat of live device.
-    let (usb, active_top_fps) = unsafe {
-        let usb = device.transportType() == USB_TRANSPORT;
-        let top =
-            device.activeFormat().videoSupportedFrameRateRanges().iter().map(|r| r.maxFrameRate()).fold(0.0, f64::max);
-        (usb, top)
-    };
+    // SAFETY: reading transportType of live device.
+    let usb = unsafe { device.transportType() == USB_TRANSPORT };
     if !usb {
         return None;
     }
+    let active_top_fps = active_top_fps(device);
     let (_, list) = device_formats(device);
     auto_usb_spec(id, own_of(device), active_top_fps, &list)
 }
@@ -1009,14 +1462,36 @@ impl Drop for DeviceLock<'_> {
     }
 }
 
+fn pick_format_for_apply(
+    list: &[Format],
+    spec: &CameraSpec,
+    own: Option<(u32, u32)>,
+    preferred_own: Option<(u32, u32)>,
+    usb: bool,
+    floor: u64,
+) -> Option<usize> {
+    pick_format_for(list, spec.size, spec.fps, preferred_own.or(own), usb, floor)
+}
+
 /// Applies the chosen format & clamped frame duration to a device already locked with `DeviceLock`.
-fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) -> Option<crate::notices::Notice> {
+fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) -> (Option<crate::notices::Notice>, Option<(u32, u32)>) {
+    apply_format_with_own(device, spec, None)
+}
+
+fn apply_format_with_own(
+    device: &AVCaptureDevice,
+    spec: &CameraSpec,
+    preferred_own: Option<(u32, u32)>,
+) -> (Option<crate::notices::Notice>, Option<(u32, u32)>) {
     let (formats, list) = device_formats(device);
-    let own = own_of(device);
+    let own = if preferred_own.is_none() { own_of(device) } else { None };
+    let effective_own = preferred_own.or(own);
     // SAFETY: reading transportType of live device.
     let usb = unsafe { device.transportType() == USB_TRANSPORT };
-    let i = pick_format_for(&list, spec.size, spec.fps, own, usb)?;
-    let format = formats.iter().nth(i)?;
+    let Some(i) = pick_format_for_apply(&list, spec, own, preferred_own, usb, preferred_floor()) else {
+        return (None, None);
+    };
+    let Some(format) = formats.iter().nth(i) else { return (None, None) };
     // `own` is the size the device had when it was first opened by this run: a card left on a
     // lower mode by an earlier run (or another app) keeps it under "Its own" whatever it could do.
     let top = list
@@ -1025,7 +1500,7 @@ fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) -> Option<crate::no
         .max_by_key(|f| u64::from(f.width) * u64::from(f.height));
     tracing::info!(
         asked = ?(spec.size, spec.fps),
-        own = ?own,
+        own = ?effective_own,
         picked = ?list[i],
         biggest_at_that_rate = ?top.map(|f| (f.width, f.height)),
         usb,
@@ -1066,15 +1541,15 @@ fn apply_format(device: &AVCaptureDevice, spec: &CameraSpec) -> Option<crate::no
             "the camera wouldn't take that size or frame rate; it keeps its own: {}",
             e.map(|e| e.to_string()).unwrap_or_default()
         );
-        return None;
+        return (None, None);
     }
     // SAFETY: reading the name of the live device.
     let name = unsafe { device.localizedName() }.to_string();
-    let notice = low_mode_notice(&name, &list[i], &list, spec.fps.unwrap_or(0));
+    let notice = low_mode_notice(&name, spec.size, &list[i], &list, preferred_floor());
     if notice.is_some() {
         tracing::warn!(device = %name, width = list[i].width, height = list[i].height, "the capture is on a small mode though it can send more");
     }
-    notice
+    (notice, Some((list[i].width, list[i].height)))
 }
 
 fn pick_output_pixel_format(available: &[u32]) -> u32 {
@@ -1094,6 +1569,69 @@ impl Capture {
     /// What this capture wants said on the dashboard, once (how a default microphone was chosen).
     pub fn take_notice(&self) -> Option<crate::notices::Notice> {
         self.shared.pending_notice.lock().ok().and_then(|mut n| n.take())
+    }
+
+    /// One look at what a camera delivers (the watchdog's, every second or so): logs its rate and
+    /// pixel format now and then, asks for the best mode again when it sends less than it was
+    /// set to (with a cooldown), and says once when the source really sends less than the canvas
+    /// wants.
+    pub fn watch_mode(&self) -> Option<crate::notices::Notice> {
+        let (av, mode) = (self.av.as_ref()?, self.mode.as_ref()?);
+        let frames = self.shared.count.load(Ordering::Acquire);
+        let d = self.shared.delivered.load(Ordering::Acquire);
+        if d == 0 {
+            return None;
+        }
+        let delivered = ((d >> 32) as u32, d as u32);
+        let now = now_ns();
+        self.log_delivery(mode, delivered, now);
+        let step = mode.watch.lock().ok()?.step(now, delivered, frames);
+        match step {
+            ModeStep::Fine => None,
+            ModeStep::Rerequest => {
+                // On a thread of its own: the watchdog calls this with the engine's lock held,
+                // and a device's configuration lock can take a while (the frame loop would wait).
+                // Its notice (if any) comes out through `take_notice` as the open one's does.
+                let job = ReaskJob {
+                    session: av.session.clone(),
+                    device: av.device.clone(),
+                    mode: Arc::clone(mode),
+                    shared: Arc::clone(&self.shared),
+                    delivered,
+                };
+                if let Err(e) =
+                    std::thread::Builder::new().name("ferrocast-camera-reask".into()).spawn(move || job.run())
+                {
+                    tracing::warn!("couldn't spawn camera mode re-request thread: {e}");
+                    if let Ok(mut w) = mode.watch.lock() {
+                        w.finish_reask(None, 0);
+                    }
+                }
+                None
+            }
+            ModeStep::Below((w, h)) => {
+                // SAFETY: reading the name of the live device.
+                let name = unsafe { av.device.localizedName() }.to_string();
+                below_canvas_notice(&name, (w, h), preferred_floor())
+            }
+        }
+    }
+
+    /// The rate and pixel format the camera really delivers, in the log: 10 s after it opens, then
+    /// every minute (what was asked for and what comes can differ: a card that says 1080p50 and
+    /// sends 30, or a format that costs a conversion).
+    fn log_delivery(&self, mode: &CameraMode, delivered: (u32, u32), now: u64) {
+        let Ok(mut log) = mode.log.lock() else { return };
+        let frames = self.shared.count.load(Ordering::Relaxed);
+        let Some(fps) = log.step(now, frames) else { return };
+        tracing::info!(
+            delivered_fps = format_args!("{fps:.1}"),
+            asked_fps = ?mode.spec.fps,
+            width = delivered.0,
+            height = delivered.1,
+            pixel_format = %fourcc_text(self.shared.delivered_format.load(Ordering::Relaxed)),
+            "what the camera delivers"
+        );
     }
 
     /// Starts a camera: its frames as BGRA (or supported YUV converted cleanly), at the size and
@@ -1133,13 +1671,16 @@ impl Capture {
             } else {
                 Some(spec.clone())
             };
+            let mut picked = None;
             let _dev_lock = effective_spec.as_ref().and_then(|cfg_spec| {
                 if session.canSetSessionPreset(AVCaptureSessionPresetInputPriority) {
                     session.setSessionPreset(AVCaptureSessionPresetInputPriority);
                 }
                 remember_own(&device);
                 let lock = DeviceLock::acquire(&device)?;
-                if let Some(n) = apply_format(&device, cfg_spec)
+                let (notice, size) = apply_format(&device, cfg_spec);
+                picked = size;
+                if let Some(n) = notice
                     && let Ok(mut slot) = shared.pending_notice.lock()
                 {
                     *slot = Some(n);
@@ -1148,9 +1689,45 @@ impl Capture {
             });
             session.commitConfiguration();
             drop(_dev_lock);
+            let mode = Arc::new(watch_mode_for_open(
+                spec,
+                effective_spec,
+                picked,
+                active_dims(&device),
+                active_top_fps(&device),
+                now_ns(),
+            ));
             session.startRunning();
-            Ok(Self { session, device, _observer: observer, _output: delegate, _queue: queue, shared, follows: None })
+            Ok(Self {
+                av: Some(AvParts { session, device, _observer: observer, _output: delegate, _queue: queue }),
+                au: None,
+                mode: Some(mode),
+                shared,
+                follows: None,
+            })
         }
+    }
+
+    /// A microphone through its own CoreAudio unit. AVFoundation is asked first whether the
+    /// device is there and Ferrocast may use it (nothing is started by that); CoreAudio itself
+    /// would hand a refused app silence and no error.
+    fn microphone_core_audio(
+        uid: &str,
+        follows: Option<String>,
+        notice: Option<crate::notices::Notice>,
+    ) -> Result<Self, AuOpenFailed> {
+        drop(open(uid, false).map_err(AuOpenFailed::Final)?);
+        let sound = crate::sound_in::SoundIn::start(crate::sound_in::Which::InputId(uid.to_string()))
+            .map_err(|e| AuOpenFailed::Other(e.to_string()))?;
+        let watch = super::mic_watch::register(uid);
+        let shared = Arc::new(Shared {
+            device_id: uid.to_string(),
+            label: "microphone",
+            pending_notice: Mutex::new(notice),
+            ..Shared::default()
+        });
+        tracing::info!(device = uid, "the microphone opened through CoreAudio");
+        Ok(Self { av: None, au: Some(AuMic { sound, watch }), mode: None, shared, follows })
     }
 
     /// Starts a microphone: its sound as interleaved stereo float at 48 kHz.
@@ -1176,6 +1753,17 @@ impl Capture {
         } else {
             (None, None)
         };
+        let target = follows.as_deref().unwrap_or(id);
+        if mic_backend() == MicBackend::CoreAudio {
+            match Self::microphone_core_audio(target, follows.clone(), notice.clone()) {
+                Ok(c) => return Ok(c),
+                // It isn't there, or Ferrocast isn't allowed: AVFoundation would say the same.
+                Err(AuOpenFailed::Final(e)) => return Err(e),
+                Err(AuOpenFailed::Other(why)) => {
+                    tracing::warn!(device = target, %why, "CoreAudio couldn't open the microphone; using AVFoundation");
+                }
+            }
+        }
         let input = open(follows.as_deref().unwrap_or(id), false)?;
         // SAFETY: reading live device from newly created AVCaptureDeviceInput.
         let device = unsafe { input.device() };
@@ -1226,7 +1814,13 @@ impl Capture {
             session.addOutput(&output);
             session.commitConfiguration();
             session.startRunning();
-            Ok(Self { session, device, _observer: observer, _output: delegate, _queue: queue, shared, follows })
+            Ok(Self {
+                av: Some(AvParts { session, device, _observer: observer, _output: delegate, _queue: queue }),
+                au: None,
+                mode: None,
+                shared,
+                follows,
+            })
         }
     }
 
@@ -1247,12 +1841,29 @@ impl Capture {
 
     /// Every sound piece since the last call, oldest first, each with its host time.
     pub fn take_sound(&self) -> Vec<(Vec<f32>, u64)> {
+        if let Some(au) = &self.au {
+            return au.sound.take_sound();
+        }
         self.shared.sound.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default()
+    }
+
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        if let Some(au) = &self.au {
+            return Some(au.sound.sound_drain());
+        }
+        let shared = Arc::clone(&self.shared);
+        Some(crate::sound_pump::SoundDrain::at_48k(&self.shared, move || {
+            shared.sound.lock().map(|mut s| s.drain(..).collect()).unwrap_or_default()
+        }))
     }
 
     /// Frames or sound pieces received since the start.
     pub fn received(&self) -> u64 {
-        self.shared.count.load(Ordering::Relaxed)
+        match &self.au {
+            Some(au) => au.sound.received(),
+            None => self.shared.count.load(Ordering::Relaxed),
+        }
     }
 
     /// A camera or microphone sends all the time: quiet for long means it stopped.
@@ -1262,6 +1873,7 @@ impl Capture {
 
     /// True while an AVFoundation session is temporarily interrupted on a still-connected device.
     pub fn interrupted(&self) -> bool {
+        let Some(av) = &self.av else { return false };
         if let Ok(stopped) = self.shared.stopped.lock()
             && stopped.is_some()
         {
@@ -1269,8 +1881,7 @@ impl Capture {
         }
         // SAFETY: checking whether the capture device is still connected and session is interrupted.
         unsafe {
-            self.device.isConnected()
-                && (self.shared.interrupted.load(Ordering::Acquire) || self.session.isInterrupted())
+            av.device.isConnected() && (self.shared.interrupted.load(Ordering::Acquire) || av.session.isInterrupted())
         }
     }
 
@@ -1279,18 +1890,30 @@ impl Capture {
     /// still-connected device return `None` so [`Self::interrupted`] keeps the session alive for
     /// `AVCaptureSessionInterruptionEndedNotification`.
     pub fn ended(&self) -> Option<String> {
-        let stopped = self.shared.stopped.lock().ok().and_then(|s| s.clone());
-        // SAFETY: reading interruption, running, and device connection flags from live AVFoundation handles.
-        let (interrupted, running, connected) = unsafe {
-            (
-                self.shared.interrupted.load(Ordering::Acquire) || self.session.isInterrupted(),
-                self.session.isRunning(),
-                self.device.isConnected(),
-            )
-        };
-        if let Some(why) = session_ended_reason(stopped.as_deref(), interrupted, running, connected, self.shared.label)
-        {
-            return Some(why);
+        if let Some(au) = &self.au {
+            // Its own unit stopped (the device went, its format changed), or CoreAudio's list no
+            // longer has the device: ended at once, not after the quiet time.
+            if let Some(why) = au.sound.ended() {
+                return Some(why);
+            }
+            if au.watch.lost.load(Ordering::Acquire) {
+                return Some("the microphone isn't connected".into());
+            }
+        } else if let Some(av) = &self.av {
+            let stopped = self.shared.stopped.lock().ok().and_then(|s| s.clone());
+            // SAFETY: reading interruption, running, and device connection flags from live AVFoundation handles.
+            let (interrupted, running, connected) = unsafe {
+                (
+                    self.shared.interrupted.load(Ordering::Acquire) || av.session.isInterrupted(),
+                    av.session.isRunning(),
+                    av.device.isConnected(),
+                )
+            };
+            if let Some(why) =
+                session_ended_reason(stopped.as_deref(), interrupted, running, connected, self.shared.label)
+            {
+                return Some(why);
+            }
         }
         // Following the system's microphone, and it changed (headphones with a mic plugged
         // in, another input picked in System Settings): this one is done, the new one opens.
@@ -1327,11 +1950,71 @@ fn session_ended_reason(
     None
 }
 
+/// Maximum time `Capture::drop` waits for serialized session stop/teardown before detaching
+/// so a stalled reconfiguration or AVFoundation stop never blocks the watchdog.
+const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn run_teardown_bounded<T: Send + 'static>(
+    shared: Arc<Shared>,
+    resource: T,
+    timeout: std::time::Duration,
+    stop_resource: impl FnOnce(T) + Send + 'static,
+) -> bool {
+    shared.dropping.store(true, Ordering::Release);
+    struct DoneGuard(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+    }
+    let slot = Arc::new(Mutex::new(Some((resource, stop_resource))));
+    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let slot_w = Arc::clone(&slot);
+    let shared_w = Arc::clone(&shared);
+    let done_w = Arc::clone(&done);
+    let spawned = std::thread::Builder::new().name("ferrocast-camera-stop".into()).spawn(move || {
+        let _done_guard = DoneGuard(done_w);
+        let _cfg = shared_w.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((res, stop)) = slot_w.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            stop(res);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("couldn't spawn camera teardown thread ({e}); stopping inline");
+        let _cfg = shared.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((res, stop)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            stop(res);
+        }
+        return true;
+    }
+    let (lock, cv) = &*done;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cv.wait_timeout_while(guard, timeout, |finished| !*finished).unwrap_or_else(|e| e.into_inner());
+    let finished = *guard;
+    if !finished {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "camera teardown did not finish before deadline; detaching"
+        );
+    }
+    finished
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.shared.dropping.store(true, Ordering::Release);
-        // SAFETY: the session is live; stopping it ends the callbacks.
-        unsafe { self.session.stopRunning() };
+        let Some(av) = self.av.take() else { return };
+        run_teardown_bounded(Arc::clone(&self.shared), av, TEARDOWN_TIMEOUT, |av| {
+            try_objc("the camera wouldn't stop cleanly", || {
+                // SAFETY: `config_lock` excludes any open `beginConfiguration`/`commitConfiguration`,
+                // and `av.session` is live and owned by `av` until dropped right after.
+                unsafe { av.session.stopRunning() };
+            });
+            drop(av);
+        });
     }
 }
 
@@ -1400,7 +2083,27 @@ fn is_bluetooth_input(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_default, moved_on, pick_format};
+    /// What the tests call a big enough picture: 1080p.
+    const TEST_FLOOR: u64 = super::FULL_HD_AREA;
+
+    use super::{MicBackend, is_default, mic_backend_from, moved_on, pick_format};
+
+    #[test]
+    fn microphones_open_through_coreaudio_unless_the_one_switch_says_otherwise() {
+        assert_eq!(mic_backend_from(None), MicBackend::CoreAudio);
+        assert_eq!(mic_backend_from(Some("")), MicBackend::CoreAudio);
+        assert_eq!(mic_backend_from(Some("coreaudio")), MicBackend::CoreAudio);
+        assert_eq!(mic_backend_from(Some("avfoundation")), MicBackend::AvFoundation);
+        assert_eq!(mic_backend_from(Some(" AVF ")), MicBackend::AvFoundation);
+    }
+
+    /// A microphone that isn't connected is said so by either way of opening it (CoreAudio asks
+    /// AVFoundation first: nothing is started, no microphone is touched).
+    #[test]
+    fn a_microphone_that_is_not_there_is_refused_with_the_same_words() {
+        let e = super::Capture::microphone("ferrocast-test-no-such-microphone").err().map(|e| e.to_string());
+        assert!(e.is_some_and(|e| e.contains("microphone isn't connected")), "wrong refusal");
+    }
 
     #[test]
     fn the_systems_microphone_is_followed() {
@@ -1478,7 +2181,8 @@ mod tests {
 
     #[test]
     fn only_a_rate_picks_the_biggest_that_reaches_it() {
-        assert_eq!(pick_format(&CAM, None, Some(60), None), Some(2));
+        // Only 720p reaches 60, but 1080p at 30 is the picture to prefer (1 Dec: size over rate).
+        assert_eq!(pick_format(&CAM, None, Some(60), None), Some(3));
         // 30 is reached by 1080p, the biggest that does (4K only goes to 15).
         assert_eq!(pick_format(&CAM, None, Some(30), None), Some(3));
     }
@@ -1501,7 +2205,7 @@ mod tests {
         assert_eq!(pick_format(&CARD, None, Some(60), None), Some(4));
         let usb2 = &CARD[..4];
         assert_eq!(pick_format(usb2, Some((3840, 2160)), Some(30), None), Some(1));
-        assert_eq!(pick_format(usb2, None, Some(60), None), Some(3));
+        assert_eq!(pick_format(usb2, None, Some(60), None), Some(1), "1080p at 30 over 720p at 60");
         // No mode of that shape: the old rules still pick one.
         assert_eq!(pick_format(&[(1280, 1024, 60.0)], None, Some(60), None), Some(0));
     }
@@ -1514,7 +2218,11 @@ mod tests {
         assert_eq!(pick_format(&CARD, None, Some(30), own), Some(4), "1080p's best mode reaching 30");
         let usb2 = &CARD[..4];
         assert_eq!(pick_format(usb2, None, Some(30), own), Some(1));
-        assert_eq!(pick_format(usb2, None, Some(60), own), Some(3), "1080p doesn't reach 60 here");
+        assert_eq!(
+            pick_format(usb2, None, Some(60), own),
+            Some(1),
+            "1080p doesn't reach 60 here: it is kept, not 720p60"
+        );
         assert_eq!(pick_format(usb2, None, None, own), None, "nothing asked: the session's preset keeps its own");
         assert_eq!(pick_format(usb2, Some((1280, 720)), Some(30), own), Some(3), "a size asked wins");
     }
@@ -1525,8 +2233,8 @@ mod tests {
     #[test]
     fn a_small_own_mode_after_a_replug_is_not_kept() {
         let card = [(640, 480, 60.0), (1280, 720, 60.0), (1360, 768, 60.0), (1920, 1080, 30.0)];
-        assert_eq!(pick_format(&card, None, Some(60), Some((640, 480))), Some(2));
-        assert_eq!(pick_format(&card, None, Some(60), Some((1280, 720))), Some(1), "an HD own is kept");
+        assert_eq!(pick_format(&card, None, Some(60), Some((640, 480))), Some(3), "1080p30 over 1360x768 at 60");
+        assert_eq!(pick_format(&card, None, Some(60), Some((1280, 720))), Some(3), "720p60 gives way to 1080p30");
         assert_eq!(pick_format(&card, None, Some(30), Some((640, 480))), Some(3), "1080p reaches 30");
         // Nothing better to move to: it stays on what it has.
         assert_eq!(pick_format(&[(640, 480, 60.0)], None, Some(60), Some((640, 480))), Some(0));
@@ -1539,13 +2247,63 @@ mod tests {
         use super::{Format, low_mode_notice};
         let f = |w, h, fps| Format { width: w, height: h, max_fps: fps, fourcc: 0 };
         let list = [f(640, 480, 60.0), f(1280, 720, 60.0), f(1920, 1080, 30.0)];
-        let n = low_mode_notice("USB2 Video", &list[0], &list, 60).expect("a notice");
+        let n = low_mode_notice("USB2 Video", None, &list[0], &list, TEST_FLOOR).expect("a notice");
         assert_eq!(n.line, "USB2 Video is sending 640×480: it may look soft.");
-        assert!(low_mode_notice("USB2 Video", &list[1], &list, 60).is_none(), "720p is not small");
-        // It could do better only at a lower rate than the one asked: nothing to say about 60 fps.
+        assert!(
+            low_mode_notice("USB2 Video", None, &list[1], &list, 1280 * 720).is_none(),
+            "720p is big enough for a 720p canvas"
+        );
+        // It could do better only at a lower rate: that is better, since size comes first now.
         let slow = [f(640, 480, 60.0), f(1920, 1080, 30.0)];
-        assert!(low_mode_notice("USB2 Video", &slow[0], &slow, 60).is_none());
-        assert!(low_mode_notice("USB2 Video", &slow[0], &slow, 30).is_some());
+        assert!(low_mode_notice("USB2 Video", None, &slow[0], &slow, TEST_FLOOR).is_some());
+        // 720p on a 1080p canvas, when it could send 1080p, is below the canvas too.
+        assert!(
+            low_mode_notice("USB2 Video", None, &list[1], &list, TEST_FLOOR).is_some(),
+            "720p is below a 1080p canvas"
+        );
+        // Deliberately picking 720p never emits a low-mode warning even on a 1080p canvas.
+        assert!(
+            low_mode_notice("Webcam", Some((1280, 720)), &list[1], &list, TEST_FLOOR).is_none(),
+            "picked size must not emit low-mode notice"
+        );
+        // A card that has nothing bigger has nothing to say.
+        let none = [f(640, 480, 60.0), f(1280, 720, 60.0)];
+        assert!(low_mode_notice("USB2 Video", None, &none[1], &none, TEST_FLOOR).is_none());
+    }
+
+    #[test]
+    fn larger_canvas_never_downgrades_720p_max_camera_and_faster_fallback_wins_when_none_reaches_rate() {
+        use super::{Format, floor_for_canvas, pick_format_for};
+        let f = |width, height, max_fps| Format { width, height, max_fps, fourcc: 0 };
+
+        // Review example 1: 720p-max camera on 720p, 1080p, and 1440p canvases never drops to 480p60.
+        let cam_720 = [f(640, 480, 60.0), f(1280, 720, 30.0)];
+        for floor in [floor_for_canvas(1280 * 720), floor_for_canvas(1920 * 1080), floor_for_canvas(2560 * 1440)] {
+            assert_eq!(
+                pick_format_for(&cam_720, None, Some(60), None, false, floor),
+                Some(1),
+                "floor {floor} must still pick 1280x720@30 (own=None)"
+            );
+            assert_eq!(
+                pick_format_for(&cam_720, None, Some(60), Some((1280, 720)), false, floor),
+                Some(1),
+                "floor {floor} must still pick 1280x720@30 (own=720p)"
+            );
+        }
+
+        // Review example 2: when big-enough modes fail to reach 60 fps, a clearly higher rate wins.
+        let cam_slow_big = [f(1920, 1080, 24.0), f(2560, 1440, 50.0)];
+        assert_eq!(
+            pick_format_for(&cam_slow_big, None, Some(60), None, false, TEST_FLOOR),
+            Some(1),
+            "50 fps at 1440p must beat 24 fps at 1080p when neither reaches 60"
+        );
+        // When rates match within tolerance, 1080p still beats 1440p.
+        let cam_tied = [f(1920, 1080, 50.0), f(2560, 1440, 50.0)];
+        assert_eq!(pick_format_for(&cam_tied, None, Some(60), None, false, TEST_FLOOR), Some(0));
+        // Owner's decision stands: 1080p30 beats 480p60.
+        let cam_hd = [f(640, 480, 60.0), f(1920, 1080, 30.0)];
+        assert_eq!(pick_format_for(&cam_hd, None, Some(60), None, false, TEST_FLOOR), Some(1));
     }
 
     #[test]
@@ -1573,7 +2331,7 @@ mod tests {
             Format { width: 1920, height: 1080, max_fps: 30.0, fourcc: p010 },
         ];
         assert_eq!(
-            pick_format_for(&usb2_modes, Some((1920, 1080)), Some(60), None, true),
+            pick_format_for(&usb2_modes, Some((1920, 1080)), Some(60), None, true, TEST_FLOOR),
             Some(1),
             "USB2 HD card must prefer MJPEG (dmb1) over uncompressed yuvs"
         );
@@ -1584,7 +2342,7 @@ mod tests {
             Format { width: 1920, height: 1080, max_fps: 30.0, fourcc: nv12 },
             Format { width: 1920, height: 1080, max_fps: 30.0, fourcc: p010 },
         ];
-        assert_eq!(pick_format_for(&phone_modes, Some((1920, 1080)), Some(30), None, false), Some(1));
+        assert_eq!(pick_format_for(&phone_modes, Some((1920, 1080)), Some(30), None, false, TEST_FLOOR), Some(1));
 
         // When USB card defaults to 1080p@5 yuvs under "Its own", auto_usb_spec upgrades to full rate.
         let throttled_card = [
@@ -1595,7 +2353,10 @@ mod tests {
         let spec = auto_usb_spec("usb-card", Some((1920, 1080)), 5.0, &throttled_card)
             .unwrap_or_else(|| panic!("throttled card should upgrade"));
         assert_eq!(spec.fps, Some(60));
-        assert_eq!(pick_format_for(&throttled_card, spec.size, spec.fps, Some((1920, 1080)), true), Some(1));
+        assert_eq!(
+            pick_format_for(&throttled_card, spec.size, spec.fps, Some((1920, 1080)), true, TEST_FLOOR),
+            Some(1)
+        );
 
         // Card whose 1080p caps at 5 fps falls back to 720p60 rather than staying a slideshow.
         let slow_1080 = [
@@ -1604,7 +2365,7 @@ mod tests {
         ];
         let spec = auto_usb_spec("usb-card", Some((1920, 1080)), 5.0, &slow_1080)
             .unwrap_or_else(|| panic!("should step down to full rate"));
-        assert_eq!(pick_format_for(&slow_1080, spec.size, spec.fps, Some((1920, 1080)), true), Some(1));
+        assert_eq!(pick_format_for(&slow_1080, spec.size, spec.fps, Some((1920, 1080)), true, TEST_FLOOR), Some(1));
 
         // Healthy default already >= 24 fps stays untouched.
         assert!(auto_usb_spec("webcam", Some((1920, 1080)), 30.0, &throttled_card).is_none());
@@ -1649,13 +2410,33 @@ mod tests {
             m(2560, 1440, 30.0),
         ];
         let size_of = |i: Option<usize>| i.map(|i| (card[i].width, card[i].height));
-        // Left at 720p by an earlier run: stays there, at 60 and at 30.
-        assert_eq!(size_of(pick_format_for(&card, None, Some(60), Some((1280, 720)), true)), Some((1280, 720)));
-        assert_eq!(size_of(pick_format_for(&card, None, Some(30), Some((1280, 720)), true)), Some((1280, 720)));
-        // Opened at its 1080p: 60 isn't reached there, so the biggest mode of the shape that is.
-        assert_eq!(size_of(pick_format_for(&card, None, Some(60), Some((1920, 1080)), true)), Some((1360, 768)));
-        assert_eq!(size_of(pick_format_for(&card, None, Some(50), Some((1920, 1080)), true)), Some((1920, 1080)));
-        assert_eq!(size_of(pick_format_for(&card, None, Some(30), Some((1920, 1080)), true)), Some((1920, 1080)));
+        // Left at 720p by an earlier run: a full-size mode is taken, at 60 (1080p50) and at 30.
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(60), Some((1280, 720)), true, TEST_FLOOR)),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(30), Some((1280, 720)), true, TEST_FLOOR)),
+            Some((1920, 1080))
+        );
+        // Opened at its 1080p: 60 isn't reached there, and the full size is kept at its best rate.
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(60), Some((1920, 1080)), true, TEST_FLOOR)),
+            Some((1920, 1080))
+        );
+        // On a 720p canvas, 720p is big enough and 60 fps comes back.
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(60), Some((1280, 720)), true, 1280 * 720)),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(50), Some((1920, 1080)), true, TEST_FLOOR)),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            size_of(pick_format_for(&card, None, Some(30), Some((1920, 1080)), true, TEST_FLOOR)),
+            Some((1920, 1080))
+        );
     }
 
     #[test]
@@ -2020,5 +2801,562 @@ mod tests {
                 assert_eq!(HOTPLUG_EPOCH.load(Ordering::Acquire), epoch_before);
             }
         }
+    }
+
+    use super::{BELOW_FOR_NS, ModeStep, ModeWatch, REASK_COOLDOWN_NS, below_canvas_notice, floor_for_canvas};
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// 29 Nov: a card picked 1360×768, then said it was 640×480 forty minutes later. It is asked
+    /// for its best mode again once, after it has stayed smaller for a while; not for a blip.
+    #[test]
+    fn a_card_that_comes_back_smaller_is_asked_for_its_mode_again_once() {
+        let mut w = ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() };
+        let t0 = 100 * SEC;
+        assert_eq!(w.step(t0, (1920, 1080), 1), ModeStep::Fine);
+        assert_eq!(w.step(t0 + SEC, (640, 480), 2), ModeStep::Fine, "the first look only starts the count");
+        assert_eq!(w.step(t0 + SEC + BELOW_FOR_NS / 2, (640, 480), 3), ModeStep::Fine, "not yet for long enough");
+        assert_eq!(w.step(t0 + SEC + BELOW_FOR_NS, (640, 480), 4), ModeStep::Rerequest);
+        w.finish_reask(Some((1920, 1080)), 4);
+        // Asked: it comes back right.
+        assert_eq!(w.step(t0 + 5 * SEC, (1920, 1080), 5), ModeStep::Fine);
+        // A blip below that is gone before the time is up asks for nothing.
+        assert_eq!(w.step(t0 + 6 * SEC, (640, 480), 6), ModeStep::Fine);
+        assert_eq!(w.step(t0 + 6 * SEC + BELOW_FOR_NS / 2, (1920, 1080), 7), ModeStep::Fine);
+    }
+
+    /// A source that really is 720p (the console's output) is asked for once and then taken as it
+    /// is: no loop of requests every cooldown, and it is said once that it is below the canvas.
+    #[test]
+    fn a_source_that_really_is_720p_is_not_asked_for_in_a_loop() {
+        let mut w = ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() };
+        let t = 1_000 * SEC;
+        w.step(t, (1280, 720), 1);
+        assert_eq!(w.step(t + BELOW_FOR_NS, (1280, 720), 2), ModeStep::Rerequest);
+        w.finish_reask(Some((1920, 1080)), 2);
+        // Still 720p after the request: accepted, said once, then left alone.
+        w.step(t + BELOW_FOR_NS + SEC, (1280, 720), 3);
+        assert_eq!(w.step(t + 2 * BELOW_FOR_NS + SEC, (1280, 720), 4), ModeStep::Below((1280, 720)));
+        for k in 0..20 {
+            assert_eq!(w.step(t + (10 + k * 40) * SEC, (1280, 720), 5 + k), ModeStep::Fine, "look {k}");
+        }
+    }
+
+    /// A different smaller size is asked for again, but not before the cooldown.
+    #[test]
+    fn a_new_smaller_size_waits_for_the_cooldown() {
+        let mut w = ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() };
+        let t = 1_000 * SEC;
+        w.step(t, (1280, 720), 1);
+        assert_eq!(w.step(t + BELOW_FOR_NS, (1280, 720), 2), ModeStep::Rerequest);
+        w.finish_reask(Some((1920, 1080)), 2);
+        w.step(t + BELOW_FOR_NS + SEC, (640, 480), 3);
+        assert_eq!(w.step(t + 2 * BELOW_FOR_NS + SEC, (640, 480), 4), ModeStep::Fine, "inside the cooldown");
+        // It has been smaller all along, so the first look after the cooldown asks.
+        let later = t + BELOW_FOR_NS + REASK_COOLDOWN_NS;
+        assert_eq!(w.step(later, (640, 480), 5), ModeStep::Rerequest);
+    }
+
+    #[test]
+    fn the_canvas_sets_what_is_big_enough_and_a_small_source_says_so() {
+        assert_eq!(floor_for_canvas(0), 1920 * 1080);
+        assert_eq!(floor_for_canvas(2560 * 1440), 1920 * 1080, "never more than 1080p");
+        assert_eq!(floor_for_canvas(1280 * 720), 1280 * 720, "a 720p canvas is satisfied by 720p");
+        assert_eq!(floor_for_canvas(640 * 360), 1280 * 720, "and never less than 720p");
+        let n = below_canvas_notice("USB2 Video", (1280, 720), 1920 * 1080).expect("a notice");
+        assert_eq!(n.line, "USB2 Video is sending 1280×720: smaller than the canvas.");
+        assert!(below_canvas_notice("USB2 Video", (1920, 1080), 1920 * 1080).is_none());
+    }
+
+    #[test]
+    fn reask_stops_on_drop_always_commits_and_clears_asked_at_when_lock_fails() {
+        use super::{CameraMode, DeliveryLog, Shared, run_reask};
+        use crate::engine::CameraSpec;
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSArray, NSString};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct DropMark<'a>(&'a AtomicBool);
+        impl Drop for DropMark<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let mk_mode = || CameraMode {
+            spec: CameraSpec { id: "cam".into(), size: None, fps: Some(60) },
+            preferred_size: Some((1920, 1080)),
+            watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
+            log: Mutex::new(DeliveryLog::new(0)),
+        };
+
+        // 1. Stopping when dropping is set before DeviceLock::acquire.
+        let shared = Shared::default();
+        shared.dropping.store(true, Ordering::Release);
+        let mode = mk_mode();
+        let locked = AtomicBool::new(false);
+        let applied = AtomicBool::new(false);
+        run_reask(
+            &shared,
+            &mode,
+            (640, 480),
+            || {
+                locked.store(true, Ordering::Release);
+                Some(())
+            },
+            || {},
+            || {
+                applied.store(true, Ordering::Release);
+                (None, None)
+            },
+            || {},
+        );
+        assert!(!locked.load(Ordering::Acquire), "must stop before acquiring lock when dropping");
+        assert!(!applied.load(Ordering::Acquire));
+
+        // 2. Stopping when dropping flips while waiting for the lock (before beginConfiguration / apply).
+        let shared = Shared::default();
+        let mode = mk_mode();
+        let unlocked = AtomicBool::new(false);
+        let began = AtomicBool::new(false);
+        let applied = AtomicBool::new(false);
+        run_reask(
+            &shared,
+            &mode,
+            (640, 480),
+            || {
+                shared.dropping.store(true, Ordering::Release);
+                Some(DropMark(&unlocked))
+            },
+            || began.store(true, Ordering::Release),
+            || {
+                applied.store(true, Ordering::Release);
+                (None, None)
+            },
+            || {},
+        );
+        assert!(unlocked.load(Ordering::Acquire), "lock must be released");
+        assert!(!began.load(Ordering::Acquire));
+        assert!(!applied.load(Ordering::Acquire), "must stop before format change when dropping");
+
+        // 3. Failed lock clears in_flight and leaves retry open after cooldown instead of accepting.
+        let shared = Shared::default();
+        let mode = mk_mode();
+        let t = 1_000 * SEC;
+        {
+            let mut w = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(w.step(t, (640, 480), 1), ModeStep::Fine);
+            assert_eq!(w.step(t + BELOW_FOR_NS, (640, 480), 2), ModeStep::Rerequest);
+            assert_eq!(w.in_flight, Some((640, 480)));
+            assert_eq!(w.asked_at, None);
+        }
+        run_reask(&shared, &mode, (640, 480), || None::<()>, || {}, || (None, None), || {});
+        {
+            let mut w = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(w.in_flight, None, "failed lock must clear in_flight");
+            assert_eq!(w.asked_at, None, "failed lock must keep asked_at unset");
+            assert_eq!(w.accepted, None);
+            assert_eq!(w.step(t + 2 * BELOW_FOR_NS, (640, 480), 3), ModeStep::Fine, "waits for cooldown");
+            assert_eq!(
+                w.step(t + BELOW_FOR_NS + REASK_COOLDOWN_NS, (640, 480), 4),
+                ModeStep::Rerequest,
+                "must ask again instead of accepting degraded mode"
+            );
+        }
+
+        // 4. Objective-C exception during format change still commits configuration and unlocks,
+        //    and an Objective-C exception during commit is also caught cleanly.
+        let shared = Arc::new(Shared::default());
+        let mode = mk_mode();
+        let unlocked = AtomicBool::new(false);
+        let committed = AtomicBool::new(false);
+        run_reask(
+            &shared,
+            &mode,
+            (640, 480),
+            || Some(DropMark(&unlocked)),
+            || {},
+            || {
+                let empty: Retained<NSArray<NSString>> = NSArray::new();
+                let _ = empty.objectAtIndex(0);
+                (None, Some((1280, 720)))
+            },
+            || {
+                committed.store(true, Ordering::Release);
+                let empty: Retained<NSArray<NSString>> = NSArray::new();
+                let _ = empty.objectAtIndex(0);
+            },
+        );
+        assert!(committed.load(Ordering::Acquire), "commitConfiguration must run even on ObjC exception");
+        assert!(unlocked.load(Ordering::Acquire), "lock must unlock after ObjC exception");
+    }
+
+    #[test]
+    fn camera_on_its_own_settings_populates_watch_mode_from_active() {
+        use super::{Format, auto_usb_spec, watch_mode_for_open};
+        use crate::engine::CameraSpec;
+
+        let formats = [Format { width: 1920, height: 1080, max_fps: 59.94, fourcc: 0 }];
+        let spec = CameraSpec { id: "cam-own".into(), size: None, fps: None };
+        // Active rate >= 24 fps means auto_usb_spec leaves the opening format untouched.
+        let effective = auto_usb_spec(&spec.id, Some((1920, 1080)), 59.94, &formats);
+        assert!(effective.is_none());
+
+        let mode = watch_mode_for_open(&spec, effective, None, Some((1920, 1080)), 59.94, 0);
+        assert_eq!(mode.spec, CameraSpec { id: "cam-own".into(), size: None, fps: Some(60) });
+        assert_eq!(mode.preferred_size, Some((1920, 1080)));
+        let mut w = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(w.picked, Some((1920, 1080)));
+        assert_eq!(w.step(10 * SEC, (640, 480), 1), ModeStep::Fine);
+        assert_eq!(w.step(10 * SEC + BELOW_FOR_NS, (640, 480), 2), ModeStep::Rerequest);
+    }
+
+    #[test]
+    fn fallback_mode_selection_is_independent_of_format_order() {
+        use super::{FOURCC_MJPEG_DMB1, Format, pick_format_for};
+        use objc2_core_video::{
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as nv12, kCVPixelFormatType_422YpCbCr8_yuvs as yuvs,
+        };
+
+        let f = |width, height, max_fps, fourcc| Format { width, height, max_fps, fourcc };
+        let base = [f(1920, 1080, 29.90, nv12), f(2560, 1440, 29.98, nv12), f(3840, 2160, 30.06, nv12)];
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for usb in [false, true] {
+            for p in perms {
+                let reordered = [base[p[0]], base[p[1]], base[p[2]]];
+                let idx = pick_format_for(&reordered, None, Some(60), None, usb, TEST_FLOOR)
+                    .unwrap_or_else(|| panic!("expected fallback match"));
+                assert_eq!(
+                    (reordered[idx].width, reordered[idx].height, reordered[idx].max_fps),
+                    (2560, 1440, 29.98),
+                    "order {p:?} (usb={usb}) picked wrong mode"
+                );
+            }
+        }
+
+        // Same-area tolerance tiebreak (59.90 vs 59.98 vs 60.06) must also be order-independent.
+        let same_area =
+            [f(1920, 1080, 59.90, nv12), f(1920, 1080, 59.98, FOURCC_MJPEG_DMB1), f(1920, 1080, 60.06, yuvs)];
+        for p in perms {
+            let reordered = [same_area[p[0]], same_area[p[1]], same_area[p[2]]];
+            let idx = pick_format_for(&reordered, Some((1920, 1080)), Some(60), None, false, TEST_FLOOR)
+                .unwrap_or_else(|| panic!("expected same-area match"));
+            assert_eq!(
+                (reordered[idx].fourcc, reordered[idx].max_fps),
+                (FOURCC_MJPEG_DMB1, 59.98),
+                "order {p:?} broke tie inconsistently"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_only_request_applies_floor_before_shape_while_keeping_shape_within_tier() {
+        use super::{Format, pick_format_for};
+        let f = |width, height, max_fps| Format { width, height, max_fps, fourcc: 0 };
+
+        let modes = [f(1280, 720, 60.0), f(1920, 1200, 30.0)];
+        assert_eq!(
+            pick_format_for(&modes, None, Some(60), None, false, TEST_FLOOR),
+            Some(1),
+            "1920x1200@30 meets 1080p floor and must beat 1280x720@60 for rate-only"
+        );
+
+        let with_16_9 = [f(1280, 720, 60.0), f(1920, 1200, 30.0), f(1920, 1080, 30.0)];
+        assert_eq!(
+            pick_format_for(&with_16_9, None, Some(60), None, false, TEST_FLOOR),
+            Some(2),
+            "shape preference must still pick 16:9 within the floor-eligible tier"
+        );
+
+        // Explicit-size requests keep shape preference ahead of floor/size tradeoffs.
+        assert_eq!(pick_format_for(&modes, Some((2560, 1440)), Some(60), None, false, TEST_FLOOR), Some(0));
+    }
+
+    #[test]
+    fn its_own_camera_recovers_to_original_active_size_and_falls_back_when_gone() {
+        use super::{Format, pick_format_for_apply, watch_mode_for_open};
+        use crate::engine::CameraSpec;
+
+        let f = |width, height, max_fps| Format { width, height, max_fps, fourcc: 0 };
+        let spec = CameraSpec { id: "card-1440".into(), size: None, fps: None };
+        let mode = watch_mode_for_open(&spec, None, None, Some((2560, 1440)), 60.0, 0);
+        assert_eq!(mode.spec, CameraSpec { id: "card-1440".into(), size: None, fps: Some(60) });
+        assert_eq!(mode.preferred_size, Some((2560, 1440)));
+
+        let all = [f(640, 480, 60.0), f(1920, 1080, 60.0), f(2560, 1440, 60.0)];
+        let degraded_active = Some((640, 480));
+        // Without recovery preference, degraded active dims cannot restore 1440p60.
+        assert_eq!(pick_format_for_apply(&all, &mode.spec, degraded_active, None, false, TEST_FLOOR), Some(1));
+        // With the original active dimensions passed as preference, 1440p60 is restored.
+        assert_eq!(
+            pick_format_for_apply(&all, &mode.spec, degraded_active, mode.preferred_size, false, TEST_FLOOR),
+            Some(2)
+        );
+
+        // If 1440p is no longer usable at 60 fps, fall back cleanly to 1080p60.
+        let no_1440 = [f(640, 480, 60.0), f(1920, 1080, 60.0)];
+        assert_eq!(
+            pick_format_for_apply(&no_1440, &mode.spec, degraded_active, mode.preferred_size, false, TEST_FLOOR),
+            Some(1)
+        );
+        let slow_1440 = [f(640, 480, 60.0), f(1920, 1080, 60.0), f(2560, 1440, 15.0)];
+        assert_eq!(
+            pick_format_for_apply(&slow_1440, &mode.spec, degraded_active, mode.preferred_size, false, TEST_FLOOR),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn reask_and_teardown_serialize_open_config_and_bound_wait() {
+        use super::{CameraMode, DeliveryLog, Shared, run_reask, run_teardown_bounded};
+        use crate::engine::CameraSpec;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        fn push(log: &Mutex<Vec<&'static str>>, ev: &'static str) {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        }
+
+        let shared = Arc::new(Shared::default());
+        let mode = Arc::new(CameraMode {
+            spec: CameraSpec { id: "cam".into(), size: None, fps: Some(60) },
+            preferred_size: Some((1920, 1080)),
+            watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
+            log: Mutex::new(DeliveryLog::new(0)),
+        });
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (stop_done_tx, stop_done_rx) = mpsc::sync_channel::<()>(1);
+
+        let shared_w = Arc::clone(&shared);
+        let mode_w = Arc::clone(&mode);
+        let log_w = Arc::clone(&log);
+        let reask_thread = std::thread::spawn(move || {
+            run_reask(
+                &shared_w,
+                &mode_w,
+                (640, 480),
+                || Some(()),
+                || push(&log_w, "begin"),
+                || {
+                    push(&log_w, "apply");
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    (None, Some((1920, 1080)))
+                },
+                || push(&log_w, "commit"),
+            );
+        });
+
+        let _ = entered_rx.recv();
+        let log_stop = Arc::clone(&log);
+        let finished = run_teardown_bounded(Arc::clone(&shared), (), Duration::from_millis(20), move |_| {
+            push(&log_stop, "stop");
+            let _ = stop_done_tx.send(());
+        });
+        assert!(!finished, "teardown must detach at timeout while begin/commitConfiguration is open");
+        assert!(
+            !log.lock().unwrap_or_else(|e| e.into_inner()).contains(&"stop"),
+            "stop must never run while begin/commitConfiguration is open"
+        );
+
+        let _ = release_tx.send(());
+        let _ = stop_done_rx.recv();
+        let _ = reask_thread.join();
+        assert_eq!(*log.lock().unwrap_or_else(|e| e.into_inner()), vec!["begin", "apply", "commit", "stop"]);
+    }
+
+    #[test]
+    fn teardown_does_not_wait_for_device_lock_and_reask_aborts_after_lock() {
+        use super::{CameraMode, DeliveryLog, Shared, run_reask, run_teardown_bounded};
+        use crate::engine::CameraSpec;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        fn push(log: &Mutex<Vec<&'static str>>, ev: &'static str) {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        }
+
+        let shared = Arc::new(Shared::default());
+        let mode = Arc::new(CameraMode {
+            spec: CameraSpec { id: "cam".into(), size: None, fps: Some(60) },
+            preferred_size: Some((1920, 1080)),
+            watch: Mutex::new(ModeWatch {
+                picked: Some((1920, 1080)),
+                in_flight: Some((640, 480)),
+                ..ModeWatch::default()
+            }),
+            log: Mutex::new(DeliveryLog::new(0)),
+        });
+
+        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+        let (unlock_tx, unlock_rx) = mpsc::sync_channel::<()>(1);
+
+        let shared_w = Arc::clone(&shared);
+        let mode_w = Arc::clone(&mode);
+        let log_w = Arc::clone(&log);
+        let reask_thread = std::thread::spawn(move || {
+            run_reask(
+                &shared_w,
+                &mode_w,
+                (640, 480),
+                || {
+                    let _ = locked_tx.send(());
+                    let _ = unlock_rx.recv();
+                    Some(())
+                },
+                || push(&log_w, "begin"),
+                || {
+                    push(&log_w, "apply");
+                    (None, Some((1920, 1080)))
+                },
+                || push(&log_w, "commit"),
+            );
+        });
+
+        let _ = locked_rx.recv();
+        let log_stop = Arc::clone(&log);
+        let finished = run_teardown_bounded(Arc::clone(&shared), (), Duration::from_secs(2), move |_| {
+            push(&log_stop, "stop");
+        });
+        assert!(finished, "teardown must not wait for DeviceLock::acquire");
+        assert_eq!(*log.lock().unwrap_or_else(|e| e.into_inner()), vec!["stop"]);
+
+        let _ = unlock_tx.send(());
+        let _ = reask_thread.join();
+        assert_eq!(
+            *log.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["stop"],
+            "re-ask must abort under config_lock after dropping is set"
+        );
+        assert_eq!(mode.watch.lock().unwrap_or_else(|e| e.into_inner()).in_flight, None);
+    }
+
+    #[test]
+    fn smaller_mode_requires_completed_reask_and_fresh_frame_and_retries_after_failure() {
+        use super::{CameraMode, DeliveryLog, Shared, run_reask};
+        use crate::engine::CameraSpec;
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSArray, NSString};
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering;
+
+        let t = 1_000 * SEC;
+
+        // 1. Slow pending worker must never trigger Below/accepted, and stale pre-apply frame
+        //    count after success must still wait for a fresh delivery.
+        let mut w = ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() };
+        assert_eq!(w.step(t, (1280, 720), 10), ModeStep::Fine);
+        assert_eq!(w.step(t + BELOW_FOR_NS, (1280, 720), 11), ModeStep::Rerequest);
+        assert_eq!(w.in_flight, Some((1280, 720)));
+        assert_eq!(w.asked_at, None);
+
+        for s in 1..=5 {
+            assert_eq!(w.step(t + BELOW_FOR_NS + s * SEC, (1280, 720), 11 + s), ModeStep::Fine);
+            assert_eq!(w.accepted, None, "must not accept while re-request is in flight (sec {s})");
+        }
+
+        // Worker succeeds while count is 20: stale count=20 polls must not start acceptance.
+        w.finish_reask(Some((1920, 1080)), 20);
+        assert_eq!(w.in_flight, None);
+        assert_eq!(w.asked_at, Some(((1280, 720), 20)));
+        assert_eq!(w.step(t + 10 * SEC, (1280, 720), 20), ModeStep::Fine);
+        assert_eq!(w.step(t + 10 * SEC + BELOW_FOR_NS, (1280, 720), 20), ModeStep::Fine);
+        assert_eq!(w.accepted, None, "stale pre-apply frames must not confirm smaller mode");
+
+        // Fresh frame arrives (count=21) and persists for BELOW_FOR_NS: one Below notice, then Fine.
+        assert_eq!(w.step(t + 15 * SEC, (1280, 720), 21), ModeStep::Fine);
+        assert_eq!(w.step(t + 15 * SEC + BELOW_FOR_NS, (1280, 720), 22), ModeStep::Below((1280, 720)));
+        assert_eq!(w.accepted, Some((1280, 720)));
+        assert_eq!(w.step(t + 20 * SEC, (1280, 720), 23), ModeStep::Fine);
+
+        // 2. Worker failure after slow polls (apply exception, commit exception, or None size)
+        //    clears in_flight, never sets accepted, and keeps retry open after cooldown.
+        for case in 0..3 {
+            let shared = Shared::default();
+            shared.count.store(100, Ordering::Release);
+            let mode = CameraMode {
+                spec: CameraSpec { id: "cam".into(), size: None, fps: Some(60) },
+                preferred_size: Some((1920, 1080)),
+                watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
+                log: Mutex::new(DeliveryLog::new(0)),
+            };
+            {
+                let mut mw = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
+                assert_eq!(mw.step(t, (640, 480), 100), ModeStep::Fine);
+                assert_eq!(mw.step(t + BELOW_FOR_NS, (640, 480), 101), ModeStep::Rerequest);
+                assert_eq!(mw.step(t + 3 * BELOW_FOR_NS, (640, 480), 102), ModeStep::Fine);
+                assert_eq!(mw.accepted, None);
+            }
+            match case {
+                0 => run_reask(&shared, &mode, (640, 480), || Some(()), || {}, || (None, None), || {}),
+                1 => run_reask(
+                    &shared,
+                    &mode,
+                    (640, 480),
+                    || Some(()),
+                    || {},
+                    || {
+                        let empty: Retained<NSArray<NSString>> = NSArray::new();
+                        let _ = empty.objectAtIndex(0);
+                        (None, Some((1920, 1080)))
+                    },
+                    || {},
+                ),
+                _ => run_reask(
+                    &shared,
+                    &mode,
+                    (640, 480),
+                    || Some(()),
+                    || {},
+                    || (None, Some((1920, 1080))),
+                    || {
+                        let empty: Retained<NSArray<NSString>> = NSArray::new();
+                        let _ = empty.objectAtIndex(0);
+                    },
+                ),
+            }
+            let mut mw = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(mw.in_flight, None, "case {case} must clear in_flight");
+            assert_eq!(mw.asked_at, None, "case {case} must leave asked_at unset");
+            assert_eq!(mw.accepted, None, "case {case} must never accept smaller mode");
+            assert_eq!(mw.step(t + 4 * BELOW_FOR_NS, (640, 480), 103), ModeStep::Fine);
+            assert_eq!(mw.step(t + 5 * BELOW_FOR_NS, (640, 480), 104), ModeStep::Fine, "inside cooldown");
+            assert_eq!(mw.accepted, None);
+            assert_eq!(
+                mw.step(t + BELOW_FOR_NS + REASK_COOLDOWN_NS, (640, 480), 105),
+                ModeStep::Rerequest,
+                "case {case} must keep retry open after cooldown"
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_log_uses_real_elapsed_time_and_survives_zero_frame_first_look() {
+        use super::{DeliveryLog, FIRST_LOG_NS, LOG_EVERY_NS};
+
+        // Stall/sleep: 120 s between logs at 30 fps must report 30.0 fps, not 60.0.
+        let mut log = DeliveryLog::new(100 * SEC);
+        assert!(log.step(100 * SEC + FIRST_LOG_NS - 1, 290).is_none());
+        let fps1 = log.step(100 * SEC + FIRST_LOG_NS, 300).expect("first log");
+        assert!((fps1 - 30.0).abs() < 1e-6, "got {fps1}");
+        let fps2 = log.step(100 * SEC + FIRST_LOG_NS + 2 * LOG_EVERY_NS, 300 + 3600).expect("stalled log");
+        assert!((fps2 - 30.0).abs() < 1e-6, "stalled log must divide by actual 120 s elapsed, got {fps2}");
+
+        // 0 frames on first look: next log 60 s later with 1800 frames must report 30.0 fps, not 180.0.
+        let mut log_zero = DeliveryLog::new(200 * SEC);
+        let first_zero = log_zero.step(200 * SEC + FIRST_LOG_NS, 0).expect("zero-frame first log");
+        assert_eq!(first_zero, 0.0);
+        let next = log_zero.step(200 * SEC + FIRST_LOG_NS + LOG_EVERY_NS, 1800).expect("second log");
+        assert!((next - 30.0).abs() < 1e-6, "must not reuse FIRST_LOG_NS when first look had 0 frames, got {next}");
+    }
+
+    #[test]
+    fn teardown_timeout_is_three_seconds() {
+        assert_eq!(super::TEARDOWN_TIMEOUT, std::time::Duration::from_secs(3));
     }
 }

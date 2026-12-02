@@ -197,6 +197,11 @@ impl Capture {
         self.sound.as_ref().map(SoundIn::take_sound).unwrap_or_default()
     }
 
+    /// A microphone's sound, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        self.sound.as_ref().map(SoundIn::sound_drain)
+    }
+
     /// Pictures (a camera) or sound pieces (a microphone) received so far.
     pub fn received(&self) -> u64 {
         self.live.as_ref().map_or(0, Live::frames) + self.sound.as_ref().map_or(0, SoundIn::received)
