@@ -158,6 +158,8 @@ struct FeedSlot {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     yuv: Mutex<Option<crate::ffsrc::Nv12Picture>>,
     sound: Mutex<std::collections::VecDeque<(Vec<f32>, u32, u64)>>,
+    #[cfg(test)]
+    fed_log: Mutex<Option<Vec<(u64, Instant)>>>,
     /// A picture was handed in at least once.
     given: AtomicBool,
     /// Set by the engine, every frame: nothing draws this source and it has had a picture, so
@@ -296,10 +298,24 @@ impl Feed {
     /// most a few seconds wait (a stalled engine can't grow memory).
     pub fn sound(&self, pcm: Vec<f32>, rate: u32, ts_ns: u64) {
         let mut q = self.0.sound.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if let Some(log) = self.0.fed_log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            log.push((ts_ns, Instant::now()));
+        }
         q.push_back((pcm, rate, ts_ns));
         while q.len() > 400 {
             q.pop_front();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_fed_log(&self, capacity: usize) {
+        *self.0.fed_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::with_capacity(capacity));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_fed_log(&self) -> Vec<(u64, Instant)> {
+        self.0.fed_log.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
     }
 }
 
@@ -2179,10 +2195,10 @@ pub(crate) fn forward_audio(
     rate: u32,
     ts_ns: u64,
     delay: Option<&mut crate::delay::AudioDelay>,
-) {
-    let Ok(ch) = u8::try_from(channels) else { return };
+) -> bool {
+    let Ok(ch) = u8::try_from(channels) else { return false };
     if channels == 0 || rate == 0 || pcm.is_empty() || !pcm.len().is_multiple_of(channels) {
-        return;
+        return false;
     }
     // A Video Delay filter that holds sound back: the same length comes out, later.
     let pcm = match delay {
@@ -2199,11 +2215,15 @@ pub(crate) fn forward_audio(
     });
     let max_samples = MAX_RING_CHUNK_FRAMES * channels;
     let mut offset_frames = 0usize;
+    let mut pushed = false;
     for chunk in pcm.chunks(max_samples) {
         let chunk_ts = ts_ns.saturating_add(((offset_frames as u128 * 1_000_000_000) / u128::from(rate)) as u64);
-        let _ = prod.push(chunk, ch, rate, chunk_ts);
+        if prod.push(chunk, ch, rate, chunk_ts).is_ok() {
+            pushed = true;
+        }
         offset_frames += chunk.len() / channels;
     }
+    pushed
 }
 
 /// Where a source's capture keeps its sound, for the sound pump, and whether it is a device's
@@ -13207,9 +13227,9 @@ mod tests {
     }
 
     /// Sound handed in at the speed it plays, with the frame loop held up in the middle (the GPU
-    /// waits that stall it), reaches the mixer whole: every frame once, in order, and the mixer
-    /// doesn't start waiting longer for it. It was taken in by the frame loop itself, so a stall
-    /// made all of it late (its start cut off, the wait ratcheting up).
+    /// waits that stall it), reaches the mixer whole: every frame once, in order, and the sound
+    /// pump keeps moving each piece into the mixer's ring with delay bounded relative to its own
+    /// period rather than waiting for the frame loop or depending on feeder thread wake jitter.
     fn fed_sound_survives_a_stalled_frame_loop(stall: Duration) {
         let Some(e) = engine_without_watchdog() else { return };
         e.set_source(1, SourceKind::Fed { width: 2, height: 2 }).unwrap_or_else(|x| panic!("{x}"));
@@ -13217,11 +13237,21 @@ mod tests {
         e.go("Main").unwrap_or_else(|x| panic!("{x}"));
         let feed = e.fed(1).unwrap_or_else(|| panic!("no feed"));
         let tap = e.tap_sound(1);
-        std::thread::sleep(Duration::from_millis(400));
-        let before_ms = e.mixer_latency_ms();
+
+        // Wait until the frame loop has linked source 1 to the sound pump, and sync with the audio
+        // thread so AttachTap is processed before feeding begins.
+        let link_deadline = Instant::now() + Duration::from_secs(5);
+        while !e.lock().sources.get(&1).is_some_and(|s| s.sound.is_some()) {
+            assert!(Instant::now() < link_deadline, "timed out waiting for source 1 sound link");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = e.mixer_latency_ms();
 
         const PIECES: u64 = 300;
         const FRAMES: u64 = 480;
+        feed.start_fed_log(PIECES as usize);
+        e.sound_pump.start_ring_log(PIECES as usize);
+
         let state = Arc::clone(&e.state);
         let begun = Instant::now();
         let start_ns = now_ns();
@@ -13232,36 +13262,104 @@ mod tests {
             if let Some(wait) = due.checked_sub(begun.elapsed()) {
                 std::thread::sleep(wait);
             }
-            // Second 1 of 3: the frame loop is held for `stall`.
+            // Second 1 of 3: the frame loop is held for `stall` after piece 100 is fed under lock.
             if k == 100 {
                 let state = Arc::clone(&state);
                 let (locked_tx, locked_rx) = mpsc::channel();
-                stalled = Some(std::thread::spawn(move || {
+                let (fed_tx, fed_rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
                     let _guard = state.lock().unwrap_or_else(|x| x.into_inner());
+                    let stall_start = Instant::now();
                     let _ = locked_tx.send(());
+                    fed_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|x| panic!("{x}"));
                     std::thread::sleep(stall);
-                }));
+                    let stall_end = Instant::now();
+                    (stall_start, stall_end)
+                });
                 locked_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|x| panic!("{x}"));
+                stalled = Some((handle, fed_tx));
             }
             // A ramp: frame n is n * 1e-6 on both sides, so a lost frame, a repeated one or one out
             // of place shows as a step that isn't one.
             let pcm: Vec<f32> = (0..FRAMES).flat_map(|i| [((k * FRAMES + i + 1) as f32) * 1e-6; 2]).collect();
             feed.sound(pcm, 48_000, start_ns + k * 10_000_000);
+            if k == 100
+                && let Some((_, fed_tx)) = &stalled
+            {
+                let _ = fed_tx.send(());
+            }
             heard.extend(tap.take());
         }
-        if let Some(t) = stalled {
-            let _ = t.join();
-        }
-        std::thread::sleep(Duration::from_millis(600));
-        heard.extend(tap.take());
+        let (stall_start, stall_end) = stalled
+            .unwrap_or_else(|| panic!("stall thread not spawned"))
+            .0
+            .join()
+            .unwrap_or_else(|_| panic!("stall thread panicked"));
 
         let total = (PIECES * FRAMES) as usize;
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            heard.extend(tap.take());
+            if heard.len() >= total && e.sound_pump.ring_log_len(1) >= PIECES as usize {
+                break;
+            }
+            assert!(
+                Instant::now() < drain_deadline,
+                "timed out draining audio: heard {} of {total}, pumped {} of {PIECES}",
+                heard.len(),
+                e.sound_pump.ring_log_len(1)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
         // Whatever the tap holds starts at the first frame: a ramp with no step but one.
         let bad_steps = heard.windows(2).filter(|w| !(0.5e-6..1.5e-6).contains(&(w[1] - w[0]))).count();
         assert_eq!(heard.len(), total, "frames lost or repeated (stall {stall:?})");
         assert_eq!(bad_steps, 0, "frames out of order, repeated or cut (stall {stall:?})");
-        let after_ms = e.mixer_latency_ms();
-        assert!(after_ms <= before_ms + 10, "the mixer started waiting longer: {before_ms} -> {after_ms} ms");
+
+        let fed = feed.take_fed_log();
+        let ring: Vec<(u64, Instant)> =
+            e.sound_pump.take_ring_log().into_iter().filter(|(id, ..)| *id == 1).map(|(_, ts, at)| (ts, at)).collect();
+        assert_eq!(fed.len(), PIECES as usize, "expected {PIECES} fed timestamps");
+        assert_eq!(ring.len(), PIECES as usize, "expected {PIECES} ring timestamps");
+
+        let mut delays = Vec::with_capacity(PIECES as usize);
+        let mut stall_delays = Vec::new();
+        for ((fed_ts, fed_at), (ring_ts, ring_at)) in fed.iter().zip(ring.iter()) {
+            assert_eq!(fed_ts, ring_ts, "piece timestamp mismatch between feed and ring");
+            let d = ring_at.saturating_duration_since(*fed_at);
+            delays.push(d);
+            if *fed_at >= stall_start && *fed_at < stall_end {
+                stall_delays.push(d);
+            }
+        }
+        assert!(!stall_delays.is_empty(), "at least piece 100 must be fed while state is stalled");
+
+        delays.sort_unstable();
+        stall_delays.sort_unstable();
+        let period = crate::sound_pump::PERIOD;
+        let median_all = delays[delays.len() / 2];
+        let p95_all = delays[(delays.len() * 95) / 100];
+        let median_stall = stall_delays[stall_delays.len() / 2];
+        assert!(
+            median_all <= period * 3,
+            "pump median delay {median_all:?} exceeded 3x period ({:?}) across run",
+            period * 3
+        );
+        assert!(p95_all <= period * 5, "pump p95 delay {p95_all:?} exceeded 5x period ({:?}) across run", period * 5);
+        assert!(
+            median_stall <= period * 4,
+            "pump median delay during stall {stall:?} was {median_stall:?}, exceeded 4x period ({:?})",
+            period * 4
+        );
+        if stall_delays.len() >= 10 {
+            let p90_stall = stall_delays[(stall_delays.len() * 90) / 100];
+            assert!(
+                p90_stall <= period * 5,
+                "pump p90 delay during stall {stall:?} was {p90_stall:?}, exceeded 5x period ({:?})",
+                period * 5
+            );
+        }
     }
 
     #[test]

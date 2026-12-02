@@ -10,7 +10,7 @@
 //! The audio thread itself stays free of locks and allocations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -25,7 +25,7 @@ use crate::rt::AudioProducer;
 pub type Piece = (Vec<f32>, u32, u64);
 
 /// How often the pump looks for sound (a block of the audio thread is 21 ms).
-const PERIOD: Duration = Duration::from_millis(4);
+pub(crate) const PERIOD: Duration = Duration::from_millis(4);
 
 /// A way to take the sound a capture has made so far, from any thread, without the capture
 /// itself (which stays where the engine keeps it).
@@ -231,11 +231,46 @@ impl TestRx {
     }
 }
 
+#[cfg(test)]
+type RingLogEntries = Vec<(u64, u64, std::time::Instant)>;
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct RingLog(Arc<std::sync::Mutex<Option<RingLogEntries>>>);
+
+#[cfg(not(test))]
+#[derive(Clone, Debug)]
+struct RingLog;
+
+impl RingLog {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self(Arc::default())
+    }
+
+    #[cfg(not(test))]
+    fn new() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn record(&self, id: u64, ts_ns: u64) {
+        #[cfg(test)]
+        if let Some(log) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            log.push((id, ts_ns, std::time::Instant::now()));
+        }
+        #[cfg(not(test))]
+        let _ = (id, ts_ns);
+    }
+}
+
 /// The thread that takes the sound.
 pub struct SoundPump {
     stop: Arc<AtomicBool>,
     tx: PumpTx,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    ring_log: RingLog,
 }
 
 impl std::fmt::Debug for SoundPump {
@@ -251,15 +286,43 @@ impl SoundPump {
         let (tx, rx) = mpsc::channel::<Msg>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let ring_log = RingLog::new();
+        let ring_log_thread = ring_log.clone();
         let thread = std::thread::Builder::new()
             .name("ferrocast-sound".into())
-            .spawn(move || run(&rx, &audio_cmd, &stop_thread))
+            .spawn(move || run(&rx, &audio_cmd, &stop_thread, &ring_log_thread))
             .map_err(|e| crate::AvError::Source(format!("the sound pump didn't start ({e})")))?;
-        Ok(Self { stop, tx: PumpTx(tx), thread: Some(thread) })
+        Ok(Self {
+            stop,
+            tx: PumpTx(tx),
+            thread: Some(thread),
+            #[cfg(test)]
+            ring_log,
+        })
     }
 
     pub fn sender(&self) -> PumpTx {
         self.tx.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_ring_log(&self, capacity: usize) {
+        *self.ring_log.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::with_capacity(capacity));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring_log_len(&self, id: u64) -> usize {
+        self.ring_log
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |log| log.iter().filter(|(i, ..)| *i == id).count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_ring_log(&self) -> Vec<(u64, u64, std::time::Instant)> {
+        self.ring_log.0.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
     }
 
     /// Stops and joins the thread.
@@ -277,22 +340,39 @@ impl Drop for SoundPump {
     }
 }
 
-fn run(rx: &mpsc::Receiver<Msg>, audio_cmd: &mpsc::Sender<AudioCmd>, stop: &AtomicBool) {
+fn wait_period() {
+    #[cfg(target_os = "macos")]
+    {
+        let ns = u64::try_from(PERIOD.as_nanos()).unwrap_or(u64::MAX);
+        crate::apple::wait_until_ns(crate::apple::host_ns().saturating_add(ns));
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::sleep_precise(PERIOD);
+}
+
+fn run(rx: &mpsc::Receiver<Msg>, audio_cmd: &mpsc::Sender<AudioCmd>, stop: &AtomicBool, ring_log: &RingLog) {
+    crate::engine::raise_this_thread();
     let mut entries: Vec<Entry> = Vec::new();
     while !stop.load(Ordering::Acquire) {
-        match rx.recv_timeout(PERIOD) {
-            Ok(msg) => handle(msg, &mut entries, audio_cmd),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        while let Ok(msg) = rx.try_recv() {
-            handle(msg, &mut entries, audio_cmd);
+        let disconnected = loop {
+            match rx.try_recv() {
+                Ok(msg) => handle(msg, &mut entries, audio_cmd),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        if disconnected {
+            break;
         }
         // A source that is gone (or whose capture was replaced) is let go.
         let_go(take_where(&mut entries, |e| e.alive.strong_count() == 0));
         for e in &mut entries {
-            pass(e, audio_cmd);
+            pass(e, audio_cmd, ring_log);
         }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        wait_period();
     }
     let_go(take_where(&mut entries, |e| e.alive.strong_count() == 0));
 }
@@ -361,7 +441,7 @@ fn let_go(gone: Vec<Entry>) {
 }
 
 /// One look at a source: what came is made ready and put in its ring.
-fn pass(e: &mut Entry, audio_cmd: &mpsc::Sender<AudioCmd>) {
+fn pass(e: &mut Entry, audio_cmd: &mpsc::Sender<AudioCmd>, ring_log: &RingLog) {
     if e.alive.strong_count() == 0 {
         return;
     }
@@ -379,8 +459,8 @@ fn pass(e: &mut Entry, audio_cmd: &mpsc::Sender<AudioCmd>) {
         if e.device {
             e.dc.process(&mut pcm, 2, 48_000);
         }
-        if e.feeds {
-            crate::engine::forward_audio(e.id, &mut e.ring, audio_cmd, &pcm, 2, rate, ts, e.delay.as_mut());
+        if e.feeds && crate::engine::forward_audio(e.id, &mut e.ring, audio_cmd, &pcm, 2, rate, ts, e.delay.as_mut()) {
+            ring_log.record(e.id, ts);
         }
     }
 }
