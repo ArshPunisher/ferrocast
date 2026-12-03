@@ -51,8 +51,10 @@ async fn main() {
         Ok(e) => e,
         Err(e) => fail(&format!("couldn't start: {e}")),
     };
+    // No window and no Studio here: the dashboard is told, so it never asks for the Studio's stats.
+    engine.set_headless();
     let lan = opts.lan;
-    let server = match ferrocast_server::serve(engine, opts).await {
+    let server = match ferrocast_server::serve(engine.clone(), opts).await {
         Ok(s) => s,
         Err(e) => fail(&format!("the local server couldn't start: {e}")),
     };
@@ -65,8 +67,31 @@ async fn main() {
         println!("From another device on this network, use this computer's address instead of 127.0.0.1:");
         println!("  http://<this-computer's-ip>:{}/app/#pair={code}", server.addr.port());
     }
-    if tokio::signal::ctrl_c().await.is_ok() {
-        println!("Stopping.");
+    if let Some(signal) = stop_signal().await {
+        println!("Stopping ({signal}).");
+    }
+    // A stop that was asked for is a clean one: data flushed, and the "running" notes removed, so
+    // the next start is not taken for a crash and answered with Safe Mode.
+    engine.shutdown();
+    engine.clear_running_marker();
+}
+
+/// Waits until the process is asked to stop: Ctrl+C (SIGINT) anywhere, and on Unix SIGTERM too,
+/// which is what a service manager (systemd, Docker, launchd) sends. `None` when signals can't
+/// be listened for at all (then the server just runs until it is killed).
+async fn stop_signal() -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok()?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r.ok().map(|()| "Ctrl+C"),
+            _ = term.recv() => Some("SIGTERM"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.ok().map(|()| "Ctrl+C")
     }
 }
 
