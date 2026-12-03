@@ -462,12 +462,14 @@ pub enum TextAnim {
     Rgb,
     Stretch,
     Spin,
+    /// 4.0: each letter is revealed by a sharp angled mask. 3.8.x doesn't know it.
+    Slice,
 }
 
 /// All `TextAnim` variant names in wire snake_case order.
-pub const TEXT_ANIM_NAMES: [&str; 15] = [
+pub const TEXT_ANIM_NAMES: [&str; 16] = [
     "none", "wave", "wiggle", "bounce", "pop", "type", "glow", "cascade", "pop_wave", "decode", "shine", "neon", "rgb",
-    "stretch", "spin",
+    "stretch", "spin", "slice",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -863,17 +865,26 @@ impl Design {
         self.content.kind()
     }
 
-    /// True if this design uses any 4.0-only field (`platform_events`, `EventKey::Jewels`,
-    /// or `Condition::TierIs`) and therefore requires schema 2 so 3.x engines reject cleanly.
+    /// True if this design uses any 4.0-only field and therefore requires schema 2, so a 3.x
+    /// engine says "made by a newer Ferrocast" instead of failing on it later:
+    /// `platform_events`, `EventKey::Jewels`, `Condition::TierIs`, the `slice` headline motion on
+    /// an alert, and on a scene layer the `roll` countdown look or the `drift` loop (3.8.x
+    /// validation refuses both). A layer's `slice` text motion stays schema 1: 3.8.x ignores it.
     pub fn uses_v2_features(&self) -> bool {
-        let DesignContent::Alert(a) = &self.content else { return false };
-        if !a.platform_events.is_empty() || a.events.contains_key(&EventKey::Jewels) {
-            return true;
+        match &self.content {
+            DesignContent::Alert(a) => {
+                if !a.platform_events.is_empty() || a.events.contains_key(&EventKey::Jewels) {
+                    return true;
+                }
+                a.events
+                    .values()
+                    .flat_map(|looks| &looks.variations)
+                    .any(|v| v.look.anim.text == TextAnim::Slice || v.condition.as_ref().is_some_and(condition_uses_v2))
+            }
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v2(&s.layers)),
+            DesignContent::Scene(s) => layers_use_v2(&s.layers),
+            DesignContent::Widget(_) => false,
         }
-        a.events
-            .values()
-            .flat_map(|looks| &looks.variations)
-            .any(|v| v.condition.as_ref().is_some_and(condition_uses_v2))
     }
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, or `2` when 4.0-only fields are used.
@@ -1055,6 +1066,14 @@ impl AlertContent {
         }
         Ok(())
     }
+}
+
+/// True when a scene layer uses a 4.0-only value 3.8.x validation refuses.
+fn layers_use_v2(layers: &[Widget]) -> bool {
+    layers.iter().filter(|w| w.kind == WidgetKind::Layer).any(|w| {
+        w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
+            || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
+    })
 }
 
 fn condition_uses_v2(c: &Condition) -> bool {
@@ -2399,6 +2418,77 @@ pub(crate) mod tests {
         valid_plat_only.validate().unwrap();
         assert_eq!(pick(&valid_plat_only, &live("subscription", Platform::Youtube)).unwrap().0, EventKey::Member);
         assert!(pick(&valid_plat_only, &live("subscription", Platform::Twitch)).is_none());
+    }
+
+    /// 3.8.x refuses `roll` and `drift` on a layer and `slice` on an alert, so a design that uses
+    /// them is schema 2 (a 3.x engine then says "made by a newer Ferrocast"). `slice` as a scene
+    /// layer's `text_anim` is ignored by 3.8.x, so that stays schema 1.
+    #[test]
+    fn layer_motion_that_3_8_refuses_needs_schema_2() {
+        fn theme_with(config: serde_json::Value) -> Design {
+            let mut d = alert_design("t");
+            let layer = Widget::new("l", WidgetKind::Layer, (0, 0, 100, 100), config);
+            d.content = DesignContent::Theme(ThemeContent {
+                scenes: vec![Scene {
+                    key: "in_game".into(),
+                    name: "Game".into(),
+                    width: 1920,
+                    height: 1080,
+                    background: None,
+                    layers: vec![layer],
+                }],
+                alert_design: None,
+            });
+            d
+        }
+        let plain = theme_with(json!({ "type": "text", "text": "Hi", "text_anim": "cascade" }));
+        assert_eq!(plain.required_schema(), 1);
+        let slice = theme_with(json!({ "type": "text", "text": "Hi", "text_anim": "slice", "split": "letters" }));
+        assert_eq!(slice.required_schema(), 1);
+        let roll = theme_with(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "roll" }));
+        assert_eq!(roll.required_schema(), 2);
+        let flip = theme_with(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "flip" }));
+        assert_eq!(flip.required_schema(), 1);
+        let drift = theme_with(
+            json!({ "type": "image", "media": "abc", "anim": { "in": "none", "delay_ms": 0, "loop": "drift" } }),
+        );
+        assert_eq!(drift.required_schema(), 2);
+        let float = theme_with(
+            json!({ "type": "image", "media": "abc", "anim": { "in": "none", "delay_ms": 0, "loop": "float" } }),
+        );
+        assert_eq!(float.required_schema(), 1);
+        let user = drift.into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 2);
+
+        // A scene design is checked the same way.
+        let mut scene = alert_design("s");
+        scene.content = DesignContent::Scene(Scene {
+            key: "brb".into(),
+            name: "BRB".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![Widget::new(
+                "l",
+                WidgetKind::Layer,
+                (0, 0, 10, 10),
+                json!({ "type": "text", "countdown_look": "roll" }),
+            )],
+        });
+        assert_eq!(scene.required_schema(), 2);
+
+        // On an alert, `slice` is the headline motion 3.8.x can't read.
+        let mut a = alert_design("a");
+        assert_eq!(a.required_schema(), 1);
+        if let DesignContent::Alert(c) = &mut a.content {
+            for looks in c.events.values_mut() {
+                for v in &mut looks.variations {
+                    v.look.anim.text = TextAnim::Slice;
+                }
+            }
+        }
+        assert_eq!(a.required_schema(), 2);
+        assert_eq!(serde_json::to_value(TextAnim::Slice).unwrap(), json!("slice"));
     }
 
     #[test]
