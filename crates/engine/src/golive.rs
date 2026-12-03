@@ -826,6 +826,10 @@ pub(crate) struct GoLive {
     /// Tests: monotonic count of reconciles completed by `golive::run`.
     #[cfg(test)]
     run_reconciles: watch::Sender<u64>,
+    /// Tests: while held, `golive::run` waits before it reads the hubs, so a test can make it miss
+    /// what happens meanwhile.
+    #[cfg(test)]
+    pub(crate) run_gate: tokio::sync::Mutex<()>,
 }
 
 /// How long a platform may take to give a destination's address and key before the destination
@@ -1088,6 +1092,8 @@ impl Default for GoLive {
             resolve_max_age: Mutex::new(RESOLVE_MAX_AGE),
             #[cfg(test)]
             run_reconciles: watch::channel(0).0,
+            #[cfg(test)]
+            run_gate: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -7151,8 +7157,14 @@ pub(crate) async fn run(engine: Engine) {
     let g = engine.golive();
     // Start empty so any hub or Studio stream already live before `run()`'s first poll fires an edge and reconciles.
     let mut was_live: HashMap<GroupId, (Canvas, bool)> = HashMap::new();
+    // The stream number each hub was on with: a Stop and a new Start seen as one step (the loop was
+    // busy, or only woke after both) leave `on` as it was but the number higher, and the new
+    // stream's destinations still have to start.
+    let mut was_stream: HashMap<GroupId, u64> = HashMap::new();
     let mut was_studio_live = false;
     loop {
+        #[cfg(test)]
+        drop(g.run_gate.lock().await);
         let mut receivers: Vec<(GroupId, Canvas, watch::Receiver<ferrocast_golive::hub::Live>)> =
             g.hub_snapshots().into_iter().map(|(id, canvas, hub)| (id, canvas, hub.live())).collect();
         let now_studio_live = g.studio_live.load(std::sync::atomic::Ordering::Acquire);
@@ -7161,14 +7173,18 @@ pub(crate) async fn run(engine: Engine) {
         let was_main_any = was_live.iter().any(|(_, (canvas, on))| *on && *canvas == Canvas::Main);
         let was_vertical_any = was_live.values().any(|(canvas, on)| *on && *canvas == Canvas::Vertical);
         let was_any = was_main_any || was_vertical_any;
+        let mut next_stream: HashMap<GroupId, u64> = HashMap::with_capacity(receivers.len());
         for (id, canvas, rx) in &mut receivers {
-            let on = rx.borrow_and_update().on;
+            let live = *rx.borrow_and_update();
+            let on = live.on;
             let prev = was_live.get(id).is_some_and(|(_, p)| *p);
-            if on != prev {
+            if on != prev || (on && was_stream.get(id) != Some(&live.stream)) {
                 state_changed = true;
             }
             next_live.insert(id.clone(), (*canvas, on));
+            next_stream.insert(id.clone(), live.stream);
         }
+        was_stream = next_stream;
         if was_live.iter().any(|(id, (_, prev))| *prev && !next_live.contains_key(id)) {
             state_changed = true;
         }

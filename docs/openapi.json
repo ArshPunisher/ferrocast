@@ -2053,6 +2053,43 @@
         ],
         "type": "object"
       },
+      "PendingCrashReport": {
+        "properties": {
+          "created_ms": {
+            "description": "When the report was made (Unix ms); null when nothing is waiting. Send it back to `/send` so a yes is for the text that was shown.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "What kind of crash it is; null when nothing is waiting.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending": {
+            "description": "A report is waiting for a yes.",
+            "type": "boolean"
+          },
+          "preview_text": {
+            "description": "Exactly what a send uploads; null when nothing is waiting.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pending",
+          "kind",
+          "created_ms",
+          "preview_text"
+        ],
+        "type": "object"
+      },
       "PlatformPollCapability": {
         "properties": {
           "limits": {
@@ -2736,6 +2773,31 @@
         ],
         "type": "object"
       },
+      "SendPendingReportRequest": {
+        "properties": {
+          "created_ms": {
+            "description": "The `created_ms` of the report that was shown. If another report is waiting now the answer is 409 and nothing is sent. Leave it out to send whatever is waiting.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SendPendingReportResult": {
+        "properties": {
+          "reason": {
+            "description": "When `sent` is false: `relay_too_old`, `rate_limited`, `too_large`, `rejected` or `relay_unavailable`. The report stays on this PC.",
+            "type": "string"
+          },
+          "sent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sent"
+        ],
+        "type": "object"
+      },
       "SetDestinationQualityRequest": {
         "oneOf": [
           {
@@ -2759,8 +2821,7 @@
                     "enum": [
                       "h264",
                       "hevc",
-                      "av1",
-                      "vp9"
+                      "av1"
                     ],
                     "type": "string"
                   },
@@ -4002,7 +4063,9 @@
       "TestAlertRequest": {
         "properties": {
           "amount": {
-            "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000.",
+            "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000. Optional: a sensible default per kind.",
+            "exclusiveMinimum": 0,
+            "maximum": 1000000000,
             "type": "number"
           },
           "design_id": {
@@ -6984,16 +7047,22 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
+              "application/x-subrip": {
                 "schema": {
-                  "type": [
-                    "object",
-                    "array"
-                  ]
+                  "format": "binary",
+                  "type": "string"
                 }
               }
             },
-            "description": "Success"
+            "description": "The captions as SubRip text (UTF-8).",
+            "headers": {
+              "Content-Disposition": {
+                "description": "`attachment; filename=\"…\"`: the name to save it as.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -7014,6 +7083,16 @@
               }
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`clip_not_found`: the clip is not in the folder any more."
           },
           "429": {
             "content": {
@@ -7130,21 +7209,85 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "A byte range (`bytes=0-1023`) so a player can seek: answered `206` with `Content-Range`, or `416` when it is outside the file.",
+            "in": "header",
+            "name": "Range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "content": {
-              "application/json": {
+              "video/mp4": {
                 "schema": {
-                  "type": [
-                    "object",
-                    "array"
-                  ]
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/quicktime": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/x-matroska": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
                 }
               }
             },
-            "description": "Success"
+            "description": "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).",
+            "headers": {
+              "Content-Disposition": {
+                "description": "`attachment; filename=\"…\"`: the name to save it as.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "206": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/quicktime": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/x-matroska": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The part of the clip the `Range` header asked for.",
+            "headers": {
+              "Accept-Ranges": {
+                "description": "`bytes`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "description": "`bytes <first>-<last>/<size>`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -7165,6 +7308,27 @@
               }
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`clip_not_found`: the clip is not in the folder any more."
+          },
+          "416": {
+            "description": "The range is outside the file.",
+            "headers": {
+              "Content-Range": {
+                "description": "`bytes */<size>`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
             "content": {
@@ -8748,7 +8912,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it the save always lands.",
+        "summary": "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it that check is skipped. A built-in design is refused (409 `built_in`) and so is a change of the design's kind (409 `conflict`).",
         "tags": [
           "Alerts & Overlays"
         ],
@@ -9211,10 +9375,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": [
-                    "object",
-                    "array"
-                  ]
+                  "$ref": "#/components/schemas/PendingCrashReport"
                 }
               }
             },
@@ -9271,20 +9432,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/SendPendingReportRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "type": [
-                    "object",
-                    "array"
-                  ]
+                  "$ref": "#/components/schemas/SendPendingReportResult"
                 }
               }
             },
@@ -9310,6 +9469,26 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`no_pending_report`: nothing is waiting to be sent."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "A different report is waiting than the one shown (`created_ms` does not match): nothing was sent; read the pending report again."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -9326,7 +9505,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Send the waiting crash report to Ferrocast; body `{ created_ms? }` is the report that was shown (409 if another is waiting). `{ sent: true }` or `{ sent: false, reason }` and it stays here (PC only).",
+        "summary": "Send the waiting crash report to Ferrocast; body `{ created_ms? }` is the report that was shown (409 if another is waiting, 404 if none is). `{ sent: true }` or `{ sent: false, reason }` and it stays here (PC only).",
         "tags": [
           "Diagnostics"
         ],
@@ -25192,6 +25371,16 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update)."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -25521,6 +25710,16 @@
               }
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update)."
           },
           "429": {
             "content": {
@@ -26875,6 +27074,19 @@
             "name": "channel",
             "required": true,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`main` or `vertical`: take the sound off that picture only (the other keeps it; a sound left on neither is deleted). Leave it out to take it off both. Anything else is a 400.",
+            "in": "query",
+            "name": "canvas",
+            "required": false,
+            "schema": {
+              "enum": [
+                "main",
+                "vertical"
+              ],
               "type": "string"
             }
           }

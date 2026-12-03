@@ -194,52 +194,170 @@ pub async fn platform_dropping(key: &'static str, after: Duration) -> (u16, mpsc
 }
 
 /// A fake platform on 127.0.0.1 that enforces single-publisher exclusivity on `key`:
-/// an overlapping `publish` before the previous TCP session closes is rejected with `BadName`
-/// and recorded as `Err("overlap")`.
+/// a `publish` while the previous publisher's TCP connection is still open is rejected with
+/// `BadName` and recorded as `Err("overlap")`. A connection the sender has already closed does
+/// not count, even if this server has not got round to reading its end yet (the server asks the
+/// socket, so a slow test machine does not turn a clean hand-over into an overlap).
 pub async fn platform_exclusive(key: &'static str) -> (u16, mpsc::UnboundedReceiver<Result<Got, &'static str>>) {
+    let (port, rx, _busy) = platform_exclusive_busy(key).await;
+    (port, rx)
+}
+
+/// [`platform_exclusive`] plus its "a publisher is on" flag. It drops back to `false` once the
+/// server has finished with the publisher's session, which is a moment after the sender let go of
+/// it: a test that wants the server idle waits for it.
+pub async fn platform_exclusive_busy(
+    key: &'static str,
+) -> (u16, mpsc::UnboundedReceiver<Result<Got, &'static str>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = std::sync::Arc::new(Exclusive::default());
+    let busy_out = state.busy.clone();
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
+        while let Ok((sock, _)) = listener.accept().await {
             let tx = tx.clone();
-            let busy = busy.clone();
+            let state = state.clone();
+            let sock = std::sync::Arc::new(sock);
             tokio::spawn(async move {
-                let _ = serve_exclusive(&mut sock, key, &busy, &tx).await;
+                let mut mine = None;
+                let _ = serve_exclusive(&sock, key, &state, &tx, &mut mine).await;
+                if let Some(id) = mine {
+                    state.release(id).await;
+                }
                 let _ = tx.send(Ok(Got::Closed));
             });
         }
     });
-    (port, rx)
+    (port, rx, busy_out)
 }
 
-async fn serve_exclusive(
-    sock: &mut TcpStream,
-    key: &str,
-    busy: &std::sync::atomic::AtomicBool,
-    tx: &mpsc::UnboundedSender<Result<Got, &'static str>>,
-) -> Option<()> {
-    use std::sync::atomic::Ordering;
-    struct Release<'a>(&'a std::sync::atomic::AtomicBool, bool);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            if self.1 {
-                self.0.store(false, Ordering::Release);
+/// A socket two tasks hold: the session reads and writes it, and the platform asks it whether the
+/// sender has closed (tokio's own `TcpStream` implements the async traits only for `&mut`).
+struct Shared(std::sync::Arc<TcpStream>);
+
+impl AsyncRead for Shared {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        loop {
+            match self.0.poll_read_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
     }
-    let rest = handshake(sock, PeerType::Server).await?;
+}
+
+impl AsyncWrite for Shared {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        loop {
+            match self.0.poll_write_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+            match self.0.try_write(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Who is publishing to one exclusive fake platform: the session and its socket.
+#[derive(Default)]
+struct Exclusive {
+    current: tokio::sync::Mutex<Option<(u64, std::sync::Arc<TcpStream>)>>,
+    next_id: std::sync::atomic::AtomicU64,
+    /// `true` while `current` is set.
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Exclusive {
+    /// Takes the platform for a new publisher: its session number, or `None` when another
+    /// publisher's connection is still open.
+    async fn take(&self, sock: &std::sync::Arc<TcpStream>) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.current.lock().await;
+        if let Some((_, old)) = cur.as_ref() {
+            // Nothing is read: ask the socket whether the sender has closed its end (a closed
+            // end is reported even while the server has not read what came before it).
+            let open = match timeout(Duration::ZERO, old.ready(tokio::io::Interest::READABLE)).await {
+                Err(_) => true,
+                Ok(Ok(r)) => !(r.is_read_closed() || r.is_error()),
+                Ok(Err(_)) => false,
+            };
+            if open {
+                return None;
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        *cur = Some((id, sock.clone()));
+        self.busy.store(true, Ordering::Release);
+        Some(id)
+    }
+
+    /// The session `id` is over; if it is still the publisher, the platform is free.
+    async fn release(&self, id: u64) {
+        let mut cur = self.current.lock().await;
+        if cur.as_ref().is_some_and(|(c, _)| *c == id) {
+            *cur = None;
+            self.busy.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+async fn serve_exclusive(
+    sock: &std::sync::Arc<TcpStream>,
+    key: &str,
+    state: &Exclusive,
+    tx: &mpsc::UnboundedSender<Result<Got, &'static str>>,
+    mine: &mut Option<u64>,
+) -> Option<()> {
+    let mut io = Shared(sock.clone());
+    let rest = handshake(&mut io, PeerType::Server).await?;
     let (mut s, first) = ServerSession::new(ServerSessionConfig::new()).ok()?;
     let mut queue = first;
     queue.extend(s.handle_input(&rest).ok()?);
     let mut buf = vec![0u8; 65536];
-    let mut guard = Release(busy, false);
     loop {
         while !queue.is_empty() {
             for r in std::mem::take(&mut queue) {
                 match r {
-                    ServerSessionResult::OutboundResponse(p) => sock.write_all(&p.bytes).await.ok()?,
+                    ServerSessionResult::OutboundResponse(p) => io.write_all(&p.bytes).await.ok()?,
                     ServerSessionResult::RaisedEvent(ev) => match ev {
                         ServerSessionEvent::ConnectionRequested { request_id, .. } => {
                             queue.extend(s.accept_request(request_id).ok()?)
@@ -248,23 +366,23 @@ async fn serve_exclusive(
                             if stream_key != key {
                                 for r in s.reject_request(request_id, "NetStream.Publish.BadName", "bad key").ok()? {
                                     if let ServerSessionResult::OutboundResponse(p) = r {
-                                        sock.write_all(&p.bytes).await.ok()?;
+                                        io.write_all(&p.bytes).await.ok()?;
                                     }
                                 }
                                 return None;
                             }
-                            if busy.swap(true, Ordering::AcqRel) {
+                            let Some(id) = state.take(sock).await else {
                                 let _ = tx.send(Err("overlap"));
                                 for r in
                                     s.reject_request(request_id, "NetStream.Publish.BadName", "already live").ok()?
                                 {
                                     if let ServerSessionResult::OutboundResponse(p) = r {
-                                        sock.write_all(&p.bytes).await.ok()?;
+                                        io.write_all(&p.bytes).await.ok()?;
                                     }
                                 }
                                 return None;
-                            }
-                            guard.1 = true;
+                            };
+                            *mine = Some(id);
                             let _ = tx.send(Ok(Got::Publish(stream_key)));
                             queue.extend(s.accept_request(request_id).ok()?);
                         }
@@ -280,7 +398,7 @@ async fn serve_exclusive(
                 }
             }
         }
-        let n = sock.read(&mut buf).await.ok()?;
+        let n = io.read(&mut buf).await.ok()?;
         if n == 0 {
             return None;
         }
@@ -549,5 +667,46 @@ mod tests {
             }
         }
         assert!(saw_coded_1400, "expected coded frame at ts=1400");
+    }
+
+    #[tokio::test]
+    async fn platform_exclusive_rejects_a_second_publisher_while_the_first_is_open() {
+        let (port, mut got, busy) = platform_exclusive_busy("xkey").await;
+        let first = Obs::publish(port, "live", "xkey").await.unwrap();
+        assert_eq!(timeout(WAIT, got.recv()).await.unwrap(), Some(Ok(Got::Publish("xkey".into()))));
+        assert!(busy.load(std::sync::atomic::Ordering::Acquire));
+
+        assert!(Obs::publish(port, "live", "xkey").await.is_err(), "the platform is taken");
+        loop {
+            if let Err(why) = timeout(WAIT, got.recv()).await.unwrap().unwrap() {
+                assert_eq!(why, "overlap");
+                break;
+            }
+        }
+        drop(first);
+    }
+
+    /// The server may not have read the first connection's end yet when the next publisher
+    /// arrives; a sender that has closed must not be counted as still there.
+    #[tokio::test]
+    async fn platform_exclusive_hands_over_to_a_publisher_once_the_first_has_closed() {
+        let (port, mut got, busy) = platform_exclusive_busy("hkey").await;
+        for round in 0..20 {
+            let first = Obs::publish(port, "live", "hkey").await.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            drop(first);
+            // No wait for the server's own notice: the next publisher comes straight away.
+            let second = Obs::publish(port, "live", "hkey").await.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            drop(second);
+            while let Ok(Some(msg)) = timeout(Duration::from_millis(50), got.recv()).await {
+                assert!(msg.is_ok(), "round {round}: overlap reported for a closed publisher");
+            }
+        }
+        timeout(WAIT, async {
+            while busy.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the platform is free once the last publisher closed");
     }
 }

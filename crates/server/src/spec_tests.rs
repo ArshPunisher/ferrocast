@@ -686,3 +686,108 @@ fn test_alert_request_lists_what_the_route_reads() {
     assert_eq!(sch["required"], json!(["kind"]));
     assert_eq!(sch["properties"]["platform"]["enum"], json!(["twitch", "youtube", "kick", "tips"]));
 }
+
+#[test]
+fn store_install_and_update_declare_the_409_for_an_item_that_needs_a_newer_app() {
+    let spec = spec::openapi();
+    for path in ["/api/v1/store/install", "/api/v1/store/update"] {
+        let r = &spec["paths"][path]["post"]["responses"]["409"];
+        assert!(r["description"].as_str().unwrap_or("").contains("store_needs_newer_app"), "{path}: {r}");
+        assert_eq!(r["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/ApiError", "{path}");
+    }
+}
+
+// ---- OpenAPI precision pass (4.0.0): what the spec says is what the handlers do ----
+
+fn api_error_ref(v: &serde_json::Value) -> &serde_json::Value {
+    &v["content"]["application/json"]["schema"]["$ref"]
+}
+
+#[test]
+fn design_save_summary_does_not_promise_an_unconditional_save() {
+    let spec = spec::openapi();
+    let op = &spec["paths"]["/api/v1/designs/{id}"]["put"];
+    let summary = op["summary"].as_str().unwrap_or("");
+    assert!(!summary.contains("always lands"), "{summary}");
+    assert!(summary.contains("built_in"), "the summary names the built-in refusal: {summary}");
+    assert!(op["responses"]["409"]["description"].as_str().unwrap_or("").contains("built_in"));
+}
+
+#[test]
+fn pending_report_declares_its_body_and_its_404_and_409() {
+    let spec = spec::openapi();
+    let get = &spec["paths"]["/api/v1/diagnostics/pending-report"]["get"];
+    let r = &get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"];
+    assert_eq!(r, "#/components/schemas/PendingCrashReport");
+    let props = &spec["components"]["schemas"]["PendingCrashReport"]["properties"];
+    for k in ["pending", "kind", "created_ms", "preview_text"] {
+        assert!(props.get(k).is_some(), "PendingCrashReport.{k}");
+    }
+    let send = &spec["paths"]["/api/v1/diagnostics/pending-report/send"]["post"];
+    assert_eq!(
+        send["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SendPendingReportRequest"
+    );
+    assert!(spec["components"]["schemas"]["SendPendingReportRequest"]["properties"].get("created_ms").is_some());
+    for code in ["404", "409"] {
+        assert_eq!(api_error_ref(&send["responses"][code]), "#/components/schemas/ApiError", "send {code}");
+    }
+    assert!(send["responses"]["409"]["description"].as_str().unwrap_or("").contains("created_ms"));
+}
+
+#[test]
+fn clip_playback_and_srt_are_declared_as_bytes_not_json() {
+    let spec = spec::openapi();
+    let file = &spec["paths"]["/api/v1/clips/{id}/file"]["get"]["responses"];
+    for t in ["video/mp4", "video/quicktime", "video/x-matroska"] {
+        assert_eq!(file["200"]["content"][t]["schema"]["format"], "binary", "{t}");
+    }
+    assert!(file["200"]["content"].get("application/json").is_none());
+    assert!(file["206"]["headers"]["Content-Range"].is_object(), "206 carries Content-Range");
+    assert!(file["416"]["headers"]["Content-Range"].is_object(), "416 carries Content-Range");
+    let params = spec["paths"]["/api/v1/clips/{id}/file"]["get"]["parameters"].as_array().unwrap();
+    assert!(params.iter().any(|p| p["name"] == "Range" && p["in"] == "header"));
+    let srt = &spec["paths"]["/api/v1/clips/{id}/captions.srt"]["get"]["responses"]["200"];
+    assert!(srt["content"]["application/x-subrip"].is_object(), "{srt}");
+    assert!(srt["content"].get("application/json").is_none());
+    assert!(srt["headers"]["Content-Disposition"].is_object());
+}
+
+#[test]
+fn destination_quality_request_does_not_offer_vp9() {
+    let spec = spec::openapi();
+    let req = &spec["components"]["schemas"]["SetDestinationQualityRequest"];
+    let text = req.to_string();
+    assert!(!text.contains("vp9"), "the endpoint answers 400 to vp9: {text}");
+    assert!(text.contains("hevc") && text.contains("h264"));
+}
+
+#[test]
+fn test_alert_amount_has_its_limits() {
+    let spec = spec::openapi();
+    let a = &spec["components"]["schemas"]["TestAlertRequest"]["properties"]["amount"];
+    assert_eq!(a["exclusiveMinimum"], 0);
+    assert_eq!(a["maximum"], 1_000_000_000);
+    let required = spec["components"]["schemas"]["TestAlertRequest"]["required"].to_string();
+    assert!(!required.contains("amount"), "amount stays optional");
+}
+
+#[test]
+fn audio_channel_unbind_declares_its_canvas_query() {
+    let spec = spec::openapi();
+    let params = spec["paths"]["/api/v1/studio/engine/channels/{channel}"]["delete"]["parameters"].as_array().unwrap();
+    let canvas = params.iter().find(|p| p["name"] == "canvas").expect("canvas param");
+    assert_eq!(canvas["in"], "query");
+    assert_eq!(canvas["required"], false);
+    assert_eq!(canvas["schema"]["enum"], serde_json::json!(["main", "vertical"]));
+    // The PUT has no such query.
+    let put = spec["paths"]["/api/v1/studio/engine/channels/{channel}"]["put"]["parameters"].as_array().unwrap();
+    assert!(!put.iter().any(|p| p["name"] == "canvas"));
+}
+
+#[test]
+fn clone_platform_declares_201_like_the_engine_answers() {
+    let spec = spec::openapi();
+    let r = &spec["paths"]["/api/v1/alert-rules/{id}/clone-platform"]["post"]["responses"];
+    assert!(r["201"].is_object() && r.get("200").is_none(), "{r}");
+}
