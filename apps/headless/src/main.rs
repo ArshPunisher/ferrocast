@@ -66,6 +66,10 @@ async fn main() {
         Ok(s) => s,
         Err(e) => fail(&format!("the local server couldn't start: {e}")),
     };
+    // Listen for a stop before saying "running": a service manager may send SIGTERM the moment it
+    // sees that line, and a signal that arrives before a listener exists ends the process with no
+    // clean stop.
+    let mut stop = StopSignals::install();
     let code = server.sessions.new_code();
     println!("Ferrocast is running at {}", server.base_url());
     println!("Data folder: {}", dir.display());
@@ -75,7 +79,7 @@ async fn main() {
         println!("From another device on this network, use this computer's address instead of 127.0.0.1:");
         println!("  http://<this-computer's-ip>:{}/app/#pair={code}", server.addr.port());
     }
-    if let Some(signal) = stop_signal().await {
+    if let Some(signal) = stop.wait().await {
         println!("Stopping ({signal}).");
     }
     // A stop that was asked for is a clean one: data flushed, and the "running" notes removed, so
@@ -84,22 +88,72 @@ async fn main() {
     engine.clear_running_marker();
 }
 
-/// Waits until the process is asked to stop: Ctrl+C (SIGINT) anywhere, and on Unix SIGTERM too,
-/// which is what a service manager (systemd, Docker, launchd) sends. `None` when signals can't
-/// be listened for at all (then the server just runs until it is killed).
-async fn stop_signal() -> Option<&'static str> {
+/// The signals that ask the process to stop: Ctrl+C (SIGINT) anywhere, and on Unix SIGTERM too,
+/// which is what a service manager (systemd, Docker, launchd) sends. They are listened for from
+/// `install`, not from the first `wait`, so none is missed in between.
+struct StopSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).ok()?;
-        tokio::select! {
-            r = tokio::signal::ctrl_c() => r.ok().map(|()| "Ctrl+C"),
-            _ = term.recv() => Some("SIGTERM"),
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
+
+impl StopSignals {
+    /// Starts listening now. A signal that can't be listened for is left out (then the server just
+    /// runs until it is killed).
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self { int: signal(SignalKind::interrupt()).ok(), term: signal(SignalKind::terminate()).ok() }
+        }
+        #[cfg(windows)]
+        {
+            Self { ctrl_c: tokio::signal::windows::ctrl_c().ok() }
         }
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await.ok().map(|()| "Ctrl+C")
+
+    /// Waits until one of them arrives; `None` when none could be listened for.
+    async fn wait(&mut self) -> Option<&'static str> {
+        #[cfg(unix)]
+        {
+            if self.int.is_none() && self.term.is_none() {
+                return None;
+            }
+            async fn one(s: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+                match s {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                r = one(&mut self.int) => r.map(|()| "Ctrl+C"),
+                r = one(&mut self.term) => r.map(|()| "SIGTERM"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.ctrl_c.as_mut()?.recv().await.map(|()| "Ctrl+C")
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A stop that arrives right after the listeners exist, before anyone waits, is not lost
+    /// (without a listener SIGTERM would end this test process).
+    #[tokio::test]
+    async fn a_stop_sent_before_the_wait_starts_is_still_seen() {
+        let mut stop = StopSignals::install();
+        let status =
+            std::process::Command::new("kill").args(["-TERM", &std::process::id().to_string()]).status().unwrap();
+        assert!(status.success());
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), stop.wait()).await;
+        assert_eq!(got.unwrap(), Some("SIGTERM"));
     }
 }
 
