@@ -2136,9 +2136,16 @@ def cmd_sign(args: argparse.Namespace) -> None:
         raise ValidationError("sign needs a key: leave out --no-sign")
     key_path = _absolute_key_path(args.key)
     _preflight_signing_key(key_path, False)
-    path, cat = _load_catalog(store_dir)
-    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    # One read: the bytes that are validated are the bytes that are staged and signed.
+    path = os.path.join(store_dir, CATALOG_FILENAME)
+    if not os.path.isfile(path):
+        raise ValidationError(f"no {CATALOG_FILENAME} found in {store_dir}")
     raw = _read_bytes(path, MAX_CATALOG_BYTES, CATALOG_FILENAME)
+    try:
+        cat = loads_strict(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"{CATALOG_FILENAME} isn't readable UTF-8 JSON: {err}") from err
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
     staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
     try:
         with open(os.path.join(staging, CATALOG_FILENAME), "wb") as f:
