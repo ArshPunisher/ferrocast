@@ -97,8 +97,17 @@ async fn test_pause_in_publish() {
     }
 }
 
+type SourceId = (String, String);
+
+fn source_id(src: &Source) -> SourceId {
+    (src.url.clone(), src.key.clone())
+}
+
 #[derive(Debug, Clone)]
 struct CachedCatalog {
+    /// The source (URL and key) this catalog was fetched and verified from. It is served only to a
+    /// caller that asks for that same source.
+    from: SourceId,
     at: Instant,
     fetched_at: i64,
     catalog: VerifiedCatalog,
@@ -127,13 +136,22 @@ pub fn clear_source() {
     *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// A release build has only this: the pinned key, https.
+#[cfg(not(any(test, feature = "test-catalog")))]
 fn current_source() -> Source {
-    #[cfg(any(test, feature = "test-catalog"))]
-    if let Some(s) = STORE_SOURCE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return s;
-    }
-    // A release build has only this: the pinned key, https.
     Source { url: STORE_CATALOG_URL.into(), key: STORE_CATALOG_KEY.into(), local: false }
+}
+
+/// In tests a source chosen with `set_source`, else a closed one (`503 catalog_not_open`): a test
+/// that never chose a source must not reach the real catalog, the network and whatever the real
+/// catalog holds today.
+#[cfg(any(test, feature = "test-catalog"))]
+fn current_source() -> Source {
+    STORE_SOURCE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Source {
+        url: STORE_CATALOG_URL.into(),
+        key: String::new(),
+        local: false,
+    })
 }
 
 fn refused(status: u16, code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> EngineError {
@@ -1064,6 +1082,7 @@ impl Engine {
         let src = current_source();
         if !fresh
             && let Some(c) = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            && c.from == source_id(&src)
             && c.at.elapsed() < CACHE_TTL
         {
             return Ok((c.catalog, c.fetched_at, src));
@@ -1100,7 +1119,7 @@ impl Engine {
             }
         };
         let verified = parse_and_validate_catalog(&list, &src)?;
-        let (verified, fetched_at) = self.publish_catalog(signed.timestamp, verified).await?;
+        let (verified, fetched_at) = self.publish_catalog(&src, signed.timestamp, verified).await?;
         Ok((verified, fetched_at, src))
     }
 
@@ -1110,6 +1129,7 @@ impl Engine {
     /// catalog in the cache, or let it pass a floor the newer one is about to raise.
     async fn publish_catalog(
         &self,
+        src: &Source,
         signed_at: i64,
         verified: VerifiedCatalog,
     ) -> Result<(VerifiedCatalog, i64), EngineError> {
@@ -1141,8 +1161,12 @@ impl Engine {
             self.db(move |s| repo::settings::set(s, FLOOR_KEY, &next)).await?;
         }
         let fetched_at = now().0;
-        *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(CachedCatalog { at: Instant::now(), fetched_at, catalog: verified.clone() });
+        // Only while the source it came from is still the current one: a fetch that began under
+        // another source and finished after a switch answers its own caller but is not kept.
+        if source_id(&current_source()) == source_id(src) {
+            *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(CachedCatalog { from: source_id(src), at: Instant::now(), fetched_at, catalog: verified.clone() });
+        }
         Ok((verified, fetched_at))
     }
 
@@ -1232,7 +1256,13 @@ impl Engine {
     pub async fn store_installed(&self) -> Result<StoreInstalledView, EngineError> {
         let recs = self.db(repo::store_catalog::list_installs).await?;
         let last_undo = self.db(repo::store_catalog::latest_undo).await?;
-        let cached = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.catalog.items.clone());
+        let here = source_id(&current_source());
+        let cached = STORE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.from == here)
+            .map(|c| c.catalog.items.clone());
         let installed = recs.iter().map(|r| installed_view(r, cached.as_deref(), last_undo.as_ref())).collect();
         Ok(StoreInstalledView { installed, last_undo })
     }
@@ -2257,9 +2287,12 @@ mod tests {
         let hold = Arc::new(tokio::sync::Notify::new());
         *PUBLISH_PAUSE.lock().unwrap() = Some(hold.clone());
         let (e1, e2) = (engine.clone(), engine.clone());
-        let a = tokio::spawn(async move { e1.publish_catalog(older_ts, older).await.map(|(c, _)| c.generated_at) });
+        let (src1, src2) = (src.clone(), src.clone());
+        let a =
+            tokio::spawn(async move { e1.publish_catalog(&src1, older_ts, older).await.map(|(c, _)| c.generated_at) });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let b = tokio::spawn(async move { e2.publish_catalog(newer_ts, newer).await.map(|(c, _)| c.generated_at) });
+        let b =
+            tokio::spawn(async move { e2.publish_catalog(&src2, newer_ts, newer).await.map(|(c, _)| c.generated_at) });
         tokio::time::sleep(Duration::from_millis(100)).await;
         hold.notify_one();
         let (a, b) = (a.await.unwrap(), b.await.unwrap());
@@ -2268,8 +2301,49 @@ mod tests {
         assert_eq!(cached.catalog.generated_at, b.unwrap(), "the newer catalog is the one that stays");
         // And the older one can't come back afterwards.
         let again = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
-        let late = engine.publish_catalog(older_ts, again).await;
+        let late = engine.publish_catalog(&src, older_ts, again).await;
         assert!(matches!(late, Err(EngineError::Refused { code: "store_catalog_rollback", .. })), "{late:?}");
+    }
+
+    /// A catalog fetched under one source must never be kept or served under another: a late fetch
+    /// from the old source finishing after a switch used to overwrite the new source's cache.
+    #[tokio::test]
+    async fn a_catalog_from_another_source_is_neither_kept_nor_served() {
+        let _lock = TEST_GUARD.lock().await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        let a = Source { url: "http://127.0.0.1:1/a/catalog.json".into(), key: TEST_KEY.into(), local: true };
+        let b = Source { url: "http://127.0.0.1:1/b/catalog.json".into(), key: String::new(), local: true };
+        let ts = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+        let verified = parse_and_validate_catalog(CATALOG_V1, &a).unwrap();
+
+        // A fetch that began under A finishes after the switch to B: it is not published.
+        set_source(b.clone());
+        engine.publish_catalog(&a, ts, verified.clone()).await.unwrap();
+        assert!(STORE_CACHE.lock().unwrap().is_none(), "a catalog from A was cached under B");
+
+        // A cache entry that is somehow A's is not served to a caller on B (B is closed here, so
+        // the only way to answer would be A's cache).
+        *STORE_CACHE.lock().unwrap() =
+            Some(CachedCatalog { from: source_id(&a), at: Instant::now(), fetched_at: 0, catalog: verified.clone() });
+        let r = engine.store_catalog(false).await;
+        assert!(matches!(r, Err(EngineError::Refused { code: "catalog_not_open", .. })), "{r:?}");
+        assert!(engine.store_installed().await.unwrap().installed.is_empty());
+
+        // Under its own source the same catalog is kept and served.
+        set_source(a.clone());
+        engine.publish_catalog(&a, ts, verified).await.unwrap();
+        assert_eq!(engine.store_catalog(false).await.unwrap().items.len(), 5);
+        clear_source();
+    }
+
+    /// A test that never chose a source gets a closed catalog, not the real one on the network.
+    #[tokio::test]
+    async fn with_no_source_chosen_a_test_gets_a_closed_catalog() {
+        let _lock = TEST_GUARD.lock().await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        clear_source();
+        let r = engine.store_catalog(true).await;
+        assert!(matches!(r, Err(EngineError::Refused { status: 503, code: "catalog_not_open", .. })), "{r:?}");
     }
 
     /// A Store plugin whose id is already installed by the user is refused and left exactly as it
