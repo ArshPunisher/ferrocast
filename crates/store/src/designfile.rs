@@ -506,6 +506,8 @@ fn stage_and_save<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::new_id;
+    use ferrocast_core::overlay::{Widget, WidgetKind};
+    use serde_json::json;
 
     fn fixture() -> Design {
         serde_json::from_str(include_str!("../../core/fixtures/designs/alert-design.json")).unwrap()
@@ -807,5 +809,66 @@ mod tests {
         let huge_json = vec![b' '; (MAX_JSON + 10) as usize];
         let f = zip_of(&[("manifest.json", &manifest(1)), ("designs/1.json", &huge_json)]);
         assert!(matches!(file_err(&s, f.path()), DesignFileError::TooLarge(_)));
+    }
+
+    #[test]
+    fn video_and_sound_layer_media_round_trip_through_ferrodesign() {
+        let (dir, s) = store();
+        let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01webm-video";
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00mp4-video";
+        let webp = b"RIFF\x0c\x00\x00\x00WEBPposter";
+        let wav = b"RIFF\x0c\x00\x00\x00WAVEchime";
+
+        let m_webm = repo::media::save(&s, "intro.webm", webm).unwrap();
+        let m_mp4 = repo::media::save(&s, "intro-mac.mp4", mp4).unwrap();
+        let m_webp = repo::media::save(&s, "poster.webp", webp).unwrap();
+        let m_wav = repo::media::save(&s, "sting.wav", wav).unwrap();
+
+        let mut d: Design =
+            serde_json::from_str(include_str!("../../core/fixtures/designs/scene-design.json")).unwrap();
+        d.id = new_id();
+        let DesignContent::Scene(scene) = &mut d.content else { unreachable!() };
+        scene.layers.push(Widget::new(
+            "vid1",
+            WidgetKind::Layer,
+            (0, 0, 640, 360),
+            json!({
+                "type": "video",
+                "media": m_webm.id,
+                "alt_media": m_mp4.id,
+                "poster": m_webp.id,
+                "fit": "contain",
+                "radius": 16,
+                "loop": true,
+                "muted": true,
+                "volume": 0.8,
+                "playback_rate": 1.25,
+                "hue": -30
+            }),
+        ));
+        scene.layers.push(Widget::new(
+            "snd1",
+            WidgetKind::Layer,
+            (0, 0, 8, 8),
+            json!({ "type": "sound", "on_show_media": m_wav.id, "volume": 0.5 }),
+        ));
+        d.validate().unwrap();
+        let d = repo::designs::insert(&s, &d).unwrap();
+
+        let out = dir.path().join("video-scene.ferrodesign");
+        let manifest = export(&s, &d, None, &out, "4.0.0").unwrap();
+        assert_eq!(manifest.files.len(), 4);
+        assert!(manifest.files.keys().any(|k| k.ends_with(".webm")));
+        assert!(manifest.files.keys().any(|k| k.ends_with(".mp4")));
+        assert!(manifest.files.keys().any(|k| k.ends_with(".webp")));
+        assert!(manifest.files.keys().any(|k| k.ends_with(".wav")));
+
+        let (_dir2, s2) = store();
+        let report = import(&s2, &out).unwrap();
+        assert_eq!(report.designs.len(), 1);
+        assert_eq!(report.media_files, 4);
+        let imported_ids = report.designs[0].media_ids();
+        assert_eq!(imported_ids.len(), 4);
+        assert!(imported_ids.iter().all(|id| !d.media_ids().contains(id)));
     }
 }
