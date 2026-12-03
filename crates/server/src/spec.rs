@@ -2181,9 +2181,10 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
         }
         ("POST", "/diagnostics/report.zip") => (&["application/zip"], "The redacted support report (a zip)."),
         ("GET", "/pro/backups/key") => (&["text/plain"], "The cloud backup recovery key file (text)."),
-        ("GET", "/clips/{id}/file") => {
-            (&["video/mp4", "video/quicktime", "video/x-matroska"], "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).")
-        }
+        ("GET", "/clips/{id}/file") => (
+            &["video/mp4", "video/quicktime", "video/x-matroska"],
+            "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).",
+        ),
         ("GET", "/clips/{id}/captions.srt") => (&["application/x-subrip"], "The captions as SubRip text (UTF-8)."),
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
