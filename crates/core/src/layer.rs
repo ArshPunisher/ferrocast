@@ -237,9 +237,9 @@ pub const STINGERS: [&str; 6] = ["whoosh", "riser", "impact", "tick", "chime", "
 /// Sounds a `sound` layer loops behind the screen.
 pub const SOUND_LOOPS: [&str; 4] = ["rain", "wind", "pad", "hum"];
 /// How a text layer's countdown looks.
-pub const COUNTDOWN_LOOKS: [&str; 6] = ["digital", "thin", "ring", "bar", "flip", "words"];
+pub const COUNTDOWN_LOOKS: [&str; 7] = ["digital", "thin", "ring", "bar", "flip", "roll", "words"];
 pub const SHADOWS: [&str; 4] = ["none", "soft", "hard", "glow"];
-const LOOPS: [&str; 4] = ["none", "float", "pulse", "shimmer"];
+const LOOPS: [&str; 5] = ["none", "float", "pulse", "shimmer", "drift"];
 
 /// Checks a `layer` widget's config.
 pub fn validate(config: &Value) -> Check {
@@ -502,6 +502,12 @@ mod tests {
         for anim in crate::design::TEXT_ANIM_NAMES {
             ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim }));
         }
+        // 4.0 motion: the angled slice reveal, rolling digits and the slow camera drift.
+        for anim in ["slice", "flow", "liquid"] {
+            ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim, "split": "letters" }));
+        }
+        ok.push(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "roll" }));
+        ok.push(json!({ "type": "image", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "anim": { "in": "none", "delay_ms": 0, "loop": "drift" } }));
         for preset in ["confetti", "embers", "snow", "sparkles"] {
             ok.push(json!({ "type": "fx", "preset": preset }));
         }
@@ -553,6 +559,9 @@ mod tests {
             (json!({ "type": "text", "css": "@import url(x)" }), "config.css"),
             (json!({ "type": "text", "uppercase": "yes" }), "config.uppercase"),
             (json!({ "type": "text", "countdown_look": "sundial" }), "config.countdown_look"),
+            (json!({ "type": "text", "countdown_look": "Roll" }), "config.countdown_look"),
+            (json!({ "type": "text", "anim": { "in": "none", "loop": "sway" } }), "config.anim.loop"),
+            (json!({ "type": "text", "text_anim": "Slice" }), "config.text_anim"),
             (json!({ "type": "text", "countdown": 0 }), "config.countdown"),
             (json!({ "type": "fx" }), "config.preset"),
             (json!({ "type": "fx", "preset": "lava" }), "config.preset"),
