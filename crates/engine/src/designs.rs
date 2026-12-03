@@ -561,6 +561,12 @@ impl Engine {
         first.map_or(Ok(()), Err)
     }
 
+    /// Overlays with a layer that uses a library file (so deleting it can say where it's used).
+    pub async fn overlays_using_media(&self, media_id: &str) -> Result<Vec<String>, EngineError> {
+        let all = self.db(repo::overlays::list).await?;
+        Ok(all.into_iter().filter(|o| o.uses_media(media_id)).map(|o| o.name).collect())
+    }
+
     /// Designs that use a library file (so deleting it can say where it's used).
     pub async fn designs_using_media(&self, media_id: &str) -> Result<Vec<String>, EngineError> {
         let mine = self.db(repo::designs::list).await?;

@@ -428,6 +428,53 @@ async fn the_web_catalogue_passes_the_engines_checks() {
     assert_eq!(r.engine.builtin_designs().len(), count);
 }
 
+/// Uploads a tiny PNG and returns its library id.
+async fn upload_png(r: &Running, name: &str) -> String {
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec()).file_name(name.to_string()),
+    );
+    let up: Value = r
+        .client
+        .post(r.url("/media"))
+        .bearer_auth(&r.token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    up["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn media_an_overlay_layer_uses_cant_be_deleted() {
+    let r = start().await;
+    let ov: Value = r.post("/overlays", json!({ "name": "Main", "preset": "blank" })).await.json().await.unwrap();
+    let oid = ov["id"].as_str().unwrap().to_string();
+    for key in ["media", "alt_media", "poster"] {
+        let mid = upload_png(&r, "a.png").await;
+        let mut config = json!({ "type": "image", "media": upload_png(&r, "b.png").await });
+        config[key] = json!(mid);
+        let widgets = json!([{ "id": "l1", "kind": "layer", "x": 0, "y": 0, "w": 200, "h": 100, "config": config }]);
+        let put = r
+            .put(
+                &format!("/overlays/{oid}"),
+                json!({ "name": "Main", "width": 1920, "height": 1080, "widgets": widgets }),
+            )
+            .await;
+        assert_eq!(put.status(), StatusCode::OK, "{key}");
+        let (s, c, m) = code(r.delete(&format!("/media/{mid}")).await).await;
+        assert_eq!((s, c.as_str()), (StatusCode::CONFLICT, "in_use"), "{key}: {m}");
+        assert!(m.contains("Main"), "{key}: the message names the overlay: {m}");
+        // Taking the layer out frees the file again.
+        r.put(&format!("/overlays/{oid}"), json!({ "name": "Main", "width": 1920, "height": 1080, "widgets": [] }))
+            .await;
+        assert_eq!(r.delete(&format!("/media/{mid}")).await.status(), StatusCode::NO_CONTENT, "{key}");
+    }
+}
+
 #[tokio::test]
 async fn clone_platform_rule_and_schema_v2_routes_work_over_http() {
     let r = start().await;
