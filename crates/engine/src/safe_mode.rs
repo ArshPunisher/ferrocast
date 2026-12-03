@@ -447,8 +447,9 @@ mod tests {
                 ferrocore::afx::set_plugins_disabled(false);
             }
         }
-        let _reset_vsts = ResetVsts;
+        // Locals drop in reverse order: take the lock first so the reset runs while it is still held.
         let _serial = PLUGINS_FLAG.lock().await;
+        let _reset_vsts = ResetVsts;
 
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let engine = Engine::start_with(dir.path(), Arc::new(MemorySecrets::default()), PlatformApps::default())
@@ -592,8 +593,9 @@ mod tests {
                 ferrocore::afx::set_plugins_disabled(false);
             }
         }
-        let _reset_vsts = ResetVsts;
+        // Locals drop in reverse order: take the lock first so the reset runs while it is still held.
         let _serial = PLUGINS_FLAG.lock().await;
+        let _reset_vsts = ResetVsts;
 
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         {
@@ -640,5 +642,50 @@ mod tests {
         assert!(history[0].unclean_end, "start_with_mode must mark live stream health row as unclean_end");
         engine2.clear_running_marker();
         engine2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn start_normally_works_on_a_server_with_no_studio() {
+        struct ResetVsts;
+        impl Drop for ResetVsts {
+            fn drop(&mut self) {
+                ferrocore::afx::set_plugins_disabled(false);
+            }
+        }
+        // Locals drop in reverse order: take the lock first so the reset runs while it is still held.
+        let _serial = PLUGINS_FLAG.lock().await;
+        let _reset_vsts = ResetVsts;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        // A run that was killed: the next start offers Safe Mode.
+        std::fs::write(running_marker_path(dir.path()), r#"{"pid":99999,"started_at_ms":1700000000000}"#).unwrap();
+        let engine = Engine::start_with_mode(dir.path(), false).await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(engine.safe_mode_status().offer, "the offer shows on a server too");
+        assert!(engine.studio_host().is_err(), "this engine has no Studio, like the headless server");
+
+        // "Start normally" has nothing to start, but the choice is taken.
+        let st = engine
+            .studio_start_with(StartOptions { safe_mode: Some(false), confirm_collection: true })
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.safe_mode.is_none(), "{st:?}");
+        let now = engine.safe_mode_status();
+        assert!(!now.active && !now.offer && !now.collection_pending, "{now:?}");
+
+        // A plain Start (no choice) is still refused: there is no Studio to start.
+        let err = engine.studio_start().await.unwrap_err();
+        assert!(matches!(err, EngineError::Refused { status: 422, code: "studio_unavailable", .. }), "{err:?}");
+        engine.clear_running_marker();
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn status_says_when_this_is_the_headless_server() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let engine = Engine::start_with_memory_secrets(dir.path()).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(engine.status()["headless"], false, "the app and tests are not headless");
+        engine.set_headless();
+        assert_eq!(engine.status()["headless"], true);
+        engine.shutdown();
     }
 }
