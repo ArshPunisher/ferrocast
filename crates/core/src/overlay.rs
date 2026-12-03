@@ -390,15 +390,18 @@ pub fn validate_label(config: &Value) -> Result<LabelOptions, String> {
 pub const MAX_WIDGETS: usize = 40;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
+/// The canvas size every overlay must keep: 320×180 up to 7680×4320.
+pub fn check_size(width: i32, height: i32) -> Result<(), OverlayError> {
+    if (320..=7680).contains(&width) && (180..=4320).contains(&height) { Ok(()) } else { Err(OverlayError::Size) }
+}
+
 impl Overlay {
     pub fn validate(&self) -> Result<(), OverlayError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 60 {
             return Err(OverlayError::Name);
         }
-        if !(320..=7680).contains(&self.width) || !(180..=4320).contains(&self.height) {
-            return Err(OverlayError::Size);
-        }
+        check_size(self.width, self.height)?;
         if self.widgets.len() > MAX_WIDGETS {
             return Err(OverlayError::TooManyWidgets(MAX_WIDGETS));
         }
@@ -517,6 +520,55 @@ pub fn preset_widgets(preset: Preset) -> Vec<Widget> {
         Preset::AlertsOnly => vec![alerts],
         Preset::ChatOnly => vec![Widget { x: 40, y: 40, w: 520, h: 1000, ..chat }],
         Preset::Blank => vec![],
+    }
+}
+
+/// The widgets for a preset on a `width`×`height` canvas: the 1920×1080 layout, scaled.
+/// At 1920×1080 this is exactly [`preset_widgets`].
+pub fn preset_widgets_for(preset: Preset, width: i32, height: i32) -> Vec<Widget> {
+    scale_widgets(&preset_widgets(preset), (1920, 1080), (width, height))
+}
+
+/// Moves and resizes widgets from a `from` canvas to a `to` canvas, each axis in proportion.
+/// Both edges are scaled and rounded, so neighbours that touched still touch; a widget keeps at
+/// least 1 px and always stays inside the new canvas. Only the box changes: text sizes and other
+/// settings in `config` stay as they are. An empty `from` canvas returns the widgets unchanged.
+pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Vec<Widget> {
+    if from.0 <= 0 || from.1 <= 0 || to.0 <= 0 || to.1 <= 0 || from == to {
+        return widgets.to_vec();
+    }
+    // One axis: (start, length) on a `from`-long axis → the same on a `to`-long axis.
+    let axis = |start: i32, len: i32, from: i32, to: i32| -> (i32, i32) {
+        let edge = |v: i64| (v * i64::from(to) + i64::from(from) / 2).div_euclid(i64::from(from));
+        let a = edge(i64::from(start)).clamp(0, i64::from(to) - 1);
+        let b = edge(i64::from(start) + i64::from(len)).clamp(a + 1, i64::from(to));
+        (a as i32, (b - a) as i32)
+    };
+    widgets
+        .iter()
+        .map(|w| {
+            let (x, nw) = axis(w.x, w.w, from.0, to.0);
+            let (y, nh) = axis(w.y, w.h, from.1, to.1);
+            Widget { x, y, w: nw, h: nh, ..w.clone() }
+        })
+        .collect()
+}
+
+/// A new overlay's draft (`id`, `token` and time are set when it is saved): a copy of `source`
+/// scaled to `size` (its own size when `None`). It keeps the source's design link but stops
+/// following that design, because the layout is now its own.
+pub fn copy_overlay(source: &Overlay, name: &str, size: Option<(i32, i32)>) -> Overlay {
+    let (width, height) = size.unwrap_or((source.width, source.height));
+    let design = source.design.clone().map(|d| DesignRef { follows: false, ..d });
+    Overlay {
+        id: String::new(),
+        name: name.to_string(),
+        token: String::new(),
+        width,
+        height,
+        widgets: scale_widgets(&source.widgets, (source.width, source.height), (width, height)),
+        updated_at: 0,
+        design,
     }
 }
 
@@ -771,6 +823,61 @@ mod tests {
             updated_at: 0,
             design: None,
         }
+    }
+
+    #[test]
+    fn scaling_keeps_every_widget_inside_the_new_canvas_at_any_size() {
+        let src: Vec<Widget> = [Preset::Starter, Preset::ChatOnly].into_iter().flat_map(preset_widgets).collect();
+        for (w, h) in
+            [(320, 180), (320, 4320), (7680, 180), (1080, 1920), (2560, 1440), (1280, 720), (7680, 4320), (1921, 1081)]
+        {
+            for p in [Preset::Starter, Preset::AlertsOnly, Preset::ChatOnly] {
+                let mut o = overlay(preset_widgets_for(p, w, h));
+                (o.width, o.height) = (w, h);
+                assert_eq!(o.validate(), Ok(()), "{p:?} at {w}x{h}");
+            }
+            let mut o = overlay(vec![]);
+            (o.width, o.height) = (w, h);
+            o.widgets = scale_widgets(&src[..3], (1920, 1080), (w, h));
+            assert_eq!(o.validate(), Ok(()), "starter widgets at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn scaling_is_proportional_and_leaves_settings_alone() {
+        let chat = Widget {
+            rotation: 15.0,
+            opacity: 0.5,
+            locked: true,
+            ..Widget::new("c", WidgetKind::Chat, (40, 560, 520, 480), json!({ "font_size": 20 }))
+        };
+        let half = scale_widgets(std::slice::from_ref(&chat), (1920, 1080), (960, 540));
+        assert_eq!((half[0].x, half[0].y, half[0].w, half[0].h), (20, 280, 260, 240));
+        assert_eq!(half[0].config, chat.config, "text size is not scaled");
+        assert_eq!((half[0].rotation, half[0].opacity, half[0].locked), (15.0, 0.5, true));
+        let same = scale_widgets(std::slice::from_ref(&chat), (1920, 1080), (1920, 1080));
+        assert_eq!(same, vec![chat.clone()]);
+        // Two widgets that touch still touch.
+        let a = Widget::new("a", WidgetKind::Chat, (0, 0, 333, 100), json!({}));
+        let b = Widget::new("b", WidgetKind::Chat, (333, 0, 333, 100), json!({}));
+        let s = scale_widgets(&[a, b], (1920, 1080), (1000, 1000));
+        assert_eq!(s[0].x + s[0].w, s[1].x);
+        // No canvas to scale from: unchanged, not a divide by zero.
+        assert_eq!(scale_widgets(std::slice::from_ref(&chat), (0, 0), (960, 540)), vec![chat]);
+    }
+
+    #[test]
+    fn a_copy_is_scaled_and_stops_following_its_design() {
+        let mut src = overlay(preset_widgets(Preset::Starter));
+        src.design = Some(DesignRef { id: "builtin.forge".into(), scene: "live".into(), branded: true, follows: true });
+        let same = copy_overlay(&src, "Copy", None);
+        assert_eq!((same.width, same.height, &same.widgets), (1920, 1080, &src.widgets));
+        let d = same.design.as_ref().unwrap();
+        assert!(d.branded && !d.follows, "keeps the built-in's mark rule, but its layout is its own");
+        let small = copy_overlay(&src, "Copy", Some((960, 540)));
+        assert_eq!((small.width, small.height), (960, 540));
+        assert_eq!(small.validate(), Ok(()));
+        assert!(src.design.as_ref().unwrap().follows, "the source is untouched");
     }
 
     #[test]

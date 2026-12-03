@@ -129,10 +129,32 @@ pub struct NewOverlay {
     name: String,
     #[serde(default)]
     preset: Option<Preset>,
+    /// Canvas size in pixels; both or neither (320×180 to 7680×4320). 1920×1080 when left out.
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+    /// Copy this overlay's widgets and layers, scaled to `width`×`height` (its own size when
+    /// those are left out). `preset` is ignored then.
+    #[serde(default)]
+    copy_from_id: Option<String>,
 }
 
 pub async fn create_overlay(State(app): State<AppState>, Body(b): Body<NewOverlay>) -> ApiResult<impl IntoResponse> {
-    let o = app.engine.create_overlay(&b.name, b.preset.unwrap_or(Preset::Starter)).await?;
+    let size = match (b.width, b.height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (None, None) => None,
+        _ => {
+            return Err(ferrocast_engine::EngineError::Invalid(
+                "width and height go together: send both, or neither for 1920 × 1080.".into(),
+            )
+            .into());
+        }
+    };
+    let o = app
+        .engine
+        .create_overlay_with(&b.name, b.preset.unwrap_or(Preset::Starter), size, b.copy_from_id.as_deref())
+        .await?;
     Ok((StatusCode::CREATED, Json(json!(o))))
 }
 

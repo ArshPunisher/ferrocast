@@ -219,7 +219,14 @@ const BOT_AND_WIDGETS: &[RouteDoc] = &[
 
 const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
     doc("GET", "/overlays", "Alerts & Overlays", "List browser-source overlay endpoints.", None, None),
-    doc("POST", "/overlays", "Alerts & Overlays", "Create a new overlay browser source.", None, None),
+    doc(
+        "POST",
+        "/overlays",
+        "Alerts & Overlays",
+        "Create a new overlay browser source. Optional width and height (both or neither, 320x180 to 7680x4320; default 1920x1080) set its canvas size and scale a preset to it; optional copy_from_id copies another overlay's widgets, scaled to that size (404 overlay_not_found for an unknown id).",
+        None,
+        None,
+    ),
     doc("GET", "/overlays/{id}", "Alerts & Overlays", "Get one overlay's settings and URL.", None, None),
     doc("PUT", "/overlays/{id}", "Alerts & Overlays", "Update overlay layout or widgets.", None, None),
     doc("DELETE", "/overlays/{id}", "Alerts & Overlays", "Delete an overlay.", None, None),

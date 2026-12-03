@@ -1,7 +1,7 @@
 //! What an overlay receives first (API.md §6 `snapshot`) and overlay CRUD for the API.
 
-use ferrocast_core::overlay::{Overlay, Preset, WidgetKind};
-use ferrocast_store::repo;
+use ferrocast_core::overlay::{self, Overlay, Preset, WidgetKind};
+use ferrocast_store::{StoreError, repo};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -52,6 +52,58 @@ impl Engine {
     pub async fn create_overlay(&self, name: &str, preset: Preset) -> Result<OverlayView, EngineError> {
         let n = name.to_string();
         let o = self.db(move |s| repo::overlays::create(s, &n, preset)).await?;
+        Ok(self.overlay_view(&o))
+    }
+
+    /// Creates an overlay at a chosen size and/or as a scaled copy of another one.
+    ///
+    /// - `size` is `(width, height)`, both or neither; it must be 320×180 to 7680×4320 (400).
+    /// - `copy_from` copies that overlay's widgets and layers, scaled to `size` (its own size
+    ///   when `size` is `None`); an unknown id is a 404. `preset` is ignored then.
+    /// - Without a copy, `preset`'s widgets are scaled from 1920×1080 to `size`.
+    ///
+    /// With neither `size` nor `copy_from` this is exactly [`Engine::create_overlay`].
+    pub async fn create_overlay_with(
+        &self,
+        name: &str,
+        preset: Preset,
+        size: Option<(i32, i32)>,
+        copy_from: Option<&str>,
+    ) -> Result<OverlayView, EngineError> {
+        if size.is_none() && copy_from.is_none() {
+            return self.create_overlay(name, preset).await;
+        }
+        if let Some((w, h)) = size {
+            overlay::check_size(w, h).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        }
+        let name = name.to_string();
+        let draft = match copy_from {
+            Some(id) => {
+                let source = self.overlay(id).await.map_err(|e| match e {
+                    EngineError::Store(StoreError::NotFound(_)) | EngineError::NotFound(_) => EngineError::Missing {
+                        code: "overlay_not_found",
+                        message: "The overlay to copy doesn't exist.",
+                        hint: "Pick one from your overlays list; it may have been deleted.",
+                    },
+                    other => other,
+                })?;
+                overlay::copy_overlay(&source, &name, size)
+            }
+            None => {
+                let (width, height) = size.unwrap_or((1920, 1080));
+                Overlay {
+                    id: String::new(),
+                    name,
+                    token: String::new(),
+                    width,
+                    height,
+                    widgets: overlay::preset_widgets_for(preset, width, height),
+                    updated_at: 0,
+                    design: None,
+                }
+            }
+        };
+        let o = self.db(move |s| repo::overlays::create_from(s, draft)).await?;
         Ok(self.overlay_view(&o))
     }
 
