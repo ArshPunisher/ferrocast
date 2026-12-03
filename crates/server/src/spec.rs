@@ -271,7 +271,7 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
         "PUT",
         "/designs/{id}",
         "Alerts & Overlays",
-        "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it the save always lands.",
+        "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it that check is skipped. A built-in design is refused (409 `built_in`) and so is a change of the design's kind (409 `conflict`).",
         None,
         None,
     ),
@@ -2007,7 +2007,7 @@ const PLUGINS_AND_DIAGNOSTICS: &[RouteDoc] = &[
         "Diagnostics",
         "The crash report waiting for a yes: `{ pending, kind, created_ms, preview_text }`, the text is exactly what a send uploads (PC only).",
         None,
-        None,
+        Some("PendingCrashReport"),
     ),
     doc(
         "DELETE",
@@ -2021,9 +2021,9 @@ const PLUGINS_AND_DIAGNOSTICS: &[RouteDoc] = &[
         "POST",
         "/diagnostics/pending-report/send",
         "Diagnostics",
-        "Send the waiting crash report to Ferrocast; body `{ created_ms? }` is the report that was shown (409 if another is waiting). `{ sent: true }` or `{ sent: false, reason }` and it stays here (PC only).",
-        None,
-        None,
+        "Send the waiting crash report to Ferrocast; body `{ created_ms? }` is the report that was shown (409 if another is waiting, 404 if none is). `{ sent: true }` or `{ sent: false, reason }` and it stays here (PC only).",
+        Some("SendPendingReportRequest"),
+        Some("SendPendingReportResult"),
     ),
 ];
 
@@ -2181,6 +2181,10 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
         }
         ("POST", "/diagnostics/report.zip") => (&["application/zip"], "The redacted support report (a zip)."),
         ("GET", "/pro/backups/key") => (&["text/plain"], "The cloud backup recovery key file (text)."),
+        ("GET", "/clips/{id}/file") => {
+            (&["video/mp4", "video/quicktime", "video/x-matroska"], "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).")
+        }
+        ("GET", "/clips/{id}/captions.srt") => (&["application/x-subrip"], "The captions as SubRip text (UTF-8)."),
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
         }
@@ -2234,6 +2238,20 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "required": false,
             "description": "`vertical` lists each sound's volume and mute as the vertical canvas's own mix has them (its own where set, else the main ones); `main` (the default) is the main mix. Anything else is a 400.",
             "schema": { "type": "string", "enum": ["main", "vertical"], "default": "main" }
+        })],
+        ("DELETE", "/studio/engine/channels/{channel}") => vec![json!({
+            "name": "canvas",
+            "in": "query",
+            "required": false,
+            "description": "`main` or `vertical`: take the sound off that picture only (the other keeps it; a sound left on neither is deleted). Leave it out to take it off both. Anything else is a 400.",
+            "schema": { "type": "string", "enum": ["main", "vertical"] }
+        })],
+        ("GET", "/clips/{id}/file") => vec![json!({
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "description": "A byte range (`bytes=0-1023`) so a player can seek: answered `206` with `Content-Range`, or `416` when it is outside the file.",
+            "schema": { "type": "string" }
         })],
         ("PUT", "/designs/{id}") => vec![json!({
             "name": "base_updated_at",
@@ -2434,6 +2452,53 @@ fn build_openapi() -> Value {
                 responses.insert(
                     code.into(),
                     json!({ "description": desc, "content": { "application/json": { "schema": err_schema } } }),
+                );
+            }
+        }
+        if r.method == "GET" && r.rel_path == "/clips/{id}/file" {
+            let video: Map<String, Value> = ["video/mp4", "video/quicktime", "video/x-matroska"]
+                .iter()
+                .map(|t| ((*t).to_string(), json!({ "schema": BINARY() })))
+                .collect();
+            responses.insert(
+                "206".into(),
+                json!({
+                    "description": "The part of the clip the `Range` header asked for.",
+                    "headers": {
+                        "Content-Range": { "description": "`bytes <first>-<last>/<size>`.", "schema": { "type": "string" } },
+                        "Accept-Ranges": { "description": "`bytes`.", "schema": { "type": "string" } }
+                    },
+                    "content": video
+                }),
+            );
+            responses.insert(
+                "416".into(),
+                json!({
+                    "description": "The range is outside the file.",
+                    "headers": { "Content-Range": { "description": "`bytes */<size>`.", "schema": { "type": "string" } } }
+                }),
+            );
+        }
+        if r.method == "GET" && matches!(r.rel_path, "/clips/{id}/file" | "/clips/{id}/captions.srt") {
+            responses.insert(
+                "404".into(),
+                json!({
+                    "description": "`clip_not_found`: the clip is not in the folder any more.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+        }
+        if r.method == "POST" && r.rel_path == "/diagnostics/pending-report/send" {
+            for (code, desc) in [
+                ("404", "`no_pending_report`: nothing is waiting to be sent."),
+                (
+                    "409",
+                    "A different report is waiting than the one shown (`created_ms` does not match): nothing was sent; read the pending report again.",
+                ),
+            ] {
+                responses.insert(
+                    code.into(),
+                    json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
                 );
             }
         }
@@ -2832,8 +2897,36 @@ fn golive_quality_schemas() -> Map<String, Value> {
             }
         ]
     });
-    m.insert("DestinationQuality".into(), quality_one_of.clone());
-    m.insert("SetDestinationQualityRequest".into(), quality_one_of);
+    m.insert("DestinationQuality".into(), quality_one_of);
+    // What can be asked for: VP9 is a stream codec Ferrocast can read, not one a destination can be
+    // encoded with (the endpoint answers 400), so it is not offered here.
+    let request_codec = json!({ "type": "string", "enum": ["h264", "hevc", "av1"] });
+    m.insert(
+        "SetDestinationQualityRequest".into(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode"],
+                    "properties": { "mode": { "const": "same_as_main" } }
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode", "width", "height", "fps", "kbps"],
+                    "properties": {
+                        "mode": { "const": "custom" },
+                        "width": { "type": "integer", "minimum": 2 },
+                        "height": { "type": "integer", "minimum": 2 },
+                        "fps": { "type": "integer", "minimum": 1 },
+                        "kbps": { "type": "integer", "minimum": 500, "maximum": 60000 },
+                        "codec": { "oneOf": [request_codec, { "type": "null" }] }
+                    }
+                }
+            ]
+        }),
+    );
     m.insert(
         "ResolvedQuality".into(),
         json!({
@@ -3496,7 +3589,44 @@ fn schemas() -> Value {
                 },
                 "amount": {
                     "type": "number",
-                    "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000."
+                    "exclusiveMinimum": 0,
+                    "maximum": 1000000000,
+                    "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000. Optional: a sensible default per kind."
+                }
+            }
+        },
+        "PendingCrashReport": {
+            "type": "object",
+            "required": ["pending", "kind", "created_ms", "preview_text"],
+            "properties": {
+                "pending": { "type": "boolean", "description": "A report is waiting for a yes." },
+                "kind": { "type": ["string", "null"], "description": "What kind of crash it is; null when nothing is waiting." },
+                "created_ms": {
+                    "type": ["integer", "null"],
+                    "format": "int64",
+                    "description": "When the report was made (Unix ms); null when nothing is waiting. Send it back to `/send` so a yes is for the text that was shown."
+                },
+                "preview_text": { "type": ["string", "null"], "description": "Exactly what a send uploads; null when nothing is waiting." }
+            }
+        },
+        "SendPendingReportRequest": {
+            "type": "object",
+            "properties": {
+                "created_ms": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "The `created_ms` of the report that was shown. If another report is waiting now the answer is 409 and nothing is sent. Leave it out to send whatever is waiting."
+                }
+            }
+        },
+        "SendPendingReportResult": {
+            "type": "object",
+            "required": ["sent"],
+            "properties": {
+                "sent": { "type": "boolean" },
+                "reason": {
+                    "type": "string",
+                    "description": "When `sent` is false: `relay_too_old`, `rate_limited`, `too_large`, `rejected` or `relay_unavailable`. The report stays on this PC."
                 }
             }
         },
