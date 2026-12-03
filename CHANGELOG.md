@@ -27,6 +27,8 @@ A new overlay editor, video layers, a follower counter and alerts for each platf
   Tips. Facebook has none, and a tip test is sent as Tips.
 - **New overlay asks for its size first**: pick a size, type your own pixels, match your Studio
   canvas, or copy an overlay you have and fit it to the new size.
+- **Five new packs in the Store**: the themes Neon Grid Night and Paper Cut Spring, and the alerts
+  Pixel Pop, Liquid Chrome and Minimal Ink. They download from the Theme Store.
 - **One Themes library**: Store, built-in and your own themes in one place. If the Store can't be
   reached, built-in and your own themes still work.
 - **Smoother editing**: moving or resizing a picture or video no longer reloads it or restarts it.
