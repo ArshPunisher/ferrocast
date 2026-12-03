@@ -480,3 +480,60 @@ async fn kick_poll_capability_reports_chat_fallback() {
     assert_eq!(cap.mode, PollCapabilityMode::ChatFallback);
     assert_eq!(cap.reason.as_deref(), Some("platform_unsupported"));
 }
+
+#[tokio::test]
+async fn connector_channel_total_reads_active_subscribers_and_has_no_follower_total() {
+    use axum::extract::State;
+    use ferrocast_connector::{Connector, ConnectorError};
+    use ferrocast_core::event::Platform;
+    use ferrocast_core::totals::{TotalMetric, TotalReading};
+
+    #[derive(Clone)]
+    struct MockSt {
+        calls: Arc<Mutex<usize>>,
+        body: Arc<Mutex<(axum::http::StatusCode, Value)>>,
+    }
+    let st = MockSt {
+        calls: Arc::new(Mutex::new(0)),
+        body: Arc::new(Mutex::new((
+            axum::http::StatusCode::OK,
+            json!({ "data": [{ "broadcaster_user_id": 42, "active_subscribers_count": 612,
+                               "active_gifted_subscribers_count": 30, "canceled_subscribers_count": 25 }] }),
+        ))),
+    };
+    let app = axum::Router::new()
+        .route(
+            "/public/v1/channels",
+            axum::routing::get(|State(st): State<MockSt>| async move {
+                *st.calls.lock().unwrap() += 1;
+                let (code, body) = st.body.lock().unwrap().clone();
+                (code, axum::Json(body))
+            }),
+        )
+        .with_state(st.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let c =
+        KickConnector { api: Arc::new(api(&base, Arc::new(Mutex::new(Seen::default())))), broadcaster_id: "42".into() };
+
+    assert_eq!(
+        c.channel_total(TotalMetric::PaidSubs).await.unwrap(),
+        TotalReading::Count { value: 612, rounded: false },
+        "active subscribers only: gifted and cancelled counts are not added"
+    );
+    // Kick's public API has no follower total: no request, the engine counts follows it sees.
+    let err = c.channel_total(TotalMetric::Followers).await.unwrap_err();
+    assert!(matches!(err, ConnectorError::NotSupported { platform: Platform::Kick, .. }), "{err:?}");
+    assert_eq!(*st.calls.lock().unwrap(), 1);
+
+    *st.body.lock().unwrap() = (axum::http::StatusCode::OK, json!({ "data": [{ "broadcaster_user_id": 42 }] }));
+    assert_eq!(
+        c.channel_total(TotalMetric::PaidSubs).await.unwrap(),
+        TotalReading::Unavailable { reason: "not_available" }
+    );
+
+    *st.body.lock().unwrap() = (axum::http::StatusCode::FORBIDDEN, json!({ "message": "Forbidden" }));
+    let err = c.channel_total(TotalMetric::PaidSubs).await.unwrap_err();
+    assert!(matches!(err, ConnectorError::MissingScope { platform: Platform::Kick, .. }), "{err:?}");
+}

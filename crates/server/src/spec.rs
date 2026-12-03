@@ -85,6 +85,14 @@ const CORE_AND_KEYS: &[RouteDoc] = &[
         None,
         None,
     ),
+    doc(
+        "GET",
+        "/channel-totals",
+        "Core",
+        "Last follower and paid-subscriber totals of each connected channel (the Counter widget), with how far to trust each number.",
+        None,
+        Some("ChannelTotalsResponse"),
+    ),
     doc("GET", "/recap", "Core", "Post-stream recap summary.", None, None),
     doc("GET", "/recap/summary", "Core", "Saved AI stream recap summary.", None, None),
     doc("POST", "/recap/summary", "Core", "Generate an AI summary for a completed stream.", None, None),
@@ -3318,6 +3326,33 @@ fn schemas() -> Value {
                 "audit": { "type": "array", "items": { "$ref": "#/components/schemas/ApiKeyAuditEntry" } }
             }
         },
+        "ChannelTotal": {
+            "type": "object",
+            "required": ["value", "status", "rounded", "since_connected"],
+            "description": "One total. `value` is the last good number (null when hidden or unavailable). `rounded`: the platform shows 3 digits above 1,000 (YouTube). `since_connected`: counted by Ferrocast from the follows and subs it saw (Kick followers), not read from the platform.",
+            "properties": {
+                "value": { "type": ["integer", "null"], "minimum": 0 },
+                "status": { "type": "string", "enum": ["ok", "hidden", "unavailable", "error"] },
+                "reason": { "type": "string", "description": "Why it is not `ok`: `hidden`, `needs_affiliate`, `not_available`, `reconnect` or `failed`." },
+                "rounded": { "type": "boolean" },
+                "since_connected": { "type": "boolean" },
+                "updated_at": { "type": "integer", "description": "Unix ms of the platform's last answer; for a `since_connected` count, when it last moved." }
+            }
+        },
+        "ChannelTotalsResponse": {
+            "type": "object",
+            "required": ["totals"],
+            "description": "Platform (`twitch`, `youtube`, `kick`), then total (`followers`, `paid_subs`). Only connected platforms appear; YouTube has no `paid_subs`.",
+            "properties": {
+                "totals": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": { "$ref": "#/components/schemas/ChannelTotal" }
+                    }
+                }
+            }
+        },
         "StatusResponse": {
             "type": "object",
             "required": ["version", "port", "connectors"],
@@ -4007,7 +4042,7 @@ fn build_asyncapi() -> Value {
                 "messages": {
                     "snapshot": overlay_message("snapshot", "Initial full overlay config + widget state on connect.", json!({ "type": "object" })),
                     "config": overlay_message("config", "Updated overlay config.", json!({ "type": "object" })),
-                    "state": overlay_message("state", "Updated widget/goal/poll/giveaway/credits state.", json!({ "type": "object" })),
+                    "state": overlay_message("state", "Updated widget/goal/poll/giveaway/credits/viewers/channel_totals state (`channel_totals` as `GET /channel-totals` `totals`, for overlays with a counter).", json!({ "type": "object" })),
                     "event": overlay_message("event", "Public chat/event card frame.", json!({ "type": "object" })),
                     "alert": overlay_message("alert", "Show alert visual & sound frame.", json!({ "type": "object" })),
                     "alert_hide": overlay_message("alert_hide", "Dismiss active alert frame (`{ alert_id }`).", json!({ "type": "object" })),

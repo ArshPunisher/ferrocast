@@ -1432,7 +1432,7 @@
             ],
             "type": "object"
           },
-          "summary": "Updated widget/goal/poll/giveaway/credits state."
+          "summary": "Updated widget/goal/poll/giveaway/credits/viewers/channel_totals state (`channel_totals` as `GET /channel-totals` `totals`, for overlays with a counter)."
         },
         "tts": {
           "payload": {

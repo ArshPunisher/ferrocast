@@ -670,6 +670,69 @@ async fn connector_viewer_count_reads_helix_streams_handles_offline_401_and_429(
 }
 
 #[tokio::test]
+async fn channel_totals_read_followers_and_subscribers_and_say_when_a_channel_has_no_subscribers() {
+    use ferrocast_connector::{Connector, ConnectorError};
+    use ferrocast_core::totals::{TotalMetric, TotalReading};
+
+    let (st, ep) = fake().await;
+    let c = connector_for(&ep, vec![]);
+
+    st.lock().unwrap().follower_total = 1904;
+    assert_eq!(
+        c.channel_total(TotalMetric::Followers).await.unwrap(),
+        TotalReading::Count { value: 1904, rounded: false }
+    );
+
+    // An Affiliate: the subscriber `total`, one row asked for.
+    {
+        let mut s = st.lock().unwrap();
+        s.broadcaster_type = "affiliate".into();
+        s.subscriber_total = 77;
+    }
+    assert_eq!(
+        c.channel_total(TotalMetric::PaidSubs).await.unwrap(),
+        TotalReading::Count { value: 77, rounded: false }
+    );
+    {
+        let s = st.lock().unwrap();
+        let q = s.subscription_queries.last().unwrap();
+        assert_eq!(q.get("broadcaster_id").map(String::as_str), Some("111"));
+        assert_eq!(q.get("first").map(String::as_str), Some("1"));
+    }
+
+    // Twitch's 400 for a channel that isn't an Affiliate is an answer ("not available"), not an error.
+    {
+        let mut s = st.lock().unwrap();
+        s.broadcaster_type = String::new();
+        s.refuse_subscriptions_400 = true;
+    }
+    let c = connector_for(&ep, vec![]);
+    assert_eq!(
+        c.channel_total(TotalMetric::PaidSubs).await.unwrap(),
+        TotalReading::Unavailable { reason: "needs_affiliate" }
+    );
+
+    // The same 400 for an Affiliate is a real refusal: never read as "no subscribers".
+    st.lock().unwrap().broadcaster_type = "partner".into();
+    let c = connector_for(&ep, vec![]);
+    let err = c.channel_total(TotalMetric::PaidSubs).await.unwrap_err();
+    assert!(matches!(err, ConnectorError::Refused { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn channel_totals_of_an_old_sign_in_say_reconnect() {
+    use ferrocast_connector::{Connector, ConnectorError};
+    use ferrocast_core::totals::TotalMetric;
+
+    let (_st, ep) = fake().await;
+    let c = connector_for(&ep, vec!["chat:read".into()]);
+    for metric in [TotalMetric::Followers, TotalMetric::PaidSubs] {
+        let err = c.channel_total(metric).await.unwrap_err();
+        assert!(matches!(err, ConnectorError::MissingScope { .. }), "{metric:?}: {err:?}");
+    }
+}
+
+#[tokio::test]
 async fn native_poll_capabilities_respect_broadcaster_type_before_scope() {
     use ferrocast_connector::Connector;
     use ferrocast_core::poll::PollCapabilityMode;

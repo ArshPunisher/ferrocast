@@ -380,12 +380,43 @@ impl Helix {
         }
     }
 
+    /// The channel's follower total (Get Channel Followers, `total`; `moderator:read:followers`).
+    pub async fn follower_total(&self, broadcaster: &str) -> Result<u64, TwitchError> {
+        let q = [("broadcaster_id", broadcaster), ("first", "1")];
+        let v = self.call(Method::GET, "/channels/followers", &q, None).await?;
+        parse_total(&v)
+    }
+
+    /// The channel's subscriber total (Get Broadcaster Subscriptions, `total`;
+    /// `channel:read:subscriptions`). Only Affiliates and Partners have subscribers: for anyone
+    /// else Twitch answers 400, which is `Ok(None)` here, not an error to retry.
+    pub async fn subscriber_total(&self, broadcaster: &str) -> Result<Option<u64>, TwitchError> {
+        let q = [("broadcaster_id", broadcaster), ("first", "1")];
+        match self.call(Method::GET, "/subscriptions", &q, None).await {
+            Ok(v) => parse_total(&v).map(Some),
+            Err(TwitchError::Refused(m)) => {
+                // Twitch's 400/404 for a channel without subscriptions says nothing the code can
+                // read reliably, so ask who the channel is (a fresh `GET /users`).
+                if !is_affiliate_or_partner(&self.me().await?.broadcaster_type) {
+                    return Ok(None);
+                }
+                Err(TwitchError::Refused(m))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Concurrent viewer count for `broadcaster` from `GET /streams?user_id=<id>`.
     /// Returns `Ok(None)` when offline or not currently `"live"`.
     pub async fn stream_viewers(&self, broadcaster: &str) -> Result<Option<u64>, TwitchError> {
         let v = self.call(Method::GET, "/streams", &[("user_id", broadcaster)], None).await?;
         Ok(parse_stream_viewers(&v))
     }
+}
+
+/// The `total` of a Helix list answer.
+fn parse_total(v: &Value) -> Result<u64, TwitchError> {
+    v.get("total").and_then(Value::as_u64).ok_or_else(|| TwitchError::Protocol("Twitch didn't say how many".into()))
 }
 
 fn parse_poll_first(v: Value) -> Result<TwitchPoll, TwitchError> {

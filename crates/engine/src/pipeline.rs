@@ -153,6 +153,8 @@ impl Engine {
                 view.last_event_at = Some(at.0);
             }
         }
+        // A live follow or subscription moves a Counter's number before the next poll.
+        self.channel_totals_saw(&e).await;
 
         let mut show_in_overlays = true;
         let mut held: Option<String> = None;

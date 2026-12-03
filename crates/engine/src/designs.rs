@@ -556,6 +556,7 @@ impl WidgetKey for ferrocast_core::design::WidgetContent {
             K::EndCredits => "end_credits",
             K::EmoteWall => "emote_wall",
             K::ChatHighlight => "chat_highlight",
+            K::Counter => "counter",
             K::Layer => "layer",
         }
     }

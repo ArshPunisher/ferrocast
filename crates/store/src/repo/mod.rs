@@ -4,6 +4,7 @@
 pub mod api_keys;
 pub mod autoreplies;
 pub mod bot;
+pub mod channel_totals;
 pub mod designs;
 pub mod events;
 pub mod giveaways;

@@ -46,7 +46,7 @@ pub(crate) trait Clock: Send + Sync {
     fn wait_until(&self, deadline: Option<Instant>) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-struct TokioClock;
+pub(crate) struct TokioClock;
 
 impl Clock for TokioClock {
     fn now(&self) -> Instant {
@@ -278,7 +278,7 @@ pub(crate) fn effective_next_deadline_since(
     }
 }
 
-fn live_snapshot(engine: &Engine) -> ([bool; 3], [bool; 3]) {
+pub(crate) fn live_snapshot(engine: &Engine) -> ([bool; 3], [bool; 3]) {
     let mut golive_ids = engine.golive_running();
     golive_ids.extend(engine.golive().active_switching_ids());
     let golive_active = golive_active_platforms_from(&golive_ids, &engine.golive_config().destinations);

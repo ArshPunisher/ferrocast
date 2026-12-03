@@ -584,6 +584,95 @@ async fn app_routes_have_the_dashboard_shapes() {
     assert_eq!(status["setup_done"], true);
 }
 
+/// Saved totals for YouTube, Twitch and Kick, and an account row for each platform in `accounts`.
+async fn seed_totals(r: &Running, accounts: &'static [&'static str]) {
+    use ferrocast_core::event::Platform;
+    use ferrocast_core::totals::{ChannelTotal, TotalMetric, TotalReading};
+    use ferrocast_store::repo::channel_totals::save;
+    use ferrocast_store::repo::settings::{Account, save_account};
+    r.engine
+        .db(move |s| {
+            save(s, Platform::Youtube, TotalMetric::Followers, &ChannelTotal::count(4250, true, 5))?;
+            save(
+                s,
+                Platform::Twitch,
+                TotalMetric::PaidSubs,
+                &ChannelTotal::from_reading(&TotalReading::Unavailable { reason: "needs_affiliate" }, 6),
+            )?;
+            save(s, Platform::Kick, TotalMetric::Followers, &ChannelTotal::counted(3, 7))?;
+            for p in accounts {
+                save_account(
+                    s,
+                    &Account {
+                        platform: (*p).into(),
+                        user_id: "1".into(),
+                        login: "l".into(),
+                        display_name: "L".into(),
+                        avatar_url: None,
+                        scopes: vec![],
+                        connected_at: 0,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    r.engine.load_channel_totals().await;
+}
+
+#[tokio::test]
+async fn cached_totals_of_platforms_that_are_not_signed_in_are_not_served() {
+    let r = start().await;
+    // Everything cached, but only Kick has an account.
+    seed_totals(&r, &["kick"]).await;
+    let v: Value = r.get("/api/v1/channel-totals").await.json().await.unwrap();
+    assert_eq!(v["totals"].as_object().unwrap().keys().collect::<Vec<_>>(), ["kick"]);
+    assert_eq!(v["totals"]["kick"]["followers"]["value"], 3);
+    assert!(v["totals"].get("youtube").is_none() && v["totals"].get("twitch").is_none());
+}
+
+#[tokio::test]
+async fn channel_totals_are_served_with_their_honesty_flags_and_counters_are_validated() {
+    let r = start().await;
+    assert_eq!(r.anonymous(reqwest::Method::GET, "/api/v1/channel-totals").await.status(), StatusCode::UNAUTHORIZED);
+    let none: Value = r.get("/api/v1/channel-totals").await.json().await.unwrap();
+    assert_eq!(none, json!({ "totals": {} }), "nothing connected, nothing to show");
+
+    // What the poller saved before, for accounts that are signed in: restored at start.
+    seed_totals(&r, &["youtube", "twitch", "kick"]).await;
+    let res = r.get("/api/v1/channel-totals").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(
+        v["totals"]["youtube"]["followers"],
+        json!({ "value": 4250, "status": "ok", "rounded": true, "since_connected": false, "updated_at": 5 })
+    );
+    assert_eq!(v["totals"]["twitch"]["paid_subs"]["value"], Value::Null);
+    assert_eq!(v["totals"]["twitch"]["paid_subs"]["status"], "unavailable");
+    assert_eq!(v["totals"]["twitch"]["paid_subs"]["reason"], "needs_affiliate");
+    assert_eq!(v["totals"]["kick"]["followers"]["since_connected"], true);
+
+    // A counter widget saves with good settings; a bad one is refused with the field named.
+    let o: Value =
+        r.post("/api/v1/overlays", json!({ "name": "Counters", "preset": "blank" })).await.json().await.unwrap();
+    let id = o["id"].as_str().unwrap().to_string();
+    let mut good = o.clone();
+    good["widgets"] = json!([{ "id": "c1", "kind": "counter", "x": 0, "y": 0, "w": 400, "h": 120,
+        "config": { "preset": "custom", "platforms": ["twitch", "kick"], "metrics": ["followers", "paid_subs"],
+                    "look": "per_platform", "motion": "roll", "label": "Community", "goal": 5000 } }]);
+    assert_eq!(r.put(&format!("/api/v1/overlays/{id}"), good.clone()).await.status(), StatusCode::OK);
+    let mut bad = good;
+    bad["widgets"][0]["config"]["look"] = json!("ticker");
+    let (status, body) = {
+        let res = r.put(&format!("/api/v1/overlays/{id}"), bad).await;
+        let status = res.status();
+        (status, res.text().await.unwrap())
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("config.look"), "{body}");
+}
+
 #[tokio::test]
 async fn settings_save_what_was_sent_and_name_bad_fields() {
     let r = start().await;

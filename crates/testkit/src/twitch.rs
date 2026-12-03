@@ -55,6 +55,14 @@ pub struct Fake {
     pub streams_data: Option<Value>,
     /// Answer the next `GET /helix/streams` with 429 (`Ratelimit-Reset` far ahead so Helix returns RateLimited).
     pub fail_next_streams_429: bool,
+    /// `total` of Get Channel Followers (default 0).
+    pub follower_total: u64,
+    /// `total` of Get Broadcaster Subscriptions (default 0).
+    pub subscriber_total: u64,
+    /// Answer `GET /helix/subscriptions` with Twitch's 400 for a channel that isn't an Affiliate.
+    pub refuse_subscriptions_400: bool,
+    /// Bodies of `GET /helix/subscriptions` queries seen.
+    pub subscription_queries: Vec<HashMap<String, String>>,
     /// Broadcaster tier (`"affiliate"`, `"partner"`, or `""`).
     pub broadcaster_type: String,
     /// Refuse `POST /helix/polls` with 401 Missing scope: channel:manage:polls.
@@ -84,6 +92,7 @@ pub async fn fake() -> (St, (String, String, String)) {
         .route("/helix/streams/key", get(stream_key))
         .route("/ingests", get(ingests))
         .route("/helix/channels/followers", get(followers))
+        .route("/helix/subscriptions", get(subscriptions))
         .route("/helix/chat/messages", post(chat))
         .route("/helix/polls", post(create_poll).get(get_poll).patch(patch_poll))
         .route("/helix/eventsub/subscriptions", post(subscribe))
@@ -256,12 +265,37 @@ async fn marker(State(st): State<St>, axum::Json(body): axum::Json<Value>) -> Re
 }
 
 /// User 222 followed on 2024-01-02; nobody else follows.
-async fn followers(Query(q): Query<HashMap<String, String>>) -> Response {
+async fn followers(State(st): State<St>, Query(q): Query<HashMap<String, String>>) -> Response {
     let data = match q.get("user_id").map(String::as_str) {
         Some("222") => json!([{ "user_id": "222", "followed_at": "2024-01-02T03:04:05Z" }]),
         _ => json!([]),
     };
-    axum::Json(json!({ "data": data })).into_response()
+    let total = st.lock().unwrap().follower_total;
+    axum::Json(json!({ "data": data, "total": total })).into_response()
+}
+
+async fn subscriptions(
+    State(st): State<St>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !check_auth(&st, &headers) {
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "message": "Invalid OAuth token" }))).into_response();
+    }
+    let (refuse, total) = {
+        let mut s = st.lock().unwrap();
+        s.subscription_queries.push(q);
+        (s.refuse_subscriptions_400, s.subscriber_total)
+    };
+    if refuse {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "error": "Bad Request", "status": 400,
+                "message": "The broadcaster must have partner or affiliate status." })),
+        )
+            .into_response();
+    }
+    axum::Json(json!({ "data": [], "total": total, "points": total })).into_response()
 }
 
 async fn chat(State(st): State<St>, axum::Json(body): axum::Json<Value>) -> Response {

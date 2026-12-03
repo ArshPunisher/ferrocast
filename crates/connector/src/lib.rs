@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ferrocast_core::event::{Event, Platform};
 use ferrocast_core::moderation::{Capabilities, ModeChange};
+use ferrocast_core::totals::{TotalMetric, TotalReading};
 use tokio::sync::mpsc;
 
 /// What a video sent to a platform is called and who can see it.
@@ -185,6 +186,14 @@ pub trait Connector: Send + Sync + std::fmt::Debug {
     /// Returns `Ok(None)` when offline or when the platform hides the count.
     async fn viewer_count(&self) -> Result<Option<u64>> {
         Ok(None)
+    }
+
+    /// How many followers (or, for `PaidSubs`, paid subscribers) the signed-in channel has, as
+    /// the platform says. `NotSupported` when the platform gives no such total (the engine then
+    /// counts what it sees); an `Ok` reading can also say the platform hides it or doesn't give
+    /// it to this channel.
+    async fn channel_total(&self, _metric: TotalMetric) -> Result<TotalReading> {
+        Err(ConnectorError::NotSupported { platform: self.platform(), what: "give out a channel total" })
     }
 
     /// Reports whether this platform can host a native poll right now.

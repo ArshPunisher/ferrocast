@@ -321,6 +321,11 @@ pub fn parse_channel_viewers(v: &Value) -> KickChannelViewers {
     }
 }
 
+/// Parses `data[0].active_subscribers_count` from `GET /public/v1/channels`.
+pub fn parse_active_subscribers(v: &Value) -> Option<u64> {
+    parse_u64_lenient(v.pointer("/data/0/active_subscribers_count"))
+}
+
 /// Parses `GET /public/v1/livestreams` for `viewer_count`.
 pub fn parse_livestream_viewers(v: &Value, broadcaster_id: Option<&str>) -> Option<u64> {
     let items = v.get("data").and_then(Value::as_array)?;
@@ -359,6 +364,18 @@ impl KickApi {
             .filter(|u| u.starts_with("rtmps://") || u.starts_with("rtmp://"))
             .ok_or_else(|| KickError::Refused("Kick didn't give out the stream address".into()))?;
         Ok(ferrocast_connector::Ingest { url: with_app(&url), key, backup: None, note: None })
+    }
+
+    /// The channel's active paid subscribers (`active_subscribers_count` of `GET /public/v1/channels`).
+    /// Kick's public API has no follower total (its `GetChannel` schema lists only subscriber
+    /// counts), so followers are counted by the engine from the follows it sees.
+    /// `None` when Kick's answer has no such field (the engine then says "not available").
+    pub async fn subscriber_total(&self) -> Result<Option<u64>, KickError> {
+        let v = match self.call(Method::GET, "/public/v1/channels", &[], None).await {
+            Err(KickError::Forbidden(_)) => return Err(KickError::MissingScope("channel:read".into())),
+            other => other?,
+        };
+        Ok(parse_active_subscribers(&v))
     }
 
     /// Concurrent viewer count for the signed-in Kick channel when live.

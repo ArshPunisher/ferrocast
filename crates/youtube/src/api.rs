@@ -332,6 +332,16 @@ impl Api {
         })
     }
 
+    /// The channel's subscriber count (`channels.list` `statistics`, 1 unit): what YouTube says
+    /// (3 significant digits above 1,000), or hidden when the channel hides it.
+    pub async fn subscriber_total(&self) -> Result<ferrocast_core::totals::TotalReading, YoutubeError> {
+        let v = self.call(Method::GET, "/channels", &[("part", "statistics"), ("mine", "true")], None).await?;
+        let stats = v
+            .pointer("/items/0/statistics")
+            .ok_or_else(|| YoutubeError::Protocol("YouTube sent no channel statistics".into()))?;
+        Ok(parse_subscriber_total(stats))
+    }
+
     /// Fetches all pages of a YouTube list endpoint (`liveStreams`, `liveBroadcasts`), up to
     /// `max_pages` pages. Stops on missing/empty or repeated `nextPageToken`.
     async fn list_paginated(
@@ -2170,6 +2180,24 @@ fn usable(s: &Value) -> Option<ferrocast_connector::Ingest> {
         backup,
         note: None,
     })
+}
+
+/// A channel's `statistics` as a subscriber reading. `subscriberCount` is a string; YouTube keeps
+/// 3 significant digits above 1,000, so from 1,000 up the number is marked rounded.
+pub fn parse_subscriber_total(stats: &Value) -> ferrocast_core::totals::TotalReading {
+    use ferrocast_core::totals::TotalReading;
+    if stats.get("hiddenSubscriberCount").and_then(Value::as_bool) == Some(true) {
+        return TotalReading::Hidden;
+    }
+    let count = match stats.get("subscriberCount") {
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(Value::Number(n)) => n.as_u64(),
+        _ => None,
+    };
+    match count {
+        Some(value) => TotalReading::Count { value, rounded: value >= 1_000 },
+        None => TotalReading::Hidden,
+    }
 }
 
 /// Parses active `concurrentViewers` from a YouTube `videos.list(part=liveStreamingDetails)` response.
