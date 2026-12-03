@@ -13,7 +13,7 @@ def run_markers(names):
 
 
 class Engine:
-    def __init__(self, binary, home, port, log_path, relay_url=None):
+    def __init__(self, binary, home, port, log_path, relay_url=None, startup_timeout=120):
         self.log_path = log_path
         self.proc = subprocess.Popen(
             [binary, '--data', home, '--port', str(port)],
@@ -21,24 +21,38 @@ class Engine:
             env={**os.environ, 'RUST_LOG': 'info', 'FERROCAST_HOME': home, **({'FERROCAST_RELAY_URL': relay_url} if relay_url else {})},
         )
         self.base = None
+        self.token = None
         self.log = open(log_path, 'w')   # the engine's tracing log goes to stdout; keep all of it
-        code = None
-        deadline = time.time() + 120
-        for line in self.proc.stdout:
-            self.log.write(line); self.log.flush()
-            m = re.search(r'running at (http://\S+)', line)
-            if m: self.base = m.group(1)
-            m = re.search(r'#pair=(\S+)', line)
-            if m: code = m.group(1); break
-            if time.time() > deadline: break
-        if not (self.base and code):
-            self.stop(); raise RuntimeError('engine did not start, see ' + log_path)
-        threading.Thread(target=self._drain, daemon=True).start()
-        self.token = self.call('POST', '/api/v1/session/pair', {'code': code}, auth=False)['token']
+        # Any failure from here on stops the child before it is raised: a child left running holds the
+        # port and blocks the next run.
+        try:
+            self._start(startup_timeout)
+        except BaseException:
+            self.stop()
+            raise
 
-    def _drain(self):
-        for line in self.proc.stdout:
-            self.log.write(line); self.log.flush()
+    def _start(self, startup_timeout):
+        code = None
+        ready = threading.Event()
+        found = {}
+
+        def read():
+            # The only place that waits on the engine's output, so a silent engine cannot block the
+            # constructor: it waits on `ready` with a time limit instead.
+            for line in self.proc.stdout:
+                self.log.write(line); self.log.flush()
+                if 'ready' in found: continue
+                m = re.search(r'running at (http://\S+)', line)
+                if m: found['base'] = m.group(1)
+                m = re.search(r'#pair=(\S+)', line)
+                if m and 'base' in found:
+                    found['code'] = m.group(1); found['ready'] = True; ready.set()
+            ready.set()   # the output ended (the engine exited)
+        threading.Thread(target=read, daemon=True).start()
+        if not ready.wait(startup_timeout) or not found.get('ready'):
+            raise RuntimeError('engine did not start, see ' + self.log_path)
+        self.base, code = found['base'], found['code']
+        self.token = self.call('POST', '/api/v1/session/pair', {'code': code}, auth=False)['token']
 
     def call(self, method, path, body=None, auth=True, raw=None, ctype=None, ok404=False):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)

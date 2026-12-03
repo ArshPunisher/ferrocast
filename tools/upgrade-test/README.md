@@ -18,8 +18,10 @@ python3 tools/upgrade-test/check-upgrade.py target/debug/ferrocast-headless --re
 - Prints CHANGED / MISSING (a failure), ADDED (new fields, listed only), the log's ERROR/WARN lines, and exits 1 on a
   change, a loss, a different rule order or a log ERROR. About a minute.
 - Known 4.0 differences are in `compare.py` (`KNOWN`): POST /api/v1/test with `facebook` + `tip` now 400, `tips` + `tip`
-  accepted, `youtube` + `platform_gift` fires a Jewels sample. They are skipped and counted. Add a line there for a
-  difference made on purpose; never to hide a real one.
+  accepted, `youtube` + `platform_gift` fires a Jewels sample. Each such cell is checked for its expected 4.0 answer (a missing
+  cell, a 500 or the old answer fails). Add a line there for a difference made on purpose; never to hide a real one.
+- The migrated picture's bytes are compared with the file in the 3.8.6 home, and with `--relay` the tips re-save must
+  reach the mock relay (`PUT /v1/tips/config`).
 
 ## Unit tests (no engine needed)
 ```

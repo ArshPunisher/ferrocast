@@ -1,10 +1,14 @@
 """The comparison used by check-upgrade.py: what the 3.8.6 API showed against what another build shows."""
-import json, re
+import hashlib, json, re, zipfile
 
-# Differences made on purpose in 4.0 (POST /api/v1/test): reported as known, not as failures.
-KNOWN = ('/match/facebook|tip|',           # facebook is no alert platform any more: 400
-         '/match/tips|tip|',               # tips is accepted now
-         '/match/youtube|platform_gift|')  # YouTube jewels sample added
+# Differences made on purpose in 4.0 (POST /api/v1/test). A cell with a known difference is not
+# skipped: its 4.0 answer is checked for what 4.0 is meant to say, so a missing cell, a 500 or a
+# wrong pick still fails. Key: the cell's prefix. Value: (what 4.0 should answer, the check).
+KNOWN = {
+    '/match/facebook|tip|': ('refused with 400 (facebook is no alert platform any more)', lambda g: g == {'refused': 400}),
+    '/match/tips|tip|': ('a rule is picked (tips is accepted now)', lambda g: isinstance(g, dict) and 'rule' in g),
+    '/match/youtube|platform_gift|': ('a rule is picked (the jewels sample was added)', lambda g: isinstance(g, dict) and 'rule' in g),
+}
 
 
 def norm(x):
@@ -30,18 +34,40 @@ def diff(a, b, path, changed, missing, added):
 
 
 def compare(want, got, known=KNOWN):
-    """Returns a dict: changed, missing, added (known ones taken out), known (how many were),
-    order_ok (same alert rule ids in the same order)."""
+    """Returns a dict: changed, missing, added, known (how many cells had their known 4.0 answer
+    checked), order_ok (same alert rule ids in the same order). A known cell that is missing, or whose
+    answer is not the expected 4.0 one, is reported in `missing` or `changed` like any other."""
     want, got = norm(want), norm(got)
     want.pop('notes', None); got.pop('notes', None)
     changed, missing, added = [], [], []
+    n_known = 0
+    wm, gm = want.get('match', {}), got.get('match', {})
+    for key in [k for k in wm if any(f'/match/{k}'.startswith(p) for p in known)]:
+        prefix = next(p for p in known if f'/match/{key}'.startswith(p))
+        meaning, check = known[prefix]
+        n_known += 1
+        if key not in gm:
+            missing.append((f'/match/{key}', wm[key]))
+        elif not check(gm[key]):
+            changed.append((f'/match/{key}', f'4.0 should: {meaning}', gm[key]))
+        wm.pop(key); gm.pop(key, None)
     diff(want, got, '', changed, missing, added)
-    is_known = lambda item: item[0].startswith(tuple(known))
-    n_known = sum(1 for item in changed + missing + added if is_known(item))
     return {
-        'changed': [i for i in changed if not is_known(i)],
-        'missing': [i for i in missing if not is_known(i)],
-        'added': [i for i in added if not is_known(i)],
+        'changed': changed,
+        'missing': missing,
+        'added': added,
         'known': n_known,
         'order_ok': [r['id'] for r in want.get('alert_rules', [])] == [r['id'] for r in got.get('alert_rules', [])],
     }
+
+
+def relay_put_after(before, after):
+    """Whether the calls the mock relay saw between two looks include the tips config being sent."""
+    return any(c.split('?')[0] == 'PUT /v1/tips/config' for c in after[len(before):])
+
+
+def zip_media_sha256(zip_path):
+    """sha256 of every media file in the 3.8.6 home, by media id: what the upgrade has to keep."""
+    z = zipfile.ZipFile(zip_path)
+    return {n.split('/', 1)[1]: hashlib.sha256(z.read(n)).hexdigest()
+            for n in z.namelist() if n.startswith('media/') and not n.endswith('/')}
