@@ -9474,6 +9474,65 @@ async fn multithread_exclusive_switch_and_stress_with_slow_resolve_drain_and_tic
     }
 }
 
+/// A Stop and a new Start that `golive::run` never sees apart (it was busy, or only woke after
+/// both) must still start the destinations: the loop compared only whether a hub is on, so
+/// on-then-on with a new stream number looked like nothing had happened and nothing was ever
+/// sent. This was the CI flake `multithread_exclusive_switch_...` (30 s with no publish).
+#[tokio::test]
+async fn a_stop_and_start_the_run_loop_never_saw_between_still_starts_the_destinations() {
+    use ferrocast_testkit::rtmp::{Got, platform_exclusive};
+    use tokio::time::{Duration, timeout};
+
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<Result<Got, &'static str>>;
+    async fn next_matching(got: &mut Rx, want: impl Fn(&Got) -> bool) -> bool {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match got.recv().await {
+                    Some(Ok(g)) if want(&g) => break,
+                    Some(_) => {}
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    let (e, _dir) = engine().await;
+    let host = ivs_budget_host(1920, 1080, 60, 10_000, 3);
+    e.set_studio_host(host.clone());
+    let (port, mut got) = platform_exclusive("quick-restart").await;
+    let d = e
+        .add_golive_destination(
+            "Quick",
+            &format!("rtmp://127.0.0.1:{port}/app"),
+            "quick-restart",
+            crate::golive::Canvas::Main,
+        )
+        .await
+        .unwrap();
+    let only_d: Vec<(String, bool)> =
+        e.golive_config().destinations.into_iter().map(|x| (x.id.clone(), x.id == d.id)).collect();
+    e.set_golive_destinations(only_d).await.unwrap();
+
+    e.studio_stream(true).await.unwrap();
+    assert!(next_matching(&mut got, |g| matches!(g, Got::Publish(k) if k == "quick-restart")).await, "first start");
+
+    // The loop is idle. Hold it at the top of its next pass, then stop and start again: when it
+    // reads the hubs it finds the main one on, as before, but with a new stream number.
+    let gate = e.golive().run_gate.lock().await;
+    e.studio_stream(false).await.unwrap();
+    // The platform's server takes one publisher at a time: wait for it to see the first go.
+    assert!(next_matching(&mut got, |g| matches!(g, Got::Closed)).await, "first connection closes");
+    e.studio_stream(true).await.unwrap();
+    drop(gate);
+    assert!(
+        next_matching(&mut got, |g| matches!(g, Got::Publish(k) if k == "quick-restart")).await,
+        "the second start sends too, though the loop never saw the stop"
+    );
+    e.studio_stream(false).await.unwrap();
+}
+
 #[tokio::test]
 async fn ticks_skip_when_group_ops_held_and_protect_pause_reconciles_cleanly() {
     use ferrocast_golive::push::PushState;
