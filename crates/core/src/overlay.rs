@@ -561,7 +561,8 @@ pub fn preset_widgets_for(preset: Preset, width: i32, height: i32) -> Vec<Widget
 /// that touched still touch; a widget keeps at least 1 px and always stays inside the new canvas.
 /// Pictures keep their shape: an `image`, `video`, `webcam` or `brand` layer is not stretched
 /// with the canvas but fitted inside its scaled box at its own proportions and centred in it (a
-/// layer that covers the whole source canvas is a background and still fills it). Text sizes
+/// layer that covers the whole source canvas is a background and still fills it; a turned one
+/// is fitted by its turned outline, so it doesn't spill out of the box). Text sizes
 /// (`font_size`, a text layer's `size`, a music layer's `title_size`, a widget style's
 /// `font_size`, the emote wall's `size`) scale by the smaller of the two axis factors, kept
 /// inside the range each allows; a size the config doesn't set stays unset. Everything else in
@@ -585,21 +586,48 @@ pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Ve
             let (mut x, mut nw) = axis(w.x, w.w, from.0, to.0);
             let (mut y, mut nh) = axis(w.y, w.h, from.1, to.1);
             if keeps_its_shape(w, from) && w.w > 0 && w.h > 0 {
-                // The largest box of the original proportions that fits the scaled one.
-                let (fw, fh) = if i64::from(nw) * i64::from(w.h) <= i64::from(nh) * i64::from(w.w) {
-                    (nw, ((i64::from(nw) * i64::from(w.h) + i64::from(w.w) / 2) / i64::from(w.w)).max(1) as i32)
+                if let Some((fx, fy, fw, fh)) = fit_turned(w, (x, y, nw, nh), to) {
+                    (x, y, nw, nh) = (fx, fy, fw, fh);
                 } else {
-                    ((((i64::from(nh) * i64::from(w.w)) + i64::from(w.h) / 2) / i64::from(w.h)).max(1) as i32, nh)
-                };
-                x += (nw - fw) / 2;
-                y += (nh - fh) / 2;
-                (nw, nh) = (fw, fh);
+                    // The largest box of the original proportions that fits the scaled one.
+                    let (fw, fh) = if i64::from(nw) * i64::from(w.h) <= i64::from(nh) * i64::from(w.w) {
+                        (nw, ((i64::from(nw) * i64::from(w.h) + i64::from(w.w) / 2) / i64::from(w.w)).max(1) as i32)
+                    } else {
+                        ((((i64::from(nh) * i64::from(w.w)) + i64::from(w.h) / 2) / i64::from(w.h)).max(1) as i32, nh)
+                    };
+                    x += (nw - fw) / 2;
+                    y += (nh - fh) / 2;
+                    (nw, nh) = (fw, fh);
+                }
             }
             let mut out = Widget { x, y, w: nw, h: nh, ..w.clone() };
             scale_text_sizes(&mut out, factor);
             out
         })
         .collect()
+}
+
+/// A turned picture (rotation not a half-turn multiple): the box, at its own proportions and
+/// centred in the scaled box `(x, y, w, h)`, as large as it can be while the turned shape's
+/// bounding box stays inside the scaled box and the unturned box inside the canvas. `None` for a
+/// widget that isn't turned this way.
+fn fit_turned(w: &Widget, (x, y, nw, nh): (i32, i32, i32, i32), to: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let t = f64::from(w.rotation).to_radians();
+    let (c, s) = (t.cos().abs(), t.sin().abs());
+    if s < 1e-6 || !t.is_finite() {
+        return None;
+    }
+    let (ow, oh) = (f64::from(w.w), f64::from(w.h));
+    let (bw, bh) = (ow * c + oh * s, ow * s + oh * c);
+    let (cx, cy) = (f64::from(x) + f64::from(nw) / 2.0, f64::from(y) + f64::from(nh) / 2.0);
+    let scale = (f64::from(nw) / bw)
+        .min(f64::from(nh) / bh)
+        .min(2.0 * cx.min(f64::from(to.0) - cx) / ow)
+        .min(2.0 * cy.min(f64::from(to.1) - cy) / oh);
+    let (fw, fh) = ((ow * scale).round().max(1.0), (oh * scale).round().max(1.0));
+    let fx = (cx - fw / 2.0).round().clamp(0.0, f64::from(to.0) - fw);
+    let fy = (cy - fh / 2.0).round().clamp(0.0, f64::from(to.1) - fh);
+    Some((fx as i32, fy as i32, fw as i32, fh as i32))
 }
 
 /// A picture-like layer that isn't a full-canvas background.
@@ -1078,6 +1106,49 @@ mod tests {
             (3840, 2160),
         );
         assert_eq!((up[0].x, up[0].y, up[0].w, up[0].h), (3400, 1800, 320, 320));
+    }
+
+    #[test]
+    fn a_rotated_picture_still_fits_its_scaled_box() {
+        // Rotated boxes are drawn turned around their centre, so it is the turned shape that
+        // must fit; the unturned box must stay inside the canvas too (validate checks that).
+        let (from, to) = ((1920, 1080), (1080, 1920));
+        for rot in [15.0_f32, 45.0, 90.0, 135.0, 180.0, 270.0, -30.0] {
+            for b in [(1700, 900, 160, 160), (40, 700, 640, 360), (1800, 20, 100, 100), (900, 400, 300, 120)] {
+                let src = Widget { rotation: rot, ..layer("r", b, json!({ "type": "image", "media": "m1" })) };
+                let out = scale_widgets(std::slice::from_ref(&src), from, to);
+                let o = &out[0];
+                assert_eq!(o.rotation, rot);
+                // The scaled box (what an unrotated widget would get).
+                let (sx, sy) = (f64::from(to.0) / f64::from(from.0), f64::from(to.1) / f64::from(from.1));
+                let (bx0, bx1) = (f64::from(b.0) * sx, f64::from(b.0 + b.2) * sx);
+                let (by0, by1) = (f64::from(b.1) * sy, f64::from(b.1 + b.3) * sy);
+                let t = f64::from(rot).to_radians();
+                let (c, sn) = (t.cos().abs(), t.sin().abs());
+                let (w, h) = (f64::from(o.w), f64::from(o.h));
+                let (bw, bh) = (w * c + h * sn, w * sn + h * c);
+                let (cx, cy) = (f64::from(o.x) + w / 2.0, f64::from(o.y) + h / 2.0);
+                let tol = 2.0;
+                assert!(cx - bw / 2.0 >= bx0 - tol && cx + bw / 2.0 <= bx1 + tol, "{rot} {b:?}: {o:?} x");
+                assert!(cy - bh / 2.0 >= by0 - tol && cy + bh / 2.0 <= by1 + tol, "{rot} {b:?}: {o:?} y");
+                // Same proportions as before (rounding aside), and the box stays in the canvas.
+                assert!(
+                    (w / h - f64::from(b.2) / f64::from(b.3)).abs() < 0.12 * f64::from(b.2) / f64::from(b.3),
+                    "{rot} {b:?}: {o:?}"
+                );
+                assert!(o.x >= 0 && o.y >= 0 && o.x + o.w <= to.0 && o.y + o.h <= to.1, "{rot} {b:?}: {o:?}");
+            }
+        }
+        // A turned half-turn is the same shape: unchanged from the unturned fit.
+        let at = |r: f32| {
+            let w =
+                Widget { rotation: r, ..layer("r", (1700, 900, 160, 160), json!({ "type": "image", "media": "m1" })) };
+            let o = scale_widgets(&[w], from, to).remove(0);
+            (o.x, o.y, o.w, o.h)
+        };
+        assert_eq!(at(0.0), (956, 1697, 90, 90));
+        assert_eq!(at(180.0), at(0.0));
+        assert_ne!(at(45.0), at(0.0), "a square turned 45 degrees needs a smaller box");
     }
 
     #[test]
