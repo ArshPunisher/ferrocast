@@ -464,12 +464,23 @@ pub enum TextAnim {
     Spin,
     /// 4.0: each letter is revealed by a sharp angled mask. 3.8.x doesn't know it.
     Slice,
+    /// 4.0: a colour gradient flows through the letters without stopping.
+    Flow,
+    /// 4.0: the words form out of liquid (an SVG ripple that settles into readable text).
+    Liquid,
+}
+
+impl TextAnim {
+    /// The headline motions 3.8.x can't read (its alert looks refuse them).
+    pub fn is_new_in_4_0(self) -> bool {
+        matches!(self, TextAnim::Slice | TextAnim::Flow | TextAnim::Liquid)
+    }
 }
 
 /// All `TextAnim` variant names in wire snake_case order.
-pub const TEXT_ANIM_NAMES: [&str; 16] = [
+pub const TEXT_ANIM_NAMES: [&str; 18] = [
     "none", "wave", "wiggle", "bounce", "pop", "type", "glow", "cascade", "pop_wave", "decode", "shine", "neon", "rgb",
-    "stretch", "spin", "slice",
+    "stretch", "spin", "slice", "flow", "liquid",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -867,7 +878,7 @@ impl Design {
 
     /// True if this design uses any 4.0-only field and therefore requires schema 2, so a 3.x
     /// engine says "made by a newer Ferrocast" instead of failing on it later:
-    /// `platform_events`, `EventKey::Jewels`, `Condition::TierIs`, the `slice` headline motion on
+    /// `platform_events`, `EventKey::Jewels`, `Condition::TierIs`, the `slice`, `flow` and `liquid` headline motions on
     /// an alert, and on a scene layer the `roll` countdown look or the `drift` loop (3.8.x
     /// validation refuses both). A layer's `slice` text motion stays schema 1: 3.8.x ignores it.
     pub fn uses_v2_features(&self) -> bool {
@@ -879,7 +890,7 @@ impl Design {
                 a.events
                     .values()
                     .flat_map(|looks| &looks.variations)
-                    .any(|v| v.look.anim.text == TextAnim::Slice || v.condition.as_ref().is_some_and(condition_uses_v2))
+                    .any(|v| v.look.anim.text.is_new_in_4_0() || v.condition.as_ref().is_some_and(condition_uses_v2))
             }
             DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v2(&s.layers)),
             DesignContent::Scene(s) => layers_use_v2(&s.layers),
@@ -2489,6 +2500,23 @@ pub(crate) mod tests {
         }
         assert_eq!(a.required_schema(), 2);
         assert_eq!(serde_json::to_value(TextAnim::Slice).unwrap(), json!("slice"));
+        fn set_text(d: &mut Design, t: TextAnim) {
+            if let DesignContent::Alert(c) = &mut d.content {
+                for looks in c.events.values_mut() {
+                    for v in &mut looks.variations {
+                        v.look.anim.text = t;
+                    }
+                }
+            }
+        }
+        for t in [TextAnim::Flow, TextAnim::Liquid] {
+            assert!(t.is_new_in_4_0());
+            set_text(&mut a, TextAnim::Cascade);
+            assert_eq!(a.required_schema(), 1);
+            set_text(&mut a, t);
+            assert_eq!(a.required_schema(), 2);
+        }
+        assert!(!TextAnim::Cascade.is_new_in_4_0());
     }
 
     #[test]

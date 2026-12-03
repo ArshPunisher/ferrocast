@@ -257,7 +257,7 @@ type AnimOut = "none" | "fade" | "sink" | "lift" | "slide_left" | "slide_right" 
 type AlertIn = AnimIn | "slam" | "elastic" | "bolt" | "glitch" | "portal" | "shatter" | "pour" | "flip_shine" | "confetti_pop" | "dash" | "neon"
 type AlertOut = AnimOut | "dissolve" | "black_hole" | "zip" | "fold" | "shatter" | "tv_off" | "fall" | "iris" | "glitch"
 type TextAnim = "none" | "wave" | "wiggle" | "bounce" | "pop" | "type" /* Typewriter, with a cursor since 1.1 */ | "glow"
-              | "cascade" | "pop_wave" | "decode" | "shine" | "neon" | "rgb" | "stretch" | "spin" | "slice"
+              | "cascade" | "pop_wave" | "decode" | "shine" | "neon" | "rgb" | "stretch" | "spin" | "slice" | "flow" | "liquid"
 // Every 1.0 id keeps its meaning (they map to themselves); in_ms/out_ms are the motion's real lengths for the 1.1 ids.
 type Motion = { idle: "none" | "breathe" | "float" | "shimmer" | "glow" | "jelly" | "heartbeat" /* none */;
   particles: "auto" | "none" | "confetti" | "sparks" | "petals" | "coins" | "embers" | "stars" /* auto: the entrance's own; the 1.0 ones have none */;

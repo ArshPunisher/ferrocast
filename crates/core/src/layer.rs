@@ -503,7 +503,9 @@ mod tests {
             ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim }));
         }
         // 4.0 motion: the angled slice reveal, rolling digits and the slow camera drift.
-        ok.push(json!({ "type": "text", "text": "Hi", "text_anim": "slice", "split": "letters" }));
+        for anim in ["slice", "flow", "liquid"] {
+            ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim, "split": "letters" }));
+        }
         ok.push(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "roll" }));
         ok.push(json!({ "type": "image", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "anim": { "in": "none", "delay_ms": 0, "loop": "drift" } }));
         for preset in ["confetti", "embers", "snow", "sparkles"] {
