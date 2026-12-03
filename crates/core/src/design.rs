@@ -979,7 +979,7 @@ impl Design {
                 .any(|v| v.look.anim.text.is_new_in_4_1() || !v.look.anim.text_loop.is_none()),
             DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v3(&s.layers)),
             DesignContent::Scene(s) => layers_use_v3(&s.layers),
-            DesignContent::Widget(_) => false,
+            DesignContent::Widget(w) => w.widget == WidgetKind::Label && config_uses_new_text_anim(&w.config),
         }
     }
 
@@ -1179,14 +1179,23 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
     })
 }
 
-/// True when a scene layer's text uses a 4.1-only entrance that 4.0.x validation refuses.
+/// True when a widget config names a 4.1-only text entrance.
+fn config_uses_new_text_anim(config: &serde_json::Value) -> bool {
+    config
+        .get("text_anim")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+}
+
+/// True when a scene's layers use a 4.1-only entrance that 4.0.x validation refuses: a text
+/// layer's `text_anim`, or a live label's (4.0.x checks both lists).
 fn layers_use_v3(layers: &[Widget]) -> bool {
-    layers.iter().filter(|w| w.kind == WidgetKind::Layer).any(|w| {
-        w.config.get("type").and_then(|v| v.as_str()) == Some("text")
-            && w.config
-                .get("text_anim")
-                .and_then(|v| v.as_str())
-                .is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+    layers.iter().any(|w| match w.kind {
+        WidgetKind::Layer => {
+            w.config.get("type").and_then(|v| v.as_str()) == Some("text") && config_uses_new_text_anim(&w.config)
+        }
+        WidgetKind::Label => config_uses_new_text_anim(&w.config),
+        _ => false,
     })
 }
 
@@ -2692,6 +2701,32 @@ pub(crate) mod tests {
         assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "cascade" })).required_schema(), 1);
         assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "slice" })).required_schema(), 1);
         layer(json!({ "type": "text", "text": "Hi", "text_anim": "zoom_in" })).validate().unwrap();
+
+        // A live label in a scene carries its own `text_anim`; 4.0.x refuses a new id there too.
+        let label = |cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", WidgetKind::Label, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "slide_in" })).required_schema(), 3);
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "wave" })).required_schema(), 1);
+        // And a styled widget design of a label.
+        let mut w = alert_design("w");
+        w.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Label,
+            w: 300,
+            h: 60,
+            config: json!({ "source": "latest_follower", "text_anim": "word_rise" }),
+            style: json!({}),
+        });
+        assert_eq!(w.required_schema(), 3);
     }
 
     /// A design saved with a loop reads back the same; without one the wire has no `text_loop`
