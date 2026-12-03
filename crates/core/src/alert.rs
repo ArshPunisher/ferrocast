@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::design::{Anim, AnimIn, AnimOut, TextAnim};
+use crate::design::{Anim, AnimIn, AnimOut, TextAnim, TextLoop};
 use crate::event::{Event, EventKind, Platform};
 use crate::layer::{check_css, is_color};
 use crate::template::{KNOWN_VARS, Template, TemplateError, Vars, event_vars, with_plurals};
@@ -172,7 +172,15 @@ pub struct CustomField {
 
 /// Default alert entrance, exit and text effect for rules without explicit `anim`.
 pub fn default_alert_anim() -> Anim {
-    Anim { enter: AnimIn::Fade, exit: AnimOut::Fade, text: TextAnim::None, in_ms: 400, out_ms: 350, text_delay_ms: 150 }
+    Anim {
+        enter: AnimIn::Fade,
+        exit: AnimOut::Fade,
+        text: TextAnim::None,
+        text_loop: TextLoop::None,
+        in_ms: 400,
+        out_ms: 350,
+        text_delay_ms: 150,
+    }
 }
 
 /// How an alert looks and sounds.
