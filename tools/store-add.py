@@ -1,0 +1,2210 @@
+#!/usr/bin/env python3
+"""Manage and sign Ferrocast's Community Theme Store catalog (`store-catalog.json`).
+
+Modelled on `tools/catalog-add.py`, for the `ferrocast-store` repository:
+  python3 tools/store-add.py add <pack.{ferrodesign,ferroalert}> --id ... --title ...
+  python3 tools/store-add.py remove <id>
+  python3 tools/store-add.py list
+
+Every run validates the full catalog (and referenced packages/assets on disk) using
+the same security, format, size, sandbox, and metadata rules enforced by Ferrocast's
+engine (`crates/engine/src/store_catalog.rs`). Mutating runs bump `generated_at`
+monotonically, sign `store-catalog.json` via `cargo tauri signer sign`, never push,
+and print the exact git commands to run. Python standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import hashlib
+import html as html_lib
+import io
+import ipaddress
+import json
+import math
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from typing import Any, Callable, Iterator
+
+try:  # POSIX: lock the store directory itself. Windows has no `fcntl`.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+DEFAULT_STORE_DIR = "/Users/arshramgarhia/Documents/Projects/ferrocast/ferrocast-store"
+DEFAULT_KEY_PATH = "/Users/arshramgarhia/Documents/Projects/ferrocast/secrets/catalog.key"
+CATALOG_FILENAME = "store-catalog.json"
+SIGNATURE_FILENAME = "store-catalog.json.sig"
+
+# Hard bounds mirrored from `crates/engine/src/store_catalog.rs` and dependencies.
+MAX_CATALOG_BYTES = 2 * 1024 * 1024
+MAX_SIG_BYTES = 4 * 1024
+MAX_CREATORS = 500
+MAX_ITEMS = 1_000
+MAX_DESIGN_PACKAGE_BYTES = 100 * 1024 * 1024
+MAX_ALERT_PACKAGE_BYTES = 512 * 1024
+MAX_PLUGIN_PACKAGE_BYTES = 2 * 1024 * 1024
+MAX_ASSET_BYTES = 10 * 1024 * 1024
+MAX_TAGS_PER_ITEM = 8
+MAX_ASSETS_PER_ITEM = 16
+
+# `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`).
+MAX_DESIGN_ENTRIES = 300
+MAX_DESIGN_UNPACKED_BYTES = 400 * 1024 * 1024
+MAX_DESIGN_JSON_BYTES = 2 * 1024 * 1024
+MAX_DESIGNS_PER_PACK = 10
+MAX_DESIGN_MEDIA_BYTES = 50 * 1024 * 1024
+
+# `.ferroalert` / variation / CSS sandbox limits (`crates/core/src/{alert,layer,template}.rs`).
+MAX_ALERT_VARIATIONS = 20
+MAX_WEIGHT = 1_000
+MIN_DURATION_MS = 1_000
+MAX_DURATION_MS = 60_000
+MAX_IN_MS = 3_000
+MAX_OUT_MS = 3_000
+MAX_TEXT_DELAY_MS = 10_000
+MAX_CUSTOM_HTML = 20_000
+MAX_CUSTOM_HTML_BYTES = 80_000
+MAX_CSS = 20_000
+MAX_CUSTOM_FIELDS = 32
+MAX_FIELD_KEY_LEN = 40
+MAX_FIELD_LABEL_LEN = 80
+MAX_FIELD_TEXT_LEN = 500
+MAX_SELECT_OPTIONS = 20
+MAX_TEMPLATE_CHARS = 2_000
+
+STORE_CATEGORIES = ("theme", "alert", "widget", "overlay", "plugin")
+PACKAGE_FORMATS = ("ferrodesign", "ferroalert", "ferroplugin")
+ALLOWED_CATEGORY_FORMAT = {
+    ("theme", "ferrodesign"),
+    ("widget", "ferrodesign"),
+    ("overlay", "ferrodesign"),
+    ("alert", "ferrodesign"),
+    ("alert", "ferroalert"),
+    ("plugin", "ferroplugin"),
+}
+STYLE_TAGS = ("minimal", "bold", "retro", "playful", "tech", "cozy")
+MOTION_TAGS = ("still", "smooth", "lively", "bouncy")
+EVENT_KEYS = {
+    "follow",
+    "sub",
+    "resub",
+    "gift",
+    "member",
+    "bits",
+    "kicks",
+    "tip",
+    "superchat",
+    "raid",
+    "redeem",
+}
+PLUGIN_KINDS = {"effect", "logic", "panel"}
+PLUGIN_ACTIONS = {"scene", "show", "hide", "filter", "save_replay", "record", "chat"}
+
+ALLOWED_REMOTE_URL_HOSTS = {
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "ferrocast.clearcraftlabs.com",
+}
+
+ASSET_MIME_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+}
+
+EXT_TO_ASSET_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+}
+
+DESIGN_MEDIA_EXT_MIMES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "mp3": "audio/mpeg",
+    "ogg": "audio/ogg",
+    "wav": "audio/wav",
+    "webm": "video/webm",
+    "mp4": "video/mp4",
+}
+
+RISKY_EXTS = {
+    "js",
+    "mjs",
+    "cjs",
+    "html",
+    "htm",
+    "xhtml",
+    "svg",
+    "svgz",
+    "php",
+    "exe",
+    "bat",
+    "cmd",
+    "sh",
+    "ps1",
+    "wasm",
+    "jar",
+}
+
+KNOWN_VARS = {
+    "name",
+    "user",
+    "platform",
+    "amount",
+    "currency",
+    "message",
+    "months",
+    "months_text",
+    "tier",
+    "gifter",
+    "count",
+    "count_text",
+    "value",
+    "unit",
+    "viewers",
+    "viewers_text",
+    "reward",
+    "cost",
+}
+
+BANNED_HTML_TAGS = {
+    "script",
+    "meta",
+    "base",
+    "form",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "link",
+    "applet",
+    "noscript",
+    "noembed",
+    "noframes",
+    "xmp",
+    "plaintext",
+    "textarea",
+    "title",
+    "template",
+    "math",
+    "foreignobject",
+    "use",
+    "animate",
+    "set",
+    "animatemotion",
+    "animatetransform",
+    "input",
+    "button",
+    "select",
+    "audio",
+    "video",
+    "source",
+    "track",
+}
+
+URL_ATTRS = {
+    "href",
+    "src",
+    "xlink:href",
+    "poster",
+    "data",
+    "background",
+    "srcset",
+    "cite",
+    "longdesc",
+    "manifest",
+    "icon",
+}
+
+ALLOWED_HTML_ASSET_HOSTS = {
+    "static-cdn.jtvnw.net",
+    "yt3.ggpht.com",
+    "files.kick.com",
+    "cdn.ferrocast.com",
+    "cdn.discordapp.com",
+    "fonts.gstatic.com",
+}
+
+# Always used with `fullmatch`: `$` would also accept a trailing newline ("abc\n").
+RE_STORE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{2,79}")
+RE_PLUGIN_ID = re.compile(r"[a-z][a-z0-9._-]{2,63}")
+RE_TAG = re.compile(r"[a-z0-9-]{1,24}")
+RE_SHA256 = re.compile(r"[0-9a-f]{64}")
+RE_FIELD_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
+RE_DESIGN_ENTRY = re.compile(r"designs/[0-9A-Za-z]{1,8}\.json")
+RE_DESIGN_MEDIA = re.compile(r"media/([0-9a-f]{64})\.([a-z0-9]+)")
+
+# How long a mutating run waits for another one on the same store before giving up.
+LOCK_WAIT_SECONDS = 30.0
+
+
+class ValidationError(ValueError):
+    """Raised when catalog, package, asset, or creator inputs violate store rules."""
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValidationError(f"JSON contains {name}; only finite numbers are allowed")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValidationError(f"JSON number {text} is too large; only finite numbers are allowed")
+    return value
+
+
+def loads_strict(data: bytes | str) -> Any:
+    """`json.loads` that refuses NaN, Infinity and numbers that overflow to infinity."""
+    if isinstance(data, bytes):
+        data = data.decode("utf-8")
+    return json.loads(data, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def catalog_bytes(cat: Any) -> bytes:
+    """The catalog as it is written to disk (and signed). Non-finite numbers can't be written."""
+    try:
+        text = json.dumps(cat, indent=2, ensure_ascii=False, allow_nan=False)
+    except ValueError as err:
+        raise ValidationError(f"catalog can't be written as JSON: {err}") from err
+    return (text + "\n").encode("utf-8")
+
+
+def good_store_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(RE_STORE_ID.fullmatch(value)) and ".." not in value
+
+
+def good_plugin_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(RE_PLUGIN_ID.fullmatch(value))
+        and ".." not in value
+        and value != "catalog"
+    )
+
+
+def check_plain_text(field: str, value: Any, max_chars: int, allow_empty: bool) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(f"{field}: must be text")
+    if not allow_empty and value.strip() == "":
+        raise ValidationError(f"{field}: cannot be empty")
+    if len(value) > max_chars:
+        raise ValidationError(f"{field}: can be at most {max_chars} characters")
+    for ch in value:
+        code = ord(ch)
+        if ch in ("<", ">") or ((code < 0x20 or code == 0x7F) and ch != "\n"):
+            raise ValidationError(f"{field}: contains disallowed characters")
+    return value
+
+
+def parse_version_tuple(raw: str) -> tuple[list[int], str] | None:
+    if not isinstance(raw, str) or not (1 <= len(raw) <= 32):
+        return None
+    without_build, _, build = raw.partition("+")
+    if "+" in raw:
+        if not build or not all(
+            part and all(c.isascii() and (c.isalnum() or c == "-") for c in part)
+            for part in build.split(".")
+        ):
+            return None
+    core_str, has_dash, pre = without_build.partition("-")
+    if has_dash:
+        if not pre or not all(
+            part and all(c.isascii() and (c.isalnum() or c == "-") for c in part)
+            for part in pre.split(".")
+        ):
+            return None
+    if not core_str:
+        return None
+    core_parts: list[int] = []
+    for part in core_str.split("."):
+        if not part or not all("0" <= c <= "9" for c in part):
+            return None
+        core_parts.append(int(part))
+    return core_parts, pre
+
+
+def check_version(field: str, value: Any) -> str:
+    if not isinstance(value, str) or parse_version_tuple(value) is None:
+        raise ValidationError(f'{field} "{value}": expected a readable version like 1.0.0')
+    return value
+
+
+def check_sha256(field: str, value: Any) -> str:
+    if not isinstance(value, str) or not RE_SHA256.fullmatch(value):
+        raise ValidationError(f"{field}: sha256 must be 64 lowercase hex characters")
+    return value
+
+
+def _is_private_or_loopback_host(host: str) -> bool:
+    bare = host.lstrip("[").rstrip("]").rstrip(".").lower()
+    if not bare:
+        return True
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        return bare == "localhost" or bare.endswith(".localhost") or bare.endswith(".local")
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            return ip.is_loopback or ip.is_unspecified or ip.is_private or ip.is_link_local or ip.is_multicast
+    # IPv4 (including mapped) checks matching store_catalog.rs (`100.64.0.0/10` CGNAT included).
+    octets = ip.packed
+    is_cgnat = octets[0] == 100 and (64 <= octets[1] < 128)
+    is_broadcast = str(ip) == "255.255.255.255"
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_unspecified
+        or is_broadcast
+        or is_cgnat
+    )
+
+
+def check_creator_link(field: str, raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValidationError(f"{field}: invalid link")
+    if len(raw) > 240 or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() or c in "<>" for c in raw):
+        raise ValidationError(f"{field}: invalid link")
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as err:
+        raise ValidationError(f"{field}: unreadable URL ({err})") from err
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        raise ValidationError(f"{field}: links must use https without credentials")
+    if not parsed.hostname:
+        raise ValidationError(f"{field}: missing host")
+    if _is_private_or_loopback_host(parsed.hostname):
+        raise ValidationError(f"{field}: private or loopback hosts aren't allowed")
+    return raw
+
+
+def is_relative_catalog_path(url: str) -> bool:
+    if not url or url.startswith("/") or "\\" in url:
+        return False
+    segs = url.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return False
+    return all(c.isascii() and (c.isalnum() or c in "._-/") for c in url)
+
+
+def check_file_url(field: str, url: Any) -> str:
+    if not isinstance(url, str):
+        raise ValidationError(f'{field} "": disallowed URL or path')
+    if url.startswith("https://"):
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError as err:
+            raise ValidationError(f'{field} "{url}": unreadable URL ({err})') from err
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or not parsed.hostname
+            or parsed.hostname.lower() not in ALLOWED_REMOTE_URL_HOSTS
+        ):
+            raise ValidationError(f'{field} "{url}": disallowed URL host or credentials')
+        return url
+    if is_relative_catalog_path(url):
+        return url
+    raise ValidationError(f'{field} "{url}": disallowed URL or path')
+
+
+def is_color(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value == "transparent":
+        return True
+    if not value.startswith("#"):
+        return False
+    hx = value[1:]
+    return len(hx) in (3, 4, 6, 8) and all(c in "0123456789abcdefABCDEF" for c in hx)
+
+
+def sniff_asset_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) > 12 and data[0:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"ID3") or (len(data) > 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if len(data) > 12 and data[0:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    return None
+
+
+def sniff_design_media_mime(data: bytes) -> str | None:
+    mime = sniff_asset_mime(data)
+    if mime is not None:
+        return mime
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    return None
+
+
+def asset_matches_mime(mime: str, data: bytes) -> bool:
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if mime == "image/webp":
+        return len(data) > 12 and data[0:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if mime == "audio/mpeg":
+        return data.startswith(b"ID3") or (len(data) > 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)
+    if mime == "audio/ogg":
+        return data.startswith(b"OggS")
+    if mime == "audio/wav":
+        return len(data) > 12 and data[0:4] == b"RIFF" and data[8:12] == b"WAVE"
+    return False
+
+
+def normalize_css(css: str) -> str:
+    """Strip CSS comments (ignoring comment tokens inside strings) and decode hex/char escapes."""
+    no_comments: list[str] = []
+    n = len(css)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        ch = css[i]
+        if quote is not None:
+            no_comments.append(ch)
+            if ch == "\\":
+                i += 1
+                if i < n:
+                    no_comments.append(css[i])
+            elif ch == quote or ch == "\n":
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            no_comments.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and css[i + 1] == "*":
+            i += 2
+            while i < n:
+                if css[i] == "*" and i + 1 < n and css[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+        else:
+            no_comments.append(ch)
+            i += 1
+
+    text = "".join(no_comments)
+    out: list[str] = []
+    m = len(text)
+    j = 0
+    while j < m:
+        ch = text[j]
+        if ch != "\\":
+            out.append(ch)
+            j += 1
+            continue
+        j += 1
+        hx: list[str] = []
+        while len(hx) < 6 and j < m and text[j] in "0123456789abcdefABCDEF":
+            hx.append(text[j])
+            j += 1
+        if not hx:
+            if j < m:
+                nxt = text[j]
+                if nxt != "\n":
+                    out.append(nxt)
+                j += 1
+            continue
+        if j < m and text[j] in (" ", "\t", "\n", "\r", "\x0c"):
+            j += 1
+        cp = int("".join(hx), 16)
+        out.append(chr(cp) if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd")
+    return "".join(out).lower()
+
+
+def check_css(path: str, css: str) -> None:
+    if not isinstance(css, str):
+        raise ValidationError(f"{path}: must be text")
+    if len(css) > MAX_CSS:
+        raise ValidationError(f"{path}: custom CSS can be up to {MAX_CSS} characters")
+    lower = normalize_css(css)
+    if "@import" in lower:
+        raise ValidationError(f"{path}: @import isn't allowed; paste the CSS itself")
+    for bad in ("expression(", "javascript:", "-moz-binding", "behavior:", "image-set(", "src("):
+        if bad in lower:
+            raise ValidationError(f'{path}: "{bad}" isn\'t allowed in custom CSS')
+    pos = 0
+    while True:
+        at = lower.find("url(", pos)
+        if at == -1:
+            break
+        inner = lower[at + 4 :].lstrip().lstrip("\"'")
+        if not inner.startswith("data:image/"):
+            raise ValidationError(
+                f"{path}: url() can only use data:image/... pictures; files from the internet aren't allowed"
+            )
+        pos = at + 4
+
+
+def tokens_in(text: str) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "{":
+            if i + 1 < n and text[i + 1] == "{":
+                i += 2
+                continue
+            close = text.find("}", i + 1)
+            if close == -1:
+                break
+            inner = text[i + 1 : close]
+            raw = inner.split("|", 1)[0]
+            if raw and all(c.isascii() and (c.isalnum() or c in "_:") for c in raw):
+                out.append(raw)
+            i = close + 1
+            continue
+        i += 1
+    return out
+
+
+def validate_template_tokens(var_name: str, src: str, custom_keys: set[str]) -> None:
+    if not isinstance(src, str):
+        raise ValidationError(f"variation '{var_name}': template must be text")
+    if len(src) > MAX_TEMPLATE_CHARS:
+        raise ValidationError(f"variation '{var_name}': template is longer than {MAX_TEMPLATE_CHARS} characters")
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "{":
+            if i + 1 < n and src[i + 1] == "{":
+                i += 2
+                continue
+            close = src.find("}", i + 1)
+            if close == -1:
+                raise ValidationError(f"variation '{var_name}': '{{' at character {i} is never closed")
+            inner = src[i + 1 : close]
+            parts = inner.split("|")
+            name = parts[0].strip()
+            plain = lambda s: all(c.isascii() and (c.isalnum() or c in "_.") for c in s)
+            named_counter = name.startswith("count:") and len(name) > 6
+            if not name or not (plain(name) or (named_counter and plain(name[6:]))):
+                raise ValidationError(f"variation '{var_name}': '{{{inner}}}' isn't a valid variable name")
+            for raw_filter in parts[1:]:
+                rf = raw_filter.strip()
+                fname, has_col, arg = rf.partition(":")
+                fname = fname.strip()
+                if not has_col:
+                    if fname not in ("upper", "lower", "title"):
+                        raise ValidationError(f"variation '{var_name}': unknown template filter '{rf}'")
+                elif fname == "truncate":
+                    if not arg.strip().isdigit():
+                        raise ValidationError(f"variation '{var_name}': bad template filter '{rf}'")
+                elif fname == "default":
+                    pass
+                else:
+                    raise ValidationError(f"variation '{var_name}': unknown template filter '{rf}'")
+            if name not in KNOWN_VARS and name not in custom_keys:
+                raise ValidationError(f"variation '{var_name}': unknown template token '{{{name}}}'")
+            i = close + 1
+        elif ch == "}":
+            if i + 1 < n and src[i + 1] == "}":
+                i += 2
+                continue
+            raise ValidationError(f"variation '{var_name}': unmatched '}}' at character {i}")
+        else:
+            i += 1
+
+
+def _is_valid_field_key(key: str) -> bool:
+    if not isinstance(key, str) or not (1 <= len(key) <= MAX_FIELD_KEY_LEN):
+        return False
+    if not RE_FIELD_KEY.fullmatch(key):
+        return False
+    return key not in ("__proto__", "constructor", "prototype") and key not in KNOWN_VARS
+
+
+def _validate_field_value(var_name: str, field_def: dict[str, Any], value: Any) -> None:
+    key = field_def["key"]
+    kind = field_def.get("type")
+    if kind == "text":
+        if not isinstance(value, str):
+            raise ValidationError(f"variation '{var_name}': field '{key}': expected text")
+        if len(value) > MAX_FIELD_TEXT_LEN:
+            raise ValidationError(f"variation '{var_name}': field '{key}': text can be up to {MAX_FIELD_TEXT_LEN} chars")
+    elif kind == "number":
+        if not _is_num(value):
+            raise ValidationError(f"variation '{var_name}': field '{key}': expected finite number")
+        fmin = field_def.get("min")
+        fmax = field_def.get("max")
+        if fmin is not None and float(value) < float(fmin):
+            raise ValidationError(f"variation '{var_name}': field '{key}': value must be at least {fmin}")
+        if fmax is not None and float(value) > float(fmax):
+            raise ValidationError(f"variation '{var_name}': field '{key}': value must be at most {fmax}")
+    elif kind == "color":
+        if not is_color(value):
+            raise ValidationError(f"variation '{var_name}': field '{key}': use #rrggbb or transparent")
+    elif kind == "toggle":
+        if not isinstance(value, bool):
+            raise ValidationError(f"variation '{var_name}': field '{key}': expected true or false")
+    elif kind == "select":
+        options = field_def.get("options") or []
+        if not isinstance(value, str) or value not in options:
+            raise ValidationError(f"variation '{var_name}': field '{key}': value isn't one of its options")
+    else:
+        raise ValidationError(f"variation '{var_name}': field '{key}': unsupported type '{kind}'")
+
+
+def validate_custom_fields(var_name: str, fields: Any, values: Any) -> set[str]:
+    if not isinstance(fields, list):
+        raise ValidationError(f"variation '{var_name}': fields must be a list")
+    if not isinstance(values, dict):
+        raise ValidationError(f"variation '{var_name}': field_values must be an object")
+    if len(fields) > MAX_CUSTOM_FIELDS:
+        raise ValidationError(f"variation '{var_name}': can have at most {MAX_CUSTOM_FIELDS} custom fields")
+    keys: set[str] = set()
+    by_key: dict[str, dict[str, Any]] = {}
+    for f in fields:
+        if not isinstance(f, dict):
+            raise ValidationError(f"variation '{var_name}': each custom field must be an object")
+        key = f.get("key")
+        if not _is_valid_field_key(key):
+            raise ValidationError(f"variation '{var_name}': invalid custom field key '{key}'")
+        if key in keys:
+            raise ValidationError(f"variation '{var_name}': duplicate custom field key '{key}'")
+        keys.add(key)
+        label = f.get("label")
+        if not isinstance(label, str) or not (1 <= len(label.strip()) <= MAX_FIELD_LABEL_LEN):
+            raise ValidationError(f"variation '{var_name}': field '{key}': label must be 1 to {MAX_FIELD_LABEL_LEN} chars")
+        fkind = f.get("type")
+        if fkind == "number":
+            fmin, fmax = f.get("min"), f.get("max")
+            if (fmin is not None and not _is_num(fmin)) or (fmax is not None and not _is_num(fmax)):
+                raise ValidationError(f"variation '{var_name}': field '{key}': min and max must be finite numbers")
+            if fmin is not None and fmax is not None and float(fmin) > float(fmax):
+                raise ValidationError(f"variation '{var_name}': field '{key}': min cannot exceed max")
+        elif fkind == "select":
+            opts = f.get("options")
+            if not isinstance(opts, list) or not (1 <= len(opts) <= MAX_SELECT_OPTIONS):
+                raise ValidationError(
+                    f"variation '{var_name}': field '{key}': select needs 1 to {MAX_SELECT_OPTIONS} options"
+                )
+            seen_opts: set[str] = set()
+            for opt in opts:
+                if not isinstance(opt, str) or not (1 <= len(opt.strip()) <= MAX_FIELD_LABEL_LEN) or opt in seen_opts:
+                    raise ValidationError(
+                        f"variation '{var_name}': field '{key}': select options must be unique and 1 to {MAX_FIELD_LABEL_LEN} chars"
+                    )
+                seen_opts.add(opt)
+        _validate_field_value(var_name, f, f.get("default"))
+        by_key[key] = f
+
+    for k, v in values.items():
+        if k not in by_key:
+            raise ValidationError(f"variation '{var_name}': unknown custom field value '{k}'")
+        _validate_field_value(var_name, by_key[k], v)
+    return keys
+
+
+def _url_attr_ok(value: str) -> bool:
+    v = value.strip().lower()
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in v) or "\\" in v:
+        return False
+    if v.startswith("#"):
+        return True
+    if "&" in v and not v.startswith("https://"):
+        return False
+    if v.startswith("data:image/"):
+        rest = v[len("data:image/") :]
+        return any(rest.startswith(f"{t};") for t in ("png", "jpeg", "gif", "webp", "avif"))
+    if v.startswith("https://"):
+        rest = v[len("https://") :]
+        host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        return host in ALLOWED_HTML_ASSET_HOSTS
+    return False
+
+
+def _token_attr_ok(name: str) -> bool:
+    return name in ("alt", "title", "aria-label", "aria-description", "aria-valuetext") or name.startswith("data-")
+
+
+def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> None:
+    if not isinstance(html_src, str):
+        raise ValidationError(f"variation '{var_name}': custom HTML must be text")
+    lower = html_src.lower()
+    n = len(html_src)
+    i = 0
+    text_buf: list[str] = []
+
+    def flush_text() -> None:
+        if not text_buf:
+            return
+        chunk = "".join(text_buf)
+        text_buf.clear()
+        for tok in tokens_in(chunk):
+            if tok not in KNOWN_VARS and tok not in custom_keys:
+                raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
+
+    while i < n:
+        if html_src[i] != "<":
+            text_buf.append(html_src[i])
+            i += 1
+            continue
+        rest = lower[i : min(n, i + 9)]
+        if rest.startswith("<!--"):
+            end = lower.find("-->", i + 4)
+            if end == -1:
+                raise ValidationError(f"variation '{var_name}': custom HTML has a comment that never closes")
+            i = end + 3
+            continue
+        if rest.startswith("<!") or rest.startswith("<?"):
+            end = html_src.find(">", i)
+            if end == -1:
+                raise ValidationError(f"variation '{var_name}': custom HTML has markup that never closes")
+            i = end + 1
+            continue
+        nxt = html_src[i + 1] if i + 1 < n else " "
+        if not (nxt.isascii() and nxt.isalpha()) and not (
+            nxt == "/" and i + 2 < n and html_src[i + 2].isascii() and html_src[i + 2].isalpha()
+        ):
+            text_buf.append("<")
+            i += 1
+            continue
+        flush_text()
+        closing = nxt == "/"
+        i += 2 if closing else 1
+        start = i
+        while i < n and not (html_src[i].isspace() or html_src[i] in ("/", ">")):
+            i += 1
+        tag = lower[start:i]
+        if "{" in tag:
+            raise ValidationError(f"variation '{var_name}': custom HTML can't put a {{token}} in a tag name")
+        if tag in BANNED_HTML_TAGS:
+            raise ValidationError(
+                f"variation '{var_name}': custom HTML can't use <{tag}>: custom alerts are HTML and CSS only"
+            )
+        attrs: list[tuple[str, str]] = []
+        while True:
+            while i < n and (html_src[i].isspace() or html_src[i] == "/"):
+                i += 1
+            if i >= n:
+                raise ValidationError(f"variation '{var_name}': custom HTML has a tag that never closes")
+            if html_src[i] == ">":
+                i += 1
+                break
+            astart = i
+            while i < n and not (html_src[i].isspace() or html_src[i] in ("=", ">", "/")):
+                i += 1
+            aname = lower[astart:i]
+            if not aname or "{" in aname:
+                raise ValidationError(
+                    f"variation '{var_name}': custom HTML can't put a {{token}} where an attribute name goes"
+                )
+            while i < n and html_src[i].isspace():
+                i += 1
+            val = ""
+            if i < n and html_src[i] == "=":
+                i += 1
+                while i < n and html_src[i].isspace():
+                    i += 1
+                if i < n and html_src[i] in ('"', "'"):
+                    q = html_src[i]
+                    i += 1
+                    vstart = i
+                    while i < n and html_src[i] != q:
+                        i += 1
+                    if i >= n:
+                        raise ValidationError(
+                            f"variation '{var_name}': custom HTML has an attribute that never closes"
+                        )
+                    val = html_src[vstart:i]
+                    i += 1
+                else:
+                    vstart = i
+                    while i < n and not html_src[i].isspace() and html_src[i] != ">":
+                        i += 1
+                    val = html_src[vstart:i]
+            attrs.append((aname, val))
+        if closing:
+            continue
+        for aname, val in attrs:
+            if aname.startswith("on") or aname in ("srcdoc", "formaction", "action", "http-equiv", "ping"):
+                raise ValidationError(f'variation \'{var_name}\': custom HTML can\'t use "{aname}" attribute')
+            if aname in URL_ATTRS:
+                if tokens_in(val):
+                    raise ValidationError(f'variation \'{var_name}\': custom HTML can\'t put {{token}} in "{aname}"')
+                decoded = html_lib.unescape(val)
+                if not _url_attr_ok(val) or not _url_attr_ok(decoded):
+                    raise ValidationError(
+                        f'variation \'{var_name}\': custom HTML "{aname}" can only use #anchor, data:image/, or an allowed picture host'
+                    )
+                continue
+            if aname == "style":
+                if tokens_in(val):
+                    raise ValidationError(f"variation '{var_name}': custom HTML can't put {{token}} in style attribute")
+                check_css(f"variation '{var_name}' style attribute", f"x{{{val}}}")
+                continue
+            for tok in tokens_in(val):
+                if not _token_attr_ok(aname):
+                    raise ValidationError(
+                        f'variation \'{var_name}\': custom HTML cannot put {{{tok}}} in attribute "{aname}"'
+                    )
+                if tok not in KNOWN_VARS and tok not in custom_keys:
+                    raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
+        if tag == "style":
+            end = lower.find("</style", i)
+            if end == -1:
+                end = n
+            css_block = html_src[i:end]
+            if "<" in css_block:
+                raise ValidationError(f"variation '{var_name}': custom HTML can't put < inside <style>")
+            check_css(f"variation '{var_name}' <style>", css_block)
+            i = end
+    flush_text()
+
+
+def validate_variation(v: dict[str, Any]) -> None:
+    if not isinstance(v, dict):
+        raise ValidationError("variation must be an object")
+    name = str(v.get("name") or "Default")
+    vol = v.get("volume", 70)
+    if not _is_int(vol) or not (0 <= vol <= 100):
+        raise ValidationError(f"variation '{name}': volume must be 0 to 100")
+    dur = v.get("duration_ms", 7_000)
+    if not _is_int(dur) or not (MIN_DURATION_MS <= dur <= MAX_DURATION_MS):
+        raise ValidationError(f"variation '{name}': duration_ms must be {MIN_DURATION_MS} to {MAX_DURATION_MS}")
+    weight = v.get("weight", 1)
+    if not _is_int(weight) or not (0 <= weight <= MAX_WEIGHT):
+        raise ValidationError(f"variation '{name}': weight must be 0 to {MAX_WEIGHT}")
+    anim = v.get("anim") or {"in_ms": 400, "out_ms": 350, "text_delay_ms": 150}
+    if not isinstance(anim, dict):
+        raise ValidationError(f"variation '{name}': anim must be an object")
+    in_ms = anim.get("in_ms", 400)
+    out_ms = anim.get("out_ms", 350)
+    text_delay_ms = anim.get("text_delay_ms", 150)
+    if not _is_int(in_ms) or not (0 <= in_ms <= MAX_IN_MS):
+        raise ValidationError(f"variation '{name}': entrance timing must be 0 to {MAX_IN_MS} ms")
+    if not _is_int(out_ms) or not (0 <= out_ms <= MAX_OUT_MS):
+        raise ValidationError(f"variation '{name}': exit timing must be 0 to {MAX_OUT_MS} ms")
+    if not _is_int(text_delay_ms) or not (0 <= text_delay_ms <= MAX_TEXT_DELAY_MS):
+        raise ValidationError(f"variation '{name}': text delay must be 0 to {MAX_TEXT_DELAY_MS} ms")
+    if in_ms + out_ms >= dur:
+        raise ValidationError(f"variation '{name}': entrance plus exit must be shorter than duration")
+    if text_delay_ms >= dur:
+        raise ValidationError(f"variation '{name}': text delay must start before the alert ends")
+
+    html_src = v.get("html", "")
+    if not isinstance(html_src, str):
+        raise ValidationError(f"variation '{name}': html must be text")
+    if len(html_src.encode("utf-8")) > MAX_CUSTOM_HTML_BYTES or len(html_src) > MAX_CUSTOM_HTML:
+        raise ValidationError(f"variation '{name}': custom HTML exceeds {MAX_CUSTOM_HTML} chars")
+    css = v.get("css", "")
+    check_css(f"variation '{name}'.css", css)
+    custom_keys = validate_custom_fields(name, v.get("fields", []), v.get("field_values", {}))
+    for field_name in ("title", "body"):
+        if field_name not in v or not isinstance(v[field_name], str):
+            raise ValidationError(f"variation '{name}': missing text field '{field_name}'")
+        validate_template_tokens(name, v[field_name], custom_keys)
+    check_custom_html(name, html_src, custom_keys)
+
+
+def inspect_alert_bundle(data: bytes) -> dict[str, Any]:
+    if not (1 <= len(data) <= MAX_ALERT_PACKAGE_BYTES):
+        raise ValidationError(
+            f"alert package is {len(data)} bytes; must be 1 to {MAX_ALERT_PACKAGE_BYTES} bytes"
+        )
+    try:
+        bundle = loads_strict(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"alert package isn't readable UTF-8 JSON: {err}") from err
+    if not isinstance(bundle, dict):
+        raise ValidationError("alert bundle must be a JSON object")
+    if bundle.get("schema") != 1:
+        raise ValidationError(f"alert bundle schema {bundle.get('schema')} isn't supported")
+    if not good_store_id(bundle.get("id")):
+        raise ValidationError(f'alert bundle id "{bundle.get("id")}": invalid store id')
+    check_plain_text("alert bundle name", bundle.get("name"), 60, False)
+    events = bundle.get("events")
+    variations = bundle.get("variations")
+    if not isinstance(events, list) or not events:
+        raise ValidationError("alert bundle needs at least one event")
+    for ev in events:
+        if not isinstance(ev, str) or ev not in EVENT_KEYS:
+            raise ValidationError(f'alert bundle event "{ev}": unsupported event key')
+    if not isinstance(variations, list) or not (1 <= len(variations) <= MAX_ALERT_VARIATIONS):
+        raise ValidationError(f"alert bundle needs 1 to {MAX_ALERT_VARIATIONS} variations")
+    for var in variations:
+        validate_variation(var)
+    return bundle
+
+
+def validate_design_object(design: Any, prefix: str = "design") -> dict[str, Any]:
+    if not isinstance(design, dict):
+        raise ValidationError(f"{prefix}: must be a JSON object")
+    schema = design.get("schema")
+    if not _is_int(schema) or schema != 1:
+        raise ValidationError(f"{prefix}.schema: must be 1 (got {schema!r})")
+    did = design.get("id")
+    if not isinstance(did, str) or not did or len(did) > 80 or not all(
+        c.isascii() and (c.isalnum() or c in "._-") for c in did
+    ):
+        raise ValidationError(f"{prefix}.id: invalid slug")
+    name = design.get("name")
+    if not isinstance(name, str) or not (1 <= len(name.strip()) <= 60):
+        raise ValidationError(f"{prefix}.name: must be 1 to 60 characters")
+    desc = design.get("description", "")
+    if not isinstance(desc, str) or len(desc) > 200:
+        raise ValidationError(f"{prefix}.description: can be up to 200 characters")
+    origin = design.get("origin")
+    if isinstance(origin, dict) and origin.get("from") is not None:
+        if not isinstance(origin["from"], str) or len(origin["from"]) > 120:
+            raise ValidationError(f"{prefix}.origin.from: can be up to 120 characters")
+    if design.get("built_in") or design.get("branded"):
+        raise ValidationError(f"{prefix}: store items cannot set built_in or branded")
+    tags = design.get("tags")
+    if not isinstance(tags, dict):
+        raise ValidationError(f"{prefix}.tags: must be an object")
+    if tags.get("style") not in STYLE_TAGS or tags.get("motion") not in MOTION_TAGS:
+        raise ValidationError(f"{prefix}.tags: invalid style or motion tag")
+    kind = design.get("kind")
+    if kind not in ("alert", "theme", "scene", "widget"):
+        raise ValidationError(f"{prefix}.kind: invalid kind '{kind}'")
+    content = design.get("content")
+    if not isinstance(content, dict):
+        raise ValidationError(f"{prefix}.content: must be an object")
+    # Walk layers recursively for custom CSS / brand mark / URL hygiene.
+    _check_design_content_safety(content, prefix)
+    return design
+
+
+def _check_design_content_safety(obj: Any, path: str) -> None:
+    if isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _check_design_content_safety(item, f"{path}[{idx}]")
+        return
+    if not isinstance(obj, dict):
+        return
+    if obj.get("kind") == "brand":
+        raise ValidationError(f"{path}: Ferrocast brand layer is forbidden in shared store designs")
+    css = obj.get("css")
+    if isinstance(css, str) and css:
+        check_css(f"{path}.css", css)
+    for key, val in obj.items():
+        if key == "type" and val == "iframe":
+            raise ValidationError(f"{path}.type: iframe layers are not allowed")
+        if isinstance(val, (dict, list)):
+            _check_design_content_safety(val, f"{path}.{key}")
+
+
+def inspect_design_archive(path_or_bytes: str | bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if isinstance(path_or_bytes, str):
+        size = os.path.getsize(path_or_bytes)
+        if not (1 <= size <= MAX_DESIGN_PACKAGE_BYTES):
+            raise ValidationError(
+                f"design package is {size} bytes; must be 1 to {MAX_DESIGN_PACKAGE_BYTES} bytes"
+            )
+        z_target: Any = path_or_bytes
+    else:
+        if not (1 <= len(path_or_bytes) <= MAX_DESIGN_PACKAGE_BYTES):
+            raise ValidationError(
+                f"design package is {len(path_or_bytes)} bytes; must be 1 to {MAX_DESIGN_PACKAGE_BYTES} bytes"
+            )
+        z_target = io.BytesIO(path_or_bytes)
+
+    try:
+        with zipfile.ZipFile(z_target, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DESIGN_ENTRIES:
+                raise ValidationError(f".ferrodesign has {len(infos)} entries; max is {MAX_DESIGN_ENTRIES}")
+            total_unpacked = sum(info.file_size for info in infos)
+            if total_unpacked > MAX_DESIGN_UNPACKED_BYTES:
+                raise ValidationError(
+                    f".ferrodesign unpacks to {total_unpacked} bytes; max is {MAX_DESIGN_UNPACKED_BYTES}"
+                )
+
+            manifest: dict[str, Any] | None = None
+            designs: list[tuple[str, dict[str, Any]]] = []
+            media_hashes: dict[str, tuple[str, bytes]] = {}
+            seen_design_ids: set[str] = set()
+
+            for info in infos:
+                name = info.filename
+                if info.is_dir():
+                    continue
+                if name.startswith("/") or "\\" in name or ".." in name.split("/"):
+                    raise ValidationError(f".ferrodesign contains unsafe entry path '{name}'")
+                ext = name.rsplit(".", 1)[-1].lower() if "." in posixpath.basename(name) else ""
+                if ext in RISKY_EXTS:
+                    raise ValidationError(
+                        f".ferrodesign contains forbidden file '{name}' Ferrocast never imports"
+                    )
+
+                # The header's size is checked before anything is unpacked.
+                if info.file_size > max(MAX_DESIGN_MEDIA_BYTES, MAX_DESIGN_JSON_BYTES, MAX_ASSET_BYTES):
+                    raise ValidationError(f".ferrodesign entry '{name}' is too large to unpack")
+                data = zf.read(info)
+                if name == "manifest.json":
+                    if len(data) > MAX_DESIGN_JSON_BYTES:
+                        raise ValidationError(".ferrodesign manifest.json exceeds size limit")
+                    try:
+                        manifest = loads_strict(data)
+                    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+                        raise ValidationError(f".ferrodesign manifest.json isn't valid JSON: {err}") from err
+                elif RE_DESIGN_ENTRY.fullmatch(name):
+                    if len(data) > MAX_DESIGN_JSON_BYTES:
+                        raise ValidationError(f".ferrodesign entry '{name}' exceeds {MAX_DESIGN_JSON_BYTES} bytes")
+                    try:
+                        design_obj = loads_strict(data)
+                    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+                        raise ValidationError(f".ferrodesign '{name}' isn't valid JSON: {err}") from err
+                    validate_design_object(design_obj, prefix=name)
+                    did = design_obj["id"]
+                    if did in seen_design_ids:
+                        raise ValidationError(f".ferrodesign has duplicate design id '{did}'")
+                    seen_design_ids.add(did)
+                    designs.append((name, design_obj))
+                elif name in ("preview.png", "preview.jpg", "preview.webp"):
+                    if len(data) > MAX_ASSET_BYTES:
+                        raise ValidationError(f".ferrodesign '{name}' exceeds {MAX_ASSET_BYTES} bytes")
+                    expected_mime = EXT_TO_ASSET_MIME["." + ext]
+                    if not asset_matches_mime(expected_mime, data):
+                        raise ValidationError(f".ferrodesign '{name}' bytes don't match {expected_mime}")
+                elif name.startswith("media/"):
+                    m = RE_DESIGN_MEDIA.fullmatch(name)
+                    if not m:
+                        raise ValidationError(
+                            f".ferrodesign has unexpected media entry '{name}' Ferrocast never imports"
+                        )
+                    expected_hash, mext = m.group(1), m.group(2)
+                    if mext not in DESIGN_MEDIA_EXT_MIMES:
+                        raise ValidationError(f".ferrodesign media '{name}' uses unsupported extension '.{mext}'")
+                    if len(data) > MAX_DESIGN_MEDIA_BYTES:
+                        raise ValidationError(f".ferrodesign media '{name}' exceeds {MAX_DESIGN_MEDIA_BYTES} bytes")
+                    actual_hash = sha256_bytes(data)
+                    if actual_hash != expected_hash:
+                        raise ValidationError(f".ferrodesign media '{name}' sha256 mismatch")
+                    sniffed = sniff_design_media_mime(data)
+                    if sniffed is None:
+                        raise ValidationError(f".ferrodesign media '{name}' isn't a supported image, sound, or video")
+                    media_hashes[name] = (actual_hash, data)
+                else:
+                    raise ValidationError(
+                        f".ferrodesign contains unexpected entry '{name}' Ferrocast never imports"
+                    )
+
+            if manifest is None or not isinstance(manifest, dict):
+                raise ValidationError(".ferrodesign lacks a valid manifest.json")
+            if manifest.get("format") != "ferrodesign":
+                raise ValidationError(".ferrodesign manifest.format must be 'ferrodesign'")
+            ver = manifest.get("version")
+            if not _is_int(ver) or ver < 1:
+                raise ValidationError(".ferrodesign manifest.version must be >= 1")
+            if ver > 1:
+                raise ValidationError(f".ferrodesign format version {ver} is newer than supported (1)")
+            if not (1 <= len(designs) <= MAX_DESIGNS_PER_PACK):
+                raise ValidationError(f".ferrodesign must hold 1 to {MAX_DESIGNS_PER_PACK} designs (found {len(designs)})")
+            files_map = manifest.get("files") or {}
+            if isinstance(files_map, dict):
+                for fname, entry in files_map.items():
+                    if fname not in media_hashes:
+                        raise ValidationError(f".ferrodesign manifest lists missing media '{fname}'")
+                    if isinstance(entry, dict) and entry.get("sha256") != media_hashes[fname][0]:
+                        raise ValidationError(f".ferrodesign manifest sha256 mismatch for '{fname}'")
+
+            return manifest, [d for _, d in designs]
+    except zipfile.BadZipFile as err:
+        raise ValidationError(f"that file isn't a valid .ferrodesign zip archive ({err})") from err
+
+
+def check_creator(creator: Any) -> str:
+    if not isinstance(creator, dict):
+        raise ValidationError("creator entry must be an object")
+    cid = creator.get("id")
+    if not good_store_id(cid):
+        raise ValidationError(f'creator id "{cid}": invalid format')
+    check_plain_text("creator.name", creator.get("name"), 60, False)
+    handle = check_plain_text("creator.handle", creator.get("handle"), 44, False)
+    if not handle.startswith("@") or any(ch.isspace() for ch in handle[1:]):
+        raise ValidationError(f'creator.handle: "{handle}" must start with @ without spaces')
+    bio = creator.get("bio", "")
+    check_plain_text("creator.bio", bio, 280, True)
+    links = creator.get("links") or {}
+    if not isinstance(links, dict):
+        raise ValidationError("creator.links must be an object")
+    for key in ("website", "twitch", "youtube", "github"):
+        val = links.get(key)
+        if val is not None:
+            check_creator_link(f"links.{key}", val)
+    return cid
+
+
+def max_package_size_for_format(fmt: str) -> int:
+    if fmt == "ferrodesign":
+        return MAX_DESIGN_PACKAGE_BYTES
+    if fmt == "ferroalert":
+        return MAX_ALERT_PACKAGE_BYTES
+    if fmt == "ferroplugin":
+        return MAX_PLUGIN_PACKAGE_BYTES
+    raise ValidationError(f'package.format "{fmt}": unknown format')
+
+
+def validate_item(
+    item: Any,
+    creators: set[str],
+    store_dir: str | None = None,
+    verify_disk_files: bool = True,
+) -> str:
+    if not isinstance(item, dict):
+        raise ValidationError("item must be an object")
+    item_id = item.get("id")
+    if not good_store_id(item_id):
+        raise ValidationError(f'item id "{item_id}": invalid format')
+    creator_id = item.get("creator_id")
+    if not isinstance(creator_id, str) or creator_id not in creators:
+        raise ValidationError(f'creator_id "{creator_id}": unknown creator')
+    check_plain_text("title", item.get("title"), 60, False)
+    check_plain_text("summary", item.get("summary"), 200, False)
+    check_version("version", item.get("version"))
+    check_plain_text("license", item.get("license"), 40, False)
+
+    if item.get("min_app_version") is not None:
+        check_version("min_app_version", item.get("min_app_version"))
+
+    tags = item.get("tags", [])
+    if not isinstance(tags, list):
+        raise ValidationError("tags: must be a list")
+    if len(tags) > MAX_TAGS_PER_ITEM:
+        raise ValidationError(f"tags: at most {MAX_TAGS_PER_ITEM} tags")
+    for tag in tags:
+        if not isinstance(tag, str) or not RE_TAG.fullmatch(tag):
+            raise ValidationError(f'tags: bad tag "{tag}"')
+
+    kind = item.get("kind")
+    if kind not in STORE_CATEGORIES:
+        raise ValidationError(f'kind "{kind}": must be one of {", ".join(STORE_CATEGORIES)}')
+
+    pkg = item.get("package")
+    if not isinstance(pkg, dict):
+        raise ValidationError("package: missing or not an object")
+    pkg_fmt = pkg.get("format")
+    if pkg_fmt not in PACKAGE_FORMATS:
+        raise ValidationError(f'package.format "{pkg_fmt}": must be ferrodesign, ferroalert, or ferroplugin')
+    if (kind, pkg_fmt) not in ALLOWED_CATEGORY_FORMAT:
+        raise ValidationError(f'kind "{kind}" cannot use package format "{pkg_fmt}"')
+
+    if kind == "plugin":
+        pk = item.get("plugin_kind") or ""
+        if not isinstance(pk, str) or pk not in PLUGIN_KINDS:
+            raise ValidationError(f'plugin_kind "{pk}": must be effect, logic or panel')
+        if not good_plugin_id(item.get("plugin_id")):
+            raise ValidationError("plugin_id: plugin's own id (like dev.you.name) is required")
+        p_actions = item.get("plugin_actions") or []
+        if not isinstance(p_actions, list):
+            raise ValidationError("plugin_actions: must be a list")
+        if pk == "effect" and len(p_actions) > 0:
+            raise ValidationError("plugin_actions: effect shaders cannot request actions")
+        for act in p_actions:
+            if not isinstance(act, str) or act not in PLUGIN_ACTIONS:
+                raise ValidationError(f'plugin_actions: "{act}" isn\'t allowed')
+
+    alert_events = item.get("alert_events") or []
+    if not isinstance(alert_events, list):
+        raise ValidationError("alert_events: must be a list")
+    for ev in alert_events:
+        if not isinstance(ev, str) or ev not in EVENT_KEYS:
+            raise ValidationError(f'alert_events: unknown event key "{ev}"')
+
+    pkg_url = check_file_url("package.url", pkg.get("url"))
+    pkg_sha = check_sha256("package.sha256", pkg.get("sha256"))
+    pkg_size = pkg.get("size")
+    max_pkg = max_package_size_for_format(pkg_fmt)
+    if not _is_int(pkg_size) or not (1 <= pkg_size <= max_pkg):
+        raise ValidationError(f"package.size {pkg_size}: must be 1..={max_pkg}")
+
+    if verify_disk_files and store_dir and is_relative_catalog_path(pkg_url):
+        pkg_path = _resolve_inside(store_dir, pkg_url, "package.url")
+        if not os.path.isfile(pkg_path):
+            raise ValidationError(f'package.url "{pkg_url}": file not found in repository')
+        pkg_bytes = _read_bytes(pkg_path, max_pkg, f'package "{pkg_url}"')
+        if len(pkg_bytes) != pkg_size:
+            raise ValidationError(
+                f'package.size for "{pkg_url}": expected {pkg_size}, actual file is {len(pkg_bytes)} bytes'
+            )
+        if sha256_bytes(pkg_bytes) != pkg_sha:
+            raise ValidationError(f'package.sha256 mismatch for "{pkg_url}"')
+        if pkg_fmt == "ferrodesign":
+            inspect_design_archive(pkg_bytes)
+        elif pkg_fmt == "ferroalert":
+            inspect_alert_bundle(pkg_bytes)
+
+    assets = item.get("assets", [])
+    if not isinstance(assets, list):
+        raise ValidationError("assets: must be a list")
+    if len(assets) > MAX_ASSETS_PER_ITEM:
+        raise ValidationError(f"assets: at most {MAX_ASSETS_PER_ITEM} companion assets")
+    seen_asset_names: set[str] = set()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValidationError("asset: must be an object")
+        aname = check_plain_text("asset.name", asset.get("name"), 64, False)
+        if "/" in aname or "\\" in aname or aname in (".", "..") or aname in seen_asset_names:
+            raise ValidationError(f'asset.name "{aname}": invalid or duplicate')
+        seen_asset_names.add(aname)
+        role = asset.get("role")
+        if role not in ("preview", "media"):
+            raise ValidationError(f'asset.role "{role}": invalid')
+        aurl = check_file_url("asset.url", asset.get("url"))
+        asha = check_sha256("asset.sha256", asset.get("sha256"))
+        asize = asset.get("size")
+        if not _is_int(asize) or not (1 <= asize <= MAX_ASSET_BYTES):
+            raise ValidationError(f"asset.size {asize}: must be 1..={MAX_ASSET_BYTES}")
+        amime = asset.get("mime")
+        if not isinstance(amime, str) or amime not in ASSET_MIME_TYPES:
+            raise ValidationError(f'asset.mime "{amime}": unsupported')
+        if verify_disk_files and store_dir and is_relative_catalog_path(aurl):
+            apath = _resolve_inside(store_dir, aurl, "asset.url")
+            if not os.path.isfile(apath):
+                raise ValidationError(f'asset.url "{aurl}": file not found in repository')
+            abytes = _read_bytes(apath, MAX_ASSET_BYTES, f'asset "{aurl}"')
+            if len(abytes) != asize:
+                raise ValidationError(
+                    f'asset.size for "{aurl}": expected {asize}, actual file is {len(abytes)} bytes'
+                )
+            if sha256_bytes(abytes) != asha:
+                raise ValidationError(f'asset.sha256 mismatch for "{aurl}"')
+            if not asset_matches_mime(amime, abytes):
+                raise ValidationError(f'asset "{aurl}" bytes do not match declared MIME "{amime}"')
+
+    stats = item.get("stats")
+    if not isinstance(stats, dict):
+        raise ValidationError("stats: missing or not an object")
+    if not _is_int(stats.get("installs")) or stats["installs"] < 0:
+        raise ValidationError("stats.installs: must be a non-negative integer")
+    rating_avg = stats.get("rating_avg")
+    if not _is_num(rating_avg) or not (0.0 <= float(rating_avg) <= 5.0):
+        raise ValidationError("stats.rating_avg: must be 0.0..=5.0")
+    if not _is_int(stats.get("rating_count")) or stats["rating_count"] < 0:
+        raise ValidationError("stats.rating_count: must be a non-negative integer")
+
+    preview = item.get("preview")
+    if not isinstance(preview, dict):
+        raise ValidationError("preview: missing or not an object")
+    palette = preview.get("palette")
+    if not isinstance(palette, list) or len(palette) != 3:
+        raise ValidationError("preview.palette: must have exactly 3 colours")
+    for col in palette:
+        if not is_color(col):
+            raise ValidationError(f'preview.palette: "{col}" isn\'t a valid colour')
+    if preview.get("style") not in STYLE_TAGS:
+        raise ValidationError(f'preview.style "{preview.get("style")}": invalid')
+    if preview.get("motion") not in MOTION_TAGS:
+        raise ValidationError(f'preview.motion "{preview.get("motion")}": invalid')
+    if preview.get("headline") is not None:
+        check_plain_text("preview.headline", preview.get("headline"), 80, True)
+    if preview.get("subline") is not None:
+        check_plain_text("preview.subline", preview.get("subline"), 120, True)
+    if preview.get("design") is not None:
+        validate_design_object(preview["design"], prefix="preview.design")
+    if preview.get("custom_alert") is not None:
+        ca = preview["custom_alert"]
+        if not isinstance(ca, dict):
+            raise ValidationError("preview.custom_alert: must be an object")
+        validate_variation(
+            {
+                "id": item_id,
+                "name": item_id,
+                "custom_enabled": True,
+                "title": "{name}",
+                "body": "{message}",
+                "html": ca.get("html", ""),
+                "css": ca.get("css", ""),
+                "fields": ca.get("fields", []),
+                "field_values": ca.get("field_values", {}),
+            }
+        )
+    return item_id
+
+
+def validate_catalog(
+    cat: Any,
+    store_dir: str | None = None,
+    previous_generated_at: int | None = None,
+    verify_disk_files: bool = True,
+) -> None:
+    if not isinstance(cat, dict):
+        raise ValidationError("store-catalog.json root must be a JSON object")
+    if cat.get("version") != 1:
+        raise ValidationError(f"catalog version ({cat.get('version')}) isn't supported; must be 1")
+    gen_at = cat.get("generated_at")
+    if not _is_int(gen_at) or gen_at < 0:
+        raise ValidationError("generated_at: must be a non-negative integer timestamp in ms")
+    if previous_generated_at is not None and gen_at < previous_generated_at:
+        raise ValidationError(
+            f"generated_at ({gen_at}) cannot go backwards below floor ({previous_generated_at})"
+        )
+
+    creators = cat.get("creators")
+    items = cat.get("items")
+    if not isinstance(creators, list) or not isinstance(items, list):
+        raise ValidationError("catalog 'creators' and 'items' must be arrays")
+    if len(creators) > MAX_CREATORS:
+        raise ValidationError(f"catalog has {len(creators)} creators; max is {MAX_CREATORS}")
+    if len(items) > MAX_ITEMS:
+        raise ValidationError(f"catalog has {len(items)} items; max is {MAX_ITEMS}")
+
+    creator_ids: set[str] = set()
+    for creator in creators:
+        cid = check_creator(creator)
+        if cid in creator_ids:
+            raise ValidationError(f"duplicate creator '{cid}'")
+        creator_ids.add(cid)
+
+    item_ids: set[str] = set()
+    for item in items:
+        iid = validate_item(item, creator_ids, store_dir=store_dir, verify_disk_files=verify_disk_files)
+        if iid in item_ids:
+            raise ValidationError(f"duplicate item '{iid}'")
+        item_ids.add(iid)
+
+    serialized = catalog_bytes(cat)
+    if len(serialized) > MAX_CATALOG_BYTES:
+        raise ValidationError(
+            f"catalog JSON is {len(serialized)} bytes; max is {MAX_CATALOG_BYTES} bytes"
+        )
+
+
+def _resolve_inside(store_dir: str, rel_path: str, label: str) -> str:
+    """The absolute path of `rel_path` inside the store, or a refusal.
+
+    Symlinks anywhere below the store root are refused: a link could make one item's file
+    stand in for another's, and cleaning up one item would then delete the other's file.
+    """
+    root = os.path.realpath(store_dir)
+    walk = root
+    for part in rel_path.split("/"):
+        walk = os.path.join(walk, part)
+        if os.path.islink(walk):
+            raise ValidationError(f'{label} "{rel_path}": symlinks aren\'t allowed in the store')
+    target = os.path.realpath(os.path.join(root, rel_path))
+    if target != root and not target.startswith(root + os.sep):
+        raise ValidationError(f'{label} "{rel_path}": escapes store directory')
+    return target
+
+
+def _read_bytes(path: str, limit: int, what: str | None = None) -> bytes:
+    """Read a file, never more than `limit` bytes (+1 to tell it is too big), closing it at once."""
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValidationError(f"{what or path} is over the {limit} byte limit")
+    return data
+
+
+def _file_has_bytes(path: str, data: bytes) -> bool:
+    """Whether `path` is a file holding exactly `data` (reads no more than len(data)+1 bytes)."""
+    if not os.path.isfile(path):
+        return False
+    with open(path, "rb") as f:
+        return f.read(len(data) + 1) == data
+
+
+def _load_catalog(store_dir: str) -> tuple[str, dict[str, Any]]:
+    path = os.path.join(store_dir, CATALOG_FILENAME)
+    if not os.path.isfile(path):
+        raise ValidationError(f"no {CATALOG_FILENAME} found in {store_dir}")
+    raw = _read_bytes(path, MAX_CATALOG_BYTES, CATALOG_FILENAME)
+    try:
+        cat = loads_strict(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"{CATALOG_FILENAME} isn't readable UTF-8 JSON: {err}") from err
+    return path, cat
+
+
+def _bump_generated_at(previous: int, now_ms: int | None = None) -> int:
+    cur = int(time.time() * 1000) if now_ms is None else now_ms
+    return max(previous + 1, cur)
+
+
+def _preflight_signing_key(key_path: str, no_sign: bool) -> None:
+    if no_sign:
+        return
+    if not os.path.isfile(key_path):
+        raise ValidationError(
+            f"no catalog key at {key_path} (make one: cargo tauri signer generate -w {key_path})"
+        )
+
+
+def _absolute_key_path(key: str) -> str:
+    """The signer runs in another directory, so the key path must not depend on ours."""
+    return os.path.abspath(os.path.expanduser(key))
+
+
+def _sign_staged_catalog(stage_dir: str, key_path: str) -> bytes:
+    """Signs `stage_dir/store-catalog.json`; the signature lands beside it. Returns its bytes.
+
+    The signer runs in `stage_dir` with the plain file name so minisign's trusted comment names
+    `store-catalog.json`. Nothing in the store itself is touched.
+    """
+    _preflight_signing_key(key_path, False)
+    sig_path = os.path.join(stage_dir, SIGNATURE_FILENAME)
+    env = os.environ.copy()
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
+    existing_path = env.get("PATH", "")
+    path_parts = [p for p in existing_path.split(os.pathsep) if p]
+    if cargo_bin not in path_parts:
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{existing_path}" if existing_path else cargo_bin
+
+    proc = subprocess.run(
+        ["cargo", "tauri", "signer", "sign", "-f", key_path, CATALOG_FILENAME],
+        cwd=stage_dir,
+        env=env,
+    )
+    if proc.returncode != 0 or not os.path.isfile(sig_path):
+        raise ValidationError(
+            "signing failed: cargo tauri signer did not produce store-catalog.json.sig "
+            "(the store was not changed)"
+        )
+    if os.path.getsize(sig_path) > MAX_SIG_BYTES:
+        raise ValidationError(f"{SIGNATURE_FILENAME} exceeds {MAX_SIG_BYTES} byte limit")
+    return _read_bytes(sig_path, MAX_SIG_BYTES, SIGNATURE_FILENAME)
+
+
+@contextlib.contextmanager
+def _store_lock(store_dir: str) -> Iterator[None]:
+    """One mutating run at a time per store: the lock covers load, change, write and sign."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    busy = ValidationError(
+        f"another store-add run is changing {store_dir}; wait for it to finish and run this again"
+    )
+    if fcntl is not None:
+        fd = os.open(store_dir, os.O_RDONLY)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as err:
+                    if err.errno not in (errno.EAGAIN, errno.EACCES):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise busy from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        return
+    import msvcrt  # pragma: no cover - Windows: no directory locks, so use a lock file
+
+    lock_path = os.path.join(store_dir, ".store-add.lock")  # pragma: no cover
+    with open(lock_path, "a+b") as lock_file:  # pragma: no cover
+        while True:
+            try:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise busy from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+
+def _atomic_write(dest: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = f"{dest}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+class PublishResult:
+    """What a committed change did to the store, in store-relative paths."""
+
+    def __init__(self) -> None:
+        self.written: list[str] = []
+        self.deleted: list[str] = []
+        self.leftover: list[str] = []
+        self.signed = False
+
+
+def _publish_change(
+    store_dir: str,
+    next_cat: dict[str, Any],
+    key_path: str,
+    no_sign: bool,
+    previous_generated_at: int,
+    writes: dict[str, bytes],
+    delete_candidates: set[str],
+    keep: set[str],
+) -> PublishResult:
+    """Puts a change in the store so that a failure at any step leaves it as it was.
+
+    1. The candidate catalog is written and (unless `no_sign`) signed in a staging directory
+       inside the store, under its final name. A signing failure ends here: nothing changed.
+    2. New package and asset files are written (anything they replace is backed up) and the
+       whole store is checked on disk against the candidate catalog.
+    3. Catalog and signature are put in place together.
+    4. Only then are files nothing refers to any more removed. A step before this one that
+       fails puts everything back.
+    """
+    result = PublishResult()
+    new_catalog = catalog_bytes(next_cat)
+    staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
+    try:
+        stage_catalog = os.path.join(staging, CATALOG_FILENAME)
+        with open(stage_catalog, "wb") as f:
+            f.write(new_catalog)
+        sig_bytes = None if no_sign else _sign_staged_catalog(staging, key_path)
+
+        backup = os.path.join(staging, "backup")
+        os.mkdir(backup)
+        undo: list[Callable[[], None]] = []
+
+        def keep_backup(dest: str, rel: str) -> None:
+            """Remember how to put `dest` back: its old bytes, or its absence."""
+            if os.path.lexists(dest):
+                saved = os.path.join(backup, rel.replace("/", "__"))
+                shutil.copyfile(dest, saved)
+                undo.append(lambda d=dest, sv=saved: _atomic_write(d, _read_bytes(sv, MAX_DESIGN_PACKAGE_BYTES)))
+            else:
+                undo.append(lambda d=dest: os.path.lexists(d) and os.remove(d))
+
+        try:
+            for rel in sorted(writes):
+                dest = _resolve_inside(store_dir, rel, "write path")
+                if _file_has_bytes(dest, writes[rel]):
+                    continue
+                keep_backup(dest, rel)
+                _atomic_write(dest, writes[rel])
+                result.written.append(rel)
+
+            # The staged catalog is checked against the files as they now are on disk.
+            validate_catalog(
+                next_cat,
+                store_dir=store_dir,
+                previous_generated_at=previous_generated_at,
+                verify_disk_files=True,
+            )
+
+            cat_dest = os.path.join(store_dir, CATALOG_FILENAME)
+            keep_backup(cat_dest, CATALOG_FILENAME)
+            os.replace(stage_catalog, cat_dest)
+            result.written.append(CATALOG_FILENAME)
+            if sig_bytes is not None:
+                sig_dest = os.path.join(store_dir, SIGNATURE_FILENAME)
+                keep_backup(sig_dest, SIGNATURE_FILENAME)
+                _atomic_write(sig_dest, sig_bytes)
+                result.written.append(SIGNATURE_FILENAME)
+                result.signed = True
+        except BaseException:
+            problems: list[str] = []
+            for action in reversed(undo):
+                try:
+                    action()
+                except Exception as err:  # keep undoing the rest, then say what stayed
+                    problems.append(str(err))
+            if problems:
+                print(
+                    "store-add: could not put everything back: " + "; ".join(problems), file=sys.stderr
+                )
+            raise
+
+        result.deleted, result.leftover = _delete_unreferenced_files(store_dir, delete_candidates, keep)
+        return result
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _print_git_next_steps(store_dir: str, message: str, result: PublishResult) -> None:
+    paths = sorted(set(result.written) | set(result.deleted))
+    git = ["git", "-C", store_dir]
+    print("\nNext steps (never pushed automatically; review and run manually):")
+    print(f"  {shlex.join(git + ['status'])}")
+    print(f"  {shlex.join(git + ['add', '--'] + paths)}")
+    print(f"  {shlex.join(git + ['commit', '-m', message])}")
+    print(f"  {shlex.join(git + ['push'])}")
+    if not result.signed:
+        sig_state = "is stale" if os.path.exists(os.path.join(store_dir, SIGNATURE_FILENAME)) else "is missing"
+        print(
+            f"\nWARNING: {SIGNATURE_FILENAME} {sig_state}: it was not made for this {CATALOG_FILENAME} "
+            "(--no-sign). The app refuses an unsigned catalog; run again without --no-sign "
+            "before you commit."
+        )
+    if result.leftover:
+        print(
+            "\nWARNING: these files are no longer used but could not be deleted; remove them by hand: "
+            + ", ".join(result.leftover),
+            file=sys.stderr,
+        )
+
+
+def _infer_asset_entry(store_dir: str, item_id: str, src_path: str, role: str) -> tuple[dict[str, Any], str, bytes]:
+    if not os.path.isfile(src_path):
+        raise ValidationError(f"asset file not found: {src_path}")
+    data = _read_bytes(src_path, MAX_ASSET_BYTES, f'asset "{src_path}"')
+    if not (1 <= len(data) <= MAX_ASSET_BYTES):
+        raise ValidationError(f'asset "{src_path}" is {len(data)} bytes; must be 1..={MAX_ASSET_BYTES}')
+    mime = sniff_asset_mime(data)
+    if mime is None:
+        raise ValidationError(
+            f'asset "{src_path}": unsupported or disguised file (must be real PNG, JPEG, WebP, GIF, MP3, OGG, or WAV)'
+        )
+    ext = os.path.splitext(src_path)[1].lower()
+    expected_from_ext = EXT_TO_ASSET_MIME.get(ext)
+    if expected_from_ext and expected_from_ext != mime:
+        raise ValidationError(
+            f'asset "{src_path}": extension "{ext}" expects {expected_from_ext}, but bytes are {mime}'
+        )
+    base_name = os.path.basename(src_path)
+    check_plain_text("asset.name", base_name, 64, False)
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "-", base_name)
+    rel_url = f"assets/{item_id}-{safe_base}"
+    if not is_relative_catalog_path(rel_url):
+        raise ValidationError(f'asset target path "{rel_url}" contains invalid characters')
+    _resolve_inside(store_dir, rel_url, "asset.url")
+    entry = {
+        "name": base_name,
+        "role": role,
+        "url": rel_url,
+        "sha256": sha256_bytes(data),
+        "size": len(data),
+        "mime": mime,
+    }
+    return entry, rel_url, data
+
+
+def _package_rel_url(item_id: str, version: str, fmt: str) -> str:
+    """`packages/<id>-<version>.<fmt>`. A version's `+build` can't sit in a catalog path, so `+`
+    becomes `_`, which no version contains (so two versions never share a file name)."""
+    return f"packages/{item_id}-{version.replace('+', '_')}.{fmt}"
+
+
+def _plan_writes(
+    store_dir: str, other_items: list[dict[str, Any]], candidates: list[tuple[str, bytes]]
+) -> dict[str, bytes]:
+    """The files to write, after every destination has been checked, before anything is written.
+
+    Two files may share a destination only when their bytes are identical (then it is one file).
+    Paths that differ only by letter case count as the same place (macOS and Windows). A
+    destination that another item's catalog entry already uses must hold the same bytes.
+    """
+    taken: dict[str, str] = {p.casefold(): p for p in _referenced_local_paths(other_items)}
+    seen: dict[str, tuple[str, bytes]] = {}
+    to_write: dict[str, bytes] = {}
+    for rel, data in candidates:
+        key = rel.casefold()
+        if key in seen:
+            first_rel, first_data = seen[key]
+            if first_rel != rel or first_data != data:
+                raise ValidationError(
+                    f'"{rel}" and "{first_rel}" would be saved at the same place with different content; '
+                    "rename one of the files"
+                )
+            continue
+        seen[key] = (rel, data)
+        if key in taken:
+            other = taken[key]
+            dest = _resolve_inside(store_dir, other, "asset.url")
+            same = other == rel and _file_has_bytes(dest, data)
+            if not same:
+                raise ValidationError(
+                    f'"{rel}" is already used by another item ("{other}") with different content; '
+                    "rename the file or the id"
+                )
+            continue  # the same bytes are already in the store: reuse that file
+        to_write[rel] = data
+    return to_write
+
+
+def _referenced_local_paths(items: list[dict[str, Any]]) -> set[str]:
+    paths: set[str] = set()
+    for it in items:
+        pkg_url = it.get("package", {}).get("url")
+        if isinstance(pkg_url, str) and is_relative_catalog_path(pkg_url):
+            paths.add(pkg_url)
+        for asset in it.get("assets", []):
+            aurl = asset.get("url")
+            if isinstance(aurl, str) and is_relative_catalog_path(aurl):
+                paths.add(aurl)
+    return paths
+
+
+def _delete_unreferenced_files(
+    store_dir: str, candidates: set[str], still_referenced: set[str]
+) -> tuple[list[str], list[str]]:
+    """Removes files no item uses any more → (deleted, failed). Only the directory entry is
+    removed (`os.remove`), and a path any remaining item uses, in any letter case, is kept."""
+    deleted: list[str] = []
+    failed: list[str] = []
+    kept = {p.casefold() for p in still_referenced}
+    for rel in sorted(candidates):
+        if rel in still_referenced or rel.casefold() in kept:
+            continue
+        try:
+            target = _resolve_inside(store_dir, rel, "cleanup path")
+            if os.path.isfile(target):
+                os.remove(target)
+                deleted.append(rel)
+        except (OSError, ValidationError):
+            failed.append(rel)
+    return deleted, failed
+
+
+def _parse_tags(raw_tags: list[str] | None) -> list[str]:
+    if not raw_tags:
+        return []
+    out: list[str] = []
+    for chunk in raw_tags:
+        for part in chunk.split(","):
+            t = part.strip()
+            if t:
+                out.append(t)
+    return out
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    _, cat = _load_catalog(args.repo)
+    validate_catalog(cat, store_dir=args.repo, verify_disk_files=True)
+    creators = cat["creators"]
+    items = cat["items"]
+    print(f"Store catalog v{cat['version']} (generated_at={cat['generated_at']})")
+    print(f"Creators ({len(creators)}): {', '.join(c['id'] for c in creators) or '(none)'}")
+    print(f"Items ({len(items)}):")
+    for it in items:
+        flags = []
+        if it.get("featured"):
+            flags.append("featured")
+        if it.get("sandboxed"):
+            flags.append("sandboxed")
+        if it.get("min_app_version"):
+            flags.append(f"min_app>={it['min_app_version']}")
+        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        tags_str = f" tags={','.join(it.get('tags', []))}" if it.get("tags") else ""
+        print(
+            f"  - {it['id']} v{it['version']} ({it['kind']}/{it['package']['format']}, "
+            f"{it['package']['size']} B, creator={it['creator_id']}){flag_str}{tags_str}: {it['title']}"
+        )
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    store_dir = args.repo
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+
+    pack_path = args.pack
+    if not os.path.isfile(pack_path):
+        raise ValidationError(f"pack file not found: {pack_path}")
+    ext = os.path.splitext(pack_path)[1].lower()
+    if ext not in (".ferrodesign", ".ferroalert"):
+        raise ValidationError(f'unsupported pack extension "{ext}" (expected .ferrodesign or .ferroalert)')
+
+    pkg_format = "ferrodesign" if ext == ".ferrodesign" else "ferroalert"
+    pack_bytes = _read_bytes(pack_path, max_package_size_for_format(pkg_format), f'pack "{pack_path}"')
+
+    inferred_design: dict[str, Any] | None = None
+    inferred_alert_events: list[str] = []
+    inferred_layers_hint: int | None = None
+    inferred_style = "minimal"
+    inferred_motion = "smooth"
+    inferred_kind = args.kind
+
+    if pkg_format == "ferrodesign":
+        manifest, designs = inspect_design_archive(pack_bytes)
+        m_kind = manifest.get("kind")
+        if inferred_kind is None:
+            if m_kind == "scene":
+                inferred_kind = "overlay"
+            elif m_kind in ("theme", "alert", "widget", "overlay"):
+                inferred_kind = m_kind
+            else:
+                raise ValidationError(
+                    f"could not determine item kind from .ferrodesign manifest kind={m_kind!r}; pass --kind"
+                )
+        first_design = designs[0]
+        tags_obj = first_design.get("tags") or {}
+        if tags_obj.get("style") in STYLE_TAGS:
+            inferred_style = tags_obj["style"]
+        if tags_obj.get("motion") in MOTION_TAGS:
+            inferred_motion = tags_obj["motion"]
+        inferred_design = first_design
+        if first_design.get("kind") == "alert":
+            inferred_layers_hint = len((first_design.get("content") or {}).get("variations") or []) or None
+        elif first_design.get("kind") == "theme":
+            scenes = (first_design.get("content") or {}).get("scenes") or []
+            inferred_layers_hint = sum(len(s.get("layers") or []) for s in scenes if isinstance(s, dict)) or None
+        elif first_design.get("kind") == "scene":
+            inferred_layers_hint = len((first_design.get("content") or {}).get("layers") or []) or None
+        elif first_design.get("kind") == "widget":
+            inferred_layers_hint = 1
+    else:
+        bundle = inspect_alert_bundle(pack_bytes)
+        if inferred_kind is None:
+            inferred_kind = "alert"
+        elif inferred_kind != "alert":
+            raise ValidationError(f'kind "{inferred_kind}" cannot use package format "ferroalert"')
+        inferred_alert_events = list(bundle["events"])
+        inferred_layers_hint = len(bundle["variations"])
+
+    if not good_store_id(args.id):
+        raise ValidationError(f'item id "{args.id}": invalid format (3-80 lowercase letters, digits, ., _, -)')
+
+    existing = next((it for it in cat["items"] if it.get("id") == args.id), None)
+
+    title = args.title if args.title is not None else (existing.get("title") if existing else None)
+    summary = args.summary if args.summary is not None else (existing.get("summary") if existing else None)
+    version = args.version if args.version is not None else (existing.get("version") if existing else None)
+    if title is None:
+        raise ValidationError("--title is required when adding a new pack")
+    if summary is None:
+        raise ValidationError("--summary is required when adding a new pack")
+    if version is None:
+        raise ValidationError("--version is required when adding a new pack")
+
+    creator_id = args.creator
+    if creator_id is None:
+        if existing is not None:
+            creator_id = existing["creator_id"]
+        elif any(c.get("id") == "ferrocast" for c in cat["creators"]):
+            creator_id = "ferrocast"
+        else:
+            raise ValidationError("--creator is required (no default 'ferrocast' creator in catalog)")
+
+    license_str = (
+        args.license if args.license is not None else (existing.get("license") if existing else "CC-BY-4.0")
+    )
+    tags = _parse_tags(args.tags) if args.tags is not None else list(existing.get("tags", [])) if existing else []
+    featured = (
+        args.featured
+        if args.featured is not None
+        else (bool(existing.get("featured", False)) if existing else False)
+    )
+    if args.sandboxed is not None:
+        sandboxed = bool(args.sandboxed)
+    elif existing is not None and pkg_format == existing.get("package", {}).get("format"):
+        sandboxed = bool(existing.get("sandboxed", False))
+    else:
+        sandboxed = pkg_format == "ferroalert"
+
+    min_app_version = (
+        args.min_app_version
+        if args.min_app_version is not None
+        else (existing.get("min_app_version") if existing else None)
+    )
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+    created_at = int(existing.get("created_at", next_generated_at)) if existing else next_generated_at
+
+    pkg_rel_url = _package_rel_url(args.id, str(version), pkg_format)
+    if not is_relative_catalog_path(pkg_rel_url):
+        raise ValidationError(f'package path "{pkg_rel_url}" contains disallowed characters')
+    _resolve_inside(store_dir, pkg_rel_url, "package.url")
+
+    new_assets: list[dict[str, Any]] = []
+    pending_asset_writes: list[tuple[str, bytes]] = []
+    if args.preview is not None or args.media is not None:
+        for p in args.preview or []:
+            entry, rel, raw = _infer_asset_entry(store_dir, args.id, p, "preview")
+            new_assets.append(entry)
+            pending_asset_writes.append((rel, raw))
+        for m in args.media or []:
+            entry, rel, raw = _infer_asset_entry(store_dir, args.id, m, "media")
+            new_assets.append(entry)
+            pending_asset_writes.append((rel, raw))
+    elif existing is not None:
+        new_assets = list(existing.get("assets", []))
+
+    existing_preview = (existing.get("preview") or {}) if existing else {}
+    palette = (
+        list(args.palette)
+        if args.palette is not None
+        else (list(existing_preview.get("palette")) if existing_preview.get("palette") else ["#101216", "#33d4ff", "#ffa424"])
+    )
+    style = args.style if args.style is not None else existing_preview.get("style", inferred_style)
+    motion = args.motion if args.motion is not None else existing_preview.get("motion", inferred_motion)
+    headline = args.headline if args.headline is not None else existing_preview.get("headline", title)
+    subline = args.subline if args.subline is not None else existing_preview.get("subline", summary[:120])
+
+    preview_obj: dict[str, Any] = {
+        "palette": palette,
+        "style": style,
+        "motion": motion,
+    }
+    if headline is not None:
+        preview_obj["headline"] = headline
+    if subline is not None:
+        preview_obj["subline"] = subline
+    layers_hint = existing_preview.get("layers_hint") if inferred_layers_hint is None else inferred_layers_hint
+    if layers_hint is not None:
+        preview_obj["layers_hint"] = layers_hint
+    if inferred_design is not None:
+        preview_obj["design"] = inferred_design
+    elif pkg_format == "ferrodesign" and existing_preview.get("design") is not None:
+        preview_obj["design"] = existing_preview["design"]
+
+    stats = (
+        dict(existing.get("stats"))
+        if existing and isinstance(existing.get("stats"), dict)
+        else {"installs": 0, "rating_avg": 0.0, "rating_count": 0}
+    )
+
+    new_item: dict[str, Any] = {
+        "id": args.id,
+        "kind": inferred_kind,
+        "title": title,
+        "summary": summary,
+        "version": version,
+        "creator_id": creator_id,
+        "tags": tags,
+        "license": license_str,
+        "sandboxed": sandboxed,
+        "featured": featured,
+        "created_at": created_at,
+        "updated_at": next_generated_at,
+        "package": {
+            "format": pkg_format,
+            "url": pkg_rel_url,
+            "sha256": sha256_bytes(pack_bytes),
+            "size": len(pack_bytes),
+        },
+        "assets": new_assets,
+        "stats": stats,
+        "preview": preview_obj,
+    }
+    if inferred_alert_events:
+        new_item["alert_events"] = inferred_alert_events
+    elif inferred_kind == "alert" and existing and existing.get("alert_events"):
+        new_item["alert_events"] = existing["alert_events"]
+    if min_app_version:
+        new_item["min_app_version"] = min_app_version
+
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_items = [it for it in cat["items"] if it.get("id") != args.id] + [new_item]
+    next_items.sort(key=lambda it: (not bool(it.get("featured", False)), str(it.get("title", "")).lower()))
+    next_cat["items"] = next_items
+
+    # Everything is checked in memory first: nothing is written until it all passes.
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+    # Where each file would go, checked against every other item and against each other.
+    other_items = [it for it in cat["items"] if it.get("id") != args.id]
+    writes = _plan_writes(store_dir, other_items, [(pkg_rel_url, pack_bytes), *pending_asset_writes])
+
+    # Old files of an updated item go once the new catalog is safely in place.
+    old_refs = _referenced_local_paths([existing]) if existing is not None else set()
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        writes,
+        old_refs,
+        _referenced_local_paths(next_items),
+    )
+    action = "update" if existing else "add"
+    print(f"{'updated' if existing else 'added'} {args.id} v{version}: {pkg_rel_url} ({len(pack_bytes)} bytes)")
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: {action} {args.id} {version}", result)
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    store_dir = args.repo
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+
+    if not good_store_id(args.id):
+        raise ValidationError(f'item id "{args.id}": invalid format')
+
+    target = next((it for it in cat["items"] if it.get("id") == args.id), None)
+    if target is None:
+        raise ValidationError(f'item "{args.id}" not found in {CATALOG_FILENAME}')
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+    remaining = [it for it in cat["items"] if it.get("id") != args.id]
+
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_cat["items"] = remaining
+
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        {},
+        _referenced_local_paths([target]),
+        _referenced_local_paths(remaining),
+    )
+    print(f"removed {args.id} (deleted {len(result.deleted)} file(s): {', '.join(result.deleted) or 'none'})")
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: remove {args.id}", result)
+
+
+def _add_common_flags(parser: argparse.ArgumentParser, use_suppress: bool = False) -> None:
+    d_repo = argparse.SUPPRESS if use_suppress else DEFAULT_STORE_DIR
+    d_key = argparse.SUPPRESS if use_suppress else DEFAULT_KEY_PATH
+    d_nosign = argparse.SUPPRESS if use_suppress else False
+    parser.add_argument(
+        "--repo",
+        default=d_repo,
+        help=f"path to ferrocast-store clone (default: {DEFAULT_STORE_DIR})",
+    )
+    parser.add_argument(
+        "--key",
+        default=d_key,
+        help=f"signing key path (default: {DEFAULT_KEY_PATH})",
+    )
+    parser.add_argument(
+        "--no-sign",
+        action="store_true",
+        default=d_nosign,
+        help="validate and write store-catalog.json without running cargo tauri signer",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Manage and sign Ferrocast Theme Store packages (store-catalog.json).",
+    )
+    _add_common_flags(ap, use_suppress=False)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="Add or update a pack in store-catalog.json")
+    _add_common_flags(p_add, use_suppress=True)
+    p_add.add_argument("pack", help="Path to .ferrodesign or .ferroalert file")
+    p_add.add_argument("--id", required=True, help="Pack slug id (3-80 chars: a-z0-9._-)")
+    p_add.add_argument("--title", help="Display title (1-60 chars; required on add)")
+    p_add.add_argument("--summary", help="Short summary (1-200 chars; required on add)")
+    p_add.add_argument("--version", help="Pack version (e.g. 1.0.0; required on add)")
+    p_add.add_argument("--kind", choices=("theme", "alert", "widget", "overlay"), help="Item category")
+    p_add.add_argument("--creator", help="Creator id in store-catalog.json (defaults to existing or 'ferrocast')")
+    p_add.add_argument("--license", dest="license", help="SPDX / short license (default CC-BY-4.0)")
+    p_add.add_argument("--tags", nargs="*", help="Up to 8 lowercase tags (space or comma separated)")
+    p_add.add_argument("--preview", nargs="*", help="Preview image path(s) to copy into assets/")
+    p_add.add_argument("--media", nargs="*", help="Companion media asset path(s) to copy into assets/")
+    p_add.add_argument("--palette", nargs=3, metavar=("BG", "ARC", "ACCENT"), help="3 hex/transparent preview colours")
+    p_add.add_argument("--style", choices=STYLE_TAGS, help="Preview style tag")
+    p_add.add_argument("--motion", choices=MOTION_TAGS, help="Preview motion tag")
+    p_add.add_argument("--headline", help="Optional preview card headline (<=80 chars)")
+    p_add.add_argument("--subline", help="Optional preview card subline (<=120 chars)")
+    p_add.add_argument("--featured", action=argparse.BooleanOptionalAction, default=None, help="Mark item featured")
+    p_add.add_argument(
+        "--sandboxed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Mark item sandboxed (defaults true for .ferroalert)",
+    )
+    p_add.add_argument("--min-app-version", help="Minimum compatible Ferrocast version (e.g. 4.0.0)")
+
+    p_rm = sub.add_parser("remove", help="Remove a pack by id and delete its local files")
+    _add_common_flags(p_rm, use_suppress=True)
+    p_rm.add_argument("id", help="Pack id to remove")
+
+    p_ls = sub.add_parser("list", help="Validate store-catalog.json and list packs")
+    _add_common_flags(p_ls, use_suppress=True)
+    _ = p_ls
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        if args.command == "add":
+            with _store_lock(args.repo):
+                cmd_add(args)
+        elif args.command == "remove":
+            with _store_lock(args.repo):
+                cmd_remove(args)
+        elif args.command == "list":
+            cmd_list(args)
+        else:
+            raise ValidationError(f"unknown command: {args.command}")
+    except (ValidationError, OSError) as err:
+        print(f"store-add: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
