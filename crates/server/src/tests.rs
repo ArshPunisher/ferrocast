@@ -250,7 +250,7 @@ async fn copying_an_overlay_scales_its_widgets_and_gets_its_own_url() {
     assert_eq!(same["widgets"], src["widgets"]);
     assert_ne!(same["id"], src["id"]);
     assert_ne!(same["url"], src["url"], "a copy never shares the secret URL");
-    // Half the size: every box halves, the settings stay.
+    // Half the size: every box halves and the text size halves with it (to the chat's floor).
     let half: Value = r
         .post(
             "/api/v1/overlays",
@@ -268,12 +268,17 @@ async fn copying_an_overlay_scales_its_widgets_and_gets_its_own_url() {
         (chat["x"].as_i64(), chat["y"].as_i64(), chat["w"].as_i64(), chat["h"].as_i64()),
         (Some(20), Some(280), Some(260), Some(240))
     );
-    assert_eq!(chat["config"], src["widgets"][1]["config"]);
+    assert_eq!(chat["config"]["font_size"], json!(10));
+    let mut rest = chat["config"].clone();
+    rest["font_size"] = src["widgets"][1]["config"]["font_size"].clone();
+    assert_eq!(rest, src["widgets"][1]["config"], "only the text size changes");
     // Vertical: the copy still fits its canvas (the engine would refuse it otherwise).
     let tall = r
         .post("/api/v1/overlays", json!({ "name": "Tall", "copy_from_id": src_id, "width": 1080, "height": 1920 }))
         .await;
     assert_eq!(tall.status(), StatusCode::CREATED);
+    let tall: Value = tall.json().await.unwrap();
+    assert_eq!(tall["widgets"][1]["config"]["font_size"], json!(11), "20 px x min(0.5625, 1.78)");
     // The source is untouched.
     let after: Value = r.get(&format!("/api/v1/overlays/{src_id}")).await.json().await.unwrap();
     assert_eq!(after["widgets"], src["widgets"]);

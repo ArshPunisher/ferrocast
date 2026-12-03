@@ -555,10 +555,18 @@ pub fn preset_widgets_for(preset: Preset, width: i32, height: i32) -> Vec<Widget
     scale_widgets(&preset_widgets(preset), (1920, 1080), (width, height))
 }
 
-/// Moves and resizes widgets from a `from` canvas to a `to` canvas, each axis in proportion.
-/// Both edges are scaled and rounded, so neighbours that touched still touch; a widget keeps at
-/// least 1 px and always stays inside the new canvas. Only the box changes: text sizes and other
-/// settings in `config` stay as they are. An empty `from` canvas returns the widgets unchanged.
+/// Moves and resizes widgets from a `from` canvas to a `to` canvas.
+///
+/// The box scales on each axis in proportion. Both edges are scaled and rounded, so neighbours
+/// that touched still touch; a widget keeps at least 1 px and always stays inside the new canvas.
+/// Pictures keep their shape: an `image`, `video`, `webcam` or `brand` layer is not stretched
+/// with the canvas but fitted inside its scaled box at its own proportions and centred in it (a
+/// layer that covers the whole source canvas is a background and still fills it). Text sizes
+/// (`font_size`, a text layer's `size`, a music layer's `title_size`, a widget style's
+/// `font_size`, the emote wall's `size`) scale by the smaller of the two axis factors, kept
+/// inside the range each allows; a size the config doesn't set stays unset. Everything else in
+/// `config` stays as it is. An empty `from` canvas, or the same canvas, returns the widgets
+/// unchanged.
 pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Vec<Widget> {
     if from.0 <= 0 || from.1 <= 0 || to.0 <= 0 || to.1 <= 0 || from == to {
         return widgets.to_vec();
@@ -570,14 +578,73 @@ pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Ve
         let b = edge(i64::from(start) + i64::from(len)).clamp(a + 1, i64::from(to));
         (a as i32, (b - a) as i32)
     };
+    let factor = (f64::from(to.0) / f64::from(from.0)).min(f64::from(to.1) / f64::from(from.1));
     widgets
         .iter()
         .map(|w| {
-            let (x, nw) = axis(w.x, w.w, from.0, to.0);
-            let (y, nh) = axis(w.y, w.h, from.1, to.1);
-            Widget { x, y, w: nw, h: nh, ..w.clone() }
+            let (mut x, mut nw) = axis(w.x, w.w, from.0, to.0);
+            let (mut y, mut nh) = axis(w.y, w.h, from.1, to.1);
+            if keeps_its_shape(w, from) && w.w > 0 && w.h > 0 {
+                // The largest box of the original proportions that fits the scaled one.
+                let (fw, fh) = if i64::from(nw) * i64::from(w.h) <= i64::from(nh) * i64::from(w.w) {
+                    (nw, ((i64::from(nw) * i64::from(w.h) + i64::from(w.w) / 2) / i64::from(w.w)).max(1) as i32)
+                } else {
+                    ((((i64::from(nh) * i64::from(w.w)) + i64::from(w.h) / 2) / i64::from(w.h)).max(1) as i32, nh)
+                };
+                x += (nw - fw) / 2;
+                y += (nh - fh) / 2;
+                (nw, nh) = (fw, fh);
+            }
+            let mut out = Widget { x, y, w: nw, h: nh, ..w.clone() };
+            scale_text_sizes(&mut out, factor);
+            out
         })
         .collect()
+}
+
+/// A picture-like layer that isn't a full-canvas background.
+fn keeps_its_shape(w: &Widget, from: (i32, i32)) -> bool {
+    if w.kind != WidgetKind::Layer {
+        return false;
+    }
+    let picture = matches!(w.config.get("type").and_then(Value::as_str), Some("image" | "video" | "webcam" | "brand"));
+    let background = i64::from(w.w) * 100 >= i64::from(from.0) * 95 && i64::from(w.h) * 100 >= i64::from(from.1) * 95;
+    picture && !background
+}
+
+/// Scales the text sizes in a widget's config by `factor`, inside the range each allows.
+fn scale_text_sizes(w: &mut Widget, factor: f64) {
+    let layer_type = w.config.get("type").and_then(Value::as_str).map(str::to_owned);
+    let top: Option<(&str, f64, f64)> = match (w.kind, layer_type.as_deref()) {
+        (WidgetKind::Layer, Some("text")) => Some(("size", 6.0, 400.0)),
+        (WidgetKind::Layer, Some("music")) => Some(("title_size", 8.0, 160.0)),
+        (WidgetKind::Chat, _) => Some(("font_size", 10.0, 72.0)),
+        (WidgetKind::ChatHighlight, _) => Some(("font_size", 14.0, 48.0)),
+        (WidgetKind::EmoteWall, _) => Some(("size", 24.0, 128.0)),
+        (WidgetKind::Layer, _) => None,
+        _ => Some(("font_size", 8.0, 120.0)),
+    };
+    let Some(config) = w.config.as_object_mut() else { return };
+    if let Some((key, lo, hi)) = top {
+        scale_number(config, key, factor, lo, hi);
+    }
+    if let Some(style) = config.get_mut("style").and_then(Value::as_object_mut) {
+        scale_number(style, "font_size", factor, 8.0, 120.0);
+    }
+}
+
+/// `obj[key] = clamp(obj[key] × factor)` for a number that is there; a whole number stays whole.
+fn scale_number(obj: &mut serde_json::Map<String, Value>, key: &str, factor: f64, lo: f64, hi: f64) {
+    let Some(v) = obj.get(key).filter(|v| v.is_number()) else { return };
+    let Some(n) = v.as_f64() else { return };
+    let scaled = (n * factor).clamp(lo, hi);
+    // Leave a size that was already outside the range alone rather than pull it in.
+    if n < lo || n > hi {
+        return;
+    }
+    let out =
+        if v.is_u64() || v.is_i64() { json!(scaled.round() as i64) } else { json!((scaled * 10.0).round() / 10.0) };
+    obj.insert(key.to_string(), out);
 }
 
 /// A new overlay's draft (`id`, `token` and time are set when it is saved): a copy of `source`
@@ -963,7 +1030,11 @@ mod tests {
         };
         let half = scale_widgets(std::slice::from_ref(&chat), (1920, 1080), (960, 540));
         assert_eq!((half[0].x, half[0].y, half[0].w, half[0].h), (20, 280, 260, 240));
-        assert_eq!(half[0].config, chat.config, "text size is not scaled");
+        assert_eq!(
+            half[0].config,
+            json!({ "font_size": 10 }),
+            "text scales by the same factor, down to the chat's floor"
+        );
         assert_eq!((half[0].rotation, half[0].opacity, half[0].locked), (15.0, 0.5, true));
         let same = scale_widgets(std::slice::from_ref(&chat), (1920, 1080), (1920, 1080));
         assert_eq!(same, vec![chat.clone()]);
@@ -974,6 +1045,86 @@ mod tests {
         assert_eq!(s[0].x + s[0].w, s[1].x);
         // No canvas to scale from: unchanged, not a divide by zero.
         assert_eq!(scale_widgets(std::slice::from_ref(&chat), (0, 0), (960, 540)), vec![chat]);
+    }
+
+    fn layer(id: &str, b: (i32, i32, i32, i32), config: Value) -> Widget {
+        Widget::new(id, WidgetKind::Layer, b, config)
+    }
+
+    #[test]
+    fn a_picture_keeps_its_shape_when_the_canvas_changes_shape() {
+        // A square logo in the corner of 1920x1080 on a 1080x1920 canvas: the box is 90x284
+        // when each axis scales on its own; the logo must stay square, centred in that box.
+        let logo = layer("logo", (1700, 900, 160, 160), json!({ "type": "image", "media": "m1" }));
+        let cam = layer("cam", (40, 700, 640, 360), json!({ "type": "webcam" }));
+        let clip = layer("clip", (100, 100, 480, 270), json!({ "type": "video", "media": "m2" }));
+        let mark = layer("mark", (1800, 20, 100, 100), json!({ "type": "brand" }));
+        let out = scale_widgets(&[logo, cam, clip, mark], (1920, 1080), (1080, 1920));
+        let ratio = |w: &Widget| f64::from(w.w) / f64::from(w.h);
+        assert_eq!((out[0].w, out[0].h), (90, 90));
+        // Centred in the scaled box: x 956..1046, y 1600..1884.
+        assert_eq!((out[0].x, out[0].y), (956, 1697));
+        for (w, r) in [(&out[1], 16.0 / 9.0), (&out[2], 16.0 / 9.0), (&out[3], 1.0)] {
+            assert!((ratio(w) - r).abs() < 0.03, "{} is {}x{}", w.id, w.w, w.h);
+        }
+        // Still inside the canvas.
+        for w in &out {
+            assert!(w.x >= 0 && w.y >= 0 && w.x + w.w <= 1080 && w.y + w.h <= 1920, "{}", w.id);
+        }
+        // Same shape of canvas (uniform scale): the box is exactly the scaled box.
+        let up = scale_widgets(
+            &[layer("l", (1700, 900, 160, 160), json!({ "type": "image", "media": "m1" }))],
+            (1920, 1080),
+            (3840, 2160),
+        );
+        assert_eq!((up[0].x, up[0].y, up[0].w, up[0].h), (3400, 1800, 320, 320));
+    }
+
+    #[test]
+    fn shapes_frames_and_full_canvas_pictures_still_fill_their_box() {
+        let bg = layer("bg", (0, 0, 1920, 1080), json!({ "type": "image", "media": "m1", "fit": "cover" }));
+        let shape = layer("s", (0, 900, 1920, 180), json!({ "type": "shape", "shape": "rect" }));
+        let out = scale_widgets(&[bg, shape], (1920, 1080), (1080, 1920));
+        assert_eq!(
+            (out[0].x, out[0].y, out[0].w, out[0].h),
+            (0, 0, 1080, 1920),
+            "a background still covers the canvas"
+        );
+        assert_eq!((out[1].x, out[1].y, out[1].w, out[1].h), (0, 1600, 1080, 320));
+    }
+
+    #[test]
+    fn text_sizes_scale_by_the_smaller_axis_factor_and_stay_valid() {
+        let text = layer("t", (40, 30, 700, 100), json!({ "type": "text", "text": "Hi", "size": 96 }));
+        let music = layer("m", (0, 0, 400, 200), json!({ "type": "music", "title_size": 28 }));
+        let chat = Widget::new("c", WidgetKind::Chat, (40, 560, 520, 480), json!({ "font_size": 20 }));
+        let hl = Widget::new("h", WidgetKind::ChatHighlight, (40, 800, 620, 220), json!({ "font_size": 24 }));
+        let emotes = Widget::new("e", WidgetKind::EmoteWall, (0, 0, 1920, 1080), json!({ "size": 56 }));
+        let styled = Widget::new("g", WidgetKind::Goal, (0, 0, 400, 100), json!({ "style": { "font_size": 22 } }));
+        let all = [text, music, chat, hl, emotes, styled];
+        // 1920x1080 -> 1080x1920: x factor 0.5625, y 1.7778; the smaller one, 0.5625, wins.
+        let v = scale_widgets(&all, (1920, 1080), (1080, 1920));
+        assert_eq!(v[0].config["size"], json!(54));
+        assert_eq!(v[1].config["title_size"], json!(16));
+        assert_eq!(v[2].config["font_size"], json!(11));
+        assert_eq!(v[3].config["font_size"], json!(14), "the highlight's own floor is 14");
+        assert_eq!(v[4].config["size"], json!(32));
+        assert_eq!(v[5].config["style"]["font_size"], json!(12));
+        // Bigger canvas: 2560x1440 is 4/3 on both axes.
+        let b = scale_widgets(&all, (1920, 1080), (2560, 1440));
+        assert_eq!(b[0].config["size"], json!(128));
+        assert_eq!(b[2].config["font_size"], json!(27));
+        // Everything stays valid at the extremes (the sizes are clamped to what validate allows).
+        for (w, h) in [(320, 180), (320, 4320), (7680, 180), (7680, 4320), (1080, 1920)] {
+            let mut o = overlay(vec![]);
+            (o.width, o.height) = (w, h);
+            o.widgets = scale_widgets(&all, (1920, 1080), (w, h));
+            assert_eq!(o.validate(), Ok(()), "{w}x{h}");
+        }
+        // No size in the config: none is made up. The same canvas changes nothing.
+        let none = Widget::new("n", WidgetKind::Chat, (0, 0, 100, 100), json!({ "theme": "molten" }));
+        assert_eq!(scale_widgets(std::slice::from_ref(&none), (1920, 1080), (1080, 1920))[0].config, none.config);
+        assert_eq!(scale_widgets(&all, (1920, 1080), (1920, 1080)), all.to_vec());
     }
 
     #[test]
