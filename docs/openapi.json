@@ -3182,6 +3182,17 @@
           "license": {
             "type": "string"
           },
+          "min_app_version": {
+            "description": "The oldest Ferrocast that can use the item; null means any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "needs_newer_app": {
+            "description": "This Ferrocast is older than `min_app_version`: the item is listed, but install and update answer 409 `store_needs_newer_app` until Ferrocast is updated.",
+            "type": "boolean"
+          },
           "package": {
             "properties": {
               "format": {
@@ -3366,7 +3377,9 @@
           "stats",
           "preview",
           "installed_version",
-          "update_available"
+          "update_available",
+          "min_app_version",
+          "needs_newer_app"
         ],
         "type": "object"
       },
@@ -25195,7 +25208,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer).",
+        "summary": "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_needs_newer_app` when the item asks for a newer Ferrocast.",
         "tags": [
           "Community Store"
         ],
@@ -25525,7 +25538,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Update an installed item to the catalog's newer version (PC only, at this computer).",
+        "summary": "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast.",
         "tags": [
           "Community Store"
         ],
