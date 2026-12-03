@@ -14,10 +14,6 @@ ignore = [
   # age uses for its error messages. Nothing parses TOML at run time. Revisit when age moves
   # off it.
   { id = "RUSTSEC-2026-0374", reason = "unmaintained, build-time only via age's i18n proc macro" },
-  # The emSign roots: webpki-roots 0.26.11 (tokio-tungstenite's feature) is a re-export of
-  # webpki-roots 1, which is 1.0.10 here with those roots removed. The advisory's version range
-  # still names 0.26. Revisit when tokio-tungstenite moves to webpki-roots 1.
-  { id = "RUSTSEC-2026-0381", reason = "0.26.11 only re-exports webpki-roots 1.0.10, which drops the emSign roots" },
   { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 bug needs a nightly build; we build on stable 1.99 with no AVX-512 backend" },
   # tract 0.21.4, held for DeepFilterNet (Strong noise removal; later 0.21s move to ndarray 0.16,
   # which it doesn't build with). The overflow is in tract-nnef's NNEF tensor reader on loading
