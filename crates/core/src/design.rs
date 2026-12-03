@@ -328,6 +328,11 @@ pub struct MediaSlot {
     /// A media id from the library, or `asset:<path>` for a file bundled with the app.
     #[serde(rename = "ref", default)]
     pub media_ref: Option<String>,
+    /// For a video: the Mac copy (an HEVC MP4 with alpha) that Safari and the Mac app's
+    /// webview play, because they drop the see-through part of a WebM. Same shape as a video
+    /// layer's `alt_media`. Older apps ignore it (they play the WebM, as before).
+    #[serde(rename = "alt_ref", default, skip_serializing_if = "Option::is_none")]
+    pub alt_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -967,6 +972,7 @@ impl Design {
                     .flat_map(|e| &e.variations)
                 {
                     push(v.look.media.media_ref.as_deref());
+                    push(v.look.media.alt_ref.as_deref());
                     push(v.look.sound.media_ref.as_deref());
                 }
             }
@@ -1015,6 +1021,7 @@ impl Design {
                     .flat_map(|e| &mut e.variations)
                 {
                     swap(&mut v.look.media.media_ref);
+                    swap(&mut v.look.media.alt_ref);
                     swap(&mut v.look.sound.media_ref);
                 }
             }
@@ -1149,6 +1156,12 @@ impl AlertLook {
                     media_ref(&format!("{path}.media.ref"), r)?;
                 }
             }
+        }
+        if let Some(r) = &self.media.alt_ref {
+            if self.media.kind != MediaKind::Video {
+                return Err(format!("{path}.media.alt_ref: a Mac copy is only for a video."));
+            }
+            media_ref(&format!("{path}.media.alt_ref"), r)?;
         }
         let o = &self.offsets;
         for (name, v) in [("text_x", o.text_x), ("text_y", o.text_y), ("media_x", o.media_x), ("media_y", o.media_y)] {
@@ -1489,7 +1502,7 @@ pub(crate) mod tests {
         AlertLook {
             frame: Frame::Plate,
             layout: Layout::Above,
-            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None },
+            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None },
             media_size: 150,
             offsets: Offsets::default(),
             title: title.into(),
@@ -1656,7 +1669,8 @@ pub(crate) mod tests {
         if let DesignContent::Alert(c) = &mut d.content {
             let l = &mut c.events.get_mut(&EventKey::Tip).unwrap().variations[0].look;
             l.title = "{name} tipped {amount}!".into();
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("asset:alerts/coin.png".into()) };
+            l.media =
+                MediaSlot { kind: MediaKind::Image, media_ref: Some("asset:alerts/coin.png".into()), alt_ref: None };
             l.sound = Sound { media_ref: Some("01hzsound".into()), builtin: BuiltinSound::Coin, volume: 55 };
             l.duration_ms = 999_999;
         }
@@ -1743,9 +1757,14 @@ pub(crate) mod tests {
         type Edit = Box<dyn Fn(&mut AlertLook)>;
         let cases: Vec<(Edit, &str)> = vec![
             (Box::new(|l| l.media_size = 9_000), "look.media_size"),
-            (Box::new(|l| l.media = MediaSlot { kind: MediaKind::Image, media_ref: None }), "look.media.ref"),
             (
-                Box::new(|l| l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("https://x".into()) }),
+                Box::new(|l| l.media = MediaSlot { kind: MediaKind::Image, media_ref: None, alt_ref: None }),
+                "look.media.ref",
+            ),
+            (
+                Box::new(|l| {
+                    l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("https://x".into()), alt_ref: None }
+                }),
                 "look.media.ref",
             ),
             (Box::new(|l| l.offsets.text_x = 401), "look.offsets.text_x"),
@@ -1966,9 +1985,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_alert_video_can_name_a_mac_copy_with_the_same_checks() {
+        // A see-through alert video comes as a WebM plus a Mac copy (HEVC with alpha), like a
+        // video layer's `alt_media`: the look keeps both, remaps both and checks both.
+        let mut d = with_tip_look(|l| {
+            l.media =
+                MediaSlot { kind: MediaKind::Video, media_ref: Some("webm1".into()), alt_ref: Some("mp41".into()) };
+        });
+        assert_eq!(d.validate(), Ok(()));
+        assert_eq!(d.media_ids(), vec!["webm1".to_string(), "mp41".to_string()]);
+        d.remap_media(&BTreeMap::from([
+            ("webm1".to_string(), "webm2".to_string()),
+            ("mp41".to_string(), "mp42".to_string()),
+        ]));
+        assert_eq!(d.media_ids(), vec!["webm2".to_string(), "mp42".to_string()]);
+        // It survives a save and load, and a bundled `asset:` copy is not a library id.
+        let back: Design = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
+        let bundled = with_tip_look(|l| {
+            l.media = MediaSlot {
+                kind: MediaKind::Video,
+                media_ref: Some("asset:alerts/a.webm".into()),
+                alt_ref: Some("asset:alerts/a.mp4".into()),
+            };
+        });
+        assert_eq!(bundled.validate(), Ok(()));
+        assert!(bundled.media_ids().is_empty());
+    }
+
+    #[test]
+    fn a_look_without_a_mac_copy_saves_exactly_as_before() {
+        let d = with_tip_look(|l| {
+            l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: None };
+        });
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("alt_ref"), "older apps must see the same file: {json}");
+        // A file written before the field existed still loads.
+        let back: Design = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn the_mac_copy_of_an_alert_is_only_for_a_video_and_must_be_a_library_file() {
+        type Edit = Box<dyn Fn(&mut AlertLook)>;
+        let cases: Vec<Edit> = vec![
+            Box::new(|l| {
+                l.media =
+                    MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: Some("../x".into()) }
+            }),
+            Box::new(|l| {
+                l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("i1".into()), alt_ref: Some("m1".into()) }
+            }),
+            Box::new(|l| l.media = MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: Some("m1".into()) }),
+        ];
+        for f in cases {
+            let m = err(&with_tip_look(f));
+            assert!(m.contains("look.media.alt_ref"), "{m}");
+        }
+    }
+
+    #[test]
     fn media_ids_and_remapping_skip_bundled_files() {
         let mut d = with_tip_look(|l| {
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()) };
+            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()), alt_ref: None };
             l.sound.media_ref = Some("asset:sounds/coin.mp3".into());
         });
         assert_eq!(d.media_ids(), vec!["old1".to_string()]);
@@ -2381,7 +2460,7 @@ pub(crate) mod tests {
         let mid = "m12345".to_string();
         if let DesignContent::Alert(a) = &mut d.content {
             let mut l = look("{name} on YouTube");
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()) };
+            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()), alt_ref: None };
             a.platform_events.insert(
                 Platform::Youtube,
                 BTreeMap::from([(
