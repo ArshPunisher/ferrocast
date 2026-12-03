@@ -231,7 +231,7 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
         "POST",
         "/overlays",
         "Alerts & Overlays",
-        "Create a new overlay browser source. Optional width and height (both or neither, 320x180 to 7680x4320; default 1920x1080) set its canvas size and scale a preset to it; optional copy_from_id copies another overlay's widgets, scaled to that size (404 overlay_not_found for an unknown id).",
+        "Create a new overlay browser source. Optional width and height (both or neither, 320x180 to 7680x4320; default 1920x1080) set its canvas size and scale a preset to it; optional copy_from_id copies another overlay's widgets, scaled to that size (pictures keep their proportions and text sizes scale with the canvas; 404 overlay_not_found for an unknown id).",
         None,
         None,
     ),
