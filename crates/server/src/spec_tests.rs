@@ -686,3 +686,13 @@ fn test_alert_request_lists_what_the_route_reads() {
     assert_eq!(sch["required"], json!(["kind"]));
     assert_eq!(sch["properties"]["platform"]["enum"], json!(["twitch", "youtube", "kick", "tips"]));
 }
+
+#[test]
+fn store_install_and_update_declare_the_409_for_an_item_that_needs_a_newer_app() {
+    let spec = spec::openapi();
+    for path in ["/api/v1/store/install", "/api/v1/store/update"] {
+        let r = &spec["paths"][path]["post"]["responses"]["409"];
+        assert!(r["description"].as_str().unwrap_or("").contains("store_needs_newer_app"), "{path}: {r}");
+        assert_eq!(r["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/ApiError", "{path}");
+    }
+}

@@ -2437,6 +2437,15 @@ fn build_openapi() -> Value {
                 );
             }
         }
+        if r.method == "POST" && matches!(r.rel_path, "/store/install" | "/store/update") {
+            responses.insert(
+                "409".into(),
+                json!({
+                    "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update).",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+        }
         if r.method == "PUT" && r.rel_path == "/designs/{id}" {
             responses.insert(
                 "409".into(),
