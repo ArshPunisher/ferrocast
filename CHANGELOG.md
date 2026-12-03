@@ -7,17 +7,48 @@ words. The Release workflow reads the section whose heading is the version being
 
 ## 4.0.0
 
-- **Alert designs and screens no longer lose edits made in another tab**: if you save a design from a
-  screen that is out of date (for example the Designer was open while the Alerts page split a rule per
-  platform), Ferrocast now refuses the save, keeps what you typed, and offers Reload, instead of silently
-  undoing the other change and making an alert stop showing.
-- **Test alerts**: the test button now takes Twitch, YouTube, Kick or Tips. Facebook is not offered
-  (it has no test alerts), and a tip test is sent as Tips. YouTube jewels now have a test alert too.
-- **Headless server**: stopping it with Ctrl+C or a service stop (SIGTERM) is a clean stop, so the next
-  start no longer opens in Safe Mode. "Start normally" on that screen works, and the dashboard no
-  longer asks it for Studio stats it cannot give.
-- **Overlay labels**: a label with no value yet (no latest follower) is hidden, instead of showing only
-  its words ("Latest:").
+A new overlay editor, video layers, a follower counter and alerts for each platform.
+
+- **New overlay editor**: layers on the left, the picture in the middle (align and zoom), settings on
+  the right. On a small window the side panels slide out.
+- **Add panel**: search widgets and layers, filter by kind, see each one in your theme's style, and
+  click once to add it.
+- **Video layers**: add a looping WebM or MP4 (up to 50 MB) with a poster picture, fit, speed,
+  volume, rounded corners and hue. For see-through video on a Mac, add an HEVC MP4 with alpha as the
+  "Mac copy".
+- **Moving text and new backgrounds**: 17 text motions for text and stream labels, a rolling
+  countdown, a slow drift for layers, and Confetti, Embers, Snow and Sparkles backgrounds.
+- **Follower and sub counter**: live totals from Twitch, YouTube and Kick in four looks, with a
+  rolling or popping number and an optional goal bar.
+- **Alerts for each platform**: set up Twitch, YouTube, Kick and Tips on their own, with "When" rules
+  and a drag-to-order list of looks. Your old alert rules are kept and split per platform.
+- **Test alerts**: **Test** shows the alert in the editor, **Send to stream** runs it live, and
+  **Clear queue** stops the ones waiting. Test alerts take Twitch, YouTube (Jewels too), Kick or
+  Tips. Facebook has none, and a tip test is sent as Tips.
+- **New overlay asks for its size first**: pick a size, type your own pixels, match your Studio
+  canvas, or copy an overlay you have and fit it to the new size.
+- **One Themes library**: Store, built-in and your own themes in one place. If the Store can't be
+  reached, built-in and your own themes still work.
+- **Smoother editing**: moving or resizing a picture or video no longer reloads it or restarts it.
+  Arrow keys move and resize a layer, Delete removes it, Cmd or Ctrl + Z undoes.
+- **Notes on each platform**: short tips in the counter and alert editors say what a platform can
+  and can't give.
+- **No lost edits across tabs**: if you save an alert or design from a screen that is out of date,
+  Ferrocast refuses the save, keeps what you typed, and offers Reload. Before, it could silently undo
+  the other change and an alert would stop showing.
+- **A file in use can't be deleted**: a file used by an alert, a design or an overlay layer now
+  says where it is used and stays, instead of leaving a broken picture.
+- **Alerts**: when two looks match with the same priority, the first one in your list wins.
+- **Overlay labels**: a label with no value yet (no latest follower) is hidden, instead of showing
+  only its words ("Latest:"). A hype train label no longer replays its text motion every second.
+- **Headless server**: stopping it with Ctrl+C or a service stop (SIGTERM) is a clean stop, so the
+  next start no longer opens in Safe Mode. "Start normally" on that screen works, and the dashboard
+  no longer asks it for Studio stats it cannot give.
+- **Screen readers**: Recap and History say they are loading.
+- **Good to know**: YouTube has no live new-subscriber event, so its alerts are for Members, gifted
+  Members, Super Chat, Super Stickers and Jewels. YouTube rounds big subscriber counts, lets channels
+  hide them, and has no paid-member total. Twitch sub counts need Affiliate or Partner. Kick followers
+  are the new follows Ferrocast saw since you connected. Facebook has chat only: no alerts.
 
 ## 3.8.6
 
