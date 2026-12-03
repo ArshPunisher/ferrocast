@@ -66,6 +66,16 @@ pub struct ClonedPlatformRule {
     pub sibling: Option<AlertRule>,
     pub updated_overlay_ids: Vec<String>,
     pub updated_design_ids: Vec<String>,
+    /// Every rule after the change, read in the same transaction (not part of the API answer): the
+    /// caller never has a saved split it cannot see because a second read failed.
+    #[serde(skip)]
+    pub rules: Vec<AlertRule>,
+}
+
+/// The rules in order, read inside a transaction.
+fn rules_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<AlertRule>> {
+    let mut st = tx.prepare("SELECT rule FROM alert_rules ORDER BY position, id")?;
+    Ok(st.query_map([], |r| super::from_json(0, r.get(0)?))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn append_rule_ids_to_alerts_config(config: &mut serde_json::Value, parent_id: &str, new_ids: &[&str]) -> bool {
@@ -152,13 +162,18 @@ fn next_platform_rule_id(
     Ok(crate::new_id())
 }
 
-fn split_rule_kinds(parent_kinds: &[String], override_rule: Option<&AlertRule>) -> (Vec<String>, Vec<String>) {
+fn split_rule_kinds(parent_kinds: &[String], override_rule: Option<&AlertRule>) -> Result<(Vec<String>, Vec<String>)> {
     let requested = override_rule.map(|r| r.kinds.as_slice()).unwrap_or(&[]);
-    let is_strict_subset = !requested.is_empty()
-        && requested.iter().all(|k| parent_kinds.contains(k))
-        && parent_kinds.iter().any(|k| !requested.contains(k));
+    // A request for a kind the rule no longer has (it was split by another screen since) would be
+    // saved onto the kinds that are left: refuse it instead.
+    if let Some(gone) = requested.iter().find(|k| !parent_kinds.contains(k)) {
+        return Err(StoreError::Conflict(format!(
+            "That alert rule no longer has the {gone} alert (it was changed in another screen). Reload and try again."
+        )));
+    }
+    let is_strict_subset = !requested.is_empty() && parent_kinds.iter().any(|k| !requested.contains(k));
     if !is_strict_subset {
-        return (parent_kinds.to_vec(), Vec::new());
+        return Ok((parent_kinds.to_vec(), Vec::new()));
     }
     let mut split = Vec::with_capacity(requested.len());
     for k in requested {
@@ -167,7 +182,7 @@ fn split_rule_kinds(parent_kinds: &[String], override_rule: Option<&AlertRule>) 
         }
     }
     let remaining = parent_kinds.iter().filter(|k| !split.contains(k)).cloned().collect();
-    (split, remaining)
+    Ok((split, remaining))
 }
 
 fn build_created_rule(
@@ -283,7 +298,7 @@ pub fn clone_for_platform(
             return Err(StoreError::Conflict(format!("{} doesn't have that kind of alert.", platform.label())));
         }
         let remaining_platforms: Vec<Platform> = covered.into_iter().filter(|p| *p != platform).collect();
-        let (split_kinds, remaining_kinds) = split_rule_kinds(&parent.kinds, override_rule.as_ref());
+        let (split_kinds, remaining_kinds) = split_rule_kinds(&parent.kinds, override_rule.as_ref())?;
 
         // Single-platform full-kind edit: update in place and keep the parent's id, overlays, and designs.
         if remaining_platforms.is_empty() && remaining_kinds.is_empty() {
@@ -308,6 +323,7 @@ pub fn clone_for_platform(
                 sibling: None,
                 updated_overlay_ids: Vec::new(),
                 updated_design_ids: Vec::new(),
+                rules: rules_in_tx(tx)?,
             });
         }
 
@@ -367,7 +383,8 @@ pub fn clone_for_platform(
         }
         let (updated_overlay_ids, updated_design_ids) = propagate_rule_ids(tx, parent_id, &new_ids, now)?;
 
-        Ok(ClonedPlatformRule { parent, created, sibling, updated_overlay_ids, updated_design_ids })
+        let rules = rules_in_tx(tx)?;
+        Ok(ClonedPlatformRule { parent, created, sibling, updated_overlay_ids, updated_design_ids, rules })
     })
 }
 
@@ -933,6 +950,8 @@ mod tests {
         let all_rules = list(&s).unwrap();
         let ids: Vec<&str> = all_rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["tw_combo", "tw_combo_twitch", "later_follow"]);
+        // The split hands back the rules it left behind, read in its own transaction.
+        assert_eq!(res.rules, all_rules);
 
         let tw_follow = ferrocast_core::sample::sample("follow", Platform::Twitch, Millis(1)).unwrap();
         let tw_raid = ferrocast_core::sample::sample("raid", Platform::Twitch, Millis(2)).unwrap();
@@ -950,6 +969,17 @@ mod tests {
         };
         let design_alerts = scene.layers.iter().find(|w| w.kind == WidgetKind::Alerts).unwrap();
         assert_eq!(design_alerts.config["rule_ids"], serde_json::json!(["tw_combo", "tw_combo_twitch"]));
+
+        // A stale screen replays "save Follow" on the parent, which now owns only Raid: refused,
+        // and the Follow title is not written onto Raid.
+        let mut replay = tw_combo.clone();
+        replay.kinds = vec!["follow".into()];
+        replay.variations[0].title = "stale follow title".into();
+        let err = clone_for_platform(&s, "tw_combo", Platform::Twitch, Some(replay)).unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err:?}");
+        assert!(err.to_string().contains("no longer has"), "{err}");
+        let after = list(&s).unwrap();
+        assert!(after.iter().all(|r| r.variations.iter().all(|v| v.title != "stale follow title")));
 
         // Editing the remaining single kind on that platform edits in place without adding ids.
         let mut raid_edit = res.parent.clone();

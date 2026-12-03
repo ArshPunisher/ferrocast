@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Unit tests for the upgrade test's own logic (no engine needed): the comparison, the mock relay and
 the checked-in fixture. Run: python3 -m unittest discover -s tools/upgrade-test"""
-import json, os, re, sys, unittest, urllib.request, zipfile
+import json, os, re, stat, sys, tempfile, time, unittest, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from compare import compare, KNOWN
+from compare import compare, KNOWN, relay_put_after, zip_media_sha256
 from mock_relay import MockRelay
-from fc386 import run_markers, RUN_MARKERS
+from fc386 import run_markers, RUN_MARKERS, Engine
 
 
 def snap(**kw):
@@ -53,17 +53,50 @@ class CompareTests(unittest.TestCase):
         r = compare({'x': 200}, {'x': '200'})
         self.assertEqual(r['changed'], [('/x', 200, '200')])
 
-    def test_known_differences_are_skipped_and_counted_only_for_their_cells(self):
+    def test_known_cells_are_checked_for_their_4_0_answer_not_skipped(self):
         want = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'twitch|tip|1': {'rule': 'tip'}}}
         got = {'match': {'facebook|tip|1': {'refused': 400}, 'twitch|tip|1': {'rule': 'other'}}}
         r = compare(want, got)
         self.assertEqual([c[0] for c in r['changed']], ['/match/twitch|tip|1/rule'])
-        self.assertEqual(r['known'], 2)  # `rule` missing + `refused` added
+        self.assertEqual(r['known'], 1)
         self.assertEqual(r['missing'] + r['added'], [])
         self.assertIn('/match/tips|tip|', KNOWN)
 
+    def test_a_known_cell_that_is_missing_or_wrong_still_fails(self):
+        want = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'tips|tip|1': {'refused': 400}, 'youtube|platform_gift|1': {'refused': 400}}}
+        # missing cell
+        r = compare(want, {'match': {'tips|tip|1': {'rule': 'tip'}, 'youtube|platform_gift|1': {'rule': 'x'}}})
+        self.assertEqual([m[0] for m in r['missing']], ['/match/facebook|tip|1'])
+        # the old answer (not the 4.0 one), an error and "no alert" are all failures
+        got = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'tips|tip|1': {'refused': 400}, 'youtube|platform_gift|1': {'no_alert': True}}}
+        r = compare(want, got)
+        self.assertEqual(sorted(c[0] for c in r['changed']),
+                         ['/match/facebook|tip|1', '/match/tips|tip|1', '/match/youtube|platform_gift|1'])
+        self.assertEqual(compare(want, {'match': {'facebook|tip|1': {'refused': 500}, 'tips|tip|1': {'rule': 'r'},
+                                                  'youtube|platform_gift|1': {'rule': 'r'}}})['changed'][0][0], '/match/facebook|tip|1')
+
     def test_notes_are_ignored(self):
         self.assertEqual(compare(snap(notes=['a']), snap(notes=['b']))['changed'], [])
+
+
+class UpgradeEvidenceTests(unittest.TestCase):
+    def test_the_tips_resave_must_reach_the_relay(self):
+        before = ['POST /v1/installs']
+        self.assertFalse(relay_put_after(before, before))
+        self.assertFalse(relay_put_after(before, before + ['GET /v1/link']))
+        self.assertTrue(relay_put_after(before, before + ['PUT /v1/tips/config']))
+        # An earlier PUT (before the re-save) does not count.
+        old = before + ['PUT /v1/tips/config']
+        self.assertFalse(relay_put_after(old, old))
+
+    def test_the_media_bytes_come_from_the_3_8_6_home_and_match_its_list(self):
+        got = zip_media_sha256(os.path.join(HERE, 'home-3.8.6.zip'))
+        want = json.load(open(os.path.join(HERE, 'expected.json')))
+        self.assertEqual(sorted(got), sorted(m['id'] for m in want['media']))
+        self.assertTrue(all(re.fullmatch(r'[0-9a-f]{64}', h) for h in got.values()))
+        # Lost or changed bytes are a difference to the comparison.
+        r = compare({'media_sha256': got}, {'media_sha256': {k: 'unreadable: 404' for k in got}})
+        self.assertEqual(len(r['changed']), len(got))
 
 
 class MockRelayTests(unittest.TestCase):
@@ -94,6 +127,47 @@ class MockRelayTests(unittest.TestCase):
             self.call('GET', '/v1/nothing')
         self.assertEqual(cm.exception.code, 404)
         self.assertEqual(self.relay.unexpected, ['GET /v1/nothing'])
+
+
+class EngineStartTests(unittest.TestCase):
+    """The engine helper against a fake engine (a script), so a start that goes wrong is seen to
+    clean up after itself."""
+
+    def fake(self, body):
+        d = tempfile.mkdtemp(prefix='fake-engine-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(d, ignore_errors=True))
+        path = os.path.join(d, 'engine.py')
+        open(path, 'w').write('#!%s\nimport os, sys, time\nopen(%r, "w").write(str(os.getpid()))\n%s' % (sys.executable, os.path.join(d, 'pid'), body))
+        os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+        return path, os.path.join(d, 'pid'), os.path.join(d, 'log')
+
+    def alive(self, pidfile):
+        time.sleep(0.2)
+        pid = int(open(pidfile).read())
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        # a child that was stopped but not yet reaped by the test is not "running"
+        return os.popen('ps -o stat= -p %d' % pid).read().strip()[:1] not in ('', 'Z')
+
+    def test_an_engine_that_goes_quiet_before_the_pairing_line_times_out_and_is_stopped(self):
+        binary, pid, log = self.fake('print("Ferrocast is running at http://127.0.0.1:1", flush=True)\ntime.sleep(60)\n')
+        t = time.time()
+        with self.assertRaises(RuntimeError) as cm:
+            Engine(binary, os.path.dirname(pid), 1, log, startup_timeout=1)
+        self.assertLess(time.time() - t, 20)
+        self.assertIn(log, str(cm.exception))
+        self.assertFalse(self.alive(pid), 'the child must not be left running')
+
+    def test_a_pairing_request_that_fails_stops_the_engine_before_raising(self):
+        # Nothing listens on the printed address, so the pairing call raises.
+        binary, pid, log = self.fake(
+            'print("Ferrocast is running at http://127.0.0.1:9", flush=True)\n'
+            'print("  http://127.0.0.1:9/app/#pair=abc", flush=True)\ntime.sleep(60)\n')
+        with self.assertRaises(Exception):
+            Engine(binary, os.path.dirname(pid), 9, log)
+        self.assertFalse(self.alive(pid), 'the child must not be left running')
 
 
 class FixtureTests(unittest.TestCase):

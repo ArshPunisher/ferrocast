@@ -710,8 +710,8 @@ impl Engine {
         let _one_at_a_time = self.config_lock().await;
         let pid = parent_id.to_string();
         let res = self.db(move |s| repo::rules::clone_for_platform(s, &pid, platform, rule)).await?;
-        let rules = self.db(repo::rules::list).await?;
-        self.state_mut().rules = rules;
+        // The rules come from the same transaction as the split, so a saved split always shows.
+        self.state_mut().rules = res.rules.clone();
         for oid in &res.updated_overlay_ids {
             if let Ok(o) = self.overlay(oid).await {
                 self.push_config(&o).await;

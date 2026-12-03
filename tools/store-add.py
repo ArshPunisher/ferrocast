@@ -1610,6 +1610,7 @@ def _publish_change(
     result = PublishResult()
     new_catalog = catalog_bytes(next_cat)
     staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
+    rollback_failed = False
     try:
         stage_catalog = os.path.join(staging, CATALOG_FILENAME)
         with open(stage_catalog, "wb") as f:
@@ -1664,15 +1665,21 @@ def _publish_change(
                 except Exception as err:  # keep undoing the rest, then say what stayed
                     problems.append(str(err))
             if problems:
+                # The backup folder holds the old bytes: keep it, so they can be put back by hand.
+                rollback_failed = True
                 print(
-                    "store-add: could not put everything back: " + "; ".join(problems), file=sys.stderr
+                    "store-add: could not put everything back: "
+                    + "; ".join(problems)
+                    + f". The old files are kept in {backup}",
+                    file=sys.stderr,
                 )
             raise
 
         result.deleted, result.leftover = _delete_unreferenced_files(store_dir, delete_candidates, keep)
         return result
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not rollback_failed:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _print_git_next_steps(store_dir: str, message: str, result: PublishResult) -> None:
@@ -1687,8 +1694,9 @@ def _print_git_next_steps(store_dir: str, message: str, result: PublishResult) -
         sig_state = "is stale" if os.path.exists(os.path.join(store_dir, SIGNATURE_FILENAME)) else "is missing"
         print(
             f"\nWARNING: {SIGNATURE_FILENAME} {sig_state}: it was not made for this {CATALOG_FILENAME} "
-            "(--no-sign). The app refuses an unsigned catalog; run again without --no-sign "
-            "before you commit."
+            "(--no-sign). The app refuses an unsigned catalog. Sign it as it is with "
+            f"`store-add.py sign` (it does not repeat the change), and commit this run's files "
+            "together with the signature."
         )
     if result.leftover:
         print(
@@ -2121,6 +2129,34 @@ def cmd_remove(args: argparse.Namespace) -> None:
     _print_git_next_steps(store_dir, f"store: remove {args.id}", result)
 
 
+def cmd_sign(args: argparse.Namespace) -> None:
+    """Signs the catalog as it is on disk (after an `add` or `remove` with --no-sign)."""
+    store_dir = args.repo
+    if args.no_sign:
+        raise ValidationError("sign needs a key: leave out --no-sign")
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, False)
+    path, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    raw = _read_bytes(path, MAX_CATALOG_BYTES, CATALOG_FILENAME)
+    staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
+    try:
+        with open(os.path.join(staging, CATALOG_FILENAME), "wb") as f:
+            f.write(raw)
+        sig_bytes = _sign_staged_catalog(staging, key_path)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    # The catalog must not have changed while signing: a signature for other bytes is worse than none.
+    if _read_bytes(path, MAX_CATALOG_BYTES, CATALOG_FILENAME) != raw:
+        raise ValidationError(f"{CATALOG_FILENAME} changed while it was being signed; run sign again")
+    _atomic_write(os.path.join(store_dir, SIGNATURE_FILENAME), sig_bytes)
+    print(f"signed: {SIGNATURE_FILENAME}")
+    git = ["git", "-C", store_dir]
+    print("\nNext steps (never pushed automatically; review and run manually):")
+    print("  commit the files of the earlier add or remove together with the signature:")
+    print(f"  {shlex.join(git + ['add', '--', SIGNATURE_FILENAME])}")
+
+
 def _add_common_flags(parser: argparse.ArgumentParser, use_suppress: bool = False) -> None:
     d_repo = argparse.SUPPRESS if use_suppress else DEFAULT_STORE_DIR
     d_key = argparse.SUPPRESS if use_suppress else DEFAULT_KEY_PATH
@@ -2181,6 +2217,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_rm, use_suppress=True)
     p_rm.add_argument("id", help="Pack id to remove")
 
+    p_sg = sub.add_parser("sign", help="Sign store-catalog.json as it is (after add or remove with --no-sign)")
+    _add_common_flags(p_sg, use_suppress=True)
+
     p_ls = sub.add_parser("list", help="Validate store-catalog.json and list packs")
     _add_common_flags(p_ls, use_suppress=True)
     _ = p_ls
@@ -2197,6 +2236,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             with _store_lock(args.repo):
                 cmd_remove(args)
+        elif args.command == "sign":
+            with _store_lock(args.repo):
+                cmd_sign(args)
         elif args.command == "list":
             cmd_list(args)
         else:

@@ -207,7 +207,7 @@ impl Engine {
             connected_at: now().0,
         };
         let saved = account.clone();
-        self.db(move |s| repo::settings::save_account(s, &saved)).await?;
+        self.save_signed_in_account(saved).await?;
         self.start_twitch_with_helix(auth, helix, account);
         self.push_overlay_links().await;
         self.notice("account:twitch", NoticeLevel::Info, "Twitch is connected.");
@@ -467,7 +467,7 @@ impl Engine {
             connected_at: now().0,
         };
         let saved = account.clone();
-        self.db(move |s| repo::settings::save_account(s, &saved)).await?;
+        self.save_signed_in_account(saved).await?;
         self.start_facebook(page, account);
         self.push_overlay_links().await;
         self.notice_detail(
@@ -553,7 +553,7 @@ impl Engine {
         };
         let _w = self.config_lock().await;
         let saved = account.clone();
-        self.db(move |s| repo::settings::save_account(s, &saved)).await?;
+        self.save_signed_in_account(saved).await?;
         self.inner.youtube_handle_checked.store(true, std::sync::atomic::Ordering::Release);
         self.start_youtube(api, account);
         self.push_overlay_links_locked().await;

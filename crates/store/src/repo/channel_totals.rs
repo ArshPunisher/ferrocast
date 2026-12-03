@@ -111,6 +111,30 @@ pub fn delete_platform(store: &Store, platform: Platform) -> Result<()> {
     })
 }
 
+/// Saves a signed-in account. When another account of that platform was signed in before, the
+/// platform's totals are the old channel's, so they go in the same transaction. Answers whether
+/// totals were dropped.
+pub fn save_account_dropping_other_totals(store: &Store, a: &crate::repo::settings::Account) -> Result<bool> {
+    let scopes = serde_json::to_string(&a.scopes)?;
+    store.write(|tx| {
+        let before: Option<String> =
+            tx.query_row("SELECT user_id FROM accounts WHERE platform = ?1", [&a.platform], |r| r.get(0)).ok();
+        let other = before.is_some_and(|u| u != a.user_id);
+        if other {
+            tx.execute("DELETE FROM channel_totals WHERE platform = ?1", [&a.platform])?;
+        }
+        tx.execute(
+            "INSERT INTO accounts(platform, user_id, login, display_name, avatar_url, scopes, connected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(platform) DO UPDATE SET user_id = excluded.user_id, login = excluded.login,
+               display_name = excluded.display_name, avatar_url = excluded.avatar_url, scopes = excluded.scopes,
+               connected_at = excluded.connected_at",
+            params![a.platform, a.user_id, a.login, a.display_name, a.avatar_url, scopes, a.connected_at],
+        )?;
+        Ok(other)
+    })
+}
+
 /// Removes a disconnected account and its totals in one transaction: a total can't outlive its
 /// account (or the account go while its totals stay) if the app stops between the two.
 pub fn remove_account_and_totals(store: &Store, platform: Platform) -> Result<bool> {
@@ -184,6 +208,35 @@ mod tests {
         assert_eq!(rows[0].0, Platform::Twitch);
         // Nothing to remove the second time, and still no error.
         assert!(!remove_account_and_totals(&store, Platform::Kick).unwrap());
+    }
+
+    #[test]
+    fn signing_in_another_account_drops_that_platforms_old_totals_but_the_same_account_keeps_them() {
+        use crate::repo::settings::{Account, save_account};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let account = |p: &str, id: &str| Account {
+            platform: p.into(),
+            user_id: id.into(),
+            login: "l".into(),
+            display_name: "L".into(),
+            avatar_url: None,
+            scopes: vec![],
+            connected_at: 0,
+        };
+        // The first sign-in has nothing to drop.
+        assert!(!save_account_dropping_other_totals(&store, &account("twitch", "A")).unwrap());
+        save_account(&store, &account("kick", "K")).unwrap();
+        save(&store, Platform::Twitch, TotalMetric::Followers, &ChannelTotal::count(500, false, 1)).unwrap();
+        save(&store, Platform::Kick, TotalMetric::Followers, &ChannelTotal::counted(3, 1)).unwrap();
+        // The same account signing in again keeps its numbers.
+        assert!(!save_account_dropping_other_totals(&store, &account("twitch", "A")).unwrap());
+        assert_eq!(list(&store).unwrap().len(), 2);
+        // Another account takes the platform: its totals are not A's; Kick's stay.
+        assert!(save_account_dropping_other_totals(&store, &account("twitch", "B")).unwrap());
+        let rows = list(&store).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, Platform::Kick);
     }
 
     #[test]

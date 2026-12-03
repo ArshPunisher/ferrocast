@@ -1031,6 +1031,51 @@ class StoreAddTransactionTest(StoreBase):
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.repo / "packages").exists() and any((self.repo / "packages").iterdir()))
 
+    def test_a_rollback_that_fails_keeps_the_backup_and_names_it(self) -> None:
+        real_write = store_add._atomic_write
+
+        def failing(dest, data):
+            # The signature cannot be written, and the old catalog cannot be put back either.
+            if str(dest).endswith(("store-catalog.json.sig", "store-catalog.json")):
+                raise OSError("disk gone")
+            return real_write(dest, data)
+
+        with mock.patch.object(store_add, "_atomic_write", side_effect=failing):
+            rc, _, err = self.add("a.ferrodesign", "half-done", "1.0.0", sign=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not put everything back", err)
+        kept = [p for p in self.repo.iterdir() if p.name.startswith(".store-add-")]
+        self.assertEqual(len(kept), 1, "the staging folder with the backup is kept")
+        self.assertIn(str(kept[0]), err)
+        self.assertTrue((kept[0] / "backup").is_dir())
+
+    def test_sign_signs_the_catalog_as_it_is_after_an_unsigned_add_or_remove(self) -> None:
+        rc, out, err = self.add("a.ferrodesign", "later-signed", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("store-add.py sign", out)
+        self.assertFalse((self.repo / "store-catalog.json.sig").exists())
+        before = (self.repo / "store-catalog.json").read_bytes()
+        pkg = self.repo / "packages/later-signed-1.0.0.ferrodesign"
+        pkg_before = pkg.read_bytes()
+        rc, out, err = self.run_cli(["sign"], sign=True)
+        self.assertEqual(rc, 0, err)
+        # The catalog and the package are untouched; only the signature is new.
+        self.assertEqual((self.repo / "store-catalog.json").read_bytes(), before)
+        self.assertEqual(pkg.read_bytes(), pkg_before)
+        self.assertEqual((self.repo / "store-catalog.json.sig").read_text("utf-8"), "SIGNATURE-OF-CANDIDATE\n")
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".store-add-")], [])
+        # It also works after an unsigned remove, which cannot be repeated.
+        rc, _, err = self.run_cli(["remove", "later-signed"])
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_cli(["sign"], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.catalog()["items"], [])
+
+    def test_sign_refuses_without_a_key_or_with_no_sign(self) -> None:
+        rc, _, err = self.run_cli(["sign"], sign=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("leave out --no-sign", err)
+
     def test_the_signed_file_is_the_one_published_under_its_final_name(self) -> None:
         rc, _, err = self.add("a.ferrodesign", "signed-one", "1.0.0", sign=True)
         self.assertEqual(rc, 0, err)

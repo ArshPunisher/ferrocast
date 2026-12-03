@@ -10,13 +10,13 @@
 The zip is unpacked into a NEW temp folder each time (the fixture is never touched). Prints every
 difference as CHANGED / MISSING / ADDED with its JSON path; exit 1 if a value changed or went missing,
 the alert rule order changed, or the log holds an ERROR. New fields (ADDED) are listed, not failures.
-Known 4.0 differences (compare.KNOWN) are skipped and counted.
+Known 4.0 differences (compare.KNOWN) are not skipped: each such cell must give its expected 4.0 answer.
 """
-import json, os, re, shutil, sys, tempfile, urllib.request, zipfile
+import hashlib, json, os, re, shutil, sys, tempfile, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from compare import compare
+from compare import compare, relay_put_after, zip_media_sha256
 from fc386 import Engine, snapshot, match_matrix
 from mock_relay import MockRelay
 
@@ -42,11 +42,24 @@ try:
         try: code = urllib.request.urlopen(o['url'], timeout=30).status
         except Exception as ex: code = str(ex)
         got['overlay_pages'][o['id']] = code
+    # The pictures themselves, not only their list entries, must have come through the upgrade.
+    got['media_sha256'] = {}
+    for m in got['media']:
+        try:
+            req = urllib.request.Request(e.base + m['url'], headers={'authorization': 'Bearer ' + e.token})
+            got['media_sha256'][m['id']] = hashlib.sha256(urllib.request.urlopen(req, timeout=30).read()).hexdigest()
+        except Exception as ex:
+            got['media_sha256'][m['id']] = f'unreadable: {ex}'
+    want['media_sha256'] = zip_media_sha256(os.path.join(fix, 'home-3.8.6.zip'))
     if relay:
         t = got['tips']
+        seen_before = list(relay.seen)
         again = e.call('PUT', '/api/v1/tips', {'handle': t['handle'], 'display_name': t['display_name'], 'message': t['message'],
                                                'razorpay': {'page_url': t['razorpay']['page_url'], 'page_id': t['razorpay']['page_id'], 'test_mode': True}})
         got['tips_saved_again'] = {k: again[k] for k in ('handle', 'display_name', 'message')}
+        # The answer alone could come from local settings: the relay itself must have been sent the config.
+        got['tips_relay_put'] = relay_put_after(seen_before, relay.seen)
+        want['tips_relay_put'] = True
         want['tips_saved_again'] = {k: want['tips'][k] for k in ('handle', 'display_name', 'message')}
 finally:
     e.stop(); shutil.rmtree(home)
@@ -56,7 +69,7 @@ r = compare(want, got)
 trunc = lambda v: (json.dumps(v)[:140] + '...') if len(json.dumps(v)) > 140 else json.dumps(v)
 if relay: print('mock relay saw:', relay.seen, 'unexpected:', relay.unexpected)
 print(f'rule order unchanged: {r["order_ok"]}')
-print(f'known 4.0 differences skipped: {r["known"]} entries')
+print(f'known 4.0 cells checked for their 4.0 answer: {r["known"]}')
 print(f'cells compared: {len(want["match"])}')
 for p, a, b in r['changed']: print('CHANGED', p, '|', trunc(a), '->', trunc(b))
 for p, a in r['missing']: print('MISSING', p, '|', trunc(a))
