@@ -1442,6 +1442,13 @@ class StoreAddInputShapeTest(StoreBase):
             store_add._package_rel_url("x", "1.0.0-a", "ferrodesign"),
         )
 
+    def test_an_item_for_jewels_alerts_is_accepted(self) -> None:
+        item, _ = StoreAddValidationRefusalsTest._valid_item(self._holder())
+        item = {**copy.deepcopy(item), "alert_events": ["jewels"]}
+        cat = _base_catalog()
+        cat["items"].append(item)
+        store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+
     def test_unhashable_or_non_text_values_give_a_plain_refusal_not_a_traceback(self) -> None:
         item, _ = StoreAddValidationRefusalsTest._valid_item(self._holder())
         for field_path, value, needle in [
