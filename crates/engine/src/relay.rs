@@ -332,7 +332,7 @@ impl Engine {
             connected_at: now().0,
         };
         let saved = account.clone();
-        self.db(move |s| repo::settings::save_account(s, &saved)).await?;
+        self.save_signed_in_account(saved).await?;
         let api = self.kick_api(tokens)?;
         // Events go to the app's webhook (the relay); subscribe this channel to them.
         if let Err(e) = api.subscribe_events(&user_id).await {

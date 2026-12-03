@@ -328,6 +328,31 @@ impl Engine {
         }
     }
 
+    /// Saves a signed-in account. If it is not the account that was signed in on that platform
+    /// before, the old channel's totals go with it (in the same transaction and from memory), so a
+    /// counter never shows one channel's number under another's name.
+    pub(crate) async fn save_signed_in_account(
+        &self,
+        account: repo::settings::Account,
+    ) -> Result<(), crate::EngineError> {
+        let platform = serde_json::from_value::<Platform>(json!(account.platform)).ok();
+        let dropped = {
+            let _io = self.inner.totals_io.lock().await;
+            let dropped =
+                self.db(move |s| repo::channel_totals::save_account_dropping_other_totals(s, &account)).await?;
+            if dropped && let Some(platform) = platform {
+                let mut t = self.inner.totals.lock().unwrap_or_else(|p| p.into_inner());
+                t.map.retain(|(p, _), _| *p != platform);
+                t.unsaved.retain(|(p, _)| *p != platform);
+            }
+            dropped
+        };
+        if dropped {
+            self.push_channel_totals();
+        }
+        Ok(())
+    }
+
     /// Sends the totals to the overlays that have a counter.
     pub(crate) fn push_channel_totals(&self) {
         self.send_overlay(OverlayFrame::new(
@@ -657,6 +682,30 @@ mod tests {
 
     fn live_event(platform: Platform, kind: EventKind) -> Event {
         Event::live(platform, None, Millis(1_000), kind)
+    }
+
+    #[tokio::test]
+    async fn a_different_account_signing_in_does_not_inherit_the_old_totals() {
+        let (eng, _d) = test_engine().await;
+        let account = |id: &str| ferrocast_store::repo::settings::Account {
+            platform: "twitch".into(),
+            user_id: id.into(),
+            login: "l".into(),
+            display_name: "L".into(),
+            avatar_url: None,
+            scopes: vec![],
+            connected_at: 0,
+        };
+        eng.save_signed_in_account(account("A")).await.unwrap();
+        eng.register_connector(MockTotals::new(Platform::Twitch, count(1)));
+        eng.set_channel_total(Platform::Twitch, TotalMetric::Followers, ChannelTotal::count(500, false, now().0)).await;
+        // The same account again keeps its number.
+        eng.save_signed_in_account(account("A")).await.unwrap();
+        assert_eq!(total(&eng, "twitch", "followers").unwrap().value, Some(500));
+        // Another account on Twitch starts from nothing, in memory and on disk.
+        eng.save_signed_in_account(account("B")).await.unwrap();
+        assert!(total(&eng, "twitch", "followers").is_none());
+        assert!(saved(&eng).await.is_empty());
     }
 
     // ------------------------------------------------------------------ schedule
