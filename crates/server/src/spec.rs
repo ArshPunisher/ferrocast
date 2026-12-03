@@ -1930,7 +1930,7 @@ const STORE_ROUTES: &[RouteDoc] = &[
         "POST",
         "/store/install",
         "Community Store",
-        "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer).",
+        "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_needs_newer_app` when the item asks for a newer Ferrocast.",
         Some("StoreIdRequest"),
         Some("StoreMutationResult"),
     ),
@@ -1938,7 +1938,7 @@ const STORE_ROUTES: &[RouteDoc] = &[
         "POST",
         "/store/update",
         "Community Store",
-        "Update an installed item to the catalog's newer version (PC only, at this computer).",
+        "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast.",
         Some("StoreIdRequest"),
         Some("StoreMutationResult"),
     ),
@@ -2605,7 +2605,7 @@ fn store_schemas() -> Map<String, Value> {
     });
     m.insert("StoreItem".into(), json!({
         "type": "object",
-        "required": ["id", "kind", "title", "summary", "version", "creator_id", "license", "package", "assets", "stats", "preview", "installed_version", "update_available"],
+        "required": ["id", "kind", "title", "summary", "version", "creator_id", "license", "package", "assets", "stats", "preview", "installed_version", "update_available", "min_app_version", "needs_newer_app"],
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string", "enum": ["theme", "alert", "widget", "overlay", "plugin"] },
@@ -2620,6 +2620,8 @@ fn store_schemas() -> Map<String, Value> {
             "plugin_actions": { "type": "array", "items": { "type": "string" } },
             "alert_events": events,
             "featured": { "type": "boolean" },
+            "min_app_version": { "type": ["string", "null"], "description": "The oldest Ferrocast that can use the item; null means any." },
+            "needs_newer_app": { "type": "boolean", "description": "This Ferrocast is older than `min_app_version`: the item is listed, but install and update answer 409 `store_needs_newer_app` until Ferrocast is updated." },
             "created_at": { "type": "integer" },
             "updated_at": { "type": "integer" },
             "package": package,

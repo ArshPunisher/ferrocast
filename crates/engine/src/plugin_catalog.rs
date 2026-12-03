@@ -258,7 +258,7 @@ fn cmp_digits(a: &str, b: &str) -> std::cmp::Ordering {
 /// A version as `newer` reads it: its numbers, and its prerelease identifiers (build metadata is
 /// checked and left out). One grammar for everything that takes a version: dotted numbers, then
 /// an optional `-prerelease` of dotted `[0-9A-Za-z-]` identifiers, then an optional `+build`.
-fn parse_version(v: &str) -> Option<(Vec<String>, Vec<String>)> {
+pub(crate) fn parse_version(v: &str) -> Option<(Vec<String>, Vec<String>)> {
     let (rest, build) = match v.split_once('+') {
         Some((r, b)) => (r, Some(b)),
         None => (v, None),

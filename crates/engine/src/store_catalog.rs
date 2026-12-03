@@ -154,6 +154,32 @@ fn current_source() -> Source {
     })
 }
 
+/// This Ferrocast is older than the version an item asks for. A prerelease counts as its release
+/// (4.0.0-beta.1 can use what 4.0.0 asks for); a version that can't be read never blocks.
+fn needs_newer_app(min: Option<&str>) -> bool {
+    let Some(min) = min else { return false };
+    let running = crate::updates::CURRENT_VERSION;
+    let running = running.split(['-', '+']).next().unwrap_or(running);
+    crate::plugin_catalog::newer(min, running)
+}
+
+fn refuse_if_app_too_old(item: &StoreItemRaw) -> Result<(), EngineError> {
+    if !needs_newer_app(item.min_app_version.as_deref()) {
+        return Ok(());
+    }
+    Err(refused(
+        409,
+        "store_needs_newer_app",
+        format!(
+            "{} needs Ferrocast {} or later. This is Ferrocast {}.",
+            item.title,
+            item.min_app_version.as_deref().unwrap_or_default(),
+            crate::updates::CURRENT_VERSION
+        ),
+        "Update Ferrocast in Settings > Updates, then try again.",
+    ))
+}
+
 fn refused(status: u16, code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> EngineError {
     EngineError::Refused { status, code, message: message.into(), hint: hint.into(), retry_after: None }
 }
@@ -298,6 +324,9 @@ struct StoreItemRaw {
     pub alert_events: Vec<EventKey>,
     #[serde(default)]
     pub featured: bool,
+    /// The oldest Ferrocast that can use the item (a version). Missing: any.
+    #[serde(default)]
+    pub min_app_version: Option<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -324,6 +353,11 @@ pub struct StoreItem {
     pub plugin_actions: Vec<String>,
     pub alert_events: Vec<EventKey>,
     pub featured: bool,
+    /// The oldest Ferrocast that can use the item; none means any.
+    pub min_app_version: Option<String>,
+    /// This Ferrocast is older than `min_app_version`: the item is listed, but install and update
+    /// are refused (409 `store_needs_newer_app`) until Ferrocast is updated.
+    pub needs_newer_app: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub package: StorePackage,
@@ -567,6 +601,11 @@ fn validate_item_raw(
         | (StoreCategory::Alert, StorePackageFormat::Ferrodesign | StorePackageFormat::Ferroalert)
         | (StoreCategory::Plugin, StorePackageFormat::Ferroplugin) => {}
         _ => return Err(format!("kind {:?} cannot use package format {:?}", item.kind, item.package.format)),
+    }
+    if let Some(v) = item.min_app_version.as_deref()
+        && crate::plugin_catalog::parse_version(v).is_none()
+    {
+        return Err(format!("min_app_version \"{v}\": not a version"));
     }
     if item.kind == StoreCategory::Plugin {
         let pk = item.plugin_kind.as_deref().unwrap_or("");
@@ -1226,6 +1265,8 @@ impl Engine {
                     plugin_actions: r.plugin_actions.clone(),
                     alert_events: r.alert_events.clone(),
                     featured: r.featured,
+                    min_app_version: r.min_app_version.clone(),
+                    needs_newer_app: needs_newer_app(r.min_app_version.as_deref()),
                     created_at: r.created_at,
                     updated_at: r.updated_at,
                     package: r.package.clone(),
@@ -1710,6 +1751,8 @@ impl Engine {
         existing: Option<&StoreInstallRecord>,
         action: &str,
     ) -> Result<StoreMutationResult, EngineError> {
+        // 0. An item for a newer Ferrocast is refused before anything is downloaded.
+        refuse_if_app_too_old(item)?;
         // 1. Download & SHA-256 verify the package BEFORE mutating any state.
         let max_pkg = max_package_size(item.package.format) as usize;
         let pkg_bytes = self
@@ -2238,6 +2281,75 @@ mod tests {
     }
 
     /// An older catalog than the last accepted one is a replay and is refused.
+    #[test]
+    fn an_item_needs_a_newer_app_only_when_this_one_is_older() {
+        assert!(!needs_newer_app(None));
+        assert!(!needs_newer_app(Some("0.0.1")));
+        assert!(!needs_newer_app(Some(crate::updates::CURRENT_VERSION)));
+        assert!(needs_newer_app(Some("99.0.0")));
+        // A version that can't be read never blocks.
+        assert!(!needs_newer_app(Some("not a version")));
+    }
+
+    #[tokio::test]
+    async fn an_item_for_a_newer_app_is_listed_but_its_install_is_refused() {
+        const CATALOG: &[u8] = include_bytes!("../testdata/store_catalog/catalog-min-app.json");
+        const CATALOG_SIG: &str = include_str!("../testdata/store_catalog/catalog-min-app.json.sig");
+        const KEY: &str = include_str!("../testdata/store_catalog/test-key-min-app.pub");
+        let _lock = TEST_GUARD.lock().await;
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        state.lock().unwrap().catalog = CATALOG.to_vec();
+        state.lock().unwrap().sig = CATALOG_SIG.into();
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: KEY.into(), local: true });
+
+        let view = engine.store_catalog(true).await.unwrap();
+        let item = |id: &str| view.items.iter().find(|i| i.id == id).unwrap();
+        // Listed with what it needs, and marked.
+        assert_eq!(item("aurora-pulse").min_app_version.as_deref(), Some("99.0.0"));
+        assert!(item("aurora-pulse").needs_newer_app);
+        assert_eq!(item("arcade-ticker-alert").min_app_version.as_deref(), Some("0.0.1"));
+        assert!(!item("arcade-ticker-alert").needs_newer_app);
+        assert!(!item("intermission-slate").needs_newer_app);
+        assert_eq!(item("intermission-slate").min_app_version, None);
+
+        // Install is refused with the version it needs, and nothing was installed.
+        let r = engine.install_store_item("aurora-pulse").await;
+        match r {
+            Err(EngineError::Refused { status: 409, code: "store_needs_newer_app", message, hint, .. }) => {
+                assert!(message.contains("Aurora Pulse needs Ferrocast 99.0.0 or later"), "{message}");
+                assert!(hint.contains("Update Ferrocast"), "{hint}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(engine.store_installed().await.unwrap().installed.is_empty());
+        // The ones this app can use still install.
+        engine.install_store_item("arcade-ticker-alert").await.unwrap();
+        engine.install_store_item("intermission-slate").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_catalog_item_with_an_unreadable_min_app_version_is_refused() {
+        let item: StoreItemRaw = {
+            let cat: serde_json::Value = serde_json::from_slice(CATALOG_V1).unwrap();
+            let mut it = cat["items"][0].clone();
+            it["min_app_version"] = serde_json::json!("soon");
+            serde_json::from_value(it).unwrap()
+        };
+        let creators: HashMap<String, StoreCreator> = {
+            let cat: serde_json::Value = serde_json::from_slice(CATALOG_V1).unwrap();
+            serde_json::from_value::<Vec<StoreCreator>>(cat["creators"].clone())
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect()
+        };
+        let src = Source { url: "http://127.0.0.1:1/catalog.json".into(), key: TEST_KEY.into(), local: true };
+        let err = validate_item_raw(&item, &creators, &src).unwrap_err();
+        assert!(err.contains("min_app_version"), "{err}");
+    }
+
     #[tokio::test]
     async fn an_older_signed_catalog_is_refused_after_a_newer_one() {
         let _lock = TEST_GUARD.lock().await;
