@@ -9309,7 +9309,7 @@ async fn offline_and_studio_live_put_quality_clears_legacy_light_flag() {
 async fn multithread_exclusive_switch_and_stress_with_slow_resolve_drain_and_ticks() {
     use crate::golive::{Canvas, CustomQuality, DestinationQuality, GROUP_MAIN, VideoCodec};
     use ferrocast_core::event::Platform;
-    use ferrocast_testkit::rtmp::{Got, platform_exclusive};
+    use ferrocast_testkit::rtmp::{Got, platform_exclusive_busy};
     use tokio::time::{Duration, timeout};
 
     #[derive(Debug)]
@@ -9360,9 +9360,22 @@ async fn multithread_exclusive_switch_and_stress_with_slow_resolve_drain_and_tic
     let host = ivs_budget_host(1920, 1080, 60, 10_000, 3);
     e.set_studio_host(host.clone());
 
-    let (p_yt, mut got_yt) = platform_exclusive("f67-yt").await;
-    let (p_kick, mut got_kick) = platform_exclusive("f67-kick").await;
-    let (p_c, mut got_c) = platform_exclusive("f67-c").await;
+    let (p_yt, mut got_yt, busy_yt) = platform_exclusive_busy("f67-yt").await;
+    let (p_kick, mut got_kick, busy_kick) = platform_exclusive_busy("f67-kick").await;
+    let (p_c, mut got_c, busy_c) = platform_exclusive_busy("f67-c").await;
+    // Each platform takes one publisher at a time and lets go of one only when its own side has
+    // seen the connection end: a Start right after a Stop waits for that, as a real platform would
+    // make the sender do, instead of counting the fake's late notice as an overlap.
+    let all_idle = |busy: [Arc<std::sync::atomic::AtomicBool>; 3]| async move {
+        timeout(Duration::from_secs(30), async {
+            while busy.iter().any(|b| b.load(std::sync::atomic::Ordering::Acquire)) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every platform sees the previous stream's connections end");
+    };
+    let busy_all = [busy_yt, busy_kick, busy_c];
 
     let entered_resolve = Arc::new(tokio::sync::Notify::new());
     let release_resolve = Arc::new(tokio::sync::Notify::new());
@@ -9395,6 +9408,7 @@ async fn multithread_exclusive_switch_and_stress_with_slow_resolve_drain_and_tic
             .map(|d| (d.id.clone(), d.id == "youtube" || d.id == "kick" || d.id == c.id))
             .collect();
         e.set_golive_destinations(all_on).await.unwrap();
+        all_idle(busy_all.clone()).await;
         while got_yt.try_recv().is_ok() {}
         while got_kick.try_recv().is_ok() {}
         while got_c.try_recv().is_ok() {}
