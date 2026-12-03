@@ -344,6 +344,12 @@ impl Engine {
                 let mut t = self.inner.totals.lock().unwrap_or_else(|p| p.into_inner());
                 t.map.retain(|(p, _), _| *p != platform);
                 t.unsaved.retain(|(p, _)| *p != platform);
+                drop(t);
+                // The old account's connector must not stay registered while the new account's
+                // is not yet (Kick subscribes to events in between): a reading still running for
+                // the old channel would pass the "still the platform's connector" check and save
+                // its number again under the new account.
+                self.unregister_connector(platform);
             }
             dropped
         };
@@ -706,6 +712,32 @@ mod tests {
         eng.save_signed_in_account(account("B")).await.unwrap();
         assert!(total(&eng, "twitch", "followers").is_none());
         assert!(saved(&eng).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_for_the_old_account_that_lands_after_the_switch_is_dropped() {
+        let (eng, _d) = test_engine().await;
+        let account = |id: &str| ferrocast_store::repo::settings::Account {
+            platform: "kick".into(),
+            user_id: id.into(),
+            login: "l".into(),
+            display_name: "L".into(),
+            avatar_url: None,
+            scopes: vec![],
+            connected_at: 0,
+        };
+        eng.save_signed_in_account(account("A")).await.unwrap();
+        let old: Arc<dyn Connector> = MockTotals::new(Platform::Kick, count(1));
+        eng.register_connector(old.clone());
+        // Kick's sign-in saves the new account, then waits on the network before its own
+        // connector exists: the old one is still what a late reading is checked against.
+        eng.save_signed_in_account(account("B")).await.unwrap();
+        eng.change_channel_total(Platform::Kick, TotalMetric::Followers, Some(&old), |_| {
+            Some(ChannelTotal::count(999, false, now().0))
+        })
+        .await;
+        assert!(total(&eng, "kick", "followers").is_none(), "A's number must not show under B");
+        assert!(saved(&eng).await.is_empty(), "and must not be saved");
     }
 
     // ------------------------------------------------------------------ schedule
