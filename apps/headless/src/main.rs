@@ -1,6 +1,14 @@
 //! `ferrocast-headless`: the engine and local server with no window, for a spare PC or a
 //! Linux server. Open the printed link in a browser to use the dashboard.
 
+// The engine is big enough that, in a debug build, Apple's linker cannot encode the unwind
+// offsets of the whole program in its compact table and says so on every link ("__eh_frame
+// section too large"). It then reads the DWARF tables for those frames; panics still unwind
+// (checked: a panic inside `catch_unwind` returns `Err`). Only debug builds are muted, so the
+// same message from a release link is still shown. Do not "fix" it with
+// `-Wl,-no_compact_unwind`: that drops `__unwind_info` and a panic then aborts the process.
+#![cfg_attr(debug_assertions, allow(linker_messages))]
+
 use std::path::PathBuf;
 
 fn usage() -> &'static str {
