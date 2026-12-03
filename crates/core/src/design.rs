@@ -439,6 +439,12 @@ pub enum TextAnim {
     Spin,
 }
 
+/// All `TextAnim` variant names in wire snake_case order.
+pub const TEXT_ANIM_NAMES: [&str; 15] = [
+    "none", "wave", "wiggle", "bounce", "pop", "type", "glow", "cascade", "pop_wave", "decode", "shine", "neon", "rgb",
+    "stretch", "spin",
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Anim {
     #[serde(rename = "in")]
@@ -872,6 +878,7 @@ impl Design {
 
     /// Every media id from the library this design uses (not bundled `asset:` files).
     pub fn media_ids(&self) -> Vec<String> {
+        const LAYER_MEDIA_KEYS: [&str; 5] = ["media", "alt_media", "poster", "on_show_media", "loop_media"];
         let mut out = Vec::new();
         let mut push = |r: Option<&str>| {
             if let Some(r) = r
@@ -879,6 +886,11 @@ impl Design {
                 && !out.iter().any(|x: &String| x == r)
             {
                 out.push(r.to_string());
+            }
+        };
+        let mut push_layer = |l: &Widget| {
+            for key in LAYER_MEDIA_KEYS {
+                push(l.config.get(key).and_then(serde_json::Value::as_str));
             }
         };
         match &self.content {
@@ -891,13 +903,13 @@ impl Design {
             DesignContent::Theme(t) => {
                 for s in &t.scenes {
                     for l in &s.layers {
-                        push(l.config.get("media").and_then(serde_json::Value::as_str));
+                        push_layer(l);
                     }
                 }
             }
             DesignContent::Scene(s) => {
                 for l in &s.layers {
-                    push(l.config.get("media").and_then(serde_json::Value::as_str));
+                    push_layer(l);
                 }
             }
             DesignContent::Widget(_) => {}
@@ -908,15 +920,20 @@ impl Design {
     /// Replaces media ids (after an import copied the files under new ids). Ids not in
     /// `map` are left alone.
     pub fn remap_media(&mut self, map: &BTreeMap<String, String>) {
+        const LAYER_MEDIA_KEYS: [&str; 5] = ["media", "alt_media", "poster", "on_show_media", "loop_media"];
         let swap = |r: &mut Option<String>| {
             if let Some(new) = r.as_ref().and_then(|old| map.get(old)) {
                 *r = Some(new.clone());
             }
         };
         let swap_layer = |l: &mut Widget| {
-            let new = l.config.get("media").and_then(serde_json::Value::as_str).and_then(|old| map.get(old)).cloned();
-            if let (Some(new), Some(obj)) = (new, l.config.as_object_mut()) {
-                obj.insert("media".into(), serde_json::Value::String(new));
+            let Some(obj) = l.config.as_object_mut() else { return };
+            for key in LAYER_MEDIA_KEYS {
+                if let Some(new) =
+                    obj.get(key).and_then(serde_json::Value::as_str).and_then(|old| map.get(old)).cloned()
+                {
+                    obj.insert(key.into(), serde_json::Value::String(new));
+                }
             }
         };
         match &mut self.content {
@@ -1854,6 +1871,81 @@ pub(crate) mod tests {
         assert_eq!(t.media_ids(), vec!["pic1".to_string()]);
         t.remap_media(&BTreeMap::from([("pic1".to_string(), "pic2".to_string())]));
         assert_eq!(t.media_ids(), vec!["pic2".to_string()]);
+
+        let mut video_theme = theme();
+        if let DesignContent::Theme(c) = &mut video_theme.content {
+            c.scenes[0].layers.push(Widget::new(
+                "vid",
+                WidgetKind::Layer,
+                (0, 0, 640, 360),
+                json!({
+                    "type": "video",
+                    "media": "vidwebm1",
+                    "alt_media": "vidmp41",
+                    "poster": "poster1",
+                }),
+            ));
+            c.scenes[0].layers.push(Widget::new(
+                "vid-bundled",
+                WidgetKind::Layer,
+                (0, 0, 320, 180),
+                json!({
+                    "type": "video",
+                    "media": "asset:themes/bg.webm",
+                    "alt_media": "asset:themes/bg.mp4",
+                    "poster": "asset:themes/bg.webp",
+                }),
+            ));
+            c.scenes[0].layers.push(Widget::new(
+                "snd",
+                WidgetKind::Layer,
+                (0, 0, 8, 8),
+                json!({
+                    "type": "sound",
+                    "on_show_media": "sfx1",
+                    "loop_media": "asset:sounds/rain.ogg",
+                }),
+            ));
+        }
+        assert_eq!(
+            video_theme.media_ids(),
+            vec!["vidwebm1".to_string(), "vidmp41".to_string(), "poster1".to_string(), "sfx1".to_string()]
+        );
+        video_theme.remap_media(&BTreeMap::from([
+            ("vidwebm1".to_string(), "vidwebm2".to_string()),
+            ("vidmp41".to_string(), "vidmp42".to_string()),
+            ("poster1".to_string(), "poster2".to_string()),
+            ("sfx1".to_string(), "sfx2".to_string()),
+        ]));
+        assert_eq!(
+            video_theme.media_ids(),
+            vec!["vidwebm2".to_string(), "vidmp42".to_string(), "poster2".to_string(), "sfx2".to_string()]
+        );
+
+        let mut scene_design = Design {
+            content: DesignContent::Scene(Scene {
+                key: "in_game".into(),
+                name: "In game".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new(
+                    "vid",
+                    WidgetKind::Layer,
+                    (0, 0, 640, 360),
+                    json!({
+                        "type": "video",
+                        "media": "swebm",
+                        "alt_media": "smp4",
+                        "poster": "sposter",
+                    }),
+                )],
+            }),
+            ..alert_design("scene-test")
+        };
+        assert_eq!(scene_design.media_ids(), vec!["swebm".to_string(), "smp4".to_string(), "sposter".to_string()]);
+        scene_design.remap_media(&BTreeMap::from([("swebm".to_string(), "swebm2".to_string())]));
+        assert_eq!(scene_design.media_ids(), vec!["swebm2".to_string(), "smp4".to_string(), "sposter".to_string()]);
     }
 
     #[test]
@@ -1975,6 +2067,10 @@ pub(crate) mod tests {
             assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
         }
         for id in texts {
+            let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
+        }
+        for id in TEXT_ANIM_NAMES {
             let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
             assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
         }

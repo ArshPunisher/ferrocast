@@ -331,6 +331,8 @@ pub struct LabelOptions {
     pub train_max_s: u32,
     #[serde(default = "default_train_threshold")]
     pub train_threshold: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_anim: Option<crate::design::TextAnim>,
 }
 
 /// Validates a `WidgetKind::Label` config object and parses its typed [`LabelOptions`].
@@ -359,6 +361,18 @@ pub fn validate_label(config: &Value) -> Result<LabelOptions, String> {
         };
         if t.is_empty() || t.len() > 40 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
             return Err("config.theme: use a valid theme id.".into());
+        }
+    }
+    if let Some(anim) = obj.get("text_anim").filter(|v| !v.is_null()) {
+        let Some(s) = anim.as_str() else {
+            return Err("config.text_anim: must be text.".into());
+        };
+        if !crate::design::TEXT_ANIM_NAMES.contains(&s) {
+            return Err(format!(
+                "config.text_anim: \"{}\" isn't one of {}.",
+                s.chars().take(40).collect::<String>(),
+                crate::design::TEXT_ANIM_NAMES.join(", ")
+            ));
         }
     }
     let opts: LabelOptions =
@@ -998,6 +1012,7 @@ mod tests {
                 "source": "hype_train",
                 "template": "Hype {value}",
                 "theme": "molten",
+                "text_anim": "wave",
                 "train_window_s": 120,
                 "train_step_s": 15,
                 "train_max_s": 300,
@@ -1012,6 +1027,7 @@ mod tests {
             json!({}),
             json!({ "source": "cloud_unknown" }),
             json!({ "source": "monthly_tips", "template": "{unclosed" }),
+            json!({ "source": "monthly_tips", "text_anim": "explode" }),
             json!({ "source": "hype_train", "train_window_s": 5 }),
             json!({ "source": "hype_train", "train_window_s": 120, "train_max_s": 60 }),
             json!({ "source": "hype_train", "train_threshold": 0 }),

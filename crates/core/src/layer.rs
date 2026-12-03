@@ -212,10 +212,26 @@ fn text_len(obj: &Map<String, Value>, path: &str, key: &str, max: usize) -> Chec
     }
 }
 
-pub const LAYER_TYPES: [&str; 9] = ["image", "text", "shape", "frame", "webcam", "brand", "fx", "music", "sound"];
+pub const LAYER_TYPES: [&str; 10] =
+    ["image", "video", "text", "shape", "frame", "webcam", "brand", "fx", "music", "sound"];
 /// Motion backgrounds an `fx` layer draws (the overlay page has each one).
-pub const FX_PRESETS: [&str; 11] =
-    ["hex", "nightdrive", "wasteland", "circuit", "tunnel", "dunes", "forge", "arena", "coderain", "orbit", "sonar"];
+pub const FX_PRESETS: [&str; 15] = [
+    "hex",
+    "nightdrive",
+    "wasteland",
+    "circuit",
+    "tunnel",
+    "dunes",
+    "forge",
+    "arena",
+    "coderain",
+    "orbit",
+    "sonar",
+    "confetti",
+    "embers",
+    "snow",
+    "sparkles",
+];
 /// Short sounds a `sound` layer plays once (made by the overlay page, no files).
 pub const STINGERS: [&str; 6] = ["whoosh", "riser", "impact", "tick", "chime", "glitch"];
 /// Sounds a `sound` layer loops behind the screen.
@@ -240,6 +256,22 @@ pub fn validate(config: &Value) -> Check {
             one_of(obj, path, "fit", &["cover", "contain", "fill"])?;
             num_in(obj, path, "radius", 0.0, 2000.0)?;
         }
+        "video" => {
+            let m = opt_str(obj, path, "media")?.ok_or("config.media: pick a video for this layer.")?;
+            media_ref("config.media", m)?;
+            for k in ["alt_media", "poster"] {
+                if let Some(r) = opt_str(obj, path, k)? {
+                    media_ref(&format!("{path}.{k}"), r)?;
+                }
+            }
+            one_of(obj, path, "fit", &["contain", "cover", "fill"])?;
+            num_in(obj, path, "radius", 0.0, 400.0)?;
+            opt_bool(obj, path, "loop")?;
+            opt_bool(obj, path, "muted")?;
+            num_in(obj, path, "volume", 0.0, 1.0)?;
+            num_in(obj, path, "playback_rate", 0.25, 4.0)?;
+            num_in(obj, path, "hue", -180.0, 180.0)?;
+        }
         "text" => {
             text_len(obj, path, "text", MAX_LAYER_TEXT)?;
             if let Some(f) = opt_str(obj, path, "font")? {
@@ -255,6 +287,7 @@ pub fn validate(config: &Value) -> Check {
             one_of(obj, path, "shadow", &SHADOWS)?;
             num_in(obj, path, "outline", 0.0, 20.0)?;
             opt_color(obj, path, "outline_color")?;
+            one_of(obj, path, "text_anim", &crate::design::TEXT_ANIM_NAMES)?;
             num_in(obj, path, "countdown", 1.0, 86_400.0)?;
             one_of(obj, path, "countdown_look", &COUNTDOWN_LOOKS)?;
             for b in ["countdown_restart", "countdown_show", "countdown_up"] {
@@ -433,10 +466,26 @@ mod tests {
 
     #[test]
     fn every_layer_kind_checks_its_own_fields() {
-        let ok = [
+        let mut ok = vec![
             json!({ "type": "image", "media": "asset:themes/forge.webp", "fit": "cover", "radius": 12 }),
+            json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz" }),
+            json!({
+                "type": "video",
+                "media": "01hx2k3m4n5p6q7r8s9t0vwxyz",
+                "alt_media": "01hx2k3m4n5p6q7r8s9t0vwxy0",
+                "poster": "01hx2k3m4n5p6q7r8s9t0vwxy1",
+                "fit": "contain",
+                "radius": 24,
+                "loop": false,
+                "muted": false,
+                "volume": 0.5,
+                "playback_rate": 1.5,
+                "hue": -90
+            }),
+            json!({ "type": "video", "media": "asset:themes/bg.webm", "radius": 400, "volume": 0, "playback_rate": 4, "hue": 180 }),
             json!({ "type": "text", "text": "Starting soon", "font": "Bricolage Grotesque", "size": 96, "weight": 800,
-                    "color": "#eef0f4", "align": "center", "shadow": "soft", "anim": { "in": "rise", "delay_ms": 300, "loop": "none" } }),
+                    "color": "#eef0f4", "align": "center", "shadow": "soft", "text_anim": "decode",
+                    "anim": { "in": "rise", "delay_ms": 300, "loop": "none" } }),
             json!({ "type": "shape", "shape": "slant", "fill": "#d9142f", "fill2": "#7a0a1a", "angle": 90, "stroke": null }),
             json!({ "type": "frame", "style": "notch", "color": "#ffa424", "thickness": 4, "radius": 16, "label": "LIVE" }),
             json!({ "type": "webcam", "style": "corners", "color": "#33d4ff" }),
@@ -450,6 +499,12 @@ mod tests {
                     "volume": 0.6, "duck": true, "on_show_media": "01hx2k3m4n5p6q7r8s9t0vwxyz" }),
             json!({ "type": "sound" }),
         ];
+        for anim in crate::design::TEXT_ANIM_NAMES {
+            ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim }));
+        }
+        for preset in ["confetti", "embers", "snow", "sparkles"] {
+            ok.push(json!({ "type": "fx", "preset": preset }));
+        }
         for c in ok {
             validate(&c).unwrap_or_else(|e| panic!("{c}: {e}"));
         }
@@ -458,11 +513,38 @@ mod tests {
             (json!({ "type": "iframe" }), "config.type"),
             (json!({ "type": "image" }), "config.media"),
             (json!({ "type": "image", "media": "https://x.test/a.png" }), "config.media"),
+            (json!({ "type": "video" }), "config.media"),
+            (json!({ "type": "video", "media": "" }), "config.media"),
+            (json!({ "type": "video", "media": "https://x.test/a.webm" }), "config.media"),
+            (
+                json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "alt_media": "../bad" }),
+                "config.alt_media",
+            ),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "poster": 42 }), "config.poster"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "fit": "stretch" }), "config.fit"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "radius": -1 }), "config.radius"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "radius": 401 }), "config.radius"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "loop": "yes" }), "config.loop"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "muted": "no" }), "config.muted"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "volume": -0.1 }), "config.volume"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "volume": 1.1 }), "config.volume"),
+            (
+                json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "playback_rate": 0.2 }),
+                "config.playback_rate",
+            ),
+            (
+                json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "playback_rate": 4.1 }),
+                "config.playback_rate",
+            ),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "hue": -181 }), "config.hue"),
+            (json!({ "type": "video", "media": "01hx2k3m4n5p6q7r8s9t0vwxyz", "hue": 181 }), "config.hue"),
             (json!({ "type": "text", "text": "x".repeat(501) }), "config.text"),
             (json!({ "type": "text", "color": "red;}" }), "config.color"),
             (json!({ "type": "text", "font": "a'b" }), "config.font"),
             (json!({ "type": "text", "size": 9999 }), "config.size"),
             (json!({ "type": "text", "size": "big" }), "config.size"),
+            (json!({ "type": "text", "text_anim": "explode" }), "config.text_anim"),
+            (json!({ "type": "text", "text_anim": 123 }), "config.text_anim"),
             (json!({ "type": "shape", "shape": "star" }), "config.shape"),
             (json!({ "type": "frame", "label": "x".repeat(41) }), "config.label"),
             (json!({ "type": "brand", "variant": "huge" }), "config.variant"),
