@@ -7174,10 +7174,15 @@ pub(crate) async fn run(engine: Engine) {
         let was_vertical_any = was_live.values().any(|(canvas, on)| *on && *canvas == Canvas::Vertical);
         let was_any = was_main_any || was_vertical_any;
         let mut next_stream: HashMap<GroupId, u64> = HashMap::with_capacity(receivers.len());
+        // The main stream ended and began again between two looks: still a new stream.
+        let mut main_restarted = false;
         for (id, canvas, rx) in &mut receivers {
             let live = *rx.borrow_and_update();
             let on = live.on;
             let prev = was_live.get(id).is_some_and(|(_, p)| *p);
+            if on && prev && id == GROUP_MAIN && was_stream.get(id).is_some_and(|n| *n != live.stream) {
+                main_restarted = true;
+            }
             if on != prev || (on && was_stream.get(id) != Some(&live.stream)) {
                 state_changed = true;
             }
@@ -7203,6 +7208,13 @@ pub(crate) async fn run(engine: Engine) {
                         l.stream = l.stream.saturating_add(1);
                     }
                     l.on = now_main_any;
+                });
+            } else if main_restarted {
+                tracing::info!("Go live: the stream ended and began again");
+                engine.clear_golive_failures(Canvas::Main);
+                g.agg_main_live.send_modify(|l| {
+                    l.stream = l.stream.saturating_add(1);
+                    l.on = true;
                 });
             }
             if now_vertical_any != was_vertical_any {
