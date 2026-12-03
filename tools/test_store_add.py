@@ -1071,6 +1071,33 @@ class StoreAddTransactionTest(StoreBase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.catalog()["items"], [])
 
+    def test_sign_signs_the_bytes_it_validated_even_if_the_file_changes_meanwhile(self) -> None:
+        rc, _, err = self.add("a.ferrodesign", "swap-during-validate", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        cat_path = self.repo / "store-catalog.json"
+        validated = cat_path.read_bytes()
+        real_validate = store_add.validate_catalog
+        signed: list[bytes] = []
+
+        def validate_then_swap(*a, **k):
+            real_validate(*a, **k)
+            cat_path.write_bytes(validated.replace(b'"swap-during-validate"', b'"other-one-here-now"'))
+
+        def sign_and_record(cmd, cwd=None, env=None, **_kw):
+            signed.append((Path(cwd) / "store-catalog.json").read_bytes())
+            return self._fake_sign(cmd, cwd=cwd, env=env)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(store_add, "validate_catalog", side_effect=validate_then_swap), \
+                mock.patch.object(store_add.subprocess, "run", side_effect=sign_and_record), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["sign", "--repo", str(self.repo), "--key", str(self.key)])
+        # What was signed is what was validated, and the swap is noticed: no signature is published.
+        self.assertEqual(signed, [validated])
+        self.assertEqual(rc, 1)
+        self.assertIn("changed while it was being signed", err.getvalue())
+        self.assertFalse((self.repo / "store-catalog.json.sig").exists())
+
     def test_sign_refuses_without_a_key_or_with_no_sign(self) -> None:
         rc, _, err = self.run_cli(["sign"], sign=False)
         self.assertEqual(rc, 1)

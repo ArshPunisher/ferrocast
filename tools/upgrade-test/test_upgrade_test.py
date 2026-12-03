@@ -54,26 +54,34 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(r['changed'], [('/x', 200, '200')])
 
     def test_known_cells_are_checked_for_their_4_0_answer_not_skipped(self):
-        want = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'twitch|tip|1': {'rule': 'tip'}}}
-        got = {'match': {'facebook|tip|1': {'refused': 400}, 'twitch|tip|1': {'rule': 'other'}}}
+        base = {'twitch|tip|1': {'rule': 'tip', 'variation': 'tip-default'}}
+        want = {'match': {**base, 'facebook|tip|1': {'rule': 'tip'}}}
+        got = {'match': {'twitch|tip|1': {'rule': 'other', 'variation': 'x'}, 'facebook|tip|1': {'refused': 400}}}
         r = compare(want, got)
-        self.assertEqual([c[0] for c in r['changed']], ['/match/twitch|tip|1/rule'])
+        self.assertEqual([c[0] for c in r['changed']], ['/match/twitch|tip|1/rule', '/match/twitch|tip|1/variation'])
         self.assertEqual(r['known'], 1)
         self.assertEqual(r['missing'] + r['added'], [])
         self.assertIn('/match/tips|tip|', KNOWN)
 
     def test_a_known_cell_that_is_missing_or_wrong_still_fails(self):
-        want = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'tips|tip|1': {'refused': 400}, 'youtube|platform_gift|1': {'refused': 400}}}
+        tip = {'rule': 'tip', 'variation': 'tip-default'}
+        gift = {'rule': 'bits', 'variation': 'bits-default'}
+        want = {'match': {'twitch|tip|1': tip, 'twitch|platform_gift|1': gift, 'facebook|tip|1': tip,
+                          'tips|tip|1': {'refused': 400}, 'youtube|platform_gift|1': {'refused': 400}}}
+        good = {'twitch|tip|1': tip, 'twitch|platform_gift|1': gift, 'facebook|tip|1': {'refused': 400},
+                'tips|tip|1': tip, 'youtube|platform_gift|1': gift}
+        self.assertEqual(compare(want, {'match': good})['changed'], [])
         # missing cell
-        r = compare(want, {'match': {'tips|tip|1': {'rule': 'tip'}, 'youtube|platform_gift|1': {'rule': 'x'}}})
+        r = compare(want, {'match': {k: v for k, v in good.items() if k != 'facebook|tip|1'}})
         self.assertEqual([m[0] for m in r['missing']], ['/match/facebook|tip|1'])
-        # the old answer (not the 4.0 one), an error and "no alert" are all failures
-        got = {'match': {'facebook|tip|1': {'rule': 'tip'}, 'tips|tip|1': {'refused': 400}, 'youtube|platform_gift|1': {'no_alert': True}}}
-        r = compare(want, got)
-        self.assertEqual(sorted(c[0] for c in r['changed']),
-                         ['/match/facebook|tip|1', '/match/tips|tip|1', '/match/youtube|platform_gift|1'])
-        self.assertEqual(compare(want, {'match': {'facebook|tip|1': {'refused': 500}, 'tips|tip|1': {'rule': 'r'},
-                                                  'youtube|platform_gift|1': {'rule': 'r'}}})['changed'][0][0], '/match/facebook|tip|1')
+        # each of these is wrong: the old answer, an error, no alert, a null rule, a wrong rule, a wrong look
+        for key, bad in [('facebook|tip|1', tip), ('facebook|tip|1', {'refused': 500}),
+                         ('youtube|platform_gift|1', {'no_alert': True}), ('tips|tip|1', {'rule': None}),
+                         ('tips|tip|1', {'rule': 'wrong-rule', 'variation': 'tip-default'}),
+                         ('youtube|platform_gift|1', {'rule': 'bits', 'variation': 'other'})]:
+            with self.subTest(key=key, bad=bad):
+                r = compare(want, {'match': {**good, key: bad}})
+                self.assertIn(f'/match/{key}', [c[0] for c in r['changed']])
 
     def test_notes_are_ignored(self):
         self.assertEqual(compare(snap(notes=['a']), snap(notes=['b']))['changed'], [])

@@ -2,12 +2,13 @@
 import hashlib, json, re, zipfile
 
 # Differences made on purpose in 4.0 (POST /api/v1/test). A cell with a known difference is not
-# skipped: its 4.0 answer is checked for what 4.0 is meant to say, so a missing cell, a 500 or a
-# wrong pick still fails. Key: the cell's prefix. Value: (what 4.0 should answer, the check).
+# skipped: its 4.0 answer is checked, so a missing cell, a 500, a wrong rule or a wrong look still
+# fails. Key: the cell's prefix. Value: (what 4.0 should answer, the cell prefix of 3.8.6's own answer
+# that 4.0 must now give too; None when 4.0 refuses with 400).
 KNOWN = {
-    '/match/facebook|tip|': ('refused with 400 (facebook is no alert platform any more)', lambda g: g == {'refused': 400}),
-    '/match/tips|tip|': ('a rule is picked (tips is accepted now)', lambda g: isinstance(g, dict) and 'rule' in g),
-    '/match/youtube|platform_gift|': ('a rule is picked (the jewels sample was added)', lambda g: isinstance(g, dict) and 'rule' in g),
+    '/match/facebook|tip|': ('refused with 400 (facebook is no alert platform any more)', None),
+    '/match/tips|tip|': ('the rule and look a Twitch tip gets (tips is accepted now)', 'twitch|tip|'),
+    '/match/youtube|platform_gift|': ('the rule and look a Twitch Bits gift gets (the jewels sample was added)', 'twitch|platform_gift|'),
 }
 
 
@@ -33,6 +34,17 @@ def diff(a, b, path, changed, missing, added):
         changed.append((path, a, b))
 
 
+def _known_ok(answer, key, prefix, baseline, wm):
+    if baseline is None:
+        return answer == {'refused': 400}
+    if not isinstance(answer, dict):
+        return False
+    # The cell has the same amount as this one in the baseline platform's cells.
+    base = wm.get(baseline + key.split('|')[-1])
+    return bool(base) and isinstance(answer.get('rule'), str) and (
+        (answer.get('rule'), answer.get('variation')) == (base.get('rule'), base.get('variation')))
+
+
 def compare(want, got, known=KNOWN):
     """Returns a dict: changed, missing, added, known (how many cells had their known 4.0 answer
     checked), order_ok (same alert rule ids in the same order). A known cell that is missing, or whose
@@ -44,11 +56,11 @@ def compare(want, got, known=KNOWN):
     wm, gm = want.get('match', {}), got.get('match', {})
     for key in [k for k in wm if any(f'/match/{k}'.startswith(p) for p in known)]:
         prefix = next(p for p in known if f'/match/{key}'.startswith(p))
-        meaning, check = known[prefix]
+        meaning, baseline = known[prefix]
         n_known += 1
         if key not in gm:
             missing.append((f'/match/{key}', wm[key]))
-        elif not check(gm[key]):
+        elif not _known_ok(gm[key], key, prefix, baseline, wm):
             changed.append((f'/match/{key}', f'4.0 should: {meaning}', gm[key]))
         wm.pop(key); gm.pop(key, None)
     diff(want, got, '', changed, missing, added)
