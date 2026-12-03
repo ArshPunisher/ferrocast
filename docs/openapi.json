@@ -866,6 +866,32 @@
         ],
         "type": "object"
       },
+      "ClonePlatformRuleRequest": {
+        "properties": {
+          "platform": {
+            "description": "Alert-capable platform to clone the rule for.",
+            "enum": [
+              "twitch",
+              "youtube",
+              "kick",
+              "tips"
+            ],
+            "type": "string"
+          },
+          "rule": {
+            "additionalProperties": true,
+            "description": "Optional AlertRule override for the cloned platform rule.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "platform"
+        ],
+        "type": "object"
+      },
       "CreatorLinks": {
         "description": "Creator \"My links\" configuration. On PUT /api/v1/links, omitted fields and unknown future keys are preserved; an explicit empty string or null clears a string field, and [] or null clears custom.",
         "properties": {
@@ -2732,6 +2758,10 @@
           "connectors": {
             "type": "object"
           },
+          "headless": {
+            "description": "true on the headless server: there is no Studio, so its stats are not asked for.",
+            "type": "boolean"
+          },
           "port": {
             "type": "integer"
           },
@@ -3017,6 +3047,7 @@
                 "member",
                 "bits",
                 "kicks",
+                "jewels",
                 "tip",
                 "superchat",
                 "raid",
@@ -3516,6 +3547,14 @@
               "frames": {
                 "type": "integer"
               },
+              "gpu_pct": {
+                "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling.",
+                "type": "number"
+              },
+              "gpu_warning": {
+                "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise.",
+                "type": "string"
+              },
               "lagged": {
                 "type": "integer"
               },
@@ -3532,16 +3571,8 @@
                 "type": "integer"
               },
               "missed_gpu": {
-                "type": "integer",
-                "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0."
-              },
-              "gpu_pct": {
-                "type": "number",
-                "description": "How busy the graphics card is, in % (0 to 100), as last looked at (about every 2 s, in the background; Stats never waits for it). Left out when this computer can't say (no tool for its make of card), and also on a supported machine on the first call and the first after a pause of more than 20 s while the sampler starts or wakes; clients should keep polling."
-              },
-              "gpu_warning": {
-                "type": "string",
-                "description": "Said while the card is 90% busy or more: what that costs and what to do. Left out otherwise."
+                "description": "Of `missed_render`, the frames missed because the loop was waiting for the graphics card. Left out when 0.",
+                "type": "integer"
               },
               "missed_reason": {
                 "type": [
@@ -3556,6 +3587,10 @@
                     "description": "Frames missed while the encoders held the frame loop back.",
                     "type": "integer"
                   },
+                  "gpu": {
+                    "description": "Of render, the frames missed waiting for the graphics card.",
+                    "type": "integer"
+                  },
                   "per_second": {
                     "description": "Missed plus skipped frames in each of the last 60 seconds, oldest first, now last.",
                     "items": {
@@ -3566,10 +3601,6 @@
                   "render": {
                     "description": "Frames missed because drawing fell behind.",
                     "type": "integer"
-                  },
-                  "gpu": {
-                    "type": "integer",
-                    "description": "Of render, the frames missed waiting for the graphics card."
                   },
                   "resize": {
                     "description": "Of render + encode, the frames missed while a window or divider was being resized.",
@@ -3898,18 +3929,24 @@
       "TestAlertRequest": {
         "properties": {
           "amount": {
+            "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000.",
             "type": "number"
+          },
+          "design_id": {
+            "description": "Show the test with this alert design instead of the one in use (404 when unknown, 400 when it is not an alert design).",
+            "type": "string"
           },
           "kind": {
             "type": "string"
           },
-          "message": {
-            "type": "string"
-          },
           "platform": {
-            "type": "string"
-          },
-          "user": {
+            "description": "Platform to send the test as. Facebook has no test alerts (400).",
+            "enum": [
+              "twitch",
+              "youtube",
+              "kick",
+              "tips"
+            ],
             "type": "string"
           }
         },
@@ -4404,6 +4441,88 @@
           }
         ],
         "summary": "Update an alert rule.",
+        "tags": [
+          "Alerts & Overlays"
+        ],
+        "x-ferrocast-scopes": [
+          "alerts"
+        ]
+      }
+    },
+    "/api/v1/alert-rules/{id}/clone-platform": {
+      "post": {
+        "operationId": "post_alert_rules__id__clone_platform",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClonePlatformRuleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": [
+                    "object",
+                    "array"
+                  ]
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clone an alert rule for one platform and append its id to matching overlays.",
         "tags": [
           "Alerts & Overlays"
         ],
@@ -8416,6 +8535,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `updated_at` of the design as you loaded it. If the stored design has changed since, nothing is written and the answer is 409 `design_changed`. Leave it out to save without the check.",
+            "in": "query",
+            "name": "base_updated_at",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -8461,6 +8590,16 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`design_changed`: the design changed since `base_updated_at` (reload it); `built_in` for a built-in; `conflict` when the kind would change."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -8477,7 +8616,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Save edits to a design.",
+        "summary": "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it the save always lands.",
         "tags": [
           "Alerts & Overlays"
         ],
@@ -38555,7 +38694,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Trigger a test alert through the live queue and overlays.",
+        "summary": "Trigger a test alert through the live queue and overlays (platform: twitch, youtube, kick or tips).",
         "tags": [
           "Alerts & Overlays"
         ],

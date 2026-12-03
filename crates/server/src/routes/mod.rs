@@ -76,6 +76,7 @@ pub(crate) fn api() -> Router<AppState> {
         // alerts and queue
         .route("/alert-rules", get(core::rules).post(core::create_rule))
         .route("/alert-rules/{id}", put(core::update_rule).delete(core::delete_rule))
+        .route("/alert-rules/{id}/clone-platform", post(core::clone_rule_platform))
         .route("/test", post(core::test))
         .route("/queue", get(core::queue))
         .route("/queue/pause", post(core::queue_pause))
@@ -302,6 +303,17 @@ pub(crate) fn platform(s: &str) -> Result<Platform, ApiError> {
         "kick" => Ok(Platform::Kick),
         "facebook" => Ok(Platform::Facebook),
         _ => Err(ApiError::invalid(format!("\"{s}\" isn't a platform; use twitch, youtube, kick or facebook."))),
+    }
+}
+
+/// Parses an alert-capable platform (`twitch`, `youtube`, `kick`, `tips`).
+pub(crate) fn alert_platform(s: &str) -> Result<Platform, ApiError> {
+    match s {
+        "twitch" => Ok(Platform::Twitch),
+        "youtube" => Ok(Platform::Youtube),
+        "kick" => Ok(Platform::Kick),
+        "tips" => Ok(Platform::Tips),
+        _ => Err(ApiError::invalid(format!("\"{s}\" isn't an alert platform; use twitch, youtube, kick or tips."))),
     }
 }
 

@@ -252,7 +252,14 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
     doc("GET", "/designs/active-alert", "Alerts & Overlays", "Active alert design configuration.", None, None),
     doc("PUT", "/designs/active-alert", "Alerts & Overlays", "Set the active alert design.", None, None),
     doc("GET", "/designs/{id}", "Alerts & Overlays", "Fetch a single design definition.", None, None),
-    doc("PUT", "/designs/{id}", "Alerts & Overlays", "Save edits to a design.", None, None),
+    doc(
+        "PUT",
+        "/designs/{id}",
+        "Alerts & Overlays",
+        "Save edits to a design. With `?base_updated_at=<the design's updated_at you loaded>` a design that changed since is refused (409 `design_changed`, nothing written); without it the save always lands.",
+        None,
+        None,
+    ),
     doc("DELETE", "/designs/{id}", "Alerts & Overlays", "Delete a custom design.", None, None),
     doc("POST", "/designs/{id}/duplicate", "Alerts & Overlays", "Duplicate an existing design.", None, None),
     doc("POST", "/designs/{id}/use", "Alerts & Overlays", "Apply a design across matching overlays.", None, None),
@@ -273,9 +280,17 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
     doc("DELETE", "/alert-rules/{id}", "Alerts & Overlays", "Delete an alert rule.", None, None),
     doc(
         "POST",
+        "/alert-rules/{id}/clone-platform",
+        "Alerts & Overlays",
+        "Clone an alert rule for one platform and append its id to matching overlays.",
+        Some("ClonePlatformRuleRequest"),
+        None,
+    ),
+    doc(
+        "POST",
         "/test",
         "Alerts & Overlays",
-        "Trigger a test alert through the live queue and overlays.",
+        "Trigger a test alert through the live queue and overlays (platform: twitch, youtube, kick or tips).",
         Some("TestAlertRequest"),
         None,
     ),
@@ -2205,6 +2220,13 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "description": "`vertical` lists each sound's volume and mute as the vertical canvas's own mix has them (its own where set, else the main ones); `main` (the default) is the main mix. Anything else is a 400.",
             "schema": { "type": "string", "enum": ["main", "vertical"], "default": "main" }
         })],
+        ("PUT", "/designs/{id}") => vec![json!({
+            "name": "base_updated_at",
+            "in": "query",
+            "required": false,
+            "description": "The `updated_at` of the design as you loaded it. If the stored design has changed since, nothing is written and the answer is 409 `design_changed`. Leave it out to save without the check.",
+            "schema": { "type": "integer", "format": "int64" }
+        })],
         ("GET", "/store/catalog") => vec![json!({
             "name": "fresh",
             "in": "query",
@@ -2351,6 +2373,7 @@ fn build_openapi() -> Value {
             "POST" if r.rel_path == "/api-keys" => "201",
             "POST" if r.rel_path == "/store/install" => "201",
             "POST" if r.rel_path == "/schedule" => "201",
+            "POST" if r.rel_path == "/alert-rules/{id}/clone-platform" => "201",
             "DELETE" => "204",
             _ => "200",
         };
@@ -2398,6 +2421,15 @@ fn build_openapi() -> Value {
                     json!({ "description": desc, "content": { "application/json": { "schema": err_schema } } }),
                 );
             }
+        }
+        if r.method == "PUT" && r.rel_path == "/designs/{id}" {
+            responses.insert(
+                "409".into(),
+                json!({
+                    "description": "`design_changed`: the design changed since `base_updated_at` (reload it); `built_in` for a built-in; `conflict` when the kind would change.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
         }
         responses.insert("401".into(), json!({ "description": "Missing, invalid, revoked, or expired credentials.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }));
         responses.insert("403".into(), json!({ "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }));
@@ -2554,7 +2586,7 @@ fn store_schemas() -> Map<String, Value> {
     });
     let events = json!({
         "type": "array",
-        "items": { "type": "string", "enum": ["follow", "sub", "resub", "gift", "member", "bits", "kicks", "tip", "superchat", "raid", "redeem"] }
+        "items": { "type": "string", "enum": ["follow", "sub", "resub", "gift", "member", "bits", "kicks", "jewels", "tip", "superchat", "raid", "redeem"] }
     });
     m.insert("StoreItem".into(), json!({
         "type": "object",
@@ -3318,6 +3350,7 @@ fn schemas() -> Value {
                 "version": { "type": "string" },
                 "port": { "type": "integer" },
                 "setup_done": { "type": "boolean" },
+                "headless": { "type": "boolean", "description": "true on the headless server: there is no Studio, so its stats are not asked for." },
                 "connectors": { "type": "object" }
             }
         },
@@ -3399,10 +3432,35 @@ fn schemas() -> Value {
             "required": ["kind"],
             "properties": {
                 "kind": { "type": "string" },
-                "platform": { "type": "string" },
-                "user": { "type": "string" },
-                "amount": { "type": "number" },
-                "message": { "type": "string" }
+                "platform": {
+                    "type": "string",
+                    "enum": ["twitch", "youtube", "kick", "tips"],
+                    "description": "Platform to send the test as. Facebook has no test alerts (400)."
+                },
+                "design_id": {
+                    "type": "string",
+                    "description": "Show the test with this alert design instead of the one in use (404 when unknown, 400 when it is not an alert design)."
+                },
+                "amount": {
+                    "type": "number",
+                    "description": "Major units (750 is INR 750), bits, gifted subs, raid viewers or sub months. Above 0, up to 1,000,000,000."
+                }
+            }
+        },
+        "ClonePlatformRuleRequest": {
+            "type": "object",
+            "required": ["platform"],
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["twitch", "youtube", "kick", "tips"],
+                    "description": "Alert-capable platform to clone the rule for."
+                },
+                "rule": {
+                    "type": ["object", "null"],
+                    "additionalProperties": true,
+                    "description": "Optional AlertRule override for the cloned platform rule."
+                }
             }
         },
         "ObsSceneRequest": {

@@ -12,6 +12,9 @@ pub enum StoreError {
     NotFound(&'static str),
     #[error("{0}")]
     Conflict(String),
+    /// A save that was based on an older copy: what it would replace has changed since.
+    #[error("this {0} changed since it was loaded")]
+    Changed(&'static str),
     #[error("stored data is damaged ({what}): {detail}")]
     Corrupt { what: &'static str, detail: String },
     #[error("database error: {0}")]

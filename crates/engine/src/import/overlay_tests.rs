@@ -1025,19 +1025,20 @@ async fn a_woff_with_only_its_magic_bytes_is_not_installed() {
 // ---- Neon review H4: font downloads are read with a cap, as they arrive ----------------------
 
 /// A font server that streams a body of `total` bytes with no Content-Length (chunked), for
-/// `what` = "css" (the stylesheet itself) or "font" (the file the stylesheet names). Counts the
-/// body bytes it got to send.
+/// `what` = "css" (the stylesheet itself) or "font" (the file the stylesheet names). When a
+/// streamed body ends (the whole of it sent, or the client closed the connection) it reports how
+/// many body bytes it got to send, on the returned channel.
 async fn start_streaming_font_server(
     what: &'static str,
     total: usize,
-) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<usize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let sent = Arc::new(AtomicUsize::new(0));
-    let (sent_c, base_c) = (sent.clone(), base.clone());
+    let (sent_tx, sent_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let base_c = base.clone();
     let handle = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let sent = sent_c.clone();
+            let sent_tx = sent_tx.clone();
             let base = base_c.clone();
             tokio::spawn(async move {
                 let mut req = [0u8; 4096];
@@ -1050,16 +1051,19 @@ async fn start_streaming_font_server(
                     let css = format!(
                         "@font-face {{ font-family: 'FerroMockFont'; src: url({base}/big.ttf) format('truetype'); }}"
                     );
-                    let hdr =
-                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\n\r\n", css.len());
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        css.len()
+                    );
                     let _ = sock.write_all(hdr.as_bytes()).await;
                     let _ = sock.write_all(css.as_bytes()).await;
                 } else if stream_it {
                     if sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").await.is_err() {
+                        let _ = sent_tx.send(0);
                         return;
                     }
                     let chunk = vec![b'a'; 64 * 1024];
-                    let mut left = total;
+                    let (mut left, mut sent) = (total, 0usize);
                     while left > 0 {
                         let n = left.min(chunk.len());
                         let head = format!("{n:x}\r\n");
@@ -1067,17 +1071,20 @@ async fn start_streaming_font_server(
                             || sock.write_all(&chunk[..n]).await.is_err()
                             || sock.write_all(b"\r\n").await.is_err()
                         {
-                            return;
+                            break;
                         }
-                        sent.fetch_add(n, Ordering::Relaxed);
+                        sent += n;
                         left -= n;
                     }
-                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    if left == 0 {
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                    let _ = sent_tx.send(sent);
                 }
             });
         }
     });
-    (base, sent, handle)
+    (base, sent_rx, handle)
 }
 
 #[tokio::test]
@@ -1086,7 +1093,7 @@ async fn an_endless_font_stylesheet_or_file_is_cut_off_as_it_arrives() {
         [("css", 64 * 1024 * 1024, 4 * 1024 * 1024), ("font", 64 * 1024 * 1024, 30 * 1024 * 1024)]
     {
         let (e, dir) = engine().await;
-        let (base, sent, handle) = start_streaming_font_server(what, total).await;
+        let (base, mut sent_rx, handle) = start_streaming_font_server(what, total).await;
         e.set_google_fonts_api(&base);
         let cfg = serde_json::to_vec(&streamlabs_sample_json(vec![])).unwrap();
         let rep = import_pack(&e, build_zip(vec![("config.json", &cfg, None)]), "big.overlay").await;
@@ -1099,9 +1106,11 @@ async fn an_endless_font_stylesheet_or_file_is_cut_off_as_it_arrives() {
             files_under(&fonts_dir(dir.path())).iter().all(|p| p.extension().is_none_or(|x| x != "ttf")),
             "{what}: nothing saved"
         );
-        // Give the server a moment to notice the closed connection, then see how far it got.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let got = sent.load(Ordering::Relaxed);
+        // The server reports how far it got once the connection ends (the client closing it).
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), sent_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the server never saw a body start or a connection end"))
+            .expect("the server task is alive");
         assert!(got > 0, "{what}: the body began streaming (else this proves nothing)");
         assert!(got < cap_hint, "{what}: the whole {total} bytes were read ({got} sent), not cut off");
         handle.abort();

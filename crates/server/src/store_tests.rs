@@ -202,7 +202,7 @@ async fn an_undo_token_is_the_latest_or_refused_never_the_latest_by_default() {
             v["installed"].as_array().map_or(0, Vec::len)
         }
     };
-    assert_eq!(installed().await, 2);
+    assert_eq!(installed().await, 2, "first install answered {first}; second answered {second}");
     for (body, want, code) in [
         (json!({ "token": "" }), StatusCode::BAD_REQUEST, "store_undo_bad_token"),
         (json!({ "token": null }), StatusCode::BAD_REQUEST, "store_undo_bad_token"),

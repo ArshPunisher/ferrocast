@@ -18,9 +18,12 @@ use crate::money::ValueUnit;
 use crate::overlay::{Overlay, Widget, WidgetKind};
 use crate::template::{Template, TextPart, event_vars, with_plurals};
 
-/// The design format this build reads and writes. A newer one is refused with "update
-/// Ferrocast", never half-read.
+/// The legacy/compatible design format written by 1.x–3.x engines.
+/// Format 2 adds 4.0-only features (`platform_events`, `EventKey::Jewels`, `Condition::TierIs`).
 pub const SCHEMA: u32 = 1;
+/// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
+/// half-read.
+pub const MAX_SCHEMA: u32 = 2;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -159,13 +162,15 @@ pub enum EventKey {
     Member,
     Bits,
     Kicks,
+    Jewels,
     Tip,
     Superchat,
     Raid,
     Redeem,
 }
 
-pub const EVENT_KEYS: [EventKey; 11] = [
+/// The 11 event keys supported by Ferrocast 1.x–3.x (`SCHEMA = 1`).
+pub const BASE_EVENT_KEYS: [EventKey; 11] = [
     EventKey::Follow,
     EventKey::Sub,
     EventKey::Resub,
@@ -173,6 +178,21 @@ pub const EVENT_KEYS: [EventKey; 11] = [
     EventKey::Member,
     EventKey::Bits,
     EventKey::Kicks,
+    EventKey::Tip,
+    EventKey::Superchat,
+    EventKey::Raid,
+    EventKey::Redeem,
+];
+
+pub const EVENT_KEYS: [EventKey; 12] = [
+    EventKey::Follow,
+    EventKey::Sub,
+    EventKey::Resub,
+    EventKey::Gift,
+    EventKey::Member,
+    EventKey::Bits,
+    EventKey::Kicks,
+    EventKey::Jewels,
     EventKey::Tip,
     EventKey::Superchat,
     EventKey::Raid,
@@ -189,6 +209,7 @@ impl EventKey {
             EventKey::Member => "member",
             EventKey::Bits => "bits",
             EventKey::Kicks => "kicks",
+            EventKey::Jewels => "jewels",
             EventKey::Tip => "tip",
             EventKey::Superchat => "superchat",
             EventKey::Raid => "raid",
@@ -203,6 +224,7 @@ impl EventKey {
             EventKey::Member => &[EventKey::Member, EventKey::Sub],
             EventKey::Gift => &[EventKey::Gift, EventKey::Sub],
             EventKey::Kicks => &[EventKey::Kicks, EventKey::Bits],
+            EventKey::Jewels => &[EventKey::Jewels, EventKey::Bits],
             EventKey::Superchat => &[EventKey::Superchat, EventKey::Tip],
             EventKey::Follow => &[EventKey::Follow],
             EventKey::Sub => &[EventKey::Sub],
@@ -223,6 +245,7 @@ pub fn event_key(event: &Event) -> Option<EventKey> {
         EventKind::Subscription { .. } => EventKey::Sub,
         EventKind::GiftBatch { .. } => EventKey::Gift,
         EventKind::PlatformGift { value, .. } if matches!(value.unit, ValueUnit::Kicks) => EventKey::Kicks,
+        EventKind::PlatformGift { value, .. } if matches!(value.unit, ValueUnit::Jewels) => EventKey::Jewels,
         EventKind::PlatformGift { .. } => EventKey::Bits,
         EventKind::PaidMessage { .. } => EventKey::Superchat,
         EventKind::Tip { .. } => EventKey::Tip,
@@ -235,6 +258,8 @@ pub fn event_key(event: &Event) -> Option<EventKey> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertContent {
     pub events: BTreeMap<EventKey, EventLooks>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_events: BTreeMap<Platform, BTreeMap<EventKey, EventLooks>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -793,11 +818,11 @@ fn template(path: &str, src: &str, max: usize) -> Check {
 impl Design {
     /// Checks everything the editor and importers must refuse. Messages name the field.
     pub fn validate(&self) -> Result<(), DesignError> {
-        if self.schema > SCHEMA {
+        if self.schema > MAX_SCHEMA {
             return Err(DesignError::TooNew(self.schema));
         }
         if self.schema == 0 {
-            return Err(invalid("schema: must be 1."));
+            return Err(invalid("schema: must be 1 or 2."));
         }
         if !is_slug(&self.id, 80) {
             return Err(invalid("id: use letters, digits, dots, dashes or underscores (up to 80)."));
@@ -832,6 +857,24 @@ impl Design {
         self.content.kind()
     }
 
+    /// True if this design uses any 4.0-only field (`platform_events`, `EventKey::Jewels`,
+    /// or `Condition::TierIs`) and therefore requires schema 2 so 3.x engines reject cleanly.
+    pub fn uses_v2_features(&self) -> bool {
+        let DesignContent::Alert(a) = &self.content else { return false };
+        if !a.platform_events.is_empty() || a.events.contains_key(&EventKey::Jewels) {
+            return true;
+        }
+        a.events
+            .values()
+            .flat_map(|looks| &looks.variations)
+            .any(|v| v.condition.as_ref().is_some_and(condition_uses_v2))
+    }
+
+    /// Returns `1` when compatible with Ferrocast 1.x–3.x, or `2` when 4.0-only fields are used.
+    pub fn required_schema(&self) -> u32 {
+        if self.uses_v2_features() { MAX_SCHEMA } else { SCHEMA }
+    }
+
     /// The streamer's own copy: never built-in, never branded, never Pro, a fresh id. Every
     /// design the API creates passes through here, so the branding rule can't be skipped.
     pub fn into_user(mut self, id: String, origin: Origin, now: i64) -> Design {
@@ -842,7 +885,7 @@ impl Design {
         self.origin = origin;
         self.created_at = now;
         self.updated_at = now;
-        self.schema = SCHEMA;
+        self.schema = self.required_schema();
         self.strip_brand_layers();
         self
     }
@@ -883,7 +926,12 @@ impl Design {
         };
         match &self.content {
             DesignContent::Alert(a) => {
-                for v in a.events.values().flat_map(|e| &e.variations) {
+                for v in a
+                    .events
+                    .values()
+                    .chain(a.platform_events.values().flat_map(|m| m.values()))
+                    .flat_map(|e| &e.variations)
+                {
                     push(v.look.media.media_ref.as_deref());
                     push(v.look.sound.media_ref.as_deref());
                 }
@@ -921,7 +969,12 @@ impl Design {
         };
         match &mut self.content {
             DesignContent::Alert(a) => {
-                for v in a.events.values_mut().flat_map(|e| &mut e.variations) {
+                for v in a
+                    .events
+                    .values_mut()
+                    .chain(a.platform_events.values_mut().flat_map(|m| m.values_mut()))
+                    .flat_map(|e| &mut e.variations)
+                {
                     swap(&mut v.look.media.media_ref);
                     swap(&mut v.look.sound.media_ref);
                 }
@@ -933,40 +986,65 @@ impl Design {
     }
 }
 
+fn validate_event_looks(base: &str, looks: &EventLooks) -> Check {
+    if looks.variations.is_empty() || looks.variations.len() > MAX_VARIATIONS {
+        return Err(format!("{base}: needs 1 to {MAX_VARIATIONS} looks."));
+    }
+    let defaults = looks.variations.iter().filter(|v| v.condition.is_none()).count();
+    if defaults != 1 {
+        return Err(format!("{base}: needs exactly one default look (a look without a condition)."));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (i, v) in looks.variations.iter().enumerate() {
+        let path = format!("{base}.variations[{i}]");
+        if !is_slug(&v.id, 64) {
+            return Err(format!("{path}.id: use letters, digits, dots, dashes or underscores."));
+        }
+        if !ids.insert(v.id.as_str()) {
+            return Err(format!("{path}.id: two looks share the id \"{}\".", v.id));
+        }
+        let n = v.name.trim().chars().count();
+        if n == 0 || n > 40 {
+            return Err(format!("{path}.name: give the look a name of 1 to 40 characters."));
+        }
+        if let Some(c) = &v.condition {
+            check_condition(&format!("{path}.condition"), c, 0)?;
+        }
+        v.look.validate(&format!("{path}.look"))?;
+    }
+    Ok(())
+}
+
 impl AlertContent {
     fn validate(&self) -> Check {
-        if self.events.is_empty() {
+        if self.events.is_empty() && self.platform_events.values().all(BTreeMap::is_empty) {
             return Err("content.events: add a look for at least one event.".into());
         }
         for (key, looks) in &self.events {
             let base = format!("content.events.{}", key.key());
-            if looks.variations.is_empty() || looks.variations.len() > MAX_VARIATIONS {
-                return Err(format!("{base}: needs 1 to {MAX_VARIATIONS} looks."));
+            validate_event_looks(&base, looks)?;
+        }
+        for (platform, map) in &self.platform_events {
+            if matches!(platform, Platform::Facebook | Platform::Ferrocast) {
+                return Err(format!(
+                    "content.platform_events.{}: that platform doesn't have stream alerts.",
+                    platform.key()
+                ));
             }
-            let defaults = looks.variations.iter().filter(|v| v.condition.is_none()).count();
-            if defaults != 1 {
-                return Err(format!("{base}: needs exactly one default look (a look without a condition)."));
-            }
-            let mut ids = std::collections::HashSet::new();
-            for (i, v) in looks.variations.iter().enumerate() {
-                let path = format!("{base}.variations[{i}]");
-                if !is_slug(&v.id, 64) {
-                    return Err(format!("{path}.id: use letters, digits, dots, dashes or underscores."));
-                }
-                if !ids.insert(v.id.as_str()) {
-                    return Err(format!("{path}.id: two looks share the id \"{}\".", v.id));
-                }
-                let n = v.name.trim().chars().count();
-                if n == 0 || n > 40 {
-                    return Err(format!("{path}.name: give the look a name of 1 to 40 characters."));
-                }
-                if let Some(c) = &v.condition {
-                    check_condition(&format!("{path}.condition"), c, 0)?;
-                }
-                v.look.validate(&format!("{path}.look"))?;
+            for (key, looks) in map {
+                let base = format!("content.platform_events.{}.{}", platform.key(), key.key());
+                validate_event_looks(&base, looks)?;
             }
         }
         Ok(())
+    }
+}
+
+fn condition_uses_v2(c: &Condition) -> bool {
+    match c {
+        Condition::TierIs { .. } => true,
+        Condition::All { of } | Condition::Any { of } => of.iter().any(condition_uses_v2),
+        _ => false,
     }
 }
 
@@ -985,7 +1063,9 @@ fn check_condition(path: &str, c: &Condition, depth: usize) -> Check {
                 return Err(format!("{path}.currency: use a 3-letter currency code like INR."));
             }
         }
-        Condition::TierAtLeast { tier } => within(&format!("{path}.tier"), *tier, 1, 3, "")?,
+        Condition::TierAtLeast { tier } | Condition::TierIs { tier } => {
+            within(&format!("{path}.tier"), *tier, 1, 3, "")?
+        }
         Condition::MonthsAtLeast { months } => within(&format!("{path}.months"), *months, 0, 1200, " months")?,
         Condition::MessageContains { text } => {
             if text.chars().count() > 100 {
@@ -1241,10 +1321,15 @@ pub const HIGHLIGHT_VARS: [&str; 8] =
 pub fn pick<'a>(design: &'a Design, event: &Event) -> Option<(EventKey, &'a DesignVariation)> {
     let DesignContent::Alert(a) = &design.content else { return None };
     let key = event_key(event)?;
-    let looks = key.fallbacks().iter().find_map(|k| a.events.get(k))?;
+    let plat = a.platform_events.get(&event.platform);
+    let looks = key
+        .fallbacks()
+        .iter()
+        .find_map(|k| plat.and_then(|m| m.get(k)))
+        .or_else(|| key.fallbacks().iter().find_map(|k| a.events.get(k)))?;
     let mut best: Option<&DesignVariation> = None;
     for v in &looks.variations {
-        if v.condition.as_ref().is_some_and(|c| c.matches(event)) && best.is_none_or(|b| v.priority >= b.priority) {
+        if v.condition.as_ref().is_some_and(|c| c.matches(event)) && best.is_none_or(|b| v.priority > b.priority) {
             best = Some(v);
         }
     }
@@ -1400,7 +1485,7 @@ pub(crate) mod tests {
 
     pub(crate) fn alert_design(id: &str) -> Design {
         let mut events = BTreeMap::new();
-        for key in EVENT_KEYS {
+        for key in BASE_EVENT_KEYS {
             events.insert(
                 key,
                 EventLooks {
@@ -1424,7 +1509,7 @@ pub(crate) mod tests {
             built_in: false,
             branded: false,
             origin: Origin { kind: OriginKind::Scratch, from: None, source: None },
-            content: DesignContent::Alert(AlertContent { events }),
+            content: DesignContent::Alert(AlertContent { events, platform_events: BTreeMap::new() }),
             created_at: 0,
             updated_at: 0,
         }
@@ -1662,8 +1747,8 @@ pub(crate) mod tests {
         d.description = "x".repeat(201);
         assert!(err(&d).starts_with("description:"));
         let mut d = alert_design("d");
-        d.schema = 2;
-        assert_eq!(d.validate(), Err(DesignError::TooNew(2)));
+        d.schema = MAX_SCHEMA + 1;
+        assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
         let mut d = alert_design("d");
         if let DesignContent::Alert(a) = &mut d.content {
             a.events.clear();
@@ -2094,5 +2179,180 @@ pub(crate) mod tests {
         render_onto(&mut a, &d, key, v, &e);
         assert!(a.design.is_none(), "the overlay prefers a design, so a custom look must keep it off");
         assert!(a.custom.is_some());
+    }
+
+    #[test]
+    fn pick_tie_picks_first_match_and_descending_drag_order_wins() {
+        let mut d = alert_design("tie");
+        let e = live("tip", Platform::Twitch);
+        if let DesignContent::Alert(a) = &mut d.content {
+            let tip = a.events.get_mut(&EventKey::Tip).unwrap();
+            let base = tip.variations[0].look.clone();
+            tip.variations.push(DesignVariation {
+                id: "first".into(),
+                name: "First".into(),
+                condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
+                priority: 10,
+                look: base.clone(),
+            });
+            tip.variations.push(DesignVariation {
+                id: "second".into(),
+                name: "Second".into(),
+                condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
+                priority: 10,
+                look: base,
+            });
+        }
+        // Regression test: previously `>=` caused "second" (last match) to win.
+        assert_eq!(pick(&d, &e).unwrap().1.id, "first");
+
+        // Descending priority (n - idx) * 10 also guarantees drag order picks top match.
+        if let DesignContent::Alert(a) = &mut d.content {
+            let vars = &mut a.events.get_mut(&EventKey::Tip).unwrap().variations;
+            vars[1].priority = 20;
+            vars[2].priority = 10;
+        }
+        assert_eq!(pick(&d, &e).unwrap().1.id, "first");
+    }
+
+    #[test]
+    fn youtube_jewels_maps_to_jewels_and_falls_back_to_bits() {
+        let mut e = live("platform_gift", Platform::Youtube);
+        if let EventKind::PlatformGift { value, .. } = &mut e.kind {
+            assert_eq!(value.unit, ValueUnit::Jewels);
+        } else {
+            panic!("expected platform_gift");
+        }
+        assert_eq!(event_key(&e), Some(EventKey::Jewels));
+
+        // Design without explicit Jewels still falls back to global Bits look.
+        let mut d = alert_design("d-fallback");
+        let picked = pick(&d, &e).unwrap();
+        assert_eq!(picked.0, EventKey::Jewels);
+        assert_eq!(picked.1.id, "bits-0");
+
+        // When global Jewels look exists, it beats Bits fallback.
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.insert(
+                EventKey::Jewels,
+                EventLooks {
+                    variations: vec![DesignVariation {
+                        id: "jewels-0".into(),
+                        name: "Jewels".into(),
+                        condition: None,
+                        priority: 0,
+                        look: look("{name} sent {value}"),
+                    }],
+                },
+            );
+        }
+        assert_eq!(pick(&d, &e).unwrap().1.id, "jewels-0");
+    }
+
+    #[test]
+    fn platform_events_take_precedence_and_track_media() {
+        let mut d = alert_design("d-plat");
+        let mid = "m12345".to_string();
+        if let DesignContent::Alert(a) = &mut d.content {
+            let mut l = look("{name} on YouTube");
+            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()) };
+            a.platform_events.insert(
+                Platform::Youtube,
+                BTreeMap::from([(
+                    EventKey::Member,
+                    EventLooks {
+                        variations: vec![DesignVariation {
+                            id: "yt-member".into(),
+                            name: "YT Member".into(),
+                            condition: None,
+                            priority: 0,
+                            look: l,
+                        }],
+                    },
+                )]),
+            );
+        }
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &live("subscription", Platform::Youtube)).unwrap().1.id, "yt-member");
+        assert_eq!(pick(&d, &live("subscription", Platform::Twitch)).unwrap().1.id, "resub-0");
+        assert!(d.media_ids().contains(&mid));
+        d.remap_media(&BTreeMap::from([(mid, "m_new".to_string())]));
+        assert_eq!(d.media_ids(), vec!["m_new".to_string()]);
+    }
+
+    #[test]
+    fn empty_platform_events_only_is_rejected_while_nonempty_platform_only_is_valid() {
+        let mut d = alert_design("empty-plat-only");
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.clear();
+            a.platform_events.insert(Platform::Youtube, BTreeMap::new());
+        }
+        assert!(err(&d).starts_with("content.events:"));
+
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.platform_events.insert(Platform::Kick, BTreeMap::new());
+        }
+        assert!(err(&d).starts_with("content.events:"));
+
+        let mut valid_plat_only = alert_design("nonempty-plat-only");
+        if let DesignContent::Alert(a) = &mut valid_plat_only.content {
+            let member = a.events.remove(&EventKey::Member).unwrap();
+            a.events.clear();
+            a.platform_events.insert(Platform::Youtube, BTreeMap::from([(EventKey::Member, member)]));
+        }
+        valid_plat_only.validate().unwrap();
+        assert_eq!(pick(&valid_plat_only, &live("subscription", Platform::Youtube)).unwrap().0, EventKey::Member);
+        assert!(pick(&valid_plat_only, &live("subscription", Platform::Twitch)).is_none());
+    }
+
+    #[test]
+    fn tier_is_and_schema_bump_work_without_breaking_v1() {
+        let v1 = alert_design("v1");
+        assert_eq!(v1.required_schema(), SCHEMA);
+        let u1 = v1.clone().into_user("u1".into(), Origin { kind: OriginKind::Duplicate, from: None, source: None }, 1);
+        assert_eq!(u1.schema, 1);
+
+        // TierIs bumps schema to 2 and validates 1..=3.
+        let mut d_tier = alert_design("tier");
+        if let DesignContent::Alert(a) = &mut d_tier.content {
+            let sub = a.events.get_mut(&EventKey::Sub).unwrap();
+            let mut t2 = sub.variations[0].clone();
+            t2.id = "t2-only".into();
+            t2.condition = Some(Condition::All { of: vec![Condition::TierIs { tier: 2 }] });
+            sub.variations.push(t2);
+        }
+        assert_eq!(d_tier.required_schema(), 2);
+        let u_tier =
+            d_tier.clone().into_user("u2".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(u_tier.schema, 2);
+
+        if let DesignContent::Alert(a) = &mut d_tier.content {
+            a.events.get_mut(&EventKey::Sub).unwrap().variations[1].condition = Some(Condition::TierIs { tier: 4 });
+        }
+        assert!(d_tier.validate().is_err());
+
+        // Jewels and platform_events also require schema 2.
+        let mut d_jewels = alert_design("jewels");
+        if let DesignContent::Alert(a) = &mut d_jewels.content {
+            a.events.insert(
+                EventKey::Jewels,
+                EventLooks {
+                    variations: vec![DesignVariation {
+                        id: "j0".into(),
+                        name: "J".into(),
+                        condition: None,
+                        priority: 0,
+                        look: look("{name}"),
+                    }],
+                },
+            );
+        }
+        assert_eq!(d_jewels.required_schema(), 2);
+
+        let mut d_plat = alert_design("plat");
+        if let DesignContent::Alert(a) = &mut d_plat.content {
+            a.platform_events.insert(Platform::Kick, BTreeMap::new());
+        }
+        assert_eq!(d_plat.required_schema(), 2);
     }
 }

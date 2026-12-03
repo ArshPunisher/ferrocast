@@ -57,6 +57,17 @@ fn store_err(e: StoreError) -> EngineError {
     }
 }
 
+/// A save based on an out-of-date copy of a design (409 `design_changed`).
+pub fn design_changed() -> EngineError {
+    EngineError::Refused {
+        status: 409,
+        code: "design_changed",
+        message: "This design changed in another screen. Reload to get the latest.".into(),
+        hint: "Your edits here are not saved. Reload, then make them again.".into(),
+        retry_after: None,
+    }
+}
+
 /// A design-file problem as an API error with its own status.
 pub fn design_file_error(e: DesignFileError) -> EngineError {
     let message = e.to_string();
@@ -174,7 +185,19 @@ impl Engine {
         })
     }
 
-    pub async fn update_design(&self, id: &str, mut d: Design) -> Result<Design, EngineError> {
+    pub async fn update_design(&self, id: &str, d: Design) -> Result<Design, EngineError> {
+        self.update_design_if(id, d, None).await
+    }
+
+    /// Saves an edit. With `base_updated_at` (the `updated_at` the editor loaded) a design that
+    /// changed since is refused with 409 `design_changed` and nothing is written, so a stale
+    /// screen can't silently undo another screen's save. Without it, the save always lands.
+    pub async fn update_design_if(
+        &self,
+        id: &str,
+        mut d: Design,
+        base_updated_at: Option<i64>,
+    ) -> Result<Design, EngineError> {
         if id.starts_with(BUILTIN_PREFIX) {
             return Err(built_in_refusal("changed"));
         }
@@ -183,24 +206,32 @@ impl Engine {
         if d.built_in || d.branded {
             return Err(EngineError::Invalid("branded: only built-in designs carry the Ferrocast mark.".into()));
         }
-        let saved = self.db(move |s| repo::designs::update(s, &d)).await.map_err(|e| match e {
-            EngineError::Store(s) => store_err(s),
-            other => other,
-        })?;
+        d.schema = d.required_schema();
+        // Hold config_lock across DB save, active_design update, and following overlay refreshes so
+        // no concurrent rule/design change can interleave and leave overlays out of sync.
+        let _one_at_a_time = self.config_lock().await;
+        let saved = self.db(move |s| repo::designs::update_if_unchanged(s, &d, base_updated_at)).await.map_err(
+            |e| match e {
+                EngineError::Store(StoreError::Changed(_)) => design_changed(),
+                EngineError::Store(s) => store_err(s),
+                other => other,
+            },
+        )?;
         self.refresh_active_design().await;
-        self.refresh_following(&saved).await;
+        self.refresh_following_locked(&saved).await;
         Ok(saved)
     }
 
     /// Overlays made from `design` that still follow it get its new layout (their URLs stay).
-    async fn refresh_following(&self, design: &Design) {
-        if let Err(e) = self.refresh_following_checked(design).await {
+    async fn refresh_following_locked(&self, design: &Design) {
+        if let Err(e) = self.refresh_following_checked_locked(design).await {
             tracing::warn!(error = %e, design = %design.id, "overlays couldn't follow their design");
         }
     }
 
     /// The same, saying so when an overlay couldn't be read or refreshed (every one is still tried).
-    pub(crate) async fn refresh_following_checked(&self, design: &Design) -> Result<(), EngineError> {
+    /// The caller holds `config_lock`.
+    async fn refresh_following_checked_locked(&self, design: &Design) -> Result<(), EngineError> {
         let scenes: Vec<&ferrocast_core::design::Scene> = match &design.content {
             DesignContent::Theme(t) => t.scenes.iter().collect(),
             DesignContent::Scene(s) => vec![s],
@@ -211,7 +242,6 @@ impl Engine {
         for o in list {
             let Some(link) = o.design.as_ref().filter(|d| d.follows && d.id == design.id) else { continue };
             let Some(scene) = scenes.iter().find(|s| s.key == link.scene) else { continue };
-            let _one_at_a_time = self.config_lock().await;
             if let Err(e) = self.place_scene(design, scene, &o.name, Some(&o.id)).await {
                 tracing::warn!(error = %e, overlay = %o.id, "an overlay couldn't follow its design");
                 first.get_or_insert(e);
@@ -520,10 +550,11 @@ impl Engine {
         if ids.is_empty() {
             return Ok(());
         }
+        let _one_at_a_time = self.config_lock().await;
         self.refresh_active_design().await;
         let mut first: Option<EngineError> = None;
         for d in designs.iter().filter(|d| ids.contains(&d.id)) {
-            if let Err(e) = self.refresh_following_checked(d).await {
+            if let Err(e) = self.refresh_following_checked_locked(d).await {
                 first.get_or_insert(e);
             }
         }

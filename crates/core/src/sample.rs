@@ -43,6 +43,11 @@ pub fn sample(kind: &str, platform: Platform, at: Millis) -> Option<Event> {
             value: PlatformValue { unit: ValueUnit::Kicks, amount: 100 },
             message: None,
         },
+        ("platform_gift", Platform::Youtube) => EventKind::PlatformGift {
+            actor: who("Arjun"),
+            value: PlatformValue { unit: ValueUnit::Jewels, amount: 500 },
+            message: None,
+        },
         ("paid_message", Platform::Youtube) => EventKind::PaidMessage {
             actor: who("Arjun"),
             money: Money::new(19_900, "INR"),
@@ -98,5 +103,15 @@ mod tests {
     #[test]
     fn tips_are_on_the_tips_platform() {
         assert_eq!(sample("tip", Platform::Kick, Millis(0)).map(|e| e.platform), Some(Platform::Tips));
+    }
+
+    #[test]
+    fn youtube_platform_gift_sample_is_jewels() {
+        let e = sample("platform_gift", Platform::Youtube, Millis(0)).expect("youtube jewels sample");
+        assert_eq!(e.platform, Platform::Youtube);
+        assert!(matches!(
+            e.kind,
+            EventKind::PlatformGift { value: PlatformValue { unit: ValueUnit::Jewels, amount: 500 }, .. }
+        ));
     }
 }

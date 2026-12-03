@@ -54,46 +54,62 @@ pub fn insert(store: &Store, d: &Design) -> Result<Design> {
 /// Saves an edit. The kind can't change (an alert look doesn't become a theme), and the
 /// creation time and origin stay what they were.
 pub fn update(store: &Store, d: &Design) -> Result<Design> {
-    save_update(store, d, false)
+    save_update(store, d, false, None)
+}
+
+/// `update` that refuses a stale save: `base_updated_at` is the `updated_at` the editor loaded.
+/// If the stored design has changed since (another screen saved, or a rule was split into a new
+/// platform rule), nothing is written and the answer is `StoreError::Changed`. The check and the
+/// write share one transaction on the single writer, so no save can slip in between.
+pub fn update_if_unchanged(store: &Store, d: &Design, base_updated_at: Option<i64>) -> Result<Design> {
+    save_update(store, d, false, base_updated_at)
 }
 
 /// The Store's own replacement of an installed design by a new version of its package. Like
 /// `update`, but a design that has no package id yet takes the one `d` carries (so a later
 /// version is matched by identity). Only the package import calls this; the API's edit can't.
 pub fn update_import(store: &Store, d: &Design) -> Result<Design> {
-    save_update(store, d, true)
+    save_update(store, d, true, None)
 }
 
-fn save_update(store: &Store, d: &Design, record_source: bool) -> Result<Design> {
+fn save_update(store: &Store, d: &Design, record_source: bool, base_updated_at: Option<i64>) -> Result<Design> {
     checked(d)?;
-    let current = get(store, &d.id)?;
-    if current.kind() != d.kind() {
-        return Err(StoreError::Conflict(format!(
-            "This design is a{} {} design; it can't become a {} design.",
-            if current.kind() == DesignKind::Alert { "n" } else { "" },
-            current.kind().key(),
-            d.kind().key()
-        )));
-    }
-    let mut saved = d.clone();
-    saved.created_at = current.created_at;
-    saved.origin = current.origin;
-    if record_source && saved.origin.source.is_none() {
-        saved.origin.source = d.origin.source.clone();
-    }
-    saved.updated_at = now_ms().max(current.updated_at + 1);
-    saved.name = saved.name.trim().to_string();
-    // Only built-ins are part of the paid catalogue; the streamer's own never are.
-    saved.pro = false;
-    let json = serde_json::to_string(&saved)?;
     store.write(|tx| {
+        // Read inside the write transaction: what we compare is what we replace.
+        let raw: Option<String> =
+            tx.query_row("SELECT data FROM designs WHERE id = ?1", [&d.id], |r| r.get(0)).optional()?;
+        let Some(raw) = raw else { return Err(StoreError::NotFound("design")) };
+        let current: Design =
+            serde_json::from_str(&raw).map_err(|e| StoreError::Corrupt { what: "design", detail: e.to_string() })?;
+        if base_updated_at.is_some_and(|base| base != current.updated_at) {
+            return Err(StoreError::Changed("design"));
+        }
+        if current.kind() != d.kind() {
+            return Err(StoreError::Conflict(format!(
+                "This design is a{} {} design; it can't become a {} design.",
+                if current.kind() == DesignKind::Alert { "n" } else { "" },
+                current.kind().key(),
+                d.kind().key()
+            )));
+        }
+        let mut saved = d.clone();
+        saved.created_at = current.created_at;
+        saved.origin = current.origin;
+        if record_source && saved.origin.source.is_none() {
+            saved.origin.source = d.origin.source.clone();
+        }
+        saved.updated_at = now_ms().max(current.updated_at.saturating_add(1));
+        saved.name = saved.name.trim().to_string();
+        saved.schema = saved.required_schema();
+        // Only built-ins are part of the paid catalogue; the streamer's own never are.
+        saved.pro = false;
+        let json = serde_json::to_string(&saved)?;
         tx.execute(
             "UPDATE designs SET name = ?2, data = ?3, updated_at = ?4 WHERE id = ?1",
             params![saved.id, saved.name, json, saved.updated_at],
         )?;
-        Ok(())
-    })?;
-    Ok(saved)
+        Ok(saved)
+    })
 }
 
 pub fn delete(store: &Store, id: &str) -> Result<()> {
@@ -151,6 +167,51 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_save_is_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        insert(&s, &design("a")).unwrap();
+        // Two screens load the same copy.
+        let loaded = get(&s, "a").unwrap();
+        let base = loaded.updated_at;
+        // Screen B saves first.
+        let mut b = loaded.clone();
+        b.name = "From B".into();
+        let after_b = update_if_unchanged(&s, &b, Some(base)).unwrap();
+        assert!(after_b.updated_at > base, "a save raises the revision");
+        // Screen A saves its stale copy.
+        let mut a = loaded;
+        a.name = "From A".into();
+        assert!(matches!(update_if_unchanged(&s, &a, Some(base)), Err(StoreError::Changed("design"))));
+        let kept = get(&s, "a").unwrap();
+        assert_eq!(kept.name, "From B", "the stale save wrote nothing");
+        assert_eq!(kept.updated_at, after_b.updated_at);
+        // Saving from the latest revision works again.
+        a.name = "From A, reloaded".into();
+        let ok = update_if_unchanged(&s, &a, Some(after_b.updated_at)).unwrap();
+        assert_eq!(get(&s, "a").unwrap().name, "From A, reloaded");
+        assert!(ok.updated_at > after_b.updated_at);
+    }
+
+    #[test]
+    fn a_save_without_a_precondition_still_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        insert(&s, &design("a")).unwrap();
+        let mut old = get(&s, "a").unwrap();
+        let mut newer = old.clone();
+        newer.name = "Newer".into();
+        update(&s, &newer).unwrap();
+        old.name = "Old client".into();
+        update(&s, &old).unwrap();
+        assert_eq!(get(&s, "a").unwrap().name, "Old client", "old clients and plugins keep last-write-wins");
+        old.name = "None given".into();
+        update_if_unchanged(&s, &old, None).unwrap();
+        assert_eq!(get(&s, "a").unwrap().name, "None given");
+        assert!(matches!(update_if_unchanged(&s, &design("missing"), Some(1)), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
     fn built_ins_invalid_designs_and_kind_changes_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
@@ -178,5 +239,20 @@ mod tests {
         assert_eq!(active_alert(&s).unwrap().as_deref(), Some("builtin.molten"));
         set_active_alert(&s, None).unwrap();
         assert_eq!(active_alert(&s).unwrap(), None);
+    }
+
+    #[test]
+    fn update_if_unchanged_saturates_when_updated_at_is_i64_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let mut max_d = design("max");
+        max_d.updated_at = i64::MAX;
+        insert(&s, &max_d).unwrap();
+
+        assert!(matches!(update_if_unchanged(&s, &max_d, Some(0)), Err(StoreError::Changed("design"))));
+        max_d.name = "Still saves".into();
+        let saved = update_if_unchanged(&s, &max_d, Some(i64::MAX)).unwrap();
+        assert_eq!(saved.updated_at, i64::MAX);
+        assert_eq!(get(&s, "max").unwrap().name, "Still saves");
     }
 }

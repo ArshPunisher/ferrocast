@@ -31,6 +31,9 @@ pub enum Condition {
     TierAtLeast {
         tier: u8,
     },
+    TierIs {
+        tier: u8,
+    },
     MonthsAtLeast {
         months: u32,
     },
@@ -61,6 +64,10 @@ impl Condition {
             }
             Condition::TierAtLeast { tier } => match &event.kind {
                 EventKind::Subscription { tier: t, .. } | EventKind::GiftBatch { tier: t, .. } => t.rank() >= *tier,
+                _ => false,
+            },
+            Condition::TierIs { tier } => match &event.kind {
+                EventKind::Subscription { tier: t, .. } | EventKind::GiftBatch { tier: t, .. } => t.rank() == *tier,
                 _ => false,
             },
             Condition::MonthsAtLeast { months } => {
@@ -108,7 +115,34 @@ fn message_of(event: &Event) -> Option<&str> {
     }
 }
 
-/// Kind of a custom schema field exposed by a variation's custom HTML/CSS alert.
+/// Alert-capable platforms for a single `EventKind` name (`follow`, `subscription`, ...).
+/// Facebook is chat-only and never receives alerts.
+pub fn platforms_for_kind(kind: &str) -> &'static [Platform] {
+    match kind {
+        "follow" => &[Platform::Twitch, Platform::Kick],
+        "subscription" => &[Platform::Twitch, Platform::Youtube, Platform::Kick],
+        "gift_batch" => &[Platform::Twitch, Platform::Youtube, Platform::Kick],
+        "platform_gift" => &[Platform::Twitch, Platform::Youtube, Platform::Kick],
+        "paid_message" => &[Platform::Youtube],
+        "tip" => &[Platform::Tips],
+        "raid" => &[Platform::Twitch, Platform::Kick],
+        "reward_redemption" => &[Platform::Twitch, Platform::Kick],
+        _ => &[],
+    }
+}
+
+/// All alert-capable platforms across a rule's `kinds`, in canonical order.
+pub fn platforms_for_kinds(kinds: &[String]) -> Vec<Platform> {
+    let mut out = Vec::new();
+    for p in [Platform::Twitch, Platform::Youtube, Platform::Kick, Platform::Tips] {
+        if kinds.iter().any(|k| platforms_for_kind(k).contains(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Custom alert schema field kind exposed by a variation's custom HTML/CSS alert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomFieldKind {
@@ -1554,5 +1588,44 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
         // The overlay does not read `{ name }`, so it is not a token here either.
         assert!(custom_rule("<p>{ bogus }</p>").validate().is_ok());
+    }
+
+    #[test]
+    fn tier_is_matches_exact_tier_only() {
+        let mut t1 = sub_with_months(1);
+        let mut t2 = sub_with_months(1);
+        let mut t3 = sub_with_months(1);
+        let mut prime = sub_with_months(1);
+        if let EventKind::Subscription { tier, .. } = &mut t1.kind {
+            *tier = crate::event::Tier::Tier1;
+        }
+        if let EventKind::Subscription { tier, .. } = &mut t2.kind {
+            *tier = crate::event::Tier::Tier2;
+        }
+        if let EventKind::Subscription { tier, .. } = &mut t3.kind {
+            *tier = crate::event::Tier::Tier3;
+        }
+        if let EventKind::Subscription { tier, .. } = &mut prime.kind {
+            *tier = crate::event::Tier::Prime;
+        }
+        let cond = Condition::TierIs { tier: 2 };
+        assert!(!cond.matches(&t1));
+        assert!(!cond.matches(&prime));
+        assert!(cond.matches(&t2));
+        assert!(!cond.matches(&t3));
+        assert!(Condition::TierIs { tier: 1 }.matches(&prime));
+        assert!(!cond.matches(&any_sample("tip", Millis(0)).unwrap()));
+    }
+
+    #[test]
+    fn descending_drag_priorities_pick_first_matching_look() {
+        let mut r = weighted_rule(&[1, 1000]);
+        // Saved from drag order [v0, v1] as descending (n - idx) * 10 = [20, 10].
+        r.variations[1].priority = 20;
+        r.variations[2].priority = 10;
+        let e = sub_with_months(2);
+        for seed in 0..50 {
+            assert_eq!(r.pick_with(&e, &mut Rng::seeded(seed)).unwrap().id, "v0");
+        }
     }
 }

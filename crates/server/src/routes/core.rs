@@ -12,7 +12,7 @@ use ferrocast_store::{backup, repo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::platform;
+use super::{alert_platform, platform};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::extract::Body;
@@ -283,6 +283,27 @@ pub async fn delete_rule(State(app): State<AppState>, Path(id): Path<String>) ->
 }
 
 #[derive(Deserialize)]
+pub struct ClonePlatformRuleBody {
+    platform: String,
+    #[serde(default)]
+    rule: Option<AlertRule>,
+}
+
+pub async fn clone_rule_platform(
+    State(app): State<AppState>,
+    api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    Path(id): Path<String>,
+    Body(b): Body<ClonePlatformRuleBody>,
+) -> ApiResult<impl IntoResponse> {
+    let p = alert_platform(&b.platform)?;
+    if let Some(ref r) = b.rule {
+        refuse_custom_code(&app, &api_key, Some(&id), r)?;
+    }
+    let res = app.engine.clone_rule_for_platform(&id, p, b.rule).await?;
+    Ok((StatusCode::CREATED, Json(json!(res))))
+}
+
+#[derive(Deserialize)]
 pub struct TestBody {
     kind: String,
     #[serde(default)]
@@ -296,7 +317,7 @@ pub struct TestBody {
 }
 
 pub async fn test(State(app): State<AppState>, Body(b): Body<TestBody>) -> ApiResult<impl IntoResponse> {
-    let p = b.platform.as_deref().map(platform).transpose()?;
+    let p = b.platform.as_deref().map(alert_platform).transpose()?;
     let opts = ferrocast_engine::TestOptions { design_id: b.design_id, amount: b.amount };
     app.engine.test_with(&b.kind, p, opts).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))))

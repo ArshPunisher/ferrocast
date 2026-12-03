@@ -287,6 +287,23 @@ async fn test_alerts_take_a_design_and_an_amount() {
 }
 
 #[tokio::test]
+async fn test_alerts_say_which_platforms_work() {
+    let r = start().await;
+    // Facebook has no test alerts: the answer names what to send instead.
+    let (s, c, m) = code(r.post("/test", json!({ "kind": "tip", "platform": "facebook" })).await).await;
+    assert_eq!((s, c.as_str()), (StatusCode::BAD_REQUEST, "invalid"));
+    assert!(m.contains("facebook") && m.contains("twitch, youtube, kick or tips"), "{m}");
+    let (s, _, m) = code(r.post("/test", json!({ "kind": "tip", "platform": "mixer" })).await).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(m.contains("mixer") && m.contains("twitch, youtube, kick or tips"), "{m}");
+    // The platforms that do work, including tips and YouTube jewels.
+    for (kind, platform) in [("tip", "tips"), ("platform_gift", "youtube"), ("follow", "twitch")] {
+        let res = r.post("/test", json!({ "kind": kind, "platform": platform })).await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED, "{kind} on {platform}");
+    }
+}
+
+#[tokio::test]
 async fn design_files_export_and_import_with_every_refusal() {
     let r = start().await;
     let (s, c, _) = code(r.post_empty("/designs/builtin.molten/export").await).await;
@@ -409,4 +426,141 @@ async fn the_web_catalogue_passes_the_engines_checks() {
     let r = start().await;
     r.engine.set_builtin_designs(parsed).await;
     assert_eq!(r.engine.builtin_designs().len(), count);
+}
+
+#[tokio::test]
+async fn clone_platform_rule_and_schema_v2_routes_work_over_http() {
+    let r = start().await;
+
+    // Create an overlay whose Alerts widget explicitly references `follow`.
+    let ov: Value = r.post("/overlays", json!({ "name": "Main", "preset": "alerts_only" })).await.json().await.unwrap();
+    let mut widgets = ov["widgets"].as_array().unwrap().clone();
+    widgets[0]["config"]["rule_ids"] = json!(["follow", "sub"]);
+    r.put(
+        &format!("/overlays/{}", ov["id"].as_str().unwrap()),
+        json!({ "name": "Main", "width": 1920, "height": 1080, "widgets": widgets }),
+    )
+    .await;
+
+    // Clone-on-write splits Kick off `follow` and appends `follow_kick` to the overlay.
+    let res = r.post("/alert-rules/follow/clone-platform", json!({ "platform": "kick" })).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cloned: Value = res.json().await.unwrap();
+    assert_eq!(cloned["parent"]["platforms"], json!(["twitch"]));
+    assert_eq!(cloned["created"]["id"], "follow_kick");
+    assert_eq!(cloned["created"]["platforms"], json!(["kick"]));
+    let updated_ov: Value = r.get(&format!("/overlays/{}", ov["id"].as_str().unwrap())).await.json().await.unwrap();
+    assert_eq!(updated_ov["widgets"][0]["config"]["rule_ids"], json!(["follow", "sub", "follow_kick"]));
+
+    // YouTube Jewels sample can be tested over POST /test.
+    assert_eq!(
+        r.post("/test", json!({ "kind": "platform_gift", "platform": "youtube" })).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    // Designs stay schema 1 without 4.0 features and become schema 2 with `platform_events`.
+    let d1_res = r.post("/designs", serde_json::from_str::<Value>(ALERT).unwrap()).await;
+    assert_eq!(d1_res.status(), StatusCode::CREATED);
+    let d1: Value = d1_res.json().await.unwrap();
+    assert_eq!(d1["schema"], 1);
+
+    let mut v2_body: Value = serde_json::from_str(ALERT).unwrap();
+    v2_body["content"]["platform_events"] =
+        json!({ "youtube": { "member": v2_body["content"]["events"]["sub"].clone() } });
+    let d2_res = r.post("/designs", v2_body).await;
+    assert_eq!(d2_res.status(), StatusCode::CREATED);
+    let d2: Value = d2_res.json().await.unwrap();
+    assert_eq!(d2["schema"], 2);
+}
+
+/// A rule split for a platform joins the Alerts widgets of saved designs too, in the same step, so
+/// an overlay that follows the design keeps the new rule when it is refreshed from it.
+#[tokio::test]
+async fn clone_platform_rule_adds_the_new_rule_to_designs_alerts_widgets() {
+    let r = start().await;
+    let mut scene: Value = serde_json::from_str(SCENE).unwrap();
+    scene["id"] = json!("with-alerts");
+    scene["content"]["layers"].as_array_mut().unwrap().push(json!({
+        "id": "alerts-1", "kind": "alerts", "x": 100, "y": 100, "w": 800, "h": 300,
+        "config": { "theme": "molten", "rule_ids": ["follow", "sub"] }
+    }));
+    let made: Value = r.post("/designs", scene).await.json().await.unwrap();
+    let design_id = made["id"].as_str().unwrap().to_string();
+
+    let res = r.post("/alert-rules/follow/clone-platform", json!({ "platform": "kick" })).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cloned: Value = res.json().await.unwrap();
+    assert_eq!(cloned["created"]["id"], "follow_kick");
+    assert_eq!(cloned["updated_design_ids"], json!([design_id]));
+
+    let after: Value = r.get(&format!("/designs/{design_id}")).await.json().await.unwrap();
+    let widget = after["content"]["layers"].as_array().unwrap().iter().find(|w| w["id"] == "alerts-1").unwrap();
+    assert_eq!(widget["config"]["rule_ids"], json!(["follow", "sub", "follow_kick"]));
+}
+
+#[tokio::test]
+async fn a_stale_design_save_is_refused_with_409_design_changed() {
+    let r = start().await;
+    let made: Value = r.post("/designs", serde_json::from_str::<Value>(ALERT).unwrap()).await.json().await.unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let base = made["updated_at"].as_i64().unwrap();
+
+    // Another screen saves first.
+    let mut b = made.clone();
+    b["name"] = json!("From B");
+    let res = r.put(&format!("/designs/{id}?base_updated_at={base}"), b).await;
+    assert_eq!(res.status(), StatusCode::OK, "a matching precondition saves");
+    let after_b: Value = res.json().await.unwrap();
+    assert!(after_b["updated_at"].as_i64().unwrap() > base, "the revision moves on");
+
+    // This screen still holds the old copy.
+    let mut a = made.clone();
+    a["name"] = json!("From A");
+    let (s, c, m) = code(r.put(&format!("/designs/{id}?base_updated_at={base}"), a.clone()).await).await;
+    assert_eq!((s, c.as_str()), (StatusCode::CONFLICT, "design_changed"));
+    assert_eq!(m, "This design changed in another screen. Reload to get the latest.");
+    let kept: Value = r.get(&format!("/designs/{id}")).await.json().await.unwrap();
+    assert_eq!(kept["name"], "From B", "nothing was written");
+    assert_eq!(kept["updated_at"], after_b["updated_at"]);
+
+    // Without a precondition the save lands, as before (old clients, plugins).
+    let res = r.put(&format!("/designs/{id}"), a).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["name"], "From A");
+}
+
+#[tokio::test]
+async fn splitting_a_rule_per_platform_makes_a_save_from_before_the_split_stale() {
+    let r = start().await;
+    let mut scene: Value = serde_json::from_str(SCENE).unwrap();
+    scene["id"] = json!("with-alerts");
+    scene["content"]["layers"].as_array_mut().unwrap().push(json!({
+        "id": "alerts-1", "kind": "alerts", "x": 100, "y": 100, "w": 800, "h": 300,
+        "config": { "theme": "molten", "rule_ids": ["follow", "sub"] }
+    }));
+    let made: Value = r.post("/designs", scene).await.json().await.unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let base = made["updated_at"].as_i64().unwrap();
+
+    // The Alerts screen splits the rule and the engine adds the new id to the design.
+    assert_eq!(
+        r.post("/alert-rules/follow/clone-platform", json!({ "platform": "kick" })).await.status(),
+        StatusCode::CREATED
+    );
+
+    // The Designer's old copy has no `follow_kick`; saving it would drop that alert.
+    let (s, c, _) = code(r.put(&format!("/designs/{id}?base_updated_at={base}"), made).await).await;
+    assert_eq!((s, c.as_str()), (StatusCode::CONFLICT, "design_changed"));
+    let after: Value = r.get(&format!("/designs/{id}")).await.json().await.unwrap();
+    let widget = after["content"]["layers"].as_array().unwrap().iter().find(|w| w["id"] == "alerts-1").unwrap();
+    assert_eq!(widget["config"]["rule_ids"], json!(["follow", "sub", "follow_kick"]));
+}
+
+#[test]
+fn store_design_changed_error_maps_to_409_design_changed() {
+    let api = crate::error::ApiError::from(ferrocast_store::StoreError::Changed("design"));
+    assert_eq!(api.status, StatusCode::CONFLICT);
+    assert_eq!(api.code, "design_changed");
+    assert_eq!(api.message, "This design changed in another screen. Reload to get the latest.");
+    assert_eq!(api.hint.as_deref(), Some("Your edits here are not saved. Reload, then make them again."));
 }

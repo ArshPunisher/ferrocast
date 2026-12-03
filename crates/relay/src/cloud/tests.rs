@@ -451,6 +451,43 @@ async fn designs_built_ins_branding_and_the_one_in_use() {
 }
 
 #[tokio::test]
+async fn a_stale_cloud_design_save_is_refused_with_409_design_changed() {
+    let w = world().await;
+    let u = w.cloud_user("a@example.com").await;
+    let (s, copy) = w.web(&u, Method::POST, "/c/api/v1/designs/builtin.molten/duplicate", None).await;
+    assert_eq!(s, 201, "{copy}");
+    let cid = copy["id"].as_str().unwrap().to_string();
+    let path = format!("/c/api/v1/designs/{cid}");
+    let base = copy["updated_at"].as_i64().unwrap();
+
+    // Screen B saves first, with a matching precondition: it lands and the revision moves on.
+    let mut b = copy.clone();
+    b["name"] = json!("From B");
+    let (s, saved) = w.web(&u, Method::PUT, &format!("{path}?base_updated_at={base}"), Some(b)).await;
+    assert_eq!(s, 200, "{saved}");
+    assert!(saved["updated_at"].as_i64().unwrap() > base);
+
+    // Screen A still holds the old copy: refused, nothing written.
+    let mut a = copy.clone();
+    a["name"] = json!("From A");
+    let (s, v) = w.web(&u, Method::PUT, &format!("{path}?base_updated_at={base}"), Some(a.clone())).await;
+    assert_eq!((s, code(&v)), (409, "design_changed"));
+    assert_eq!(v["error"]["message"], "This design changed in another screen. Reload to get the latest.");
+    let (_, now) = w.web(&u, Method::GET, &path, None).await;
+    assert_eq!(now["name"], "From B");
+    assert_eq!(now["updated_at"], saved["updated_at"]);
+
+    // The latest copy saves; without a precondition the save lands as before.
+    let latest = saved["updated_at"].as_i64().unwrap();
+    let (s, _) = w.web(&u, Method::PUT, &format!("{path}?base_updated_at={latest}"), Some(a.clone())).await;
+    assert_eq!(s, 200);
+    a["name"] = json!("Old client");
+    let (s, v) = w.web(&u, Method::PUT, &path, Some(a)).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["name"], "Old client");
+}
+
+#[tokio::test]
 async fn the_app_syncs_with_versions_and_conflicts() {
     let w = world().await;
     let u = w.cloud_user("a@example.com").await;
