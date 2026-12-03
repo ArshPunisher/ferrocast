@@ -394,3 +394,35 @@ async fn reimporting_a_theme_screen_gives_unique_numbered_overlay_names() {
     assert_eq!(numbered.name.chars().count(), 60);
     assert!(numbered.name.ends_with(" 2"), "got {}", numbered.name);
 }
+
+#[tokio::test]
+async fn update_design_if_holds_config_lock_across_save_and_overlay_refresh() {
+    let (e, _d) = engine().await;
+    let mut scene_design = alert_fixture();
+    scene_design.id = "scene-1".into();
+    scene_design.name = "Initial Scene".into();
+    scene_design.content = DesignContent::Scene(scene_fixture());
+    let created = e.create_design(scene_design).await.unwrap();
+    let used = e.use_design(&created.id, UseRequest::default()).await.unwrap();
+    let overlay_id = used.overlays[0].id.clone();
+
+    let mut edited = created.clone();
+    edited.name = "Updated Scene".into();
+    let DesignContent::Scene(ref mut s) = edited.content else { unreachable!() };
+    s.name = "Updated Scene Canvas".into();
+    s.layers[1].config["text"] = json!("Back soon");
+
+    let guard = e.config_lock().await;
+    let e_bg = e.clone();
+    let id_bg = created.id.clone();
+    let base = created.updated_at;
+    let mut handle = tokio::spawn(async move { e_bg.update_design_if(&id_bg, edited, Some(base)).await });
+
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut handle).await.is_err());
+    assert_eq!(e.design(&created.id).await.unwrap().name, "Initial Scene");
+
+    drop(guard);
+    let saved = handle.await.unwrap().unwrap();
+    assert_eq!(saved.name, "Updated Scene");
+    assert_eq!(e.overlay(&overlay_id).await.unwrap().widgets[1].config["text"], "Back soon");
+}

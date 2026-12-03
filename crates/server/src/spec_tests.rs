@@ -655,3 +655,34 @@ fn golive_quality_routes_and_additive_views_are_documented_in_openapi_and_asynca
         assert!(schemas["EncodeBudgetResponse"]["properties"].get(f).is_some(), "EncodeBudgetResponse missing {f}");
     }
 }
+
+#[test]
+fn clone_platform_rule_request_documents_required_platform_enum_and_optional_rule() {
+    let o = spec::openapi();
+    let schemas = &o["components"]["schemas"];
+    let post = op(o, "/alert-rules/{id}/clone-platform", "post");
+    assert_eq!(post["requestBody"]["required"], json!(true));
+    let req_schema = &post["requestBody"]["content"]["application/json"]["schema"];
+    let ref_path = req_schema["$ref"].as_str().expect("clone-platform must reference a request schema");
+    let name = ref_path.strip_prefix("#/components/schemas/").expect("schema ref");
+    let def = &schemas[name];
+    assert_eq!(def["type"], "object");
+    assert_eq!(def["required"], json!(["platform"]));
+    assert_eq!(def["properties"]["platform"]["type"], "string");
+    assert_eq!(def["properties"]["platform"]["enum"], json!(["twitch", "youtube", "kick", "tips"]));
+    let rule = &def["properties"]["rule"];
+    assert!(rule.is_object(), "optional rule property missing: {def}");
+    assert_eq!(rule["type"], json!(["object", "null"]));
+}
+
+/// `POST /api/v1/test` reads exactly `kind`, `platform`, `design_id` and `amount` (`TestBody`);
+/// the spec must not offer fields the route ignores (a `user` or `message` would look honoured).
+#[test]
+fn test_alert_request_lists_what_the_route_reads() {
+    let sch = &spec::openapi()["components"]["schemas"]["TestAlertRequest"];
+    let mut props: Vec<&str> = sch["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+    props.sort_unstable();
+    assert_eq!(props, ["amount", "design_id", "kind", "platform"]);
+    assert_eq!(sch["required"], json!(["kind"]));
+    assert_eq!(sch["properties"]["platform"]["enum"], json!(["twitch", "youtube", "kick", "tips"]));
+}

@@ -48,12 +48,20 @@ pub async fn create(State(app): State<AppState>, Body(d): Body<Design>) -> ApiRe
     Ok((StatusCode::CREATED, Json(json!(app.engine.create_design(d).await?))))
 }
 
+#[derive(Deserialize)]
+pub struct UpdateQuery {
+    /// The design's `updated_at` as the editor loaded it. Left out, the save always lands.
+    #[serde(default)]
+    base_updated_at: Option<i64>,
+}
+
 pub async fn update(
     State(app): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<UpdateQuery>,
     Body(d): Body<Design>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(json!(app.engine.update_design(&id, d).await?)))
+    Ok(Json(json!(app.engine.update_design_if(&id, d, q.base_updated_at).await?)))
 }
 
 pub async fn remove(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {

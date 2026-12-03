@@ -20,6 +20,7 @@ GET /overlays/{id}
 GET /queue
 GET /status
 POST /alert-rules
+POST /alert-rules/{id}/clone-platform
 POST /designs
 POST /designs/{id}/duplicate
 POST /designs/{id}/use

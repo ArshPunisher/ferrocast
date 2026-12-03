@@ -502,6 +502,7 @@ pub const ALERTS_ALLOWED: &[Rule] = &[
     ("POST", "/alert-rules"),
     ("PUT", "/alert-rules/*"),
     ("DELETE", "/alert-rules/*"),
+    ("POST", "/alert-rules/*/clone-platform"),
     ("POST", "/test"),
     ("GET", "/queue"),
     ("POST", "/queue/*"),

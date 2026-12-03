@@ -5,6 +5,20 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.0.0
+
+- **Alert designs and screens no longer lose edits made in another tab**: if you save a design from a
+  screen that is out of date (for example the Designer was open while the Alerts page split a rule per
+  platform), Ferrocast now refuses the save, keeps what you typed, and offers Reload, instead of silently
+  undoing the other change and making an alert stop showing.
+- **Test alerts**: the test button now takes Twitch, YouTube, Kick or Tips. Facebook is not offered
+  (it has no test alerts), and a tip test is sent as Tips. YouTube jewels now have a test alert too.
+- **Headless server**: stopping it with Ctrl+C or a service stop (SIGTERM) is a clean stop, so the next
+  start no longer opens in Safe Mode. "Start normally" on that screen works, and the dashboard no
+  longer asks it for Studio stats it cannot give.
+- **Overlay labels**: a label with no value yet (no latest follower) is hidden, instead of showing only
+  its words ("Latest:").
+
 ## 3.8.6
 
 Steadier sound, microphones and capture cards, and clearer messages.

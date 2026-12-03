@@ -324,8 +324,14 @@ impl Engine {
                 let mut vars = counter_vars.clone();
                 let val = self.state().session.label(source);
                 vars.insert("value".into(), val.clone());
-                vars.insert("name".into(), val);
-                let rendered = Template::parse(tpl).map(|t| t.render(&vars)).unwrap_or_default();
+                vars.insert("name".into(), val.clone());
+                // Nothing to say yet: the label stays empty (the overlay hides it) instead of
+                // showing the template's words alone ("Latest: ").
+                let rendered = if val.trim().is_empty() {
+                    String::new()
+                } else {
+                    Template::parse(tpl).map(|t| t.render(&vars)).unwrap_or_default()
+                };
                 labels.insert(w.id.clone(), json!(rendered));
                 continue;
             };
@@ -355,7 +361,12 @@ impl Engine {
             let mut vars = counter_vars.clone();
             vars.insert("value".into(), raw.clone());
             vars.insert("name".into(), raw.clone());
-            let rendered = Template::parse(&opts.template).map(|t| t.render(&vars)).unwrap_or_default();
+            // No value yet (no latest follower): empty, so the overlay hides the label.
+            let rendered = if raw.trim().is_empty() {
+                String::new()
+            } else {
+                Template::parse(&opts.template).map(|t| t.render(&vars)).unwrap_or_default()
+            };
             labels.insert(w.id.clone(), json!(rendered));
         }
 
@@ -678,6 +689,33 @@ mod tests {
         }
         assert!(rt.ensure_train(live(99), now).is_none(), "a 25th active configuration is refused");
         assert_eq!(rt.trains.len(), MAX_TRAINS);
+    }
+
+    #[tokio::test]
+    async fn a_label_with_no_value_yet_is_empty_so_the_overlay_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+        let view = engine.create_overlay("NoValue", ferrocast_core::overlay::Preset::Blank).await.unwrap();
+        let mut ov = engine.overlay(&view.id).await.unwrap();
+        let label = |id: &str, source: &str, template: &str| {
+            ferrocast_core::overlay::Widget::new(
+                id,
+                WidgetKind::Label,
+                (10, 10, 200, 40),
+                json!({ "source": source, "template": template, "theme": "molten", "timezone_offset_min": 0 }),
+            )
+        };
+        ov.widgets.push(label("latest", "latest_follower", "Latest: {value}"));
+        // A count is a value even at 0, and a template with no `{value}` still shows its own words.
+        ov.widgets.push(label("count", "session_follows", "Follows: {value}"));
+        engine.update_overlay(ov.clone()).await.unwrap();
+        let (labels, _) = engine.overlay_labels_and_trains(&ov).await;
+        assert_eq!(
+            labels.get("latest").and_then(Value::as_str),
+            Some(""),
+            "no follower yet: \"Latest: \" alone must not show on stream"
+        );
+        assert_eq!(labels.get("count").and_then(Value::as_str), Some("Follows: 0"));
     }
 
     #[test]

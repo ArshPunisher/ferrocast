@@ -347,11 +347,25 @@ pub(crate) fn create_design(st: &AppState, account: &str, d: Design) -> Result<D
     Ok(mine)
 }
 
-pub(crate) fn update_design(st: &AppState, account: &str, id: &str, mut d: Design) -> Result<Design, ApiError> {
+/// Saves an edit. With `base_updated_at` (the `updated_at` the editor loaded) a design that has
+/// changed since is refused (409 `design_changed`, nothing written); without it the save always
+/// lands. The write is a compare-and-swap on the stored document's version, so a save that
+/// slips in between the check and the write is caught too.
+pub(crate) fn update_design(
+    st: &AppState,
+    account: &str,
+    id: &str,
+    mut d: Design,
+    base_updated_at: Option<i64>,
+) -> Result<Design, ApiError> {
     if id.starts_with(BUILTIN_PREFIX) {
         return Err(built_in_refusal("changed"));
     }
-    let current = design(st, account, id)?;
+    let doc = live_doc(st, account, DESIGN, id)?;
+    let current: Design = doc.as_ref().and_then(read).ok_or_else(|| not_found("design"))?;
+    if base_updated_at.is_some_and(|base| base != current.updated_at) {
+        return Err(design_changed());
+    }
     d.id = id.to_string();
     d.pro = false;
     if d.built_in || d.branded {
@@ -365,9 +379,25 @@ pub(crate) fn update_design(st: &AppState, account: &str, id: &str, mut d: Desig
         )));
     }
     d.created_at = current.created_at;
-    d.updated_at = now_ms();
-    store_design(st, account, &d)?;
+    d.updated_at = now_ms().max(current.updated_at + 1);
+    d.schema = d.required_schema();
+    d.validate().map_err(|e| invalid(e.to_string()))?;
+    let base = base_updated_at.and(doc.map(|x| x.version));
+    match st.db.cloud_write(account, DESIGN, &d.id, Some(&encode(&d)?), base, now_ms()).map_err(ApiError::db)? {
+        Write::Saved(_) => super::docs_changed(st, account),
+        Write::Conflict(_) => return Err(design_changed()),
+    }
     Ok(d)
+}
+
+/// A save based on an out-of-date copy of a design (409 `design_changed`).
+fn design_changed() -> ApiError {
+    super::e(
+        axum::http::StatusCode::CONFLICT,
+        "design_changed",
+        "This design changed in another screen. Reload to get the latest.",
+    )
+    .hint("Your edits here are not saved. Reload, then make them again.")
 }
 
 pub(crate) fn delete_design(st: &AppState, account: &str, id: &str) -> Result<(), ApiError> {

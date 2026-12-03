@@ -25,7 +25,7 @@ impl Millis {
 }
 
 /// Where an event came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Twitch,
@@ -47,6 +47,17 @@ impl std::fmt::Display for Platform {
 impl Platform {
     /// The platforms viewers chat on. Tips and internal events are not chat platforms.
     pub const CHAT: [Platform; 3] = [Platform::Twitch, Platform::Youtube, Platform::Kick];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Platform::Twitch => "twitch",
+            Platform::Youtube => "youtube",
+            Platform::Kick => "kick",
+            Platform::Facebook => "facebook",
+            Platform::Tips => "tips",
+            Platform::Ferrocast => "ferrocast",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {

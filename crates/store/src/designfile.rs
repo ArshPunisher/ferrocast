@@ -168,6 +168,7 @@ pub fn export(
         d.built_in = false;
         d.branded = false;
         d.pro = false;
+        d.schema = d.required_schema();
         if let DesignContent::Theme(t) = &mut d.content {
             t.alert_design = t.alert_design.as_ref().and_then(|a| ids.get(a).cloned());
         }
@@ -322,7 +323,7 @@ pub fn import_into(store: &Store, path: &Path, existing: &[Design]) -> Result<Im
         let d: Design = serde_json::from_slice(&bytes).map_err(|e| {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && let Some(s) = v.get("schema").and_then(serde_json::Value::as_u64)
-                && s > u64::from(ferrocast_core::design::SCHEMA)
+                && s > u64::from(ferrocast_core::design::MAX_SCHEMA)
             {
                 return Error::from(DesignFileError::TooNew(u32::try_from(s).unwrap_or(u32::MAX)));
             }
@@ -870,5 +871,42 @@ mod tests {
         let imported_ids = report.designs[0].media_ids();
         assert_eq!(imported_ids.len(), 4);
         assert!(imported_ids.iter().all(|id| !d.media_ids().contains(id)));
+    }
+
+    #[test]
+    fn v1_3x_file_round_trips_at_schema_1_while_4_0_features_export_at_schema_2() {
+        let (dir, s) = store();
+        // A saved 3.x alert design (schema 1, no platform_events) stays schema 1 through import & export.
+        let mut d3x = fixture();
+        d3x.id = new_id();
+        repo::designs::insert(&s, &d3x).unwrap();
+        let v1_zip = dir.path().join("v1.ferrodesign");
+        export(&s, &d3x, None, &v1_zip, "3.8.6").unwrap();
+
+        let (_d2, s2) = store();
+        let rep = import(&s2, &v1_zip).unwrap();
+        assert_eq!(rep.designs[0].schema, 1);
+        let round_zip = dir.path().join("v1-again.ferrodesign");
+        export(&s2, &rep.designs[0], None, &round_zip, "4.0.0").unwrap();
+        let rep2 = import(&s2, &round_zip).unwrap();
+        assert_eq!(rep2.designs[0].schema, 1);
+
+        // Adding platform_events exports at schema 2 and still re-imports cleanly in 4.0.
+        let mut d4 = d3x.clone();
+        d4.id = new_id();
+        if let DesignContent::Alert(a) = &mut d4.content {
+            let follow_looks = a.events[&ferrocast_core::design::EventKey::Follow].clone();
+            a.platform_events.insert(
+                ferrocast_core::event::Platform::Twitch,
+                BTreeMap::from([(ferrocast_core::design::EventKey::Follow, follow_looks)]),
+            );
+        }
+        repo::designs::insert(&s, &d4).unwrap();
+        let v2_zip = dir.path().join("v2.ferrodesign");
+        export(&s, &d4, None, &v2_zip, "4.0.0").unwrap();
+        let rep_v2 = import(&s2, &v2_zip).unwrap();
+        assert_eq!(rep_v2.designs[0].schema, 2);
+        let DesignContent::Alert(a2) = &rep_v2.designs[0].content else { panic!("alert") };
+        assert!(a2.platform_events.contains_key(&ferrocast_core::event::Platform::Twitch));
     }
 }

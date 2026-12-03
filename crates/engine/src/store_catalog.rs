@@ -802,7 +802,7 @@ fn event_key_str(k: EventKey) -> &'static str {
         EventKey::Resub => "subscription",
         EventKey::Gift => "gift_batch",
         EventKey::Member => "subscription",
-        EventKey::Bits | EventKey::Kicks => "platform_gift",
+        EventKey::Bits | EventKey::Kicks | EventKey::Jewels => "platform_gift",
         EventKey::Tip => "tip",
         EventKey::Superchat => "paid_message",
         EventKey::Raid => "raid",
@@ -1576,11 +1576,12 @@ impl Engine {
             if snap.updated_design_ids.contains(&d.id) {
                 // Replaced in place: the earlier content goes back under the same id, so what
                 // points at it never noticed (written again if an earlier try got this far).
-                let (id, d) = (d.id.clone(), d.clone());
+                let (id, mut d) = (d.id.clone(), d.clone());
                 let r = async {
                     let back = d.clone();
                     match self.db(move |s| repo::designs::update(s, &back)).await {
                         Err(EngineError::Store(ferrocast_store::StoreError::NotFound(_))) => {
+                            d.updated_at = now().0.max(d.updated_at.saturating_add(1));
                             self.db(move |s| repo::designs::insert(s, &d)).await.map(|_| ())
                         }
                         other => other.map(|_| ()),
@@ -1597,7 +1598,8 @@ impl Engine {
             if self.design(&d.id).await.is_ok() {
                 continue;
             }
-            let d = d.clone();
+            let mut d = d.clone();
+            d.updated_at = now().0.max(d.updated_at.saturating_add(1));
             note(self.db(move |s| repo::designs::insert(s, &d)).await.map(|_| ()));
         }
         if let Some(id) = &snap.cleared_active_alert {

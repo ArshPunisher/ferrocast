@@ -2769,6 +2769,8 @@ fn check_settings(v: &Value) -> Result<(), EngineError> {
 #[derive(Debug, Default)]
 pub(crate) struct Slot {
     host: std::sync::RwLock<Option<Arc<dyn StudioHost>>>,
+    /// Set by the headless server: there is no Studio here and never will be.
+    headless: std::sync::atomic::AtomicBool,
 }
 
 impl Slot {
@@ -2792,6 +2794,16 @@ impl Engine {
                 }
             });
         }
+    }
+
+    /// Marks this engine as the headless server (no window, no Studio), so the dashboard knows
+    /// not to ask it for the Studio's stats.
+    pub fn set_headless(&self) {
+        self.inner.studio_host.headless.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.inner.studio_host.headless.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn studio_host(&self) -> Result<Arc<dyn StudioHost>, EngineError> {
@@ -2818,6 +2830,12 @@ impl Engine {
     }
 
     pub async fn studio_start_with(&self, opts: crate::safe_mode::StartOptions) -> Result<StudioStatus, EngineError> {
+        // A server has no Studio to start, but the Safe Mode screen is still shown to it after a
+        // crash and its "Start normally" must answer: the choice is taken, nothing is started.
+        if self.studio_host().is_err() && (opts.safe_mode.is_some() || opts.confirm_collection) {
+            self.apply_start_options(&opts)?;
+            return Ok(self.studio_status().await);
+        }
         // Off a Mac, cameras, video files and some screen capture go through FFmpeg: fetched
         // now, in the background, so a new streamer never installs anything or waits later.
         if !cfg!(target_os = "macos") && self.ffmpeg_path().is_none() {

@@ -701,6 +701,31 @@ impl Engine {
         Ok(rule)
     }
 
+    pub async fn clone_rule_for_platform(
+        &self,
+        parent_id: &str,
+        platform: Platform,
+        rule: Option<AlertRule>,
+    ) -> Result<repo::rules::ClonedPlatformRule, EngineError> {
+        let _one_at_a_time = self.config_lock().await;
+        let pid = parent_id.to_string();
+        let res = self.db(move |s| repo::rules::clone_for_platform(s, &pid, platform, rule)).await?;
+        let rules = self.db(repo::rules::list).await?;
+        self.state_mut().rules = rules;
+        for oid in &res.updated_overlay_ids {
+            if let Ok(o) = self.overlay(oid).await {
+                self.push_config(&o).await;
+            }
+        }
+        if !res.updated_design_ids.is_empty() {
+            // Designs were saved with the new rule ids (as `update_design` does after a save). The
+            // overlays that follow them got the same ids in the same step, so they need no refresh.
+            self.refresh_active_design().await;
+        }
+        self.cloud_changed();
+        Ok(res)
+    }
+
     pub async fn delete_rule(&self, id: &str) -> Result<(), EngineError> {
         let _one_at_a_time = self.config_lock().await;
         let rid = id.to_string();
@@ -813,6 +838,7 @@ impl Engine {
             "panic": st.panic_on,
             "session": st.session,
             "safe_mode": self.safe_mode_status(),
+            "headless": self.is_headless(),
         })
     }
 
