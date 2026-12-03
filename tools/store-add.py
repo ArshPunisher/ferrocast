@@ -104,6 +104,7 @@ EVENT_KEYS = {
     "member",
     "bits",
     "kicks",
+    "jewels",
     "tip",
     "superchat",
     "raid",
