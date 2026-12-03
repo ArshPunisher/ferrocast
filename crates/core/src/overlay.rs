@@ -412,6 +412,16 @@ pub fn check_size(width: i32, height: i32) -> Result<(), OverlayError> {
 }
 
 impl Overlay {
+    /// True when a layer of this overlay shows or plays the library file `media_id` (a picture, a
+    /// video, its Mac copy or poster, or a sound).
+    pub fn uses_media(&self, media_id: &str) -> bool {
+        const LAYER_MEDIA_KEYS: [&str; 5] = ["media", "alt_media", "poster", "on_show_media", "loop_media"];
+        self.widgets
+            .iter()
+            .filter(|w| w.kind == WidgetKind::Layer)
+            .any(|w| LAYER_MEDIA_KEYS.iter().any(|k| w.config.get(*k).and_then(Value::as_str) == Some(media_id)))
+    }
+
     pub fn validate(&self) -> Result<(), OverlayError> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 60 {
@@ -905,6 +915,24 @@ mod tests {
             updated_at: 0,
             design: None,
         }
+    }
+
+    #[test]
+    fn a_layer_that_names_a_library_file_uses_it() {
+        let layer = Widget::new(
+            "l",
+            WidgetKind::Layer,
+            (0, 0, 10, 10),
+            json!({ "type": "video", "media": "m1", "alt_media": "m2", "poster": "m3" }),
+        );
+        // Another kind of widget never counts, even with the same key.
+        let other = Widget::new("c", WidgetKind::Chat, (0, 0, 10, 10), json!({ "media": "m4" }));
+        let o = overlay(vec![layer, other]);
+        for id in ["m1", "m2", "m3"] {
+            assert!(o.uses_media(id), "{id}");
+        }
+        assert!(!o.uses_media("m4"));
+        assert!(!o.uses_media("nope"));
     }
 
     #[test]
