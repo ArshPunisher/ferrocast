@@ -3336,6 +3336,15 @@ mod tests {
         // encoder (a CI runner) it would otherwise fail within milliseconds, the state would leave
         // Running, and the refusals below would stop (4 Dec 2026, ubuntu CI, studio_shelf).
         let hold = Arc::new(AtomicBool::new(true));
+        // Released however the test ends (a failed assertion included), so the held worker never
+        // keeps the test process from exiting.
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(hold.clone());
         engine.studio().auto_config.lock().unwrap().set_hold_for_test(hold.clone());
         let running = engine
             .auto_config_benchmark(BenchmarkReq {
