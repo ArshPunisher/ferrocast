@@ -5,6 +5,18 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.1.1
+
+Community Store cards now show what a pack really looks like.
+
+- **Real preview pictures**: a Store card and its details show the pack's own preview pictures
+  (with next and back in the details). Video packs used to show an almost empty dark scene,
+  because their clips only exist after install.
+- **No broken-picture icon** in the middle of a Store preview before a pack is installed.
+- **Fairer performance score**: a video pack is scored by the scene on air and the clips playing
+  at once, not by its download size or all its scenes added together, so Flow packs no longer
+  show "Demanding" for no reason.
+
 ## 4.1.0
 
 Text that moves while it shows, 65 new fonts, and see-through alert videos on a Mac.
