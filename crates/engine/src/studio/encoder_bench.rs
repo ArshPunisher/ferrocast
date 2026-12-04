@@ -3411,6 +3411,17 @@ mod tests {
         host.settings.lock().unwrap().encoder = "hardware".into();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         *host.settings_barrier.lock().unwrap() = Some(barrier.clone());
+        // Held in Running (released however the test ends): with no encoder on the host the worker
+        // would fail within milliseconds, and the record that was waiting could then start.
+        let hold = Arc::new(AtomicBool::new(true));
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(hold.clone());
+        engine.studio().auto_config.lock().unwrap().set_hold_for_test(hold.clone());
 
         let e_bench = engine.clone();
         let bench_handle = tokio::spawn(async move {
@@ -3451,6 +3462,12 @@ mod tests {
             !(bench_res.is_ok() && rec_res.is_ok()),
             "TOCTOU race: both benchmark ({bench_res:?}) and studio_record(true) ({rec_res:?}) succeeded!"
         );
+        if bench_res.is_ok() {
+            assert!(
+                matches!(rec_res, Err(EngineError::Refused { status: 409, .. })),
+                "the benchmark holds Running, so the record start is refused: {rec_res:?}"
+            );
+        }
         let _ = within("benchmark cancel after TOCTOU test", engine.auto_config_cancel()).await;
     }
 
