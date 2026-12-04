@@ -22,8 +22,8 @@ use crate::template::{Template, TextPart, event_vars, with_plurals};
 /// Format 2 adds 4.0-only features (`platform_events`, `EventKey::Jewels`, `Condition::TierIs`).
 pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
-/// half-read.
-pub const MAX_SCHEMA: u32 = 2;
+/// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`.
+pub const MAX_SCHEMA: u32 = 3;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -468,6 +468,16 @@ pub enum TextAnim {
     Flow,
     /// 4.0: the words form out of liquid (an SVG ripple that settles into readable text).
     Liquid,
+    /// 4.1: each letter rises a little and fades in, one after another.
+    FadeUp,
+    /// 4.1: each letter shrinks down from big into place.
+    ZoomIn,
+    /// 4.1: each letter flips up to face you.
+    FlipIn,
+    /// 4.1: letters slide in from the left and fade in.
+    SlideIn,
+    /// 4.1: whole words lift into place, one after another.
+    WordRise,
 }
 
 impl TextAnim {
@@ -475,13 +485,86 @@ impl TextAnim {
     pub fn is_new_in_4_0(self) -> bool {
         matches!(self, TextAnim::Slice | TextAnim::Flow | TextAnim::Liquid)
     }
+
+    /// The entrances 4.0.x can't read (its alert looks and scene layers refuse them).
+    pub fn is_new_in_4_1(self) -> bool {
+        matches!(self, TextAnim::FadeUp | TextAnim::ZoomIn | TextAnim::FlipIn | TextAnim::SlideIn | TextAnim::WordRise)
+    }
 }
 
 /// All `TextAnim` variant names in wire snake_case order.
-pub const TEXT_ANIM_NAMES: [&str; 18] = [
-    "none", "wave", "wiggle", "bounce", "pop", "type", "glow", "cascade", "pop_wave", "decode", "shine", "neon", "rgb",
-    "stretch", "spin", "slice", "flow", "liquid",
+pub const TEXT_ANIM_NAMES: [&str; 23] = [
+    "none",
+    "wave",
+    "wiggle",
+    "bounce",
+    "pop",
+    "type",
+    "glow",
+    "cascade",
+    "pop_wave",
+    "decode",
+    "shine",
+    "neon",
+    "rgb",
+    "stretch",
+    "spin",
+    "slice",
+    "flow",
+    "liquid",
+    "fade_up",
+    "zoom_in",
+    "flip_in",
+    "slide_in",
+    "word_rise",
 ];
+
+/// 4.1: what the letters do while the headline shows, after it has arrived. Transform and opacity
+/// only. Absent on the wire means `None`; any other value makes the design schema 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLoop {
+    #[default]
+    None,
+    Wave,
+    Wiggle,
+    Bounce,
+    Jello,
+    Rubberband,
+    Swing,
+    Tada,
+    Heartbeat,
+    Pulse,
+    Wobble,
+    Shake,
+    Float,
+    Halo,
+}
+
+/// All `TextLoop` variant names in wire snake_case order (also what a layer's or a label's
+/// `text_loop` accepts).
+pub const TEXT_LOOP_NAMES: [&str; 14] = [
+    "none",
+    "wave",
+    "wiggle",
+    "bounce",
+    "jello",
+    "rubberband",
+    "swing",
+    "tada",
+    "heartbeat",
+    "pulse",
+    "wobble",
+    "shake",
+    "float",
+    "halo",
+];
+
+impl TextLoop {
+    pub fn is_none(&self) -> bool {
+        *self == TextLoop::None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Anim {
@@ -490,6 +573,9 @@ pub struct Anim {
     #[serde(rename = "out")]
     pub exit: AnimOut,
     pub text: TextAnim,
+    /// 4.1: the letters' loop while the headline shows (absent = none).
+    #[serde(default, skip_serializing_if = "TextLoop::is_none")]
+    pub text_loop: TextLoop,
     pub in_ms: u32,
     pub out_ms: u32,
     /// The text appears this long after the alert starts coming in.
@@ -898,9 +984,34 @@ impl Design {
         }
     }
 
-    /// Returns `1` when compatible with Ferrocast 1.x–3.x, or `2` when 4.0-only fields are used.
+    /// True if this design uses any 4.1-only field and therefore requires schema 3, so a 4.0.x
+    /// engine says "made by a newer Ferrocast" instead of refusing the entrance or silently
+    /// dropping the loop: the quick text entrances or any `text_loop` on an alert look, and the
+    /// quick entrances on a scene layer's text (4.0.x validation refuses them there).
+    pub fn uses_v3_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => a
+                .events
+                .values()
+                .chain(a.platform_events.values().flat_map(|m| m.values()))
+                .flat_map(|looks| &looks.variations)
+                .any(|v| v.look.anim.text.is_new_in_4_1() || !v.look.anim.text_loop.is_none()),
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v3(&s.layers)),
+            DesignContent::Scene(s) => layers_use_v3(&s.layers),
+            DesignContent::Widget(w) => w.widget == WidgetKind::Label && config_uses_new_text_anim(&w.config),
+        }
+    }
+
+    /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used, or
+    /// `3` when 4.1-only fields are used.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v2_features() { MAX_SCHEMA } else { SCHEMA }
+        if self.uses_v3_features() {
+            3
+        } else if self.uses_v2_features() {
+            2
+        } else {
+            SCHEMA
+        }
     }
 
     /// The streamer's own copy: never built-in, never branded, never Pro, a fresh id. Every
@@ -1084,6 +1195,26 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
     layers.iter().filter(|w| w.kind == WidgetKind::Layer).any(|w| {
         w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
             || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
+    })
+}
+
+/// True when a widget config names a 4.1-only text entrance or a `text_loop`.
+fn config_uses_new_text_anim(config: &serde_json::Value) -> bool {
+    let anim = config.get("text_anim").and_then(|v| v.as_str());
+    let looped = config.get("text_loop").and_then(|v| v.as_str());
+    anim.is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+        || looped.is_some_and(|l| l != "none")
+}
+
+/// True when a scene's layers use a 4.1-only entrance that 4.0.x validation refuses: a text
+/// layer's `text_anim`, or a live label's (4.0.x checks both lists).
+fn layers_use_v3(layers: &[Widget]) -> bool {
+    layers.iter().any(|w| match w.kind {
+        WidgetKind::Layer => {
+            w.config.get("type").and_then(|v| v.as_str()) == Some("text") && config_uses_new_text_anim(&w.config)
+        }
+        WidgetKind::Label => config_uses_new_text_anim(&w.config),
+        _ => false,
     })
 }
 
@@ -1517,6 +1648,7 @@ pub(crate) mod tests {
                 enter: AnimIn::Magnet,
                 exit: AnimOut::Sink,
                 text: TextAnim::Wave,
+                text_loop: TextLoop::None,
                 in_ms: 650,
                 out_ms: 450,
                 text_delay_ms: 300,
@@ -2189,6 +2321,10 @@ pub(crate) mod tests {
             let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
             assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
         }
+        for id in TEXT_LOOP_NAMES {
+            let a: TextLoop = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
+        }
         for bad in ["Slam", "slam ", "", "flip-shine"] {
             assert!(serde_json::from_value::<AnimIn>(json!(bad)).is_err(), "{bad:?}");
         }
@@ -2517,6 +2653,156 @@ pub(crate) mod tests {
             assert_eq!(a.required_schema(), 2);
         }
         assert!(!TextAnim::Cascade.is_new_in_4_0());
+    }
+
+    fn set_look_text(d: &mut Design, text: TextAnim, text_loop: TextLoop) {
+        if let DesignContent::Alert(c) = &mut d.content {
+            for looks in c.events.values_mut() {
+                for v in &mut looks.variations {
+                    v.look.anim.text = text;
+                    v.look.anim.text_loop = text_loop;
+                }
+            }
+        }
+    }
+
+    /// 4.0.x refuses the 4.1 entrances (on an alert and on a scene layer) and would drop a loop
+    /// without a word, so any of them makes the design schema 3, and only them.
+    #[test]
+    fn text_entrances_and_loops_new_in_4_1_need_schema_3() {
+        let mut a = alert_design("a");
+        assert_eq!(a.required_schema(), 1);
+        for t in [TextAnim::FadeUp, TextAnim::ZoomIn, TextAnim::FlipIn, TextAnim::SlideIn, TextAnim::WordRise] {
+            assert!(t.is_new_in_4_1() && !t.is_new_in_4_0());
+            set_look_text(&mut a, TextAnim::Cascade, TextLoop::None);
+            assert_eq!(a.required_schema(), 1);
+            set_look_text(&mut a, t, TextLoop::None);
+            assert_eq!(a.required_schema(), 3, "{t:?}");
+        }
+        for l in [
+            TextLoop::Wave,
+            TextLoop::Wiggle,
+            TextLoop::Bounce,
+            TextLoop::Jello,
+            TextLoop::Rubberband,
+            TextLoop::Swing,
+            TextLoop::Tada,
+            TextLoop::Heartbeat,
+            TextLoop::Pulse,
+            TextLoop::Wobble,
+            TextLoop::Shake,
+            TextLoop::Float,
+            TextLoop::Halo,
+        ] {
+            set_look_text(&mut a, TextAnim::None, l);
+            assert_eq!(a.required_schema(), 3, "{l:?}");
+        }
+        // 4.0's slice stays schema 2; the loop wins when both are used.
+        set_look_text(&mut a, TextAnim::Slice, TextLoop::None);
+        assert_eq!(a.required_schema(), 2);
+        set_look_text(&mut a, TextAnim::Slice, TextLoop::Jello);
+        assert_eq!(a.required_schema(), 3);
+        let user = a.clone().into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 3);
+        user.validate().unwrap();
+
+        // A scene layer's text with a quick entrance is schema 3; older ids keep their schema.
+        let layer = |cfg: serde_json::Value| {
+            let mut d = alert_design("t");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", WidgetKind::Layer, (0, 0, 10, 10), cfg)],
+            });
+            d
+        };
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "fade_up" })).required_schema(), 3);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "word_rise" })).required_schema(), 3);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "cascade" })).required_schema(), 1);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "slice" })).required_schema(), 1);
+        layer(json!({ "type": "text", "text": "Hi", "text_anim": "zoom_in" })).validate().unwrap();
+
+        // A live label in a scene carries its own `text_anim`; 4.0.x refuses a new id there too.
+        let label = |cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", WidgetKind::Label, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "slide_in" })).required_schema(), 3);
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "wave" })).required_schema(), 1);
+        // A loop on a text layer or a live label is 4.1-only as well (4.0.x would drop it).
+        let looped = |kind: WidgetKind, cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", kind, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "jello" })).required_schema(),
+            3
+        );
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "none" })).required_schema(),
+            1
+        );
+        assert_eq!(
+            looped(WidgetKind::Label, json!({ "source": "latest_follower", "text_loop": "halo" })).required_schema(),
+            3
+        );
+        // And a styled widget design of a label.
+        let mut w = alert_design("w");
+        w.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Label,
+            w: 300,
+            h: 60,
+            config: json!({ "source": "latest_follower", "text_anim": "word_rise" }),
+            style: json!({}),
+        });
+        assert_eq!(w.required_schema(), 3);
+    }
+
+    /// A design saved with a loop reads back the same; without one the wire has no `text_loop`
+    /// at all (so a 4.1 engine writes byte-for-byte what 4.0 wrote), and an unknown name is refused.
+    #[test]
+    fn text_loop_round_trips_and_is_absent_when_none() {
+        let mut a = alert_design("a");
+        let plain = serde_json::to_value(&a).unwrap().to_string();
+        assert!(!plain.contains("text_loop"), "a plain design carries no loop");
+        set_look_text(&mut a, TextAnim::FadeUp, TextLoop::Halo);
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json.to_string().contains("\"text_loop\":\"halo\""));
+        let back: Design = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+        let mut bad = serde_json::to_value(&a).unwrap().to_string();
+        bad = bad.replace("\"text_loop\":\"halo\"", "\"text_loop\":\"explode\"");
+        assert!(serde_json::from_str::<Design>(&bad).is_err());
+        // The names a 4.0 look carries still parse, with no loop.
+        let v: Anim = serde_json::from_value(json!({
+            "in": "fade", "out": "fade", "text": "wave", "in_ms": 400, "out_ms": 300, "text_delay_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(v.text_loop, TextLoop::None);
+        // A format newer than this build's is refused, never half-read.
+        let mut d = alert_design("d");
+        d.schema = MAX_SCHEMA + 1;
+        assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
+        assert_eq!(MAX_SCHEMA, 3);
     }
 
     #[test]

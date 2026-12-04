@@ -288,6 +288,7 @@ pub fn validate(config: &Value) -> Check {
             num_in(obj, path, "outline", 0.0, 20.0)?;
             opt_color(obj, path, "outline_color")?;
             one_of(obj, path, "text_anim", &crate::design::TEXT_ANIM_NAMES)?;
+            one_of(obj, path, "text_loop", &crate::design::TEXT_LOOP_NAMES)?;
             num_in(obj, path, "countdown", 1.0, 86_400.0)?;
             one_of(obj, path, "countdown_look", &COUNTDOWN_LOOKS)?;
             for b in ["countdown_restart", "countdown_show", "countdown_up"] {
@@ -502,6 +503,9 @@ mod tests {
         for anim in crate::design::TEXT_ANIM_NAMES {
             ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim }));
         }
+        for l in crate::design::TEXT_LOOP_NAMES {
+            ok.push(json!({ "type": "text", "text": "Hi", "text_loop": l }));
+        }
         // 4.0 motion: the angled slice reveal, rolling digits and the slow camera drift.
         for anim in ["slice", "flow", "liquid"] {
             ok.push(json!({ "type": "text", "text": "Hi", "text_anim": anim, "split": "letters" }));
@@ -551,6 +555,9 @@ mod tests {
             (json!({ "type": "text", "size": "big" }), "config.size"),
             (json!({ "type": "text", "text_anim": "explode" }), "config.text_anim"),
             (json!({ "type": "text", "text_anim": 123 }), "config.text_anim"),
+            (json!({ "type": "text", "text_loop": "explode" }), "config.text_loop"),
+            (json!({ "type": "text", "text_loop": 7 }), "config.text_loop"),
+            (json!({ "type": "text", "text_loop": "Jello" }), "config.text_loop"),
             (json!({ "type": "shape", "shape": "star" }), "config.shape"),
             (json!({ "type": "frame", "label": "x".repeat(41) }), "config.label"),
             (json!({ "type": "brand", "variant": "huge" }), "config.variant"),

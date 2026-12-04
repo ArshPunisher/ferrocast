@@ -420,6 +420,7 @@ impl Engine {
             train_max_s: 300,
             train_threshold: 3,
             text_anim: None,
+            text_loop: None,
         };
         let tz = MonthZoneKey::from_opts(&default_opts(LabelSource::MonthlyFollows));
         self.ensure_month_cached(tz, now_ms).await;

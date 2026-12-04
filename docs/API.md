@@ -258,6 +258,18 @@ type AlertIn = AnimIn | "slam" | "elastic" | "bolt" | "glitch" | "portal" | "sha
 type AlertOut = AnimOut | "dissolve" | "black_hole" | "zip" | "fold" | "shatter" | "tv_off" | "fall" | "iris" | "glitch"
 type TextAnim = "none" | "wave" | "wiggle" | "bounce" | "pop" | "type" /* Typewriter, with a cursor since 1.1 */ | "glow"
               | "cascade" | "pop_wave" | "decode" | "shine" | "neon" | "rgb" | "stretch" | "spin" | "slice" | "flow" | "liquid"
+              | "fade_up" | "zoom_in" | "flip_in" | "slide_in" | "word_rise" /* 4.1: quick letter/word entrances, in within 1 s at any speed */
+// 4.1: `look.anim.text_loop` (optional; absent = "none") is what the letters do while the headline shows, after it has arrived.
+// Transform and opacity only, never a light sweep; off in reduced motion; cancelled when the alert leaves.
+// The same field name is read by a text layer (`config.text_loop`), a live label (`config.text_loop`) and a rule-based alert
+// variation (`anim.text_loop`, with the quick entrances); an unknown id is a 400 (`config.text_loop: ...`), never dropped.
+// Light sweeps are retired: "flip_shine", "shine" and "shimmer" still load from saved looks but render as a soft glow / plain flip,
+// and the apps no longer offer them.
+type TextLoop = "none" | "wave" | "wiggle" | "bounce" | "jello" | "rubberband" | "swing" | "tada" | "heartbeat" | "pulse" | "wobble" | "shake" | "float" | "halo"
+// Design schema: 1 = readable by 3.x; 2 = uses a 4.0-only field (platform_events, jewels, tier_is, slice/flow/liquid on an alert,
+// roll/drift on a layer); 3 = uses a 4.1-only field: a quick entrance (fade_up … word_rise) on an alert look or a scene layer's text,
+// or any text_loop on an alert look, a scene layer's text, a live label, or a label widget design. `required_schema()` returns the lowest that fits; a build refuses a design newer than MAX_SCHEMA
+// (3) with "made by a newer Ferrocast". Fonts need no schema: any font name is allowed and an app that lacks the file falls back.
 // Every 1.0 id keeps its meaning (they map to themselves); in_ms/out_ms are the motion's real lengths for the 1.1 ids.
 type Motion = { idle: "none" | "breathe" | "float" | "shimmer" | "glow" | "jelly" | "heartbeat" /* none */;
   particles: "auto" | "none" | "confetti" | "sparks" | "petals" | "coins" | "embers" | "stars" /* auto: the entrance's own; the 1.0 ones have none */;

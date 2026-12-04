@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::design::{Anim, AnimIn, AnimOut, TextAnim};
+use crate::design::{Anim, AnimIn, AnimOut, TextAnim, TextLoop};
 use crate::event::{Event, EventKind, Platform};
 use crate::layer::{check_css, is_color};
 use crate::template::{KNOWN_VARS, Template, TemplateError, Vars, event_vars, with_plurals};
@@ -172,7 +172,15 @@ pub struct CustomField {
 
 /// Default alert entrance, exit and text effect for rules without explicit `anim`.
 pub fn default_alert_anim() -> Anim {
-    Anim { enter: AnimIn::Fade, exit: AnimOut::Fade, text: TextAnim::None, in_ms: 400, out_ms: 350, text_delay_ms: 150 }
+    Anim {
+        enter: AnimIn::Fade,
+        exit: AnimOut::Fade,
+        text: TextAnim::None,
+        text_loop: TextLoop::None,
+        in_ms: 400,
+        out_ms: 350,
+        text_delay_ms: 150,
+    }
 }
 
 /// How an alert looks and sounds.
@@ -1368,6 +1376,23 @@ mod tests {
         let a = select_with(&rules, &e, &mut Rng::seeded(4)).unwrap().1.id.clone();
         let b = select_with(&rules, &e, &mut Rng::seeded(4)).unwrap().1.id.clone();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_rule_alert_loop_reaches_the_overlay_and_an_unknown_one_is_refused() {
+        let mut r = sub_rule();
+        r.variations[0].anim.text_loop = crate::design::TextLoop::Jello;
+        assert!(r.validate().is_ok());
+        let rendered = render("a-loop", &r, &r.variations[0], &sub_with_months(3));
+        let wire = serde_json::to_value(rendered.anim.expect("anim")).unwrap();
+        assert_eq!(wire["text_loop"], "jello");
+        // The default (no loop) stays off the wire, as before.
+        let plain = serde_json::to_value(default_alert_anim()).unwrap();
+        assert!(plain.get("text_loop").is_none());
+        // A loop the engine does not know is refused when the rule is read, not dropped.
+        let mut v = serde_json::to_value(&r.variations[0]).unwrap();
+        v["anim"]["text_loop"] = serde_json::json!("explode");
+        assert!(serde_json::from_value::<Variation>(v).is_err());
     }
 
     #[test]
