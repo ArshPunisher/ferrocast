@@ -783,6 +783,8 @@ pub(crate) struct GoLive {
     switching: Mutex<HashMap<String, SwitchState>>,
     /// Uncommitted switch groups whose future was dropped/aborted unexpectedly; drained under `group_ops`.
     orphaned_groups: Mutex<std::collections::HashSet<GroupId>>,
+    /// Stopped destinations whose connection is still closing (see [`Closing`]).
+    closing: Arc<Closing>,
     /// Aggregate main-canvas liveness (true when any main/light hub is live).
     agg_main_live: watch::Sender<ferrocast_golive::hub::Live>,
     /// Monotonic session counter and cancellation token cancelled immediately when Studio stops the stream.
@@ -1072,6 +1074,7 @@ impl Default for GoLive {
             active_groups: Mutex::new(HashMap::new()),
             switching: Mutex::new(HashMap::new()),
             orphaned_groups: Mutex::new(std::collections::HashSet::new()),
+            closing: Arc::new(Closing::default()),
             agg_main_live: watch::channel(ferrocast_golive::hub::Live::default()).0,
             stream_cancel: Mutex::new((0, CancellationToken::new())),
             keyframe_wait_timeout: Mutex::new(std::time::Duration::from_secs(3)),
@@ -1271,51 +1274,126 @@ struct Running {
 /// How long a stopped destination gets to close its connection before it is cut off.
 const DRAIN_WAIT: Duration = Duration::from_secs(2);
 
-/// Waits `wait` for a stopped destination's task to end (its connection is closed with it); one
-/// that has not ended by then is cut off and waited for, so a replacement never connects while the
-/// old session is still open (a platform takes one publisher per key).
-pub(crate) async fn drain_or_abort(mut handle: tokio::task::JoinHandle<()>, wait: Duration) {
-    if tokio::time::timeout(wait, &mut handle).await.is_err() {
-        tracing::warn!("Go live: a stopped destination did not close in time; cutting it off");
-        handle.abort();
-        let _ = handle.await;
+/// Stopped destinations whose connection is still closing, by destination id.
+///
+/// A destination stopped without waiting (a pause by the upload protector), or whose waiting was
+/// cut short (the request that stopped it went away mid-wait), still has its task closing the
+/// connection to the platform. Its handle is parked here, and whatever starts that destination
+/// again waits for it first ([`Closing::drain`]), so a platform never sees the replacement connect
+/// while the old publisher is still held (a platform takes one publisher per key).
+#[derive(Debug, Default)]
+pub(crate) struct Closing(Mutex<Vec<(String, tokio::task::JoinHandle<()>)>>);
+
+impl Closing {
+    /// Keeps `handle` (of a task already told to stop) until [`Closing::drain`] has seen it end.
+    pub(crate) fn park(&self, id: &str, handle: tokio::task::JoinHandle<()>) {
+        let mut parked = lock(&self.0);
+        parked.retain(|(_, h)| !h.is_finished());
+        if !handle.is_finished() {
+            parked.push((id.to_string(), handle));
+        }
+    }
+
+    /// Stops `old` and parks its task, without waiting.
+    fn stop_and_park(&self, id: &str, mut old: Running) {
+        old.stop.send_replace(true);
+        if let Some(handle) = old.task.take() {
+            self.park(id, handle);
+        }
+    }
+
+    /// Waits for every parked task of destination `id` to end (cutting off one that does not close
+    /// in time).
+    pub(crate) async fn drain(self: &Arc<Self>, id: &str) {
+        loop {
+            let next = {
+                let mut parked = lock(&self.0);
+                parked.iter().position(|(i, _)| i == id).map(|at| parked.swap_remove(at).1)
+            };
+            let Some(handle) = next else { return };
+            self.drain_one(id, handle, None).await;
+        }
+    }
+
+    /// Waits for `handle` to end within [`DRAIN_WAIT`] and cuts it off after, so a replacement
+    /// never connects while the old session is still open. `cancels` end the wait early (the task
+    /// is cut off then too): `false` is returned. If this future is dropped before it is over, the
+    /// handle is parked again, so a request that went away mid-wait never loses the task.
+    pub(crate) async fn drain_one(
+        self: &Arc<Self>,
+        id: &str,
+        handle: tokio::task::JoinHandle<()>,
+        cancels: Option<(&CancellationToken, &CancellationToken)>,
+    ) -> bool {
+        struct Back<'a> {
+            closing: &'a Arc<Closing>,
+            id: &'a str,
+            handle: Option<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                if let Some(h) = self.handle.take() {
+                    self.closing.park(self.id, h);
+                }
+            }
+        }
+        let mut back = Back { closing: self, id, handle: Some(handle) };
+        let Some(handle) = back.handle.as_mut() else { return true };
+        let cancelled = async {
+            match cancels {
+                Some((stream, dest)) => {
+                    tokio::select! {
+                        () = stream.cancelled() => {}
+                        () = dest.cancelled() => {}
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let mut cut = false;
+        let mut was_cancelled = false;
+        tokio::select! {
+            biased;
+            () = cancelled => {
+                cut = true;
+                was_cancelled = true;
+            }
+            r = tokio::time::timeout(DRAIN_WAIT, &mut *handle) => {
+                if r.is_err() {
+                    tracing::warn!("Go live: a stopped destination did not close in time; cutting it off");
+                    cut = true;
+                }
+            }
+        }
+        if cut {
+            handle.abort();
+            let _ = handle.await;
+        }
+        back.handle = None;
+        !was_cancelled
     }
 }
 
-async fn stop_and_drain_running(old: Running) {
+/// Stops `old` and waits for its connection to close.
+async fn stop_and_drain_running(closing: &Arc<Closing>, id: &str, old: Running) {
     old.stop.send_replace(true);
     if let Some(handle) = old.task {
-        drain_or_abort(handle, DRAIN_WAIT).await;
+        closing.drain_one(id, handle, None).await;
     }
 }
 
 async fn stop_and_drain_running_cancellable(
+    closing: &Arc<Closing>,
+    id: &str,
     old: Running,
     stream_cancel: &CancellationToken,
     dest_cancel: &CancellationToken,
 ) -> Result<(), SwitchWaitError> {
     old.stop.send_replace(true);
-    if let Some(mut handle) = old.task {
-        tokio::select! {
-            biased;
-            () = stream_cancel.cancelled() => {
-                handle.abort();
-                let _ = handle.await;
-                return Err(SwitchWaitError::Cancelled);
-            }
-            () = dest_cancel.cancelled() => {
-                handle.abort();
-                let _ = handle.await;
-                return Err(SwitchWaitError::Cancelled);
-            }
-            r = tokio::time::timeout(DRAIN_WAIT, &mut handle) => {
-                if r.is_err() {
-                    tracing::warn!("Go live: a stopped destination did not close in time; cutting it off");
-                    handle.abort();
-                    let _ = handle.await;
-                }
-            }
-        }
+    if let Some(handle) = old.task
+        && !closing.drain_one(id, handle, Some((stream_cancel, dest_cancel))).await
+    {
+        return Err(SwitchWaitError::Cancelled);
     }
     Ok(())
 }
@@ -1903,6 +1981,20 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn active_encode_groups(&self) -> Vec<crate::studio_host::EncodeGroupSpec> {
         lock(&self.golive().active_groups).values().cloned().collect()
+    }
+
+    /// Tests: the stop signal of a running destination (what its task watches).
+    #[cfg(test)]
+    pub(crate) fn running_stop_for_test(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        lock(&self.golive().running).get(id).map(|r| r.stop.subscribe())
+    }
+
+    /// Tests: makes `task` the task of a running destination (what is waited for when it stops).
+    #[cfg(test)]
+    pub(crate) fn set_running_task_for_test(&self, id: &str, task: tokio::task::JoinHandle<()>) {
+        if let Some(r) = lock(&self.golive().running).get_mut(id) {
+            r.task = Some(task);
+        }
     }
 
     #[cfg(test)]
@@ -4300,7 +4392,7 @@ impl Engine {
         let old = lock(&g.running).remove(id);
         if let Some(old) = old
             && let Err(SwitchWaitError::Cancelled) =
-                stop_and_drain_running_cancellable(old, &stream_cancel, &dest_cancel).await
+                stop_and_drain_running_cancellable(&g.closing, id, old, &stream_cancel, &dest_cancel).await
         {
             locked.guard.uncommitted_group = None;
             self.cleanup_failed_switch_group_locked(&locked.ops, &target_group_id, started_new_group).await;
@@ -4398,6 +4490,8 @@ impl Engine {
         });
         let (stop, stop_rx) = watch::channel(false);
         let (other_live, other_rx) = watch::channel(false);
+        // A paused or cut-short earlier session of this destination is closed before the new one opens.
+        g.closing.drain(id).await;
         let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
             dest,
             target_hub,
@@ -4417,7 +4511,7 @@ impl Engine {
                 other_live,
             },
         ) {
-            prev.stop.send_replace(true);
+            g.closing.stop_and_park(id, prev);
         }
         g.sync_other_live();
 
@@ -5393,7 +5487,7 @@ impl Engine {
 
         // Phase 1: Drain forwarders that are no longer wanted, blocked, paused, or changing groups
         // BEFORE group reconciliation so retiring groups can free encoder sessions immediately.
-        let mut to_drain: Vec<Running> = Vec::new();
+        let mut to_drain: Vec<(String, Running)> = Vec::new();
         {
             let desired_ids_pre: std::collections::HashSet<GroupId> =
                 self.encode_group_specs_for_plan(&cfg, &plan).into_iter().map(|s| s.id).collect();
@@ -5439,12 +5533,21 @@ impl Engine {
             let mut running = lock(&g.running);
             for id in drain_ids {
                 if let Some(r) = running.remove(&id) {
-                    to_drain.push(r);
+                    to_drain.push((id, r));
                 }
             }
         }
-        for r in to_drain {
-            stop_and_drain_running(r).await;
+        // All stopped (and kept) before the first is waited for, so a request that goes away
+        // mid-wait leaves none of them behind.
+        let ids: Vec<String> = to_drain
+            .into_iter()
+            .map(|(id, r)| {
+                g.closing.stop_and_park(&id, r);
+                id
+            })
+            .collect();
+        for id in ids {
+            g.closing.drain(&id).await;
         }
 
         // Phase 2: Retire unreferenced stale encode groups and start newly desired groups.
@@ -5476,7 +5579,7 @@ impl Engine {
         let failing = lock(&g.backup).failing.clone();
         let want: Vec<DestinationConfig> =
             cfg.destinations.iter().filter(|d| destination_sends(&cfg, &failing, d) && on(d)).cloned().collect();
-        let mut to_drain_post: Vec<Running> = Vec::new();
+        let mut to_drain_post: Vec<(String, Running)> = Vec::new();
         let switching = g.active_switching_ids();
         for d in &want {
             if switching.contains(&d.id) {
@@ -5487,18 +5590,25 @@ impl Engine {
             let moved =
                 lock(&g.running).get(&d.id).is_some_and(|r| r.group_id != target_group || r.light != target_light);
             if moved && let Some(r) = lock(&g.running).remove(&d.id) {
-                to_drain_post.push(r);
+                to_drain_post.push((d.id.clone(), r));
             }
         }
         let wanted = |id: &String| want.iter().any(|d| &d.id == id);
         let stale: Vec<String> = lock(&g.running).keys().filter(|id| !wanted(id)).cloned().collect();
         for id in stale {
             if let Some(r) = lock(&g.running).remove(&id) {
-                to_drain_post.push(r);
+                to_drain_post.push((id, r));
             }
         }
-        for r in to_drain_post {
-            stop_and_drain_running(r).await;
+        let ids: Vec<String> = to_drain_post
+            .into_iter()
+            .map(|(id, r)| {
+                g.closing.stop_and_park(&id, r);
+                id
+            })
+            .collect();
+        for id in ids {
+            g.closing.drain(&id).await;
         }
         let stream_active = g.studio_live.load(std::sync::atomic::Ordering::Acquire) || g.any_stream_hub_live();
         lock(&g.group_start_failed).retain(|id| {
@@ -5764,6 +5874,14 @@ impl Engine {
                 let on_light = group_id == GROUP_LIGHT || self.on_light(d);
                 let (stop, stop_rx) = watch::channel(false);
                 let (other_live, other_rx) = watch::channel(false);
+                // A paused or cut-short earlier session of this destination is closed before the new one opens.
+                g.closing.drain(&d.id).await;
+                // The stream may have been stopped while the old one was closing.
+                if g.studio_live.load(std::sync::atomic::Ordering::Acquire)
+                    && self.current_golive_switch_cancel().is_cancelled()
+                {
+                    return;
+                }
                 let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
                     dest,
                     hub,
@@ -5775,7 +5893,7 @@ impl Engine {
                     d.id.clone(),
                     Running { stop, health, group_id, light: on_light, task: Some(handle), other_live },
                 ) {
-                    old.stop.send_replace(true);
+                    g.closing.stop_and_park(&d.id, old);
                 }
                 g.sync_other_live();
             }
@@ -5900,7 +6018,7 @@ impl Engine {
             d.id.clone(),
             Running { stop, health, group_id: GROUP_MAIN.to_string(), light: false, task: None, other_live },
         ) {
-            prev.stop.send_replace(true);
+            g.closing.stop_and_park(&d.id, prev);
         }
         g.sync_other_live();
     }
@@ -5937,11 +6055,14 @@ impl Engine {
             return Err(refused("golive_not_paused", "That platform isn't paused.", "Nothing to resume."));
         }
         if is_failed {
-            if let Some(r) = lock(&g.running).remove(id) {
-                r.stop.send_replace(true);
-            }
+            // The failed destination is still trying now and then (a slow retry), so its connection
+            // may be open: wait for it to close before the resumed one connects.
+            let failed_run = lock(&g.running).remove(id);
             lock(&g.failed).remove(id);
             lock(&g.failed_alerted).remove(id);
+            if let Some(r) = failed_run {
+                stop_and_drain_running(&g.closing, id, r).await;
+            }
         }
         self.unpause_locked(&group_ops, id).await;
         Ok(())
@@ -6128,7 +6249,8 @@ impl Engine {
             return;
         }
         if let Some(r) = lock(&g.running).remove(&id) {
-            r.stop.send_replace(true);
+            // Not waited for here (this is not async); whatever starts it again waits for it.
+            g.closing.stop_and_park(&id, r);
             self.wake_viewer_poller();
         }
         g.sync_other_live();
