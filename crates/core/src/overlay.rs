@@ -1289,6 +1289,16 @@ mod tests {
         assert!(o.validate().is_ok());
         o.widgets[0].config = json!({ "source": "monthly_tips", "text_anim": "fade_up", "text_loop": "jello" });
         assert!(o.validate().is_ok());
+        // An unknown loop is refused with a message that names the field and the choices.
+        for bad in [json!("explode"), json!(3)] {
+            o.widgets[0].config = json!({ "source": "monthly_tips", "text_loop": bad });
+            match o.validate() {
+                Err(OverlayError::Label { message, .. }) => {
+                    assert!(message.starts_with("config.text_loop"), "{message}")
+                }
+                other => panic!("expected a label error, got {other:?}"),
+            }
+        }
 
         for bad in [
             json!({}),
