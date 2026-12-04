@@ -46,6 +46,10 @@ A new overlay editor, video layers, a follower counter and alerts for each platf
 - **Headless server**: stopping it with Ctrl+C or a service stop (SIGTERM) is a clean stop, so the
   next start no longer opens in Safe Mode. "Start normally" on that screen works, and the dashboard
   no longer asks it for Studio stats it cannot give.
+- **Go live**: pressing Stop and then Go live quickly could start the stream but send nothing to
+  your platforms. And a quality switch, a pause or a resume could leave the old connection open for a
+  moment, so the platform refused the new one. Ferrocast now closes the old connection before it
+  opens the new one.
 - **Screen readers**: Recap and History say they are loading.
 - **Good to know**: YouTube has no live new-subscriber event, so its alerts are for Members, gifted
   Members, Super Chat, Super Stickers and Jewels. YouTube rounds big subscriber counts, lets channels
