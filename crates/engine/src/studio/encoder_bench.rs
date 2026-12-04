@@ -425,6 +425,9 @@ pub struct AutoConfigSlot {
     test_session_alive: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     test_step_delay: Option<Duration>,
+    /// Tests: while `true` the worker holds before it discovers encoders (until released or cancelled).
+    #[cfg(test)]
+    test_hold: Option<Arc<AtomicBool>>,
 }
 
 impl Default for AutoConfigSlot {
@@ -437,6 +440,8 @@ impl Default for AutoConfigSlot {
             test_session_alive: None,
             #[cfg(test)]
             test_step_delay: None,
+            #[cfg(test)]
+            test_hold: None,
         }
     }
 }
@@ -450,6 +455,13 @@ impl AutoConfigSlot {
     fn set_worker_hook_for_test(&mut self, alive: Arc<AtomicBool>, delay: Duration) {
         self.test_session_alive = Some(alive);
         self.test_step_delay = Some(delay);
+    }
+
+    /// Tests: the worker of the next benchmark holds (the benchmark stays `Running`) while `hold` is
+    /// `true`, however fast this host's encoders would fail or finish; set it `false` to release.
+    #[cfg(test)]
+    fn set_hold_for_test(&mut self, hold: Arc<AtomicBool>) {
+        self.test_hold = Some(hold);
     }
 
     fn next_job_id(&mut self) -> String {
@@ -1794,6 +1806,8 @@ impl Engine {
             let slot = self.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner());
             slot.test_session_alive.clone().zip(slot.test_step_delay)
         };
+        #[cfg(test)]
+        let test_hold = self.studio().auto_config.lock().unwrap_or_else(|p| p.into_inner()).test_hold.clone();
 
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<BenchCandidate>, String> {
             #[cfg(test)]
@@ -1814,6 +1828,15 @@ impl Engine {
                 std::thread::sleep(delay);
                 if cancel_clone.load(Ordering::Acquire) {
                     return Err("cancelled".into());
+                }
+            }
+            #[cfg(test)]
+            if let Some(hold) = &test_hold {
+                while hold.load(Ordering::Acquire) {
+                    if cancel_clone.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
             let encoders = discover_encoders_cancellable(&cancel_clone);
@@ -3309,6 +3332,20 @@ mod tests {
     #[tokio::test]
     async fn output_starts_refused_while_benchmark_running() {
         let (engine, _host, _dir) = test_engine().await;
+        // The benchmark is held in Running until the test lets it go: on a machine with no working
+        // encoder (a CI runner) it would otherwise fail within milliseconds, the state would leave
+        // Running, and the refusals below would stop (4 Dec 2026, ubuntu CI, studio_shelf).
+        let hold = Arc::new(AtomicBool::new(true));
+        // Released however the test ends (a failed assertion included), so the held worker never
+        // keeps the test process from exiting.
+        struct Release(Arc<AtomicBool>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _release = Release(hold.clone());
+        engine.studio().auto_config.lock().unwrap().set_hold_for_test(hold.clone());
         let running = engine
             .auto_config_benchmark(BenchmarkReq {
                 mode: Some("record".into()),
@@ -3348,6 +3385,7 @@ mod tests {
         // Stopping an output stays allowed even while benchmark runs.
         assert!(engine.studio_record(false).await.is_ok(), "stopping record stays allowed");
 
+        assert_eq!(engine.auto_config_status().state, AutoConfigStateKind::Running, "held in Running throughout");
         let _ = engine.auto_config_cancel().await;
         assert!(engine.studio_record(true).await.is_ok(), "outputs allowed again once cancelled");
     }
