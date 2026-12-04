@@ -2048,4 +2048,93 @@ async fn stop_cancels_in_flight_blocked_send_promptly() {
         .expect("push task must join cleanly");
     assert_eq!(health.borrow().state, PushState::Stopped);
 }
+/// A platform that takes the connect and then sits on the publish request without answering it.
+/// It reports the publish request (`seen`) and the sender closing its end (`eof`), and holds its
+/// own end of the connection open until `release`: a platform that is slow to let a publisher go.
+async fn platform_sitting_on_the_publish(
+    listener: TcpListener,
+) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else { return };
+        let run = async {
+            let rest = conn::handshake(&mut sock, PeerType::Server).await.ok()?;
+            let (mut s, first) = ServerSession::new(ServerSessionConfig::new()).ok()?;
+            let mut queue: Vec<ServerSessionResult> = first;
+            queue.extend(s.handle_input(&rest).ok()?);
+            let mut seen = Some(seen_tx);
+            let mut buf = vec![0u8; 65536];
+            loop {
+                for r in std::mem::take(&mut queue) {
+                    match r {
+                        ServerSessionResult::OutboundResponse(p) => sock.write_all(&p.bytes).await.ok()?,
+                        ServerSessionResult::RaisedEvent(ServerSessionEvent::ConnectionRequested {
+                            request_id,
+                            ..
+                        }) => queue.extend(s.accept_request(request_id).ok()?),
+                        ServerSessionResult::RaisedEvent(ServerSessionEvent::PublishStreamRequested { .. }) => {
+                            if let Some(tx) = seen.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !queue.is_empty() {
+                    continue;
+                }
+                let n = sock.read(&mut buf).await.ok()?;
+                if n == 0 {
+                    return Some(());
+                }
+                queue.extend(s.handle_input(&buf[..n]).ok()?);
+            }
+        };
+        let _ = run.await;
+        let _ = eof_tx.send(());
+        let _ = release_rx.await;
+        drop(sock);
+    });
+    (seen_rx, eof_rx, release_tx)
+}
+
+/// A stop that comes between the publish request and its answer (a quality switch or a pause right
+/// as a destination connects) ends the task only once the platform has closed the connection, as a
+/// stop mid-stream does: the replacement that is started when `stop` returns must never meet the
+/// old publisher still held by the platform. Before 4 Dec 2026 the half-open connection was just
+/// dropped, `stop` returned at once, and the new connection could be refused as a second publisher.
+#[tokio::test]
+async fn a_stop_between_the_publish_request_and_its_answer_waits_for_the_platform_to_close() {
+    let w = world().await;
+    let l = free_listener().await;
+    let dport = l.local_addr().unwrap().port();
+    let (seen, eof, release) = platform_sitting_on_the_publish(l).await;
+    let (htx, _health) = watch::channel(Health {
+        state: PushState::Waiting,
+        kbps: 0,
+        dropped: 0,
+        sent: 0,
+        link: None,
+        via: None,
+        since_ms: 0,
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(push::run(destination(dport, "k"), w.hub.clone(), htx, stop_rx));
+    w.hub.start();
+    w.hub.video(0, Bytes::from_static(AVC_HEADER));
+    w.hub.audio(0, Bytes::from_static(AAC_HEADER));
+    w.hub.video(0, Bytes::from_static(KEY));
+
+    timeout(WAIT, seen).await.expect("the platform got the publish request in time").unwrap();
+    let _ = stop_tx.send(true);
+    timeout(WAIT, eof).await.expect("the platform saw the sender close in time").unwrap();
+    // The platform has not closed its end yet: the destination is still closing, not gone.
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished(), "the task ended while the platform still held the publisher");
+    let _ = release.send(());
+    timeout(WAIT, handle).await.expect("the task ends once the platform has closed").unwrap();
+}
+
 mod platforms;

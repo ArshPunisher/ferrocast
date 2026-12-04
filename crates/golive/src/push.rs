@@ -1019,9 +1019,8 @@ async fn session(
     sent_info: &mut SentStreamInfo,
     mut stop: watch::Receiver<bool>,
 ) -> Result<Ended, PushError> {
-    let mut p = tokio::select! {
-        _ = async { let _ = stop.wait_for(|s| *s).await; } => return Ok(Ended::Stopped),
-        p = Publisher::open(target, &dest.key, via) => p?,
+    let Some(mut p) = Publisher::open_until(target, &dest.key, via, &mut stop).await? else {
+        return Ok(Ended::Stopped);
     };
     // Its name asks the system (a quick command): off the async threads.
     let label = match via {
@@ -1391,21 +1390,79 @@ pub(crate) struct Publisher {
 impl Publisher {
     /// Connects, shakes hands, connects to the app and asks to publish with `key`.
     pub(crate) async fn open(t: &Target, key: &str, via: Option<&links::Network>) -> Result<Self, PushError> {
+        // Never stopped: the sender stays alive until the open is over.
+        let (_never, mut stop) = watch::channel(false);
+        match Self::open_until(t, key, via, &mut stop).await? {
+            Some(p) => Ok(p),
+            None => Err(PushError::Closed(t.host.clone())),
+        }
+    }
+
+    /// As [`Publisher::open`], until `stop` turns true: `None` then.
+    ///
+    /// A stop that comes once the RTMP session has begun is answered as a stop mid-stream is: the
+    /// connection is shut down and waited for until the server has closed it ([`Publisher::finish`]),
+    /// so the caller's "stopped" means the platform has seen this publisher go. Dropping the
+    /// half-open connection instead (the publish request written, its answer not yet read) returned
+    /// at once while the platform still held the publisher: a replacement connecting right after
+    /// (a quality switch, a pause and resume) was then refused as a second publisher.
+    pub(crate) async fn open_until(
+        t: &Target,
+        key: &str,
+        via: Option<&links::Network>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Self>, PushError> {
         let host = t.host.clone();
-        let mut s = connect(t, via).await?;
-        let rest = timeout(STEP_DEADLINE, conn::handshake(&mut s, PeerType::Client))
-            .await
-            .map_err(|_| PushError::Slow(host.clone()))?
-            .map_err(|e| match e {
-                conn::HandshakeFail::Closed => PushError::Closed(host.clone()),
-                conn::HandshakeFail::NotRtmp => PushError::NotRtmp(host.clone()),
-                conn::HandshakeFail::Io(_) => PushError::Broken(host.clone()),
-            })?;
+        // Before any RTMP is said there is nothing for the platform to wait for: just stop.
+        let early = async {
+            let mut s = connect(t, via).await?;
+            let rest = timeout(STEP_DEADLINE, conn::handshake(&mut s, PeerType::Client))
+                .await
+                .map_err(|_| PushError::Slow(host.clone()))?
+                .map_err(|e| match e {
+                    conn::HandshakeFail::Closed => PushError::Closed(host.clone()),
+                    conn::HandshakeFail::NotRtmp => PushError::NotRtmp(host.clone()),
+                    conn::HandshakeFail::Io(_) => PushError::Broken(host.clone()),
+                })?;
+            Ok::<_, PushError>((s, rest))
+        };
+        let (s, rest) = tokio::select! {
+            biased;
+            _ = async { let _ = stop.wait_for(|s| *s).await; } => return Ok(None),
+            r = early => r?,
+        };
         let mut cfg = ClientSessionConfig::new();
         cfg.tc_url = Some(t.tc_url.clone());
         cfg.flash_version = "FMLE/3.0 (compatible; FMSc/1.0)".to_string();
         let (client, first) = ClientSession::new(cfg).map_err(|_| PushError::NotRtmp(host.clone()))?;
         let mut p = Self { client, s, host, buf: vec![0u8; READ_BUF], sent: 0, progress: Arc::default() };
+        let done = {
+            let session = p.open_session(t, key, first, rest);
+            tokio::select! {
+                biased;
+                _ = async { let _ = stop.wait_for(|s| *s).await; } => None,
+                r = session => Some(r),
+            }
+        };
+        match done {
+            Some(r) => r.map(|()| Some(p)),
+            None => {
+                p.finish().await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The RTMP part of [`Publisher::open_until`]: the session's first words, the connect to the
+    /// app and the publish request, each answered.
+    async fn open_session(
+        &mut self,
+        t: &Target,
+        key: &str,
+        first: Vec<ClientSessionResult>,
+        rest: Vec<u8>,
+    ) -> Result<(), PushError> {
+        let p = self;
         p.results(first).await?;
         let mut pending = p.client.handle_input(&rest).map_err(|_| p.not_rtmp())?;
 
@@ -1437,8 +1494,7 @@ impl Publisher {
         .map_err(|e| match e {
             PushError::Closed(h) | PushError::Broken(h) => PushError::PublishDropped(h),
             e => e,
-        })?;
-        Ok(p)
+        })
     }
 
     fn not_rtmp(&self) -> PushError {

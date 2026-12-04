@@ -9599,7 +9599,7 @@ async fn a_destination_that_does_not_stop_in_time_is_cut_off_before_its_replacem
         let _connection = held;
         std::future::pending::<()>().await;
     });
-    crate::golive::drain_or_abort(task, Duration::from_secs(2)).await;
+    Arc::new(crate::golive::Closing::default()).drain_one("d", task, None).await;
     assert!(closed.load(Ordering::Acquire), "its connection is closed before the drain returns");
 
     // One that ends on its own is just waited for.
@@ -9609,8 +9609,131 @@ async fn a_destination_that_does_not_stop_in_time_is_cut_off_before_its_replacem
         tokio::time::sleep(Duration::from_millis(100)).await;
         flag.store(true, Ordering::Release);
     });
-    crate::golive::drain_or_abort(task, Duration::from_secs(2)).await;
+    Arc::new(crate::golive::Closing::default()).drain_one("d", task, None).await;
     assert!(ended.load(Ordering::Acquire));
+}
+
+/// A stand-in for a destination's task that is still closing its connection to the platform: it
+/// has seen `stop` and holds the connection (the task is alive) until `release` is notified.
+fn slow_closer(
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    release: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = stop.wait_for(|s| *s).await;
+        release.notified().await;
+    })
+}
+
+/// Pausing a destination (the upload protector) does not wait for its connection to close, and the
+/// resume that follows may come at once. The resumed destination must not connect while the paused
+/// one is still closing: a platform takes one publisher per key (it refuses the second, or both
+/// stream). Before 4 Dec 2026 the paused task was dropped without a trace and nothing waited.
+#[tokio::test]
+async fn a_resume_waits_for_the_paused_destination_to_finish_closing() {
+    use crate::golive::{Canvas, GROUP_MAIN};
+    use ferrocast_golive::push::PushState;
+    use ferrocast_testkit::rtmp::{Got, platform};
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let host = ivs_budget_host(1920, 1080, 60, 10_000, 3);
+    e.set_studio_host(host.clone());
+    let (p, mut got) = platform("pr-a").await;
+    let d = e.add_golive_destination("A", &format!("rtmp://127.0.0.1:{p}/app"), "pr-a", Canvas::Main).await.unwrap();
+    e.studio_stream(true).await.unwrap();
+    while !matches!(timeout(Duration::from_secs(30), got.recv()).await.unwrap().unwrap(), Got::Publish(_)) {}
+
+    let _health = e.replace_running_health_for_test(&d.id, GROUP_MAIN, 500, 60_000);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stop = e.running_stop_for_test(&d.id).expect("running");
+    e.set_running_task_for_test(&d.id, slow_closer(stop, release.clone()));
+
+    e.pause(d.id.clone(), "A".into());
+    assert!(matches!(
+        e.golive_view()
+            .await
+            .destinations
+            .iter()
+            .find(|x| x.id == d.id)
+            .and_then(|x| x.health.as_ref())
+            .map(|h| &h.state),
+        Some(PushState::Paused { .. })
+    ));
+    while !matches!(timeout(Duration::from_secs(30), got.recv()).await.unwrap().unwrap(), Got::Closed) {}
+
+    let mut resume = Box::pin(e.golive_resume(&d.id));
+    assert!(
+        timeout(Duration::from_millis(300), &mut resume).await.is_err(),
+        "the resume went on while the paused destination was still closing its connection"
+    );
+    assert!(got.try_recv().is_err(), "the resumed destination connected before the paused one had closed");
+    release.notify_one();
+    timeout(Duration::from_secs(30), &mut resume).await.expect("resume ends once the old one has closed").unwrap();
+    while !matches!(timeout(Duration::from_secs(30), got.recv()).await.unwrap().unwrap(), Got::Publish(_)) {}
+    e.studio_stream(false).await.unwrap();
+}
+
+/// A destination that has failed still tries now and then (a slow retry), so its connection may be
+/// open when the user resumes it. The resume must wait for that task to close before the new one
+/// connects. Before 4 Dec 2026 it only sent the stop and started the replacement.
+#[tokio::test]
+async fn resuming_a_failed_destination_waits_for_its_task_to_finish_closing() {
+    use crate::golive::{Canvas, GROUP_MAIN};
+    use ferrocast_golive::push::PushState;
+    use ferrocast_testkit::rtmp::{Got, platform};
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let host = ivs_budget_host(1920, 1080, 60, 10_000, 3);
+    e.set_studio_host(host.clone());
+    let (p, mut got) = platform("fr-a").await;
+    let d = e.add_golive_destination("A", &format!("rtmp://127.0.0.1:{p}/app"), "fr-a", Canvas::Main).await.unwrap();
+    e.studio_stream(true).await.unwrap();
+    while !matches!(timeout(Duration::from_secs(30), got.recv()).await.unwrap().unwrap(), Got::Publish(_)) {}
+
+    let health = e.replace_running_health_for_test(&d.id, GROUP_MAIN, 0, 0);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stop = e.running_stop_for_test(&d.id).expect("running");
+    e.set_running_task_for_test(&d.id, slow_closer(stop, release.clone()));
+    health.send_modify(|h| {
+        h.state = PushState::Failed { attempts: 3, reason: "x".into(), detail: None, refused: false };
+    });
+
+    let mut resume = Box::pin(e.golive_resume(&d.id));
+    assert!(
+        timeout(Duration::from_millis(300), &mut resume).await.is_err(),
+        "the resume went on while the failed destination's task was still closing"
+    );
+    release.notify_one();
+    timeout(Duration::from_secs(30), &mut resume).await.expect("resume ends once the old task has closed").unwrap();
+    e.studio_stream(false).await.unwrap();
+}
+
+/// A request that stops a destination and goes away while waiting for its connection to close
+/// (the HTTP call is cancelled) must not lose the task: whatever starts the destination next still
+/// waits for it.
+#[tokio::test]
+async fn a_cancelled_wait_for_a_closing_destination_leaves_it_to_be_waited_for_later() {
+    use crate::golive::Closing;
+    use tokio::time::{Duration, timeout};
+
+    let closing = Arc::new(Closing::default());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let task = slow_closer(stop_rx, release.clone());
+    let _ = stop_tx.send(true);
+
+    let c = closing.clone();
+    let waiting = tokio::spawn(async move { c.drain_one("d", task, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    waiting.abort();
+    let _ = waiting.await;
+
+    let mut later = Box::pin(closing.drain("d"));
+    assert!(timeout(Duration::from_millis(300), &mut later).await.is_err(), "the task was lost, nothing waits for it");
+    release.notify_one();
+    timeout(Duration::from_secs(30), &mut later).await.expect("the wait ends once the task has closed");
 }
 
 #[tokio::test]

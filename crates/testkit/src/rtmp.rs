@@ -297,6 +297,17 @@ impl AsyncWrite for Shared {
     }
 }
 
+/// The result of a publisher asking one exclusive fake platform for the stream.
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    /// The platform is the publisher's now (its session number).
+    Taken(u64),
+    /// Another publisher's connection is still open.
+    Overlap,
+    /// The publisher's own connection is already closed: nothing to take, nothing overlaps.
+    Gone,
+}
+
 /// Who is publishing to one exclusive fake platform: the session and its socket.
 #[derive(Default)]
 struct Exclusive {
@@ -307,27 +318,34 @@ struct Exclusive {
 }
 
 impl Exclusive {
-    /// Takes the platform for a new publisher: its session number, or `None` when another
-    /// publisher's connection is still open.
-    async fn take(&self, sock: &std::sync::Arc<TcpStream>) -> Option<u64> {
+    /// Takes the platform for a new publisher.
+    ///
+    /// A publisher whose own connection the sender has already closed is a session that is over,
+    /// not a second stream: its publish request only reached this side late (a busy machine can
+    /// hold a connection's task back while a newer connection is served), after its sender had
+    /// closed. That is [`Take::Gone`], never an overlap, and it does not take the platform.
+    async fn take(&self, sock: &std::sync::Arc<TcpStream>) -> Take {
         use std::sync::atomic::Ordering;
         let mut cur = self.current.lock().await;
-        if let Some((_, old)) = cur.as_ref() {
-            // Nothing is read: ask the socket whether the sender has closed its end (a closed
-            // end is reported even while the server has not read what came before it).
-            let open = match timeout(Duration::ZERO, old.ready(tokio::io::Interest::READABLE)).await {
-                Err(_) => true,
-                Ok(Ok(r)) => !(r.is_read_closed() || r.is_error()),
-                Ok(Err(_)) => false,
-            };
-            if open {
-                return None;
-            }
+        if let Some((_, old)) = cur.as_ref()
+            && !Self::sender_closed(old).await
+        {
+            return if Self::sender_closed(sock).await { Take::Gone } else { Take::Overlap };
         }
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
         *cur = Some((id, sock.clone()));
         self.busy.store(true, Ordering::Release);
-        Some(id)
+        Take::Taken(id)
+    }
+
+    /// Whether the sender has closed its end. Nothing is read: the socket is asked (a closed end
+    /// is reported even while the server has not read what came before it).
+    async fn sender_closed(sock: &TcpStream) -> bool {
+        match timeout(Duration::ZERO, sock.ready(tokio::io::Interest::READABLE)).await {
+            Err(_) => false,
+            Ok(Ok(r)) => r.is_read_closed() || r.is_error(),
+            Ok(Err(_)) => true,
+        }
     }
 
     /// The session `id` is over; if it is still the publisher, the platform is free.
@@ -371,16 +389,21 @@ async fn serve_exclusive(
                                 }
                                 return None;
                             }
-                            let Some(id) = state.take(sock).await else {
-                                let _ = tx.send(Err("overlap"));
-                                for r in
-                                    s.reject_request(request_id, "NetStream.Publish.BadName", "already live").ok()?
-                                {
-                                    if let ServerSessionResult::OutboundResponse(p) = r {
-                                        io.write_all(&p.bytes).await.ok()?;
+                            let id = match state.take(sock).await {
+                                Take::Taken(id) => id,
+                                Take::Gone => return None,
+                                Take::Overlap => {
+                                    let _ = tx.send(Err("overlap"));
+                                    for r in s
+                                        .reject_request(request_id, "NetStream.Publish.BadName", "already live")
+                                        .ok()?
+                                    {
+                                        if let ServerSessionResult::OutboundResponse(p) = r {
+                                            io.write_all(&p.bytes).await.ok()?;
+                                        }
                                     }
+                                    return None;
                                 }
-                                return None;
                             };
                             *mine = Some(id);
                             let _ = tx.send(Ok(Got::Publish(stream_key)));
@@ -594,6 +617,69 @@ mod tests {
             return Some((w, h));
         }
         None
+    }
+
+    /// A connected pair of sockets: the server's end and the client's end.
+    async fn pair() -> (std::sync::Arc<TcpStream>, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        (std::sync::Arc::new(s), c)
+    }
+
+    /// A publish request that reaches the platform after its own sender has closed (a busy
+    /// machine held that connection's task back while a newer connection was served) is a
+    /// session that is over, not a second stream. Shown failing: this was reported as
+    /// `overlap` (about 1 run in 100,000 of the golive stress test, 4 Dec 2026).
+    #[tokio::test]
+    async fn late_publish_from_a_closed_sender_is_not_an_overlap() {
+        let state = Exclusive::default();
+        let (new_sock, _new_client) = pair().await;
+        let (stale_sock, stale_client) = pair().await;
+        drop(stale_client);
+        // Let the close reach the server's end of the stale connection.
+        for _ in 0..200 {
+            if Exclusive::sender_closed(&stale_sock).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(Exclusive::sender_closed(&stale_sock).await, "the close reaches the server");
+
+        assert_eq!(state.take(&new_sock).await, Take::Taken(0));
+        assert_eq!(state.take(&stale_sock).await, Take::Gone, "a closed sender is not a second stream");
+        // It did not take the platform over: the open publisher is still the one.
+        assert!(state.busy.load(std::sync::atomic::Ordering::Acquire));
+        state.release(0).await;
+        assert!(!state.busy.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// Two open connections are a real overlap, and the open publisher stays the publisher.
+    #[tokio::test]
+    async fn a_second_open_publisher_is_an_overlap() {
+        let state = Exclusive::default();
+        let (a, _ac) = pair().await;
+        let (b, _bc) = pair().await;
+        assert_eq!(state.take(&a).await, Take::Taken(0));
+        assert_eq!(state.take(&b).await, Take::Overlap);
+        assert!(state.busy.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// Once the first publisher's sender has closed, the next one takes the platform.
+    #[tokio::test]
+    async fn the_platform_is_free_once_the_first_sender_has_closed() {
+        let state = Exclusive::default();
+        let (a, ac) = pair().await;
+        let (b, _bc) = pair().await;
+        assert_eq!(state.take(&a).await, Take::Taken(0));
+        drop(ac);
+        for _ in 0..200 {
+            if Exclusive::sender_closed(&a).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.take(&b).await, Take::Taken(1));
     }
 
     #[tokio::test]
