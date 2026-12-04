@@ -531,6 +531,7 @@ mod tests {
             l.media = ferrocast_core::design::MediaSlot {
                 kind: ferrocast_core::design::MediaKind::Image,
                 media_ref: Some(m.id.clone()),
+                alt_ref: None,
             };
         }
         repo::designs::insert(s, &d).unwrap()

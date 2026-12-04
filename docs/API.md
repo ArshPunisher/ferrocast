@@ -238,7 +238,7 @@ type DesignVariation = { id: string; name: string /* 1–40 */; condition: Condi
 type AlertLook = {
   frame: "plate" | "neon" | "comic" | "glass" | "pixel" | "banner" | "pill" | "none";
   layout: "above" | "left" | "right" | "over" | "text" | "custom";
-  media: { kind: "none" | "emblem" | "image" | "video"; ref: MediaRef | null }; media_size: number /* 24–480, on an 800×450 alert canvas */;
+  media: { kind: "none" | "emblem" | "image" | "video"; ref: MediaRef | null; alt_ref?: MediaRef /* video only: the Mac copy (HEVC MP4 with alpha) for Safari and the Mac app; older apps ignore it */ }; media_size: number /* 24–480, on an 800×450 alert canvas */;
   offsets: { text_x, text_y, media_x, media_y } /* -400…400, used by layout "custom" */;
   title: string /* template, ≤300 */; body: string /* template, ≤500 */;
   font: { family: FontFamily; source: "bundled" | "google" | "system"; size: 10–160; weight: 100–900; uppercase: boolean; italic: boolean; letter_spacing: -0.2…0.5 };
