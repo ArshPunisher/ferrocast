@@ -614,10 +614,17 @@ mod tests {
             q.lock().unwrap_or_else(|e| e.into_inner()).push((vec![0.1; 960], k * 10_000_000));
         }
         wait_until("the queue to be emptied", || q.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        std::thread::sleep(Duration::from_millis(20));
+        // Park the pump inside a later source's drain: it is then between `pass(1)` ticks, so the
+        // off-air sound is all dealt with and the next tick takes the messages before the queue.
+        // (Without this, the new piece could be taken by a tick that started before `set_feeds`
+        // was seen, and be dropped as off air, which is right for it but not what is tested.)
+        let mut gate_link = None;
+        let (entered_rx, go_tx, _armed) = gate(&pump.sender(), 99, &mut gate_link);
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
         assert!(cmd_rx.try_recv().is_err(), "off air: nothing is sent");
         link.as_ref().unwrap_or_else(|| panic!("no link")).set_feeds(true);
         q.lock().unwrap_or_else(|e| e.into_inner()).push((vec![0.1; 960], 2_000_000_000));
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
         let mut ring = None;
         let mut got = Vec::new();
         wait_until("the first sound heard", || {
@@ -635,11 +642,15 @@ mod tests {
         let (tx, mut link) = (pump.sender(), None);
         tx.link(1, &mut link, drain, false, true, None);
         tx.set_delay(1, &mut link, Some(100));
-        // Told to the pump before the sound arrives (messages are taken first).
-        std::thread::sleep(Duration::from_millis(20));
+        // Told to the pump before the sound arrives: the pump is parked in a later source's
+        // drain, so it has taken both messages (in order) and is between ticks.
+        let mut gate_link = None;
+        let (entered_rx, go_tx, _armed) = gate(&tx, 99, &mut gate_link);
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|e| panic!("{e}"));
         for k in 0..30u64 {
             q.lock().unwrap_or_else(|e| e.into_inner()).push((vec![0.5; 960], k * 10_000_000));
         }
+        go_tx.send(()).unwrap_or_else(|e| panic!("{e}"));
         let mut ring = None;
         let mut got = Vec::new();
         wait_until("all of it", || {
