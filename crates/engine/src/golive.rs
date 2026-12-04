@@ -1268,10 +1268,24 @@ struct Running {
     other_live: watch::Sender<bool>,
 }
 
+/// How long a stopped destination gets to close its connection before it is cut off.
+const DRAIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits `wait` for a stopped destination's task to end (its connection is closed with it); one
+/// that has not ended by then is cut off and waited for, so a replacement never connects while the
+/// old session is still open (a platform takes one publisher per key).
+pub(crate) async fn drain_or_abort(mut handle: tokio::task::JoinHandle<()>, wait: Duration) {
+    if tokio::time::timeout(wait, &mut handle).await.is_err() {
+        tracing::warn!("Go live: a stopped destination did not close in time; cutting it off");
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
 async fn stop_and_drain_running(old: Running) {
     old.stop.send_replace(true);
     if let Some(handle) = old.task {
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        drain_or_abort(handle, DRAIN_WAIT).await;
     }
 }
 
@@ -1286,13 +1300,21 @@ async fn stop_and_drain_running_cancellable(
             biased;
             () = stream_cancel.cancelled() => {
                 handle.abort();
+                let _ = handle.await;
                 return Err(SwitchWaitError::Cancelled);
             }
             () = dest_cancel.cancelled() => {
                 handle.abort();
+                let _ = handle.await;
                 return Err(SwitchWaitError::Cancelled);
             }
-            _ = tokio::time::timeout(Duration::from_secs(2), &mut handle) => {}
+            r = tokio::time::timeout(DRAIN_WAIT, &mut handle) => {
+                if r.is_err() {
+                    tracing::warn!("Go live: a stopped destination did not close in time; cutting it off");
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
         }
     }
     Ok(())
