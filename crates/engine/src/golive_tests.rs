@@ -9547,6 +9547,72 @@ async fn a_stop_and_start_the_run_loop_never_saw_between_still_starts_the_destin
     e.studio_stream(false).await.unwrap();
 }
 
+/// The same swallowed Stop and Start: whoever waits on "the stream went live" (YouTube's stream
+/// info is put on its broadcast then) still hears about the second stream.
+#[tokio::test]
+async fn a_stop_and_start_the_run_loop_never_saw_between_is_still_a_new_stream_for_listeners() {
+    use tokio::time::{Duration, timeout};
+
+    let (e, _dir) = engine().await;
+    let host = ivs_budget_host(1920, 1080, 60, 10_000, 3);
+    e.set_studio_host(host.clone());
+    let mut live = e.golive_live();
+
+    e.studio_stream(true).await.unwrap();
+    let first = timeout(Duration::from_secs(10), live.wait_for(|l| l.on))
+        .await
+        .expect("the first stream is announced")
+        .unwrap()
+        .stream;
+
+    let gate = e.golive().run_gate.lock().await;
+    e.studio_stream(false).await.unwrap();
+    e.studio_stream(true).await.unwrap();
+    drop(gate);
+    let second = timeout(Duration::from_secs(10), live.wait_for(|l| l.on && l.stream > first))
+        .await
+        .expect("the second stream is announced, though the loop never saw the stop")
+        .unwrap()
+        .stream;
+    assert_eq!(second, first + 1);
+    e.studio_stream(false).await.unwrap();
+}
+
+/// A stopped destination that has not closed in the time it is given is cut off before the caller
+/// goes on to open a replacement: two sessions to one platform's key must never be open at once.
+#[tokio::test(start_paused = true)]
+async fn a_destination_that_does_not_stop_in_time_is_cut_off_before_its_replacement_connects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct Closed(Arc<AtomicBool>);
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let held = Closed(closed.clone());
+    // A task that never looks at its stop signal, holding what stands for its connection.
+    let task = tokio::spawn(async move {
+        let _connection = held;
+        std::future::pending::<()>().await;
+    });
+    crate::golive::drain_or_abort(task, Duration::from_secs(2)).await;
+    assert!(closed.load(Ordering::Acquire), "its connection is closed before the drain returns");
+
+    // One that ends on its own is just waited for.
+    let ended = Arc::new(AtomicBool::new(false));
+    let flag = ended.clone();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        flag.store(true, Ordering::Release);
+    });
+    crate::golive::drain_or_abort(task, Duration::from_secs(2)).await;
+    assert!(ended.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn ticks_skip_when_group_ops_held_and_protect_pause_reconciles_cleanly() {
     use ferrocast_golive::push::PushState;
