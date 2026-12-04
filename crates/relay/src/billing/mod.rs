@@ -155,7 +155,10 @@ impl BillingConfig {
     }
 }
 
-/// Tries per (kind, key): the window they count in and how many.
+/// The longest rate-limit window used (checkout, manage, restore, redeem: one hour).
+const LONGEST_WINDOW_MS: i64 = 3_600_000;
+
+/// Tries per (kind, key): when their window opened (ms) and how many.
 type Limits = HashMap<(&'static str, String), (i64, u32)>;
 
 /// Billing's in-memory parts: the Razorpay client, plans already checked, rate limits.
@@ -181,16 +184,20 @@ impl Runtime {
 
     /// Counts one try; `false` once `key` made more than `max` in this `window_ms`.
     pub fn allow(&self, kind: &'static str, key: &str, max: u32, window_ms: i64) -> bool {
+        self.allow_at(kind, key, max, window_ms, now_ms())
+    }
+
+    fn allow_at(&self, kind: &'static str, key: &str, max: u32, window_ms: i64, now: i64) -> bool {
         let mut m = self.limits.lock().unwrap_or_else(|p| p.into_inner());
-        let now = now_ms();
-        let window = now / window_ms.max(1);
-        // Old windows go, so the map stays small.
+        // Windows that ended long ago go, so the map stays small (the longest window is 1 h).
         if m.len() > 10_000 {
-            m.retain(|_, (w, _)| *w == window);
+            m.retain(|_, (start, _)| now - *start < LONGEST_WINDOW_MS);
         }
-        let e = m.entry((kind, key.to_string())).or_insert((window, 0));
-        if e.0 != window {
-            *e = (window, 0);
+        // The window opens at the first try and runs a full `window_ms`, so "one per 10 s" holds
+        // across a clock boundary (a fixed bucket would give two tries 2 ms apart).
+        let e = m.entry((kind, key.to_string())).or_insert((now, 0));
+        if now - e.0 >= window_ms || now < e.0 {
+            *e = (now, 0);
         }
         e.1 += 1;
         e.1 <= max
