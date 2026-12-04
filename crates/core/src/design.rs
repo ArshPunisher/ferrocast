@@ -541,6 +541,25 @@ pub enum TextLoop {
     Halo,
 }
 
+/// All `TextLoop` variant names in wire snake_case order (also what a layer's or a label's
+/// `text_loop` accepts).
+pub const TEXT_LOOP_NAMES: [&str; 14] = [
+    "none",
+    "wave",
+    "wiggle",
+    "bounce",
+    "jello",
+    "rubberband",
+    "swing",
+    "tada",
+    "heartbeat",
+    "pulse",
+    "wobble",
+    "shake",
+    "float",
+    "halo",
+];
+
 impl TextLoop {
     pub fn is_none(&self) -> bool {
         *self == TextLoop::None
@@ -1179,12 +1198,12 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
     })
 }
 
-/// True when a widget config names a 4.1-only text entrance.
+/// True when a widget config names a 4.1-only text entrance or a `text_loop`.
 fn config_uses_new_text_anim(config: &serde_json::Value) -> bool {
-    config
-        .get("text_anim")
-        .and_then(|v| v.as_str())
-        .is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+    let anim = config.get("text_anim").and_then(|v| v.as_str());
+    let looped = config.get("text_loop").and_then(|v| v.as_str());
+    anim.is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+        || looped.is_some_and(|l| l != "none")
 }
 
 /// True when a scene's layers use a 4.1-only entrance that 4.0.x validation refuses: a text
@@ -2302,6 +2321,10 @@ pub(crate) mod tests {
             let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
             assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
         }
+        for id in TEXT_LOOP_NAMES {
+            let a: TextLoop = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
+        }
         for bad in ["Slam", "slam ", "", "flip-shine"] {
             assert!(serde_json::from_value::<AnimIn>(json!(bad)).is_err(), "{bad:?}");
         }
@@ -2717,6 +2740,31 @@ pub(crate) mod tests {
         };
         assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "slide_in" })).required_schema(), 3);
         assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "wave" })).required_schema(), 1);
+        // A loop on a text layer or a live label is 4.1-only as well (4.0.x would drop it).
+        let looped = |kind: WidgetKind, cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", kind, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "jello" })).required_schema(),
+            3
+        );
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "none" })).required_schema(),
+            1
+        );
+        assert_eq!(
+            looped(WidgetKind::Label, json!({ "source": "latest_follower", "text_loop": "halo" })).required_schema(),
+            3
+        );
         // And a styled widget design of a label.
         let mut w = alert_design("w");
         w.content = DesignContent::Widget(WidgetContent {

@@ -1379,6 +1379,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_alert_loop_reaches_the_overlay_and_an_unknown_one_is_refused() {
+        let mut r = sub_rule();
+        r.variations[0].anim.text_loop = crate::design::TextLoop::Jello;
+        assert!(r.validate().is_ok());
+        let rendered = render("a-loop", &r, &r.variations[0], &sub_with_months(3));
+        let wire = serde_json::to_value(rendered.anim.expect("anim")).unwrap();
+        assert_eq!(wire["text_loop"], "jello");
+        // The default (no loop) stays off the wire, as before.
+        let plain = serde_json::to_value(default_alert_anim()).unwrap();
+        assert!(plain.get("text_loop").is_none());
+        // A loop the engine does not know is refused when the rule is read, not dropped.
+        let mut v = serde_json::to_value(&r.variations[0]).unwrap();
+        v["anim"]["text_loop"] = serde_json::json!("explode");
+        assert!(serde_json::from_value::<Variation>(v).is_err());
+    }
+
+    #[test]
     fn validates_timing_tokens_custom_code_size_and_field_schema() {
         let mut r = sub_rule();
         r.variations[0].title = "Welcome {unknown_token}!".into();

@@ -333,6 +333,9 @@ pub struct LabelOptions {
     pub train_threshold: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_anim: Option<crate::design::TextAnim>,
+    /// 4.1: what the letters do while the label shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_loop: Option<crate::design::TextLoop>,
 }
 
 /// Validates a `WidgetKind::Label` config object and parses its typed [`LabelOptions`].
@@ -372,6 +375,18 @@ pub fn validate_label(config: &Value) -> Result<LabelOptions, String> {
                 "config.text_anim: \"{}\" isn't one of {}.",
                 s.chars().take(40).collect::<String>(),
                 crate::design::TEXT_ANIM_NAMES.join(", ")
+            ));
+        }
+    }
+    if let Some(l) = obj.get("text_loop").filter(|v| !v.is_null()) {
+        let Some(s) = l.as_str() else {
+            return Err("config.text_loop: must be text.".into());
+        };
+        if !crate::design::TEXT_LOOP_NAMES.contains(&s) {
+            return Err(format!(
+                "config.text_loop: \"{}\" isn't one of {}.",
+                s.chars().take(40).collect::<String>(),
+                crate::design::TEXT_LOOP_NAMES.join(", ")
             ));
         }
     }
@@ -1272,12 +1287,16 @@ mod tests {
             }),
         )]);
         assert!(o.validate().is_ok());
+        o.widgets[0].config = json!({ "source": "monthly_tips", "text_anim": "fade_up", "text_loop": "jello" });
+        assert!(o.validate().is_ok());
 
         for bad in [
             json!({}),
             json!({ "source": "cloud_unknown" }),
             json!({ "source": "monthly_tips", "template": "{unclosed" }),
             json!({ "source": "monthly_tips", "text_anim": "explode" }),
+            json!({ "source": "monthly_tips", "text_loop": "explode" }),
+            json!({ "source": "monthly_tips", "text_loop": 3 }),
             json!({ "source": "hype_train", "train_window_s": 5 }),
             json!({ "source": "hype_train", "train_window_s": 120, "train_max_s": 60 }),
             json!({ "source": "hype_train", "train_threshold": 0 }),
