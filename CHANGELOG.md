@@ -5,6 +5,24 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.1.0
+
+Text that moves while it shows, 65 new fonts, and see-through alert videos on a Mac.
+
+- **Text entrances**: five new ways for an alert, label or text layer to arrive: Fade up, Zoom in,
+  Flip in, Slide in and Word rise. The whole line has landed within a second.
+- **Letters while showing**: 13 loops that keep the text alive after it arrives: Wave, Wiggle,
+  Bounce, Jello, Rubber band, Swing, Tada, Heartbeat, Pulse, Wobble, Shake, Float and Halo. They
+  work on alerts, alert rules, text layers and stream labels. Reduced motion turns them off.
+- **65 fonts built in**: pick by style (Bold, Script, Retro, Pixel, Horror, Fantasy, Cute, Tech,
+  Elegant) and see each one in its own letters. All are free to use on stream (SIL OFL).
+- **See-through alert videos on a Mac**: an alert video can now have a "Mac copy" (HEVC with
+  alpha), like video layers, so the background stays clear on a Mac.
+- **No more moving light sweeps**: the shine and shimmer effects now glow softly in place, and the
+  gold and holo frame rings are no longer offered for new layers. Looks that already use them still
+  load.
+- **Stream labels** got the Text motion setting they were missing.
+
 ## 4.0.0
 
 A new overlay editor, video layers, a follower counter and alerts for each platform.
