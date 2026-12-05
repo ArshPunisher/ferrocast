@@ -37,6 +37,9 @@ pub struct FakeState {
     pub fail_prefix: Option<String>,
     /// Creating a price waits (after being recorded) while this is set: a slow Paddle.
     pub hold_prices: bool,
+    /// Fields merged into the price of the next transactions made (Paddle's price changed
+    /// between the relay's check and its transaction).
+    pub tamper_price: Option<Value>,
     next: u32,
 }
 
@@ -117,6 +120,11 @@ impl FakePaddle {
             s.prices.insert(id.clone(), e);
             id
         })
+    }
+
+    /// Changes a price after the fact, as an operator does in Paddle's dashboard.
+    pub fn edit_price(&self, id: &str, f: impl FnOnce(&mut Value)) {
+        self.with(|s| f(s.prices.get_mut(id).expect("no such fake price")));
     }
 
     /// What Paddle does when the buyer pays a transaction: it completes, and a subscription
@@ -369,6 +377,12 @@ impl FakePaddle {
         });
     }
 
+    /// Every transaction made from now on carries these fields on its item's price (merged), as
+    /// if the price had been edited just before Paddle made the transaction.
+    pub fn tamper_transactions(&self, price_fields: Option<Value>) {
+        self.with(|s| s.tamper_price = price_fields);
+    }
+
     /// Makes `POST /prices` wait until released (a slow Paddle), to test what happens meanwhile.
     pub fn hold_prices(&self, on: bool) {
         self.with(|s| s.hold_prices = on);
@@ -541,6 +555,12 @@ async fn create_transaction(st: St, headers: HeaderMap, axum::Json(b): axum::Jso
     }
     s.next += 1;
     let id = format!("txn_01fake{:018}", s.next);
+    let mut price = price;
+    if let Some(Value::Object(m)) = s.tamper_price.clone() {
+        for (k, v) in m {
+            price[k] = v;
+        }
+    }
     let currency = price["unit_price"]["currency_code"].clone();
     let e = json!({
         "id": id, "status": "ready", "customer_id": customer, "address_id": null, "business_id": null,

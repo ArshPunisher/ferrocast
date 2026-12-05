@@ -765,6 +765,60 @@ async fn a_price_that_doesnt_match_what_pro_charges_is_refused() {
     }
 }
 
+// The price's effective charge is what the buyer sees, so a price with a country override or a
+// trial period (the base amount still matches) is refused, and a price an operator edits in
+// Paddle after one good checkout is checked again for the next one.
+#[tokio::test]
+async fn a_price_with_overrides_or_a_trial_or_edited_since_is_refused() {
+    let (rzp, pdl) = (FakeRazorpay::start().await, FakePaddle::start().await);
+    let mut cfg = pdl_cfg(&pdl);
+    for (what, edit) in [
+        (
+            "override",
+            json!({ "unit_price_overrides": [{ "country_codes": ["IN"],
+                                                         "unit_price": { "amount": "100", "currency_code": "USD" } }] }),
+        ),
+        ("trial", json!({ "trial_period": { "interval": "day", "frequency": 7 } })),
+    ] {
+        let bad = pdl.add_price("month", "USD", 1_300);
+        pdl.edit_price(&bad, |p| {
+            for (k, v) in edit.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+        });
+        cfg.price_monthly = Some(bad);
+        let w = spawn(rzp.clone(), pdl.clone(), rzp_cfg(&rzp, true), cfg.clone()).await;
+        let auth = w.install().await;
+        let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (503, Some("billing_misconfigured")), "{what}: {v}");
+    }
+    // A good price passes, then an operator raises it in Paddle: the next checkout is refused,
+    // not sold at the old quote.
+    let good_price = pdl.add_price("month", "USD", 1_300);
+    cfg.price_monthly = Some(good_price.clone());
+    let w = spawn(rzp.clone(), pdl.clone(), rzp_cfg(&rzp, true), cfg).await;
+    let a = w.install().await;
+    assert_eq!(w.checkout(&a, "monthly", Some("paddle")).await.0, 201);
+    pdl.edit_price(&good_price, |p| p["unit_price"]["amount"] = json!("1500"));
+    let b = w.install().await;
+    let before = w.pdl.count("POST", "/transactions");
+    let (s, v) = w.checkout(&b, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (503, Some("billing_misconfigured")), "{v}");
+    assert_eq!(w.pdl.count("POST", "/transactions"), before, "no transaction at a price that moved");
+}
+
+// The transaction Paddle made is checked too, not only the price read a moment before: an edit in
+// between, or a transaction that doesn't carry the quoted amount, is refused.
+#[tokio::test]
+async fn a_transaction_that_doesnt_charge_the_quote_is_refused() {
+    let w = world().await;
+    let a = w.install().await;
+    w.pdl.tamper_transactions(Some(json!({ "unit_price": { "amount": "1500", "currency_code": "USD" } })));
+    let (s, v) = w.checkout(&a, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+    assert!(w.st.db.open_paddle_checkouts(&[("install".into(), install_id(&a).into())]).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_discount_code_gets_a_price_of_its_own_and_its_use_is_held_until_abandoned() {
     let w = world().await;

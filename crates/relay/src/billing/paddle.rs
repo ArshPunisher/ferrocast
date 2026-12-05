@@ -547,6 +547,21 @@ pub fn fully_refunded(adjustments: &[Value], paid: i64) -> bool {
     (paid > 0 && total >= paid) || adjustments.iter().filter(counts).any(|a| a["type"].as_str() == Some("full"))
 }
 
+/// Does this Paddle price charge exactly `amount` in `currency`, with nothing that changes it for
+/// some buyers (a country override of the unit price) or delays it (a trial)? What the relay
+/// quoted is what Paddle charges only then.
+pub fn charges_exactly(price: &Value, amount: i64, currency: &str) -> bool {
+    let no_overrides = match &price["unit_price_overrides"] {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    minor(&price["unit_price"]["amount"]) == Some(amount)
+        && price["unit_price"]["currency_code"].as_str() == Some(currency)
+        && no_overrides
+        && price["trial_period"].is_null()
+}
+
 /// The interval Paddle bills a price at, as Pro's plan.
 pub fn price_plan(price: &Value) -> Option<Plan> {
     if price.pointer("/billing_cycle/frequency").and_then(Value::as_i64) != Some(1) {

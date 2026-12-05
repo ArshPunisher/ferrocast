@@ -117,7 +117,9 @@ pub(crate) async fn price_for(
 }
 
 /// The Paddle price must be the one the relay means to charge: this amount and currency, one
-/// month or year at a time, on Pro's product. Checked once per price id.
+/// month or year at a time, on Pro's product, with nothing that changes the charge (a country
+/// override, a trial). Read again for every checkout: a price is editable in Paddle, so an
+/// answer from earlier can't stand for it.
 async fn check_price(
     st: &AppState,
     pdl: &Paddle,
@@ -126,16 +128,9 @@ async fn check_price(
     amount: i64,
     id: &str,
 ) -> Result<(), ApiError> {
-    // Checked per plan, currency and amount: one id set for both plans (a typo) must not pass
-    // for the second just because it passed for the first.
-    let cache_key = format!("pdl:{id}:{}:{currency}:{amount}", plan.key());
-    if st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) == Some(&true) {
-        return Ok(());
-    }
     let v = pdl.fetch_price(id).await.map_err(|e| upstream(&e))?;
     let product_ok = st.paddle_cfg.product_id.as_deref().is_some_and(|p| v["product_id"].as_str() == Some(p));
-    let ok = paddle::minor(&v["unit_price"]["amount"]) == Some(amount)
-        && v["unit_price"]["currency_code"].as_str() == Some(currency)
+    let ok = paddle::charges_exactly(&v, amount, currency)
         && paddle::price_plan(&v) == Some(plan)
         && v["status"].as_str().is_none_or(|s| s == "active")
         && product_ok;
@@ -148,7 +143,6 @@ async fn check_price(
         )
         .hint("Nothing was charged. Try again later."));
     }
-    st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(cache_key, true);
     Ok(())
 }
 
@@ -198,8 +192,12 @@ pub(crate) async fn checkout(
     let txn = v["id"].as_str().unwrap_or("");
     let status = v["status"].as_str().unwrap_or("");
     let link = st.paddle_cfg.checkout_link(txn);
+    // The transaction as Paddle made it: this price, charging exactly the quote (the price may have
+    // been edited since it was read).
+    let price = v.pointer("/items/0/price").cloned().unwrap_or(Value::Null);
     if !paddle::is_id(txn, "txn_")
-        || v.pointer("/items/0/price/id").and_then(Value::as_str) != Some(price_id.as_str())
+        || price["id"].as_str() != Some(price_id.as_str())
+        || !paddle::charges_exactly(&price, quote.amount, "USD")
         || !matches!(status, "draft" | "ready")
     {
         tracing::error!(%txn, "Paddle made a transaction that doesn't match the request");
