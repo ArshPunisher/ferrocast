@@ -190,6 +190,14 @@ struct Shared {
     surface: Mutex<Option<(super::screen::Surface, u64)>>,
     sound: Mutex<VecDeque<(Vec<f32>, u64)>>,
     count: AtomicU64,
+    /// Video frames AVFoundation dropped before they reached the delegate (the output discards a
+    /// frame when the delegate is still busy or its buffers are all held; reported by
+    /// `captureOutput:didDropSampleBuffer:`).
+    dropped: AtomicU64,
+    /// Presentation times (host clock, ns) of the first and the newest video frame: the camera's
+    /// own spacing, to tell a device that sends fewer frames from frames lost on the way.
+    first_pts: AtomicU64,
+    last_pts: AtomicU64,
     /// The size of the newest picture the camera delivered (width << 32 | height; 0: none yet)
     /// and its pixel format (a FourCC), as the camera holds it.
     delivered: AtomicU64,
@@ -314,6 +322,10 @@ define_class!(
             // Video frames carry an image; sound pieces don't.
             // SAFETY: the sample buffer is live for this call.
             if let Some(image) = unsafe { sample.image_buffer() } {
+                if ts != 0 {
+                    let _ = self.ivars().first_pts.compare_exchange(0, ts, Ordering::Relaxed, Ordering::Relaxed);
+                    self.ivars().last_pts.store(ts, Ordering::Relaxed);
+                }
                 self.ivars().delivered.store(
                     ((CVPixelBufferGetWidth(&image) as u64) << 32) | CVPixelBufferGetHeight(&image) as u64,
                     Ordering::Release,
@@ -358,6 +370,13 @@ define_class!(
                 }
             }
             self.ivars().count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// A frame AVFoundation threw away (it was late, or no buffer was free): only counted,
+        /// this runs on the capture queue.
+        #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
+        fn did_drop(&self, _output: &AVCaptureOutput, _sample: &CMSampleBuffer, _conn: &AVCaptureConnection) {
+            self.ivars().dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -715,11 +734,47 @@ struct DeliveryLog {
     last_at: u64,
     next_at: u64,
     frames: u64,
+    /// Frames dropped as of the last line.
+    dropped: u64,
+    /// The newest frame time and frame count as of the last line (0: none yet).
+    pts_at: u64,
+    pts_frames: u64,
 }
 
 impl DeliveryLog {
     fn new(opened_at: u64) -> Self {
-        Self { last_at: opened_at, next_at: opened_at.saturating_add(FIRST_LOG_NS), frames: 0 }
+        Self {
+            last_at: opened_at,
+            next_at: opened_at.saturating_add(FIRST_LOG_NS),
+            frames: 0,
+            dropped: 0,
+            pts_at: 0,
+            pts_frames: 0,
+        }
+    }
+
+    /// How many frames were dropped since the last time this was asked, given the running total.
+    fn dropped_since_last(&mut self, total: u64) -> u64 {
+        let new = total.saturating_sub(self.dropped);
+        self.dropped = total;
+        new
+    }
+
+    /// The frame rate the camera's own frame times say since the last line (the first line: since
+    /// its first frame): frames over the span of their times. A device that sends 25 a second says
+    /// 25 here with no drops; frames lost on the way say the device's rate here and less above.
+    fn rate_by_frame_times(&mut self, frames: u64, first_pts: u64, newest_pts: u64) -> Option<f64> {
+        if self.pts_at == 0 {
+            self.pts_at = first_pts;
+            self.pts_frames = u64::from(first_pts != 0);
+        }
+        let (span, count) = (newest_pts.saturating_sub(self.pts_at), frames.saturating_sub(self.pts_frames));
+        if self.pts_at == 0 || span == 0 || count == 0 {
+            return None;
+        }
+        self.pts_at = newest_pts;
+        self.pts_frames = frames;
+        Some(count as f64 * 1e9 / span as f64)
     }
 
     fn step(&mut self, now: u64, frames: u64) -> Option<f64> {
@@ -1391,6 +1446,31 @@ fn device_formats(
     }
 }
 
+/// The frame rate a duration stands for (0 when it is not a real duration).
+fn fps_of(t: CMTime) -> f64 {
+    if t.value <= 0 || t.timescale <= 0 { 0.0 } else { f64::from(t.timescale) / t.value as f64 }
+}
+
+/// What the device is set to right now, for the log: size, pixel format, the rates its frame
+/// durations stand for and whether another app has it open (a card shared with another app is
+/// paced by both).
+fn active_setting(device: &AVCaptureDevice) -> String {
+    // SAFETY: reading the active format and durations of a live device.
+    unsafe {
+        let format = device.activeFormat();
+        let d = CMVideoFormatDescriptionGetDimensions(&format.formatDescription());
+        format!(
+            "{}x{} {} min_duration_fps={:.2} max_duration_fps={:.2} in_use_by_another_app={}",
+            d.width,
+            d.height,
+            fourcc_text(format.formatDescription().media_sub_type()),
+            fps_of(device.activeVideoMinFrameDuration()),
+            fps_of(device.activeVideoMaxFrameDuration()),
+            device.isInUseByAnotherApplication(),
+        )
+    }
+}
+
 fn active_top_fps(device: &AVCaptureDevice) -> f64 {
     // SAFETY: reading active format frame rate ranges of live device.
     unsafe {
@@ -1624,9 +1704,20 @@ impl Capture {
         let Ok(mut log) = mode.log.lock() else { return };
         let frames = self.shared.count.load(Ordering::Relaxed);
         let Some(fps) = log.step(now, frames) else { return };
+        let dropped = log.dropped_since_last(self.shared.dropped.load(Ordering::Relaxed));
+        let by_times = log.rate_by_frame_times(
+            frames,
+            self.shared.first_pts.load(Ordering::Relaxed),
+            self.shared.last_pts.load(Ordering::Relaxed),
+        );
+        let set = self.av.as_ref().map(|av| active_setting(&av.device));
         tracing::info!(
             delivered_fps = format_args!("{fps:.1}"),
+            fps_by_frame_times = format_args!("{:.1}", by_times.unwrap_or(0.0)),
+            dropped_frames = dropped,
+            dropped_total = self.shared.dropped.load(Ordering::Relaxed),
             asked_fps = ?mode.spec.fps,
+            device_set = set.as_deref().unwrap_or(""),
             width = delivered.0,
             height = delivered.1,
             pixel_format = %fourcc_text(self.shared.delivered_format.load(Ordering::Relaxed)),
@@ -1698,6 +1789,11 @@ impl Capture {
                 now_ns(),
             ));
             session.startRunning();
+            tracing::info!(
+                asked = ?(spec.size, spec.fps),
+                device_set = active_setting(&device),
+                "the camera was started"
+            );
             Ok(Self {
                 av: Some(AvParts { session, device, _observer: observer, _output: delegate, _queue: queue }),
                 au: None,
@@ -3353,6 +3449,45 @@ mod tests {
         assert_eq!(first_zero, 0.0);
         let next = log_zero.step(200 * SEC + FIRST_LOG_NS + LOG_EVERY_NS, 1800).expect("second log");
         assert!((next - 30.0).abs() < 1e-6, "must not reuse FIRST_LOG_NS when first look had 0 frames, got {next}");
+    }
+
+    #[test]
+    fn a_frame_rate_from_the_camera_s_own_frame_times() {
+        use super::DeliveryLog;
+        // 25 frames a second by their times, 300 frames in the first 12 s, none dropped.
+        let mut log = DeliveryLog::new(0);
+        let first = 5 * SEC;
+        let r = log.rate_by_frame_times(300, first, first + 299 * SEC / 25).expect("rate");
+        assert!((r - 25.0).abs() < 0.01, "got {r}");
+        // The next line: 60 s later, 1500 more frames.
+        let r = log.rate_by_frame_times(1800, first, first + 299 * SEC / 25 + 1500 * SEC / 25).expect("rate");
+        assert!((r - 25.0).abs() < 0.01, "got {r}");
+        // No new frame: nothing to say, not a divide by zero.
+        assert_eq!(log.rate_by_frame_times(1800, first, first + 299 * SEC / 25 + 1500 * SEC / 25), None);
+        // Nothing yet.
+        assert_eq!(DeliveryLog::new(0).rate_by_frame_times(0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_duration_stands_for_its_frame_rate() {
+        use super::fps_of;
+        use objc2_core_media::CMTime;
+        // SAFETY: constructing valid CoreMedia CMTimes for unit tests.
+        unsafe {
+            assert_eq!(fps_of(CMTime::new(1, 50)), 50.0);
+            assert!((fps_of(CMTime::new(1_000_000, 30_000_030)) - 30.00003).abs() < 1e-6);
+            assert_eq!(fps_of(CMTime::new(0, 30)), 0.0);
+            assert_eq!(fps_of(CMTime::new(1, 0)), 0.0);
+        }
+    }
+
+    #[test]
+    fn dropped_frames_are_counted_per_log_line() {
+        use super::DeliveryLog;
+        let mut log = DeliveryLog::new(0);
+        assert_eq!(log.dropped_since_last(7), 7);
+        assert_eq!(log.dropped_since_last(7), 0);
+        assert_eq!(log.dropped_since_last(12), 5);
     }
 
     #[test]
