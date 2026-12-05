@@ -36,7 +36,7 @@ fn unavailable() -> ApiError {
 }
 
 pub(crate) fn upstream(e: &PaddleError) -> ApiError {
-    tracing::warn!(error = %e, "Paddle call failed");
+    tracing::warn!(error = %e.safe(), "Paddle call failed");
     err(StatusCode::BAD_GATEWAY, "paddle_unavailable", "Paddle, our payment provider, didn't answer properly.")
         .hint("Try again in a minute. You haven't been charged for anything that failed.")
 }
@@ -466,7 +466,7 @@ pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], ab
         if abandon && st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)? {
             // Best effort: Paddle only cancels a transaction in some states.
             if let Err(e) = pdl.cancel_transaction(&r.txn_id).await {
-                tracing::debug!(error = %e, "Paddle kept an abandoned transaction");
+                tracing::debug!(error = %e.safe(), "Paddle kept an abandoned transaction");
             }
         }
     }

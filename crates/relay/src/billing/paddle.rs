@@ -237,6 +237,17 @@ pub enum PaddleError {
     BadAnswer,
 }
 
+impl PaddleError {
+    /// For logs: never Paddle's error text, which may repeat a buyer's email or other field.
+    pub fn safe(&self) -> String {
+        match self {
+            PaddleError::Unreachable(m) => format!("Paddle couldn't be reached: {m}"),
+            PaddleError::Refused(s, _) => format!("Paddle refused the request with status {s}"),
+            PaddleError::BadAnswer => self.to_string(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Paddle {
     http: reqwest::Client,
