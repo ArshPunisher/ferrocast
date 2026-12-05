@@ -222,6 +222,20 @@ fn price_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceRow> {
     })
 }
 
+/// The price in force on this connection (or transaction): see [`Db::list_price_in`].
+fn list_price_on(c: &rusqlite::Connection, plan: Plan, currency: &str) -> rusqlite::Result<(i64, Option<PriceRow>)> {
+    let row = c
+        .query_row(
+            "SELECT id, period, amount, created_by, created_at, retired_at FROM pro_prices
+               WHERE period = ?1 AND currency = ?2 AND retired_at IS NULL
+               ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![plan.key(), currency],
+            price_row,
+        )
+        .optional()?;
+    Ok((row.as_ref().map_or_else(|| plan.default_amount(currency).unwrap_or(0), |r| r.amount), row))
+}
+
 impl Db {
     /// The price in force for `plan` (paise) and the change that set it (`None`: the default).
     pub fn list_price(&self, plan: Plan) -> rusqlite::Result<(i64, Option<PriceRow>)> {
@@ -230,17 +244,7 @@ impl Db {
 
     /// The same in any currency (minor units); an unknown currency has no default, so 0.
     pub fn list_price_in(&self, plan: Plan, currency: &str) -> rusqlite::Result<(i64, Option<PriceRow>)> {
-        let row = self
-            .c()
-            .query_row(
-                "SELECT id, period, amount, created_by, created_at, retired_at FROM pro_prices
-                   WHERE period = ?1 AND currency = ?2 AND retired_at IS NULL
-                   ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![plan.key(), currency],
-                price_row,
-            )
-            .optional()?;
-        Ok((row.as_ref().map_or_else(|| plan.default_amount(currency).unwrap_or(0), |r| r.amount), row))
+        list_price_on(&self.c(), plan, currency)
     }
 
     /// Both list prices, by [`key`].
@@ -281,8 +285,29 @@ impl Db {
         actor: &str,
         now: i64,
     ) -> rusqlite::Result<PriceRow> {
+        // Without an expected price the save always happens.
+        self.set_price_if(plan, currency, amount, None, actor, now)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// [`Db::set_price_in`] only if the price in force still is `expected` (checked in the same
+    /// transaction that saves, so a price saved meanwhile is never overwritten): `Ok(None)` if
+    /// it changed. `expected: None` saves unconditionally.
+    pub fn set_price_if(
+        &self,
+        plan: Plan,
+        currency: &str,
+        amount: i64,
+        expected: Option<i64>,
+        actor: &str,
+        now: i64,
+    ) -> rusqlite::Result<Option<PriceRow>> {
         let mut c = self.c();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(want) = expected
+            && list_price_on(&tx, plan, currency)?.0 != want
+        {
+            return Ok(None);
+        }
         tx.execute(
             "UPDATE pro_prices SET retired_at = ?2 WHERE period = ?1 AND currency = ?3 AND retired_at IS NULL",
             params![plan.key(), now, currency],
@@ -293,14 +318,14 @@ impl Db {
             params![id, plan.key(), amount, actor, now, currency],
         )?;
         tx.commit()?;
-        Ok(PriceRow {
+        Ok(Some(PriceRow {
             id,
             period: plan.key().into(),
             amount,
             created_by: actor.into(),
             created_at: now,
             retired_at: None,
-        })
+        }))
     }
 
     /// The Razorpay plan made for this amount, if there is one.

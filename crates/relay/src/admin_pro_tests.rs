@@ -519,6 +519,46 @@ async fn pricing_shows_both_currencies_and_a_usd_price_is_made_at_paddle_first()
         && a["detail"]["was"] == 1_300));
 }
 
+// A price saved while another admin's request is still waiting on Paddle must not be overwritten
+// by the older request: the check and the save are one step (CodeRabbit: admin_pro.rs, put_price).
+#[tokio::test]
+async fn a_price_saved_meanwhile_is_never_overwritten_by_a_slower_request() {
+    let t = start_with(true, true).await;
+    t.paddle().hold_prices(true);
+    let base = t.base.clone();
+    let http = t.http.clone();
+    let slow = tokio::spawn(async move {
+        let res = http
+            .put(format!("{base}/admin/v1/prices/pro/monthly/USD"))
+            .bearer_auth(token())
+            .header("x-admin-email", ADMIN)
+            .json(&json!({ "amount": 1_500, "expected_amount": 1_300 }))
+            .send()
+            .await
+            .unwrap();
+        let s = res.status().as_u16();
+        (s, res.json::<Value>().await.unwrap())
+    });
+    // The slow request has passed its check and is waiting for Paddle to make the price.
+    for _ in 0..200 {
+        if t.paddle().count("POST", "/prices") > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(t.paddle().count("POST", "/prices") > 0, "the slow request reached Paddle");
+    // Another admin saves US$16 in the meantime.
+    t.st.db.set_price_in(Plan::Monthly, "USD", 1_600, "other@example.com", crate::now_ms()).unwrap();
+    t.paddle().hold_prices(false);
+    let (s, v) = slow.await.unwrap();
+    assert_eq!((s, v["error"]["code"].as_str()), (409, Some("price_changed")), "{v}");
+    assert_eq!(t.st.db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_600, "the newer price stands");
+    // Without an expected amount there is nothing to compare: the last write wins, as before.
+    let (s, v) = t.write("PUT", "/prices/pro/monthly/USD", json!({ "amount": 1_700 })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(t.st.db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_700);
+}
+
 #[tokio::test]
 async fn a_usd_price_can_be_saved_while_paddle_is_not_set_up_and_says_so() {
     let t = start(true).await;

@@ -1030,13 +1030,17 @@ async fn put_price(
         .map_err(|_| invalid())?
         .ok_or_else(invalid)?;
     let (current, row) = st.db.list_price_in(p, currency).map_err(db)?;
-    if let Some(expected) = int(&b["expected_amount"], "expected_amount", "invalid_amount", 0..=i64::MAX)?
+    let expected = int(&b["expected_amount"], "expected_amount", "invalid_amount", 0..=i64::MAX)?;
+    let changed = |now_at: i64| {
+        e(StatusCode::CONFLICT, "price_changed", "The price changed since you opened it.").hint(format!(
+            "It is {now_at} {} now. Reload and try again.",
+            if currency == "USD" { "cents" } else { "paise" }
+        ))
+    };
+    if let Some(expected) = expected
         && expected != current
     {
-        return Err(e(StatusCode::CONFLICT, "price_changed", "The price changed since you opened it.").hint(format!(
-            "It is {current} {} now. Reload and try again.",
-            if currency == "USD" { "cents" } else { "paise" }
-        )));
+        return Err(changed(current));
     }
     let row_json = |r: &pricing::PriceRow| {
         json!({ "id": r.id, "plan": "pro", "period": r.period, "currency": currency, "gateway": gateway_of(currency),
@@ -1056,7 +1060,12 @@ async fn put_price(
     }
     // The gateway's plan or price first: if it refuses, nothing is saved.
     make_gateway_price(&st, p, currency, amount).await?;
-    let r = st.db.set_price_in(p, currency, amount, &actor, now).map_err(db)?;
+    // The check above was before the gateway's answer; the save checks again, in the same
+    // transaction, so a price another admin saved meanwhile is never overwritten.
+    let Some(r) = st.db.set_price_if(p, currency, amount, expected, &actor, now).map_err(db)? else {
+        let now_at = st.db.list_price_in(p, currency).map_err(db)?.0;
+        return Err(changed(now_at));
+    };
     let target = if currency == "INR" { pricing::key(p) } else { format!("{}:{currency}", pricing::key(p)) };
     audit_log(
         &st,

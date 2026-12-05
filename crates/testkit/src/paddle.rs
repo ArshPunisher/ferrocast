@@ -35,6 +35,8 @@ pub struct FakeState {
     pub fail_all: Option<u16>,
     /// Only requests whose path starts with this fail (with `fail_all`), e.g. `/subscriptions`.
     pub fail_prefix: Option<String>,
+    /// Creating a price waits (after being recorded) while this is set: a slow Paddle.
+    pub hold_prices: bool,
     next: u32,
 }
 
@@ -367,6 +369,11 @@ impl FakePaddle {
         });
     }
 
+    /// Makes `POST /prices` wait until released (a slow Paddle), to test what happens meanwhile.
+    pub fn hold_prices(&self, on: bool) {
+        self.with(|s| s.hold_prices = on);
+    }
+
     pub fn requests(&self) -> Vec<(String, String)> {
         self.with(|s| s.requests.clone())
     }
@@ -434,6 +441,9 @@ async fn create_price(st: St, headers: HeaderMap, axum::Json(b): axum::Json<Valu
     let product = b["product_id"].as_str().unwrap_or("");
     if amount < 1 || currency.is_empty() || !matches!(interval, "month" | "year") || !product.starts_with("pro_") {
         return error(StatusCode::BAD_REQUEST, "invalid_field", "The product, amount or billing cycle is invalid.");
+    }
+    while st.lock().unwrap().hold_prices {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let mut s = st.lock().unwrap();
     s.next += 1;
