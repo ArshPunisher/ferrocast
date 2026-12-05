@@ -77,6 +77,7 @@ impl FakePaddle {
             .route("/prices", post(create_price))
             .route("/prices/{id}", get(fetch_price))
             .route("/customers", get(list_customers).post(create_customer))
+            .route("/customers/{id}", axum::routing::patch(patch_customer))
             .route("/customers/{id}/portal-sessions", post(portal_session))
             .route("/transactions", post(create_transaction))
             .route("/transactions/{id}", get(fetch_transaction).patch(patch_transaction))
@@ -153,6 +154,68 @@ impl FakePaddle {
             s.subscriptions.insert(sub_id.clone(), sub);
             sub_id
         })
+    }
+
+    /// A subscription the buyer made without the relay: Paddle.js opened with the public client
+    /// token, any price, any `custom_data` of the buyer's choosing, paid. Returns its id.
+    pub fn forge_subscription(&self, price: &str, custom: Value, days: i64) -> String {
+        self.with(|s| {
+            s.next += 1;
+            let sub_id = format!("sub_01fake{:018}", s.next);
+            let price = s.prices.get(price).expect("no such fake price").clone();
+            let now = now_s();
+            let sub = json!({
+                "id": sub_id, "status": "active", "customer_id": "ctm_01forgedbuyer00000000000",
+                "currency_code": price["unit_price"]["currency_code"], "custom_data": custom,
+                "collection_mode": "automatic", "created_at": rfc3339(now), "started_at": rfc3339(now),
+                "first_billed_at": rfc3339(now), "next_billed_at": rfc3339(now + days * 86_400),
+                "paused_at": null, "canceled_at": null,
+                "items": [{ "status": "active", "quantity": 1, "price": price }],
+                "billing_cycle": price["billing_cycle"],
+                "current_billing_period": { "starts_at": rfc3339(now), "ends_at": rfc3339(now + days * 86_400) },
+                "scheduled_change": null,
+                "management_urls": { "update_payment_method": "https://sandbox-customer-portal.paddle.com/update",
+                                     "cancel": "https://sandbox-customer-portal.paddle.com/cancel" },
+            });
+            s.subscriptions.insert(sub_id.clone(), sub);
+            sub_id
+        })
+    }
+
+    /// A subscription Paddle never billed (`first_billed_at` null), e.g. a first charge that failed.
+    pub fn unbill(&self, sub: &str) {
+        self.with(|s| {
+            s.subscriptions.get_mut(sub).expect("no such fake subscription")["first_billed_at"] = Value::Null;
+        });
+    }
+
+    /// A customer Paddle already has (a buyer of another purchase), returning its id.
+    pub fn add_customer(&self, email: &str) -> String {
+        self.with(|s| {
+            s.next += 1;
+            let id = format!("ctm_01fake{:018}", s.next);
+            let e = json!({ "id": id, "status": "active", "email": email, "name": null, "locale": "en",
+                            "created_at": rfc3339(now_s()) });
+            s.customers.insert(id.clone(), e);
+            id
+        })
+    }
+
+    /// Archives the customer with this email (Paddle then hides it from the default list).
+    pub fn archive_customer(&self, email: &str) -> String {
+        self.with(|s| {
+            let c = s
+                .customers
+                .values_mut()
+                .find(|c| c["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
+                .expect("no such fake customer");
+            c["status"] = json!("archived");
+            c["id"].as_str().unwrap_or("").to_string()
+        })
+    }
+
+    pub fn customer(&self, id: &str) -> Option<Value> {
+        self.with(|s| s.customers.get(id).cloned())
     }
 
     /// A renewal: a new completed transaction of the subscription, and a new paid period.
@@ -398,13 +461,33 @@ async fn list_customers(st: St, headers: HeaderMap, Query(q): Query<HashMap<Stri
     }
     let s = st.lock().unwrap();
     let want = q.get("email").map(|e| e.to_lowercase());
+    // Like Paddle: only active customers unless the status filter names more.
+    let statuses = q.get("status").cloned().unwrap_or_else(|| "active".into());
     let items: Vec<Value> = s
         .customers
         .values()
+        .filter(|c| statuses.split(',').any(|st| c["status"].as_str() == Some(st.trim())))
         .filter(|c| want.as_ref().is_none_or(|w| c["email"].as_str().map(str::to_lowercase).as_ref() == Some(w)))
         .cloned()
         .collect();
     data(json!(items))
+}
+
+async fn patch_customer(
+    st: St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Json(b): axum::Json<Value>,
+) -> Response {
+    if let Some(r) = gate(&st, &headers, "PATCH", format!("/customers/{id}")) {
+        return r;
+    }
+    let mut s = st.lock().unwrap();
+    let Some(c) = s.customers.get_mut(&id) else { return not_found("Customer") };
+    if let Some(status) = b["status"].as_str() {
+        c["status"] = json!(status);
+    }
+    data(c.clone())
 }
 
 async fn create_customer(st: St, headers: HeaderMap, axum::Json(b): axum::Json<Value>) -> Response {
@@ -442,6 +525,9 @@ async fn create_transaction(st: St, headers: HeaderMap, axum::Json(b): axum::Jso
     let customer = b["customer_id"].as_str().unwrap_or("").to_string();
     if !customer.is_empty() && !s.customers.contains_key(&customer) {
         return error(StatusCode::BAD_REQUEST, "invalid_field", "The customer doesn't exist.");
+    }
+    if s.customers.get(&customer).is_some_and(|c| c["status"] == "archived") {
+        return error(StatusCode::BAD_REQUEST, "invalid_field", "The customer is archived.");
     }
     s.next += 1;
     let id = format!("txn_01fake{:018}", s.next);
@@ -511,6 +597,15 @@ async fn cancel_subscription(
     let Some(e) = s.subscriptions.get_mut(&id) else { return not_found("Subscription") };
     if e["status"] == "canceled" {
         return error(StatusCode::CONFLICT, "subscription_locked_pending_changes", "Subscription is already canceled.");
+    }
+    // Paddle won't schedule a cancellation on a subscription whose payment is failing: it
+    // must be cancelled at once (assumed from Paddle's rules for past-due subscriptions).
+    if e["status"] == "past_due" && b["effective_from"] != "immediately" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "subscription_update_when_past_due",
+            "Subscription is past due: cancel it immediately.",
+        );
     }
     if b["effective_from"] == "immediately" {
         e["status"] = json!("canceled");
