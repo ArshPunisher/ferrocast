@@ -551,30 +551,37 @@ async fn payments(
             "SELECT p.payment_id, p.sub_id, s.plan, p.amount, p.at, s.refunded_at,
                 COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'processed'), 0),
                 (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'pending'),
-                (SELECT MAX(at) FROM pro_refunds r WHERE r.payment_id = p.payment_id)
+                (SELECT MAX(at) FROM pro_refunds r WHERE r.payment_id = p.payment_id),
+                p.gateway, p.currency
                FROM pro_payments p LEFT JOIN pro_subs s ON s.id = p.sub_id WHERE p.at > ?1 ORDER BY p.at DESC",
         )?;
         let all = stmt
             .query_map([since], |r| {
                 let plan: Option<String> = r.get(2)?;
                 Ok(json!({
-                    "payment_id": r.get::<_, String>(0)?, "gateway": "razorpay", "email": null,
+                    "payment_id": r.get::<_, String>(0)?, "gateway": r.get::<_, String>(9)?, "email": null,
                     "subscription_id": r.get::<_, String>(1)?, "plan": "pro",
                     "period": plan.as_deref().and_then(Plan::parse).map(Plan::key),
-                    "amount": r.get::<_, i64>(3)?, "currency": "INR", "paid_at": iso(r.get(4)?),
+                    "amount": r.get::<_, i64>(3)?, "currency": r.get::<_, String>(10)?, "paid_at": iso(r.get(4)?),
                     "refunded": r.get::<_, i64>(6)?, "pending_refunds": r.get::<_, i64>(7)?,
                     "last_refund_at": iso_opt(r.get(8)?), "plan_ended_at": iso_opt(r.get(5)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let gross: i64 = all.iter().filter_map(|p| p["amount"].as_i64()).sum();
-        let refunded: i64 = all.iter().filter_map(|p| p["refunded"].as_i64()).sum();
-        let totals = if all.is_empty() {
-            vec![]
-        } else {
-            vec![json!({ "currency": "INR", "payments": all.len(), "gross": gross, "refunded": refunded,
-                         "net": gross - refunded })]
-        };
+        // One total per currency: rupees and dollars are never added together.
+        let mut by_currency: std::collections::BTreeMap<String, (i64, i64, i64)> = std::collections::BTreeMap::new();
+        for p in &all {
+            let t = by_currency.entry(p["currency"].as_str().unwrap_or("INR").to_string()).or_default();
+            t.0 += 1;
+            t.1 += p["amount"].as_i64().unwrap_or(0);
+            t.2 += p["refunded"].as_i64().unwrap_or(0);
+        }
+        let totals: Vec<Value> = by_currency
+            .into_iter()
+            .map(|(currency, (n, gross, refunded))| {
+                json!({ "currency": currency, "payments": n, "gross": gross, "refunded": refunded, "net": gross - refunded })
+            })
+            .collect();
         let shown: Vec<Value> = all
             .into_iter()
             .filter(|p| !refunded_only || p["refunded"].as_i64() > Some(0) || p["pending_refunds"].as_i64() > Some(0))

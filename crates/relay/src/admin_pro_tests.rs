@@ -307,7 +307,9 @@ async fn a_new_price_is_for_new_buyers_and_sales_lower_it_for_a_while() {
         .await
         .unwrap();
     assert_eq!(res.headers()["access-control-allow-origin"], "https://ferrocast.clearcraftlabs.com");
-    assert_eq!(res.headers()["cache-control"], "public, max-age=60");
+    // Private since Paddle: the answer names the visitor's country, so a shared cache (Cloudflare)
+    // must not hand one visitor's answer to another.
+    assert_eq!(res.headers()["cache-control"], "private, max-age=60");
     let p: Value = res.json().await.unwrap();
     assert_eq!(p["prices"]["monthly"], 19_900);
     assert_eq!(p["sale"]["ends_at"], ends);
