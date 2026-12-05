@@ -88,7 +88,7 @@ impl FakePaddle {
             .route("/customers", get(list_customers).post(create_customer))
             .route("/customers/{id}", axum::routing::patch(patch_customer))
             .route("/customers/{id}/portal-sessions", post(portal_session))
-            .route("/transactions", post(create_transaction))
+            .route("/transactions", post(create_transaction).get(list_transactions))
             .route("/transactions/{id}", get(fetch_transaction).patch(patch_transaction))
             .route("/subscriptions/{id}", get(fetch_subscription))
             .route("/subscriptions/{id}/cancel", post(cancel_subscription))
@@ -192,6 +192,16 @@ impl FakePaddle {
                                      "cancel": "https://sandbox-customer-portal.paddle.com/cancel" },
             });
             s.subscriptions.insert(sub_id.clone(), sub);
+            // Paddle.js made a transaction of its own for it: origin `web`, never `api`.
+            s.next += 1;
+            let txn = format!("txn_01fake{:018}", s.next);
+            let t = json!({
+                "id": txn, "status": "completed", "customer_id": "ctm_01forgedbuyer00000000000",
+                "custom_data": custom, "currency_code": price["unit_price"]["currency_code"], "origin": "web",
+                "subscription_id": sub_id, "items": [{ "price": price, "quantity": 1 }],
+                "created_at": rfc3339(now),
+            });
+            s.transactions.insert(txn, t);
             sub_id
         })
     }
@@ -593,6 +603,22 @@ async fn create_transaction(st: St, headers: HeaderMap, axum::Json(b): axum::Jso
     });
     s.transactions.insert(id, e.clone());
     (StatusCode::CREATED, axum::Json(json!({ "data": e, "meta": { "request_id": "fake" } }))).into_response()
+}
+
+async fn list_transactions(st: St, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Some(r) = gate(&st, &headers, "GET", "/transactions".into()) {
+        return r;
+    }
+    let s = st.lock().unwrap();
+    let any_of = |key: &str, v: &Value| q.get(key).is_none_or(|w| w.split(',').any(|x| v.as_str() == Some(x.trim())));
+    let mut items: Vec<Value> = s
+        .transactions
+        .values()
+        .filter(|t| any_of("subscription_id", &t["subscription_id"]) && any_of("origin", &t["origin"]))
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    data(json!(items))
 }
 
 async fn fetch_transaction(st: St, headers: HeaderMap, Path(id): Path<String>) -> Response {

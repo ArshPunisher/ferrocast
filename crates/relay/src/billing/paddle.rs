@@ -385,6 +385,14 @@ impl Paddle {
         self.call(reqwest::Method::GET, &format!("/transactions/{}", path_id(id, "txn_")?), &[], None).await
     }
 
+    /// The transactions of one subscription, oldest first: the first is the one that made it.
+    pub async fn subscription_transactions(&self, sub: &str) -> Result<Vec<Value>, PaddleError> {
+        let sub = path_id(sub, "sub_")?;
+        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "30")];
+        let v = self.call(reqwest::Method::GET, "/transactions", &q, None).await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
     /// Cancels a transaction nobody paid (best effort: Paddle only allows it in some states).
     pub async fn cancel_transaction(&self, id: &str) -> Result<Value, PaddleError> {
         let path = format!("/transactions/{}", path_id(id, "txn_")?);

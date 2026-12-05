@@ -270,14 +270,25 @@ fn ours(st: &AppState, product_id: &str, price_id: &str) -> bool {
             || st.db.paddle_price_known(price_id).unwrap_or(false))
 }
 
-/// Who a subscription is for, from its own `custom_data` (set by us, never by the buyer).
-fn custom_owner(custom: &Value) -> Option<(String, String)> {
-    for kind in ["install", "account"] {
-        if let Some(id) = custom[kind].as_str().filter(|i| !i.is_empty() && i.len() <= 128) {
-            return Some((kind.to_string(), id.to_string()));
-        }
+/// Where a Paddle subscription began, read from Paddle's own list of its transactions.
+enum FirstTxn {
+    /// Its first transaction was made through the API: by the relay, the only holder of the key.
+    /// The transaction (paid or completed) is carried.
+    Ours(Value),
+    /// It was paid, but through Paddle.js or another way: anybody with the public client token
+    /// can do that, so it is not a purchase the relay made.
+    NotOurs,
+    /// Paddle lists no paid transaction for it (yet).
+    Unknown,
+}
+
+async fn first_txn(st: &AppState, sub_id: &str) -> Result<FirstTxn, ApiError> {
+    let list = client(st)?.subscription_transactions(sub_id).await.map_err(|e| upstream(&e))?;
+    let paid = |t: &&Value| matches!(t["status"].as_str(), Some("completed" | "paid"));
+    if let Some(t) = list.iter().filter(paid).find(|t| t["origin"].as_str() == Some("api")) {
+        return Ok(FirstTxn::Ours(t.clone()));
     }
-    None
+    Ok(if list.iter().any(|t| paid(&t)) { FirstTxn::NotOurs } else { FirstTxn::Unknown })
 }
 
 /// Copies Paddle's view of one subscription into the relay: makes the `pro_subs` row when it's
@@ -305,16 +316,36 @@ pub(crate) async fn settle(
         tracing::error!(subscription = %view.id, gateway = %e.gateway, "a Paddle event named another gateway's subscription");
         return Ok(None);
     }
-    let owner_hint = custom_owner(&view.custom);
-    // `custom_data` only helps find the relay's own checkout row (which must be at this price).
+    // A new subscription belongs to the checkout whose transaction Paddle says paid for it (the
+    // first one the relay made through the API), never to the owner's newest checkout at that
+    // price: a later one may be waiting for the same owner. Until Paddle lists that transaction
+    // nothing is guessed; the event is left for Paddle's retry.
+    let mut listed: Option<Value> = None;
     let ck = match hint {
         Some(c) => Some(c),
-        None if existing.is_none() => match &owner_hint {
-            Some((k, o)) => st.db.paddle_checkout_for(k, o, &view.price_id).map_err(ApiError::db)?,
-            None => None,
+        None if existing.is_none() => match first_txn(st, &view.id).await? {
+            FirstTxn::Ours(t) => {
+                let ck =
+                    t["id"].as_str().map(|id| st.db.paddle_checkout(id)).transpose().map_err(ApiError::db)?.flatten();
+                if t["status"].as_str() == Some("completed") {
+                    listed = Some(t);
+                }
+                ck
+            }
+            FirstTxn::NotOurs => None,
+            FirstTxn::Unknown => {
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "paddle_unavailable",
+                    "Paddle hasn't linked this subscription to its payment yet.",
+                )
+                .hint("Paddle sends the event again."));
+            }
         },
         None => None,
     };
+    // The payment that started the subscription is recorded with it, whichever event came first.
+    let txn = txn.or(listed.as_ref());
     // The owner comes from a checkout the relay made, never from `custom_data` alone: that is
     // the buyer's to write. A subscription moved to another price since the checkout (a plan
     // switch before this event was handled) keeps its owner and payment but not the checkout's
@@ -652,8 +683,11 @@ pub(crate) async fn portal(st: &AppState, s: &SubRow, verified: bool) -> Result<
 }
 
 /// Restores a Paddle subscription on `install` when the relay doesn't know it (its database
-/// was rebuilt): Paddle's `custom_data` carries the same email hash. `Ok(None)`: no such
-/// subscription of ours with that email.
+/// was rebuilt). Paddle itself must show that the relay sold it: its first transaction was made
+/// through the API (only the relay's key can), on a price of the relay's, and that transaction's
+/// custom data (written by the relay, not by the buyer) carries the same email hash. The
+/// subscription's own `custom_data` is never trusted: Paddle.js lets any buyer write it.
+/// `Ok(None)`: no such subscription of ours with that email.
 pub(crate) async fn restore(st: &AppState, install: &str, id: &str, hash: &str) -> Result<Option<SubRow>, ApiError> {
     let pdl = client(st)?;
     let v = match pdl.fetch_subscription(id).await {
@@ -662,14 +696,22 @@ pub(crate) async fn restore(st: &AppState, install: &str, id: &str, hash: &str) 
         Err(e) => return Err(upstream(&e)),
     };
     let Some(view) = paddle::sub_view(&v) else { return Ok(None) };
-    let theirs = str_of(&view.custom, "email_hash");
-    if !ours(st, &view.product_id, &view.price_id)
-        || view.custom["product"].as_str() != Some(PRODUCT)
-        || !bool::from(theirs.as_bytes().ct_eq(hash.as_bytes()))
+    let FirstTxn::Ours(first) = first_txn(st, id).await? else { return Ok(None) };
+    let made = &first["custom_data"];
+    let product_ok =
+        !view.product_id.is_empty() && st.paddle_cfg.product_id.as_deref() == Some(view.product_id.as_str());
+    // The price it sits on: one the relay knows, or the very one the relay's own transaction used
+    // (the relay's price cache is gone after a rebuild, but Paddle's record of the sale isn't).
+    let sold_price = first.pointer("/items/0/price/id").and_then(Value::as_str);
+    let price_ok =
+        ours(st, &view.product_id, &view.price_id) || (product_ok && sold_price == Some(view.price_id.as_str()));
+    if !price_ok
+        || made["product"].as_str() != Some(PRODUCT)
+        || !bool::from(str_of(made, "email_hash").as_bytes().ct_eq(hash.as_bytes()))
     {
         return Ok(None);
     }
-    let plan = view.plan.or_else(|| Plan::parse(str_of(&view.custom, "plan"))).unwrap_or(Plan::Monthly);
+    let plan = view.plan.or_else(|| Plan::parse(str_of(made, "plan"))).unwrap_or(Plan::Monthly);
     let ps = PaddleSub {
         id: view.id.clone(),
         plan: plan.key().into(),
@@ -899,7 +941,11 @@ pub(crate) async fn reconcile(st: &AppState, ids: &[String]) {
             tracing::warn!(%txn, ?e, "daily refund re-check failed (Paddle)");
         }
     }
-    for ck in st.db.ready_paddle_checkouts_since(now_ms() - CHECKOUT_RECHECK_MS).unwrap_or_default() {
+    // Waiting checkouts, and paid ones whose payment was never recorded.
+    let since = now_ms() - CHECKOUT_RECHECK_MS;
+    let mut checkouts = st.db.ready_paddle_checkouts_since(since).unwrap_or_default();
+    checkouts.extend(st.db.paid_paddle_checkouts_without_payment(since).unwrap_or_default());
+    for ck in checkouts {
         if let Err(e) = settle_checkout(st, pdl, &ck).await {
             tracing::warn!(transaction = %ck.txn_id, ?e, "daily checkout re-check failed (Paddle)");
         }

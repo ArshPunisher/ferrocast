@@ -993,7 +993,9 @@ async fn the_subscription_event_may_come_before_the_payment_event() {
     let (s, _) = w.hook("evt_a", "subscription.created", w.pdl.subscription(&sub).unwrap(), None).await;
     assert_eq!(s, 200);
     assert_eq!(w.gate(&auth).await, 200, "Pro as soon as either event lands");
-    assert_eq!(w.st.db.pro_payment(&txn).unwrap(), None, "no payment recorded yet");
+    // The payment of the checkout that made the subscription is recorded with it, so a lost
+    // transaction.completed leaves no refund unnoticed.
+    assert_eq!(w.st.db.pro_payment(&txn).unwrap().unwrap().1, 1_300);
     let (s, v) = w.hook("evt_b", "transaction.completed", json!({ "id": txn, "subscription_id": sub }), None).await;
     assert_eq!((s, v["status"].as_str()), (200, Some("ok")));
     assert_eq!(w.st.db.pro_payment(&txn).unwrap().unwrap().1, 1_300);
@@ -2166,6 +2168,10 @@ async fn a_signed_in_buyer_with_the_same_verified_email_gets_the_full_portal() {
 // ── CodeRabbit round: the checkout guard ─────────────────────────────────────────────
 
 fn pending_row(w: &W, auth: &str, txn: &str) {
+    pending_row_at(w, auth, txn, "pri_01configured", now_ms());
+}
+
+fn pending_row_at(w: &W, auth: &str, txn: &str, price_id: &str, created_at: i64) {
     w.st.db
         .add_paddle_checkout(&paddle_store::Checkout {
             txn_id: txn.into(),
@@ -2175,13 +2181,13 @@ fn pending_row(w: &W, auth: &str, txn: &str) {
             currency: "USD".into(),
             amount: 1_300,
             list_amount: 1_300,
-            price_id: "pri_01configured".into(),
+            price_id: price_id.into(),
             email_hash: "h".into(),
             code: None,
             sale_id: None,
             status: "ready".into(),
             sub_id: None,
-            created_at: now_ms(),
+            created_at,
         })
         .unwrap();
 }
@@ -2307,4 +2313,139 @@ async fn a_subscription_that_settles_while_the_guard_waits_still_blocks_the_chec
     let (s, v) = again.await.unwrap();
     assert_eq!((s, v["error"]["code"].as_str()), (409, Some("already_pro")), "{v}");
     assert_eq!(w.pdl.transaction_ids().len(), 1, "no second Paddle link was made");
+}
+
+// ── CodeRabbit round: which checkout a subscription came from, restore ───────────────
+
+fn save20(w: &W) {
+    w.st.db
+        .add_code(&codes::CodeRow {
+            code: "SAVE20".into(),
+            kind: "discount".into(),
+            days: None,
+            percent_off: Some(20),
+            applies_period: None,
+            max_uses: Some(5),
+            valid_until: None,
+            active: true,
+            note: None,
+            created_by: "o@x.co".into(),
+            created_at: now_ms(),
+            used: 0,
+        })
+        .unwrap();
+}
+
+/// Everything the relay's database knows about a Paddle subscription and the prices it made.
+fn wipe_database(w: &W, sub: &str) {
+    forget(w, sub);
+    w.st.db.c().execute("DELETE FROM pro_paddle_prices", []).unwrap();
+    w.st.db.c().execute("DELETE FROM paddle_checkouts", []).unwrap();
+}
+
+// A subscription event with no transaction event is matched to the checkout that paid, by the
+// transaction Paddle lists for it, never to the owner's newest checkout at that price.
+#[tokio::test]
+async fn a_subscription_event_settles_the_checkout_that_was_paid_not_a_newer_one() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let paid_txn = v["transaction_id"].as_str().unwrap().to_string();
+    // A newer waiting checkout of the same owner at the same price.
+    let price = w.st.paddle_cfg.price_monthly.clone().unwrap();
+    pending_row_at(&w, &auth, "txn_01newerwaiting", &price, now_ms() + 5_000);
+    let sub = w.pdl.pay(&paid_txn, 30);
+    // Only subscription.created arrives (transaction.completed is lost).
+    let (s, v) = w.hook("evt_sub_only", "subscription.created", w.pdl.subscription(&sub).unwrap(), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    let status_of = |t: &str| w.st.db.paddle_checkout(t).unwrap().unwrap().status;
+    assert_eq!(status_of(&paid_txn), "completed", "the paid checkout is the one that settled");
+    assert_eq!(status_of("txn_01newerwaiting"), "ready", "the newer one was not touched");
+    assert_eq!(w.gate(&auth).await, 200);
+    // And its payment is recorded even though transaction.completed never came.
+    assert!(w.st.db.pro_payment(&paid_txn).unwrap().is_some());
+}
+
+// The daily re-check records the payment of a checkout that was completed without one.
+#[tokio::test]
+async fn the_daily_recheck_records_a_completed_checkouts_missing_payment() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    let txn = paddle_txn_of(&w, &sub);
+    w.st.db.c().execute("DELETE FROM pro_payments WHERE payment_id = ?1", [&txn]).unwrap();
+    assert_eq!(w.st.db.pro_payment(&txn).unwrap(), None);
+    reconcile(&w.st).await;
+    assert_eq!(w.st.db.pro_payment(&txn).unwrap().map(|p| p.0), Some(sub.clone()), "payment kept again");
+    assert_eq!(w.gate(&auth).await, 200);
+}
+
+// After the relay's database is rebuilt (the price cache and the checkouts gone), a subscription
+// bought with a code or a sale restores: Paddle's own record shows the relay made its price.
+#[tokio::test]
+async fn a_subscription_bought_with_a_code_restores_after_the_database_is_rebuilt() {
+    let w = world().await;
+    save20(&w);
+    let auth = w.install().await;
+    let (s, v) = w
+        .post(
+            "/v1/pro/checkout",
+            Some(&auth),
+            Some(json!({ "plan": "monthly", "email": EMAIL, "gateway": "paddle", "code": "SAVE20" })),
+        )
+        .await;
+    assert_eq!((s, v["amount"].as_i64()), (201, Some(1_000)), "{v}");
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    w.paid_hooks(&txn, &sub, "code").await;
+    wipe_database(&w, &sub);
+    let fresh = w.install().await;
+    let restore = |email: &'static str| {
+        let (w, fresh) = (&w, fresh.clone());
+        let sub = sub.clone();
+        async move { w.post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": sub, "email": email }))).await }
+    };
+    let (s, v) = restore("wrong@example.com").await;
+    assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "the email proof is still needed");
+    let (s, v) = restore(EMAIL).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(w.gate(&fresh).await, 200);
+}
+
+// Paddle.js and the public client token can buy any active price, including a code's old price,
+// and write any custom data: only a subscription whose first transaction the relay made through
+// the API (which only the relay's key can do) is restored.
+#[tokio::test]
+async fn a_subscription_made_in_paddle_js_is_never_restored_whatever_its_custom_data_says() {
+    let w = world().await;
+    save20(&w);
+    let a = w.install().await;
+    let (s, v) = w
+        .post(
+            "/v1/pro/checkout",
+            Some(&a),
+            Some(json!({ "plan": "monthly", "email": EMAIL, "gateway": "paddle", "code": "SAVE20" })),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let code_price = w.pdl.transaction(v["transaction_id"].as_str().unwrap()).unwrap()["items"][0]["price"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The code price is the relay's own; the buyer opens Paddle.js with it later and copies the
+    // custom data the relay's checkout used.
+    let hash = email_hash(EMAIL_KEY, EMAIL);
+    let custom = json!({ "product": "ferrocast-pro", "plan": "monthly", "email_hash": hash });
+    let forged = w.pdl.forge_subscription(&code_price, custom, 30);
+    let new = w.install().await;
+    let (s, v) =
+        w.post("/v1/pro/restore", Some(&new), Some(json!({ "subscription_id": forged, "email": EMAIL }))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "{v}");
+    assert!(w.st.db.pro_sub(&forged).unwrap().is_none());
+    assert_eq!(w.gate(&new).await, 402);
+    // The same after a rebuild, when the relay no longer remembers its own prices.
+    wipe_database(&w, &forged);
+    let (s, v) =
+        w.post("/v1/pro/restore", Some(&new), Some(json!({ "subscription_id": forged, "email": EMAIL }))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "{v}");
 }

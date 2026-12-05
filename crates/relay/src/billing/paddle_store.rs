@@ -144,19 +144,17 @@ impl Db {
         rows.collect()
     }
 
-    /// The checkout a new subscription came from: the owner's newest one for this price that
-    /// isn't completed yet.
-    pub fn paddle_checkout_for(&self, kind: &str, owner: &str, price_id: &str) -> rusqlite::Result<Option<Checkout>> {
-        self.c()
-            .query_row(
-                &format!(
-                    "SELECT {CK_COLS} FROM paddle_checkouts WHERE owner_kind = ?1 AND owner_id = ?2 AND price_id = ?3
-                      AND status != 'completed' ORDER BY created_at DESC LIMIT 1"
-                ),
-                params![kind, owner, price_id],
-                checkout,
-            )
-            .optional()
+    /// Checkouts made since `since` (ms) that became a subscription but whose payment was never
+    /// recorded (its payment event was lost), for the daily re-check.
+    pub fn paid_paddle_checkouts_without_payment(&self, since: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts k WHERE k.status = 'completed' AND k.sub_id IS NOT NULL
+               AND k.created_at >= ?1
+               AND NOT EXISTS (SELECT 1 FROM pro_payments p WHERE p.payment_id = k.txn_id) ORDER BY k.created_at"
+        ))?;
+        let rows = q.query_map([since], checkout)?;
+        rows.collect()
     }
 
     /// Keeps a payment (a completed transaction) of a subscription the relay has, once.
