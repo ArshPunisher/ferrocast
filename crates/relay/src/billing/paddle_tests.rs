@@ -2449,3 +2449,80 @@ async fn a_subscription_made_in_paddle_js_is_never_restored_whatever_its_custom_
         w.post("/v1/pro/restore", Some(&new), Some(json!({ "subscription_id": forged, "email": EMAIL }))).await;
     assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "{v}");
 }
+
+// ── CodeRabbit round: refunds ────────────────────────────────────────────────────────
+
+// A full refund that arrives before the purchase is stored settles the purchase first, so Pro is
+// never granted for money that has been given back.
+#[tokio::test]
+async fn a_full_refund_that_arrives_before_the_purchase_ends_it_before_it_starts() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    let adj = w.pdl.add_adjustment(&txn, "refund", "approved", "full", 1_300);
+    // The refund event is the first thing the relay hears about this payment.
+    let (s, v) =
+        w.hook("evt_early_refund", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.gate(&auth).await, 402, "the refunded purchase gives no Pro");
+    assert!(w.sub(&sub).refunded_at.is_some());
+    assert_eq!(w.pdl.subscription(&sub).unwrap()["status"], "canceled", "and can't charge again");
+    // The events that were late don't give it back.
+    w.paid_hooks(&txn, &sub, "after").await;
+    assert_eq!(w.gate(&auth).await, 402);
+}
+
+// When Paddle can't be asked about the purchase the refund is for, the event is left for a retry.
+#[tokio::test]
+async fn an_early_refund_is_left_for_paddles_retry_while_the_purchase_cant_be_read() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    let adj = w.pdl.add_adjustment(&txn, "refund", "approved", "full", 1_300);
+    w.pdl.fail_all(Some(500));
+    let (s, _) = w.hook("evt_early2", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!(s, 502);
+    assert!(!w.st.db.billing_event_seen("pdl:evt_early2").unwrap(), "not recorded: Paddle will send it again");
+    w.pdl.fail_all(None);
+    let (s, v) = w.hook("evt_early2", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.gate(&auth).await, 402);
+    assert!(w.sub(&sub).refunded_at.is_some());
+}
+
+// A full refund takes Pro away at once; the event is only done when Paddle confirms that the
+// subscription can't renew (and charge the buyer again).
+#[tokio::test]
+async fn a_full_refund_is_not_acknowledged_while_the_subscription_can_still_renew() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    let txn = paddle_txn_of(&w, &sub);
+    let adj = w.pdl.add_adjustment(&txn, "refund", "approved", "full", 1_300);
+    w.pdl.refuse_subscription_cancels(true);
+    let (s, _) =
+        w.hook("evt_refund_locked", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!(s, 502, "not acknowledged: Paddle sends it again");
+    assert_eq!(w.gate(&auth).await, 402, "Pro is gone already");
+    assert!(w.sub(&sub).refunded_at.is_some());
+    assert_eq!(w.pdl.subscription(&sub).unwrap()["status"], "active", "Paddle would still renew it");
+    assert!(!w.st.db.billing_event_seen("pdl:evt_refund_locked").unwrap());
+    // Paddle can cancel again: the retry finishes the job.
+    w.pdl.refuse_subscription_cancels(false);
+    let (s, v) =
+        w.hook("evt_refund_locked", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.pdl.subscription(&sub).unwrap()["status"], "canceled");
+    assert_eq!(w.gate(&auth).await, 402);
+    // A Paddle that is down for the cancel doesn't keep Pro either.
+    let (auth2, sub2) = w.paddle_pro("monthly").await;
+    let txn2 = paddle_txn_of(&w, &sub2);
+    let adj2 = w.pdl.add_adjustment(&txn2, "chargeback", "approved", "full", 1_300);
+    w.pdl.fail_under("/subscriptions/", Some(500));
+    let (s, _) = w.hook("evt_cb_down", "adjustment.created", json!({ "id": adj2, "transaction_id": txn2 }), None).await;
+    assert_eq!(s, 502);
+    assert_eq!(w.gate(&auth2).await, 402, "a chargeback always revokes");
+}

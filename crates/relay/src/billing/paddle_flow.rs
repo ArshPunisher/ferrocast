@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use super::access::{self, Plan};
 use super::paddle::{self, Paddle, PaddleError};
 use super::paddle_store::{Checkout, PaddlePay, PaddleSub, SubPriceIn};
-use super::store::{Applied, GATEWAY_PADDLE, SubRow};
+use super::store::{Applied, GATEWAY_PADDLE, SubRow, Synced};
 use super::{Owner, PRODUCT, email_hash, email_key, err, pricing};
 use crate::{ApiError, AppState, now_ms};
 
@@ -864,6 +864,21 @@ async fn adjustment_event(st: &AppState, key: &str, data: &Value) -> Result<&'st
     if !ours_txn {
         return Ok("ignored"); // not a Pro payment
     }
+    // A checkout the relay made whose purchase isn't stored yet (its payment events are late):
+    // the purchase is settled first, so a refunded payment never starts Pro afterwards. If it
+    // can't be settled now, the event is left for Paddle's retry.
+    if st.db.pro_payment(txn).map_err(ApiError::db)?.is_none()
+        && let Some(ck) = st.db.paddle_checkout(txn).map_err(ApiError::db)?
+        && settle_checkout(st, client(st)?, &ck).await? == Paid::No
+    {
+        tracing::warn!(transaction = %txn, "a refund came for a checkout that isn't settled yet; left for a retry");
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paddle_unavailable",
+            "Paddle hasn't finished the payment this refund is for.",
+        )
+        .hint("Paddle sends the event again."));
+    }
     let ended = check_refunds(st, txn, Some(key)).await?;
     if !ended {
         st.db.note_billing_event(key).map_err(ApiError::db)?;
@@ -887,20 +902,47 @@ pub(crate) async fn check_refunds(st: &AppState, txn: &str, event: Option<&str>)
         return Ok(false);
     }
     let Some(sub) = st.db.pro_sub(&sub_id).map_err(ApiError::db)? else { return Ok(false) };
-    let synced = if access::OPEN.contains(&sub.status.as_str()) {
-        let v = match pdl.cancel_subscription(&sub_id, true).await {
-            Ok(v) => v,
-            // Already ended at Paddle (our copy was behind): read what it is now.
-            Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => {
-                pdl.fetch_subscription(&sub_id).await.map_err(|e| upstream(&e))?
-            }
-            Err(e) => return Err(upstream(&e)),
-        };
-        Some(paddle::sub_view(&v).ok_or_else(|| gone("a subscription"))?.synced)
-    } else {
-        None
+    // Access ends for a refund whatever Paddle answers; the event is only done once Paddle
+    // confirms the subscription can't renew (and charge the buyer again).
+    let revoke = |event: Option<&str>, synced: Option<&Synced>| {
+        st.db.refund_pro_sub(event, &sub_id, synced).map_err(ApiError::db)
     };
-    st.db.refund_pro_sub(event, &sub_id, synced.as_ref()).map_err(ApiError::db)?;
+    let mut synced = None;
+    if access::OPEN.contains(&sub.status.as_str()) {
+        let read = match pdl.cancel_subscription(&sub_id, true).await {
+            Ok(v) => Ok(v),
+            // Already ended at Paddle (our copy was behind), or Paddle won't cancel it now: read
+            // what it is.
+            Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => pdl.fetch_subscription(&sub_id).await,
+            Err(e) => Err(e),
+        };
+        let view = match read {
+            Ok(v) => paddle::sub_view(&v).ok_or_else(|| gone("a subscription")),
+            Err(e) => {
+                revoke(None, None)?;
+                return Err(upstream(&e));
+            }
+        };
+        let view = match view {
+            Ok(v) => v,
+            Err(e) => {
+                revoke(None, None)?;
+                return Err(e);
+            }
+        };
+        if access::OPEN.contains(&view.synced.status.as_str()) {
+            revoke(None, Some(&view.synced))?;
+            tracing::error!(subscription = %sub_id, %txn, "a refunded Pro subscription can still renew at Paddle; retrying");
+            return Err(err(
+                StatusCode::BAD_GATEWAY,
+                "paddle_unavailable",
+                "Paddle hasn't stopped this refunded subscription from renewing yet.",
+            )
+            .hint("Paddle sends the event again."));
+        }
+        synced = Some(view.synced);
+    }
+    revoke(event, synced.as_ref())?;
     tracing::info!(subscription = %sub_id, %txn, "Pro ended by a full refund (Paddle)");
     Ok(true)
 }
