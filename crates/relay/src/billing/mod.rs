@@ -612,12 +612,12 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
             let Ok(rzp) = client(st) else {
                 // Removing the credentials doesn't close the checkout at Razorpay: it may still be
                 // paid, and the relay can't hear of it. Refuse until it can be asked, but not for
-                // good: one nobody could check for a long time is let go here (reversible: if it
-                // is paid after all, Razorpay's own event or the daily re-check makes it Pro again).
+                // good: one nobody could check for a long time is let go here. Reversible by
+                // Razorpay's own event for the payment (the daily re-check polls only open ones).
                 if s.synced_at < now_ms() - paddle_flow::CHECKOUT_STALE_MS {
                     tracing::warn!(subscription = %s.id, "Razorpay isn't set up and an old unpaid checkout can't be asked; letting it go");
-                    let gone = Synced { status: "cancelled".into(), current_end: None, cancel_at_end: None };
-                    st.db.sync_pro_sub(None, &s.id, &gone).map_err(ApiError::db)?;
+                    // Only if still unpaid: a webhook may have activated it a moment ago.
+                    st.db.release_unpaid_rzp_sub(&s.id).map_err(ApiError::db)?;
                     continue;
                 }
                 tracing::warn!(subscription = %s.id, "an unpaid Razorpay checkout can't be checked: Razorpay isn't set up");

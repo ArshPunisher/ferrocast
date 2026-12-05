@@ -386,9 +386,10 @@ impl Paddle {
     }
 
     /// The transactions of one subscription, oldest first: the first is the one that made it.
+    /// Paddle returns at most 30 a page (a larger `per_page` is clamped to it), the oldest first.
     pub async fn subscription_transactions(&self, sub: &str) -> Result<Vec<Value>, PaddleError> {
         let sub = path_id(sub, "sub_")?;
-        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "200")];
+        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "30")];
         let v = self.call(reqwest::Method::GET, "/transactions", &q, None).await?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
@@ -420,7 +421,7 @@ impl Paddle {
     pub async fn transaction_adjustments(&self, txn: &str) -> Result<Vec<Value>, PaddleError> {
         let txn = path_id(txn, "txn_")?;
         let v = self
-            .call(reqwest::Method::GET, "/adjustments", &[("transaction_id", txn), ("per_page", "200")], None)
+            .call(reqwest::Method::GET, "/adjustments", &[("transaction_id", txn), ("per_page", "30")], None)
             .await?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }

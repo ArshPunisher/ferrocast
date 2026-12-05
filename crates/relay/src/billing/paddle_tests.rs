@@ -2590,11 +2590,52 @@ async fn a_checkout_paddle_cant_cancel_stops_blocking_its_buyer_after_a_while() 
     w.pdl.set_transaction_status(&first, "past_due");
     let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     assert_eq!(s, 201, "{v}");
-    assert_eq!(ck_status(&w, &first), "abandoned");
+    assert_eq!(ck_status(&w, &first), "released");
     // The old link paid after all: still the buyer's subscription, found by its transaction id.
     let sub = w.pdl.pay(&first, 30);
     w.paid_hooks(&first, &sub, "late").await;
     assert_eq!(w.gate(&auth).await, 200);
+}
+
+// Letting an unchecked rupee checkout go must not undo a payment that a webhook records at the same
+// moment: only a subscription still `created` is released, and an active one is left alone.
+#[tokio::test]
+async fn letting_go_of_an_old_rupee_checkout_never_overwrites_one_that_was_paid() {
+    let w = world().await;
+    let auth = w.install().await;
+    w.st.db.add_pro_sub("sub_rzp_open", "monthly", "h", "created", install_id(&auth)).unwrap();
+    w.st.db.add_pro_sub("sub_rzp_paid", "monthly", "h", "created", install_id(&auth)).unwrap();
+    w.st.db.c().execute("UPDATE pro_subs SET status = 'active' WHERE id = 'sub_rzp_paid'", []).unwrap();
+    assert!(w.st.db.release_unpaid_rzp_sub("sub_rzp_open").unwrap());
+    assert!(!w.st.db.release_unpaid_rzp_sub("sub_rzp_paid").unwrap(), "already paid: not released");
+    assert_eq!(w.sub("sub_rzp_open").status, "cancelled");
+    assert_eq!(w.sub("sub_rzp_paid").status, "active");
+}
+
+// Paddle's API failing (rate limit, a key without the right) is not Paddle saying "can't cancel":
+// an old checkout that is still payable must not be let go on it, or the buyer could pay twice.
+#[tokio::test]
+async fn an_api_failure_while_canceling_never_lets_a_payable_old_checkout_go() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let first = v["transaction_id"].as_str().unwrap().to_string();
+    age_checkout(&w, &first, 3);
+    for code in [429, 403, 401, 408] {
+        w.pdl.fail_transaction_cancels(Some(code));
+        let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{code}: {v}");
+        assert_eq!(ck_status(&w, &first), "ready", "{code}: still payable, so still waiting");
+    }
+    // The daily re-check doesn't let it go either.
+    reconcile(&w.st).await;
+    assert_eq!(ck_status(&w, &first), "ready");
+    // Paddle answering again, the checkout closes properly.
+    w.pdl.fail_transaction_cancels(None);
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(ck_status(&w, &first), "abandoned");
+    assert_eq!(w.pdl.transaction(&first).unwrap()["status"], "canceled");
 }
 
 // Paddle switched off: an old unpaid link is let go too (it can't be asked), and the answer for a
@@ -2611,7 +2652,7 @@ async fn with_paddle_off_an_old_checkout_is_let_go_and_a_young_one_isnt_called_p
     age_checkout(&w, "txn_01openearlier", 3);
     let (s, v) = w.checkout(&auth, "monthly", None).await;
     assert_eq!(s, 201, "{v}");
-    assert_eq!(ck_status(&w, "txn_01openearlier"), "abandoned");
+    assert_eq!(ck_status(&w, "txn_01openearlier"), "released");
 }
 
 // The same for Razorpay switched off: a link nobody could check for days is let go.
@@ -2652,9 +2693,44 @@ async fn the_daily_recheck_finds_old_paid_checkouts_and_lets_go_of_stuck_ones() 
     }
     reconcile(&w.st).await;
     assert_eq!(w.gate(&paid).await, 200, "paid five days ago, every event lost: found");
-    assert_eq!(ck_status(&w, &stuck_txn), "abandoned");
+    assert_eq!(ck_status(&w, &stuck_txn), "released");
     // Nothing waiting is left to be re-read again and again.
     assert!(w.st.db.stale_ready_paddle_checkouts(now_ms()).unwrap().is_empty());
+}
+
+// A checkout let go without Paddle saying it was canceled (it wouldn't cancel, or Paddle was off)
+// may still be paid. When every event for that payment is lost, the daily re-check has to find it,
+// well after the week that unpaid checkouts are kept; one Paddle did cancel is not asked about again.
+#[tokio::test]
+async fn a_checkout_let_go_unconfirmed_is_still_found_when_paid_with_every_event_lost() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let stuck = v["transaction_id"].as_str().unwrap().to_string();
+    w.pdl.set_transaction_status(&stuck, "past_due");
+    w.pdl.refuse_transaction_cancels(true);
+    age_checkout(&w, &stuck, 3);
+    // Let go (not confirmed canceled), so the buyer can try again.
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    w.pdl.refuse_transaction_cancels(false);
+    // Weeks later, the first link is paid and none of Paddle's events reach the relay.
+    age_checkout(&w, &stuck, 20);
+    w.st.db.prune_billing().unwrap();
+    let sub = w.pdl.pay(&stuck, 30);
+    assert!(w.pdl.subscription(&sub).is_some());
+    reconcile(&w.st).await;
+    assert_eq!(w.gate(&auth).await, 200, "the late payment is found by the daily re-check");
+    // A checkout Paddle confirmed canceled is closed for good: the re-check doesn't ask again.
+    let other = w.install().await;
+    let (_, v) = w.checkout(&other, "monthly", Some("paddle")).await;
+    let closed = v["transaction_id"].as_str().unwrap().to_string();
+    let (s, v) = w.checkout(&other, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(ck_status(&w, &closed), "abandoned");
+    let asked = w.pdl.count("GET", &format!("/transactions/{closed}"));
+    reconcile(&w.st).await;
+    assert_eq!(w.pdl.count("GET", &format!("/transactions/{closed}")), asked, "not asked about again");
 }
 
 // Paddle calls the transaction `web` (or anything else): the subscription is still the buyer's,
@@ -2773,6 +2849,12 @@ async fn a_transaction_with_the_wrong_billing_cycle_is_refused_and_closed() {
     w.pdl.tamper_transactions(Some(json!({ "product_id": "pro_01otherproduct00000000000" })));
     let (s, _) = w.checkout(&a, "monthly", Some("paddle")).await;
     assert_eq!(s, 502);
+    // A price that doesn't say which product it is on is not trusted either: settling the payment
+    // would refuse it, and the buyer would have paid for nothing.
+    w.pdl.tamper_transactions(Some(json!({ "product_id": null })));
+    let (s, v) = w.checkout(&a, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+    assert!(w.st.db.open_paddle_checkouts(&[("install".into(), install_id(&a).into())]).unwrap().is_empty());
 }
 
 // The install appears once in its owner list, even when it is signed in to an account.

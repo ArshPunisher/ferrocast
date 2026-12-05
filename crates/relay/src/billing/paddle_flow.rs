@@ -36,7 +36,7 @@ pub const CHECKOUT_STALE_MS: i64 = CHECKOUT_RECHECK_MS;
 
 /// A paid checkout whose payment row is missing is looked for this long (the payment event may be
 /// lost for good, and Paddle's retries are long over).
-const PAYMENT_RECHECK_MS: i64 = 90 * 86_400_000;
+pub(crate) const PAYMENT_RECHECK_MS: i64 = 90 * 86_400_000;
 
 // ── Client and errors ────────────────────────────────────────────────────────────────
 
@@ -207,7 +207,8 @@ pub(crate) async fn checkout(
     let price = v.pointer("/items/0/price").cloned().unwrap_or(Value::Null);
     // The billing cycle and the product too: the price can be edited between the read above and
     // the transaction (a yearly price turned monthly would charge the quote for the wrong term).
-    let same_product = price["product_id"].as_str().is_none_or(|p| st.paddle_cfg.product_id.as_deref() == Some(p));
+    // A price that doesn't name its product is refused (the same rule as when the payment settles).
+    let same_product = price["product_id"].as_str().is_some_and(|p| st.paddle_cfg.product_id.as_deref() == Some(p));
     if !paddle::is_id(txn, "txn_")
         || price["id"].as_str() != Some(price_id.as_str())
         || !paddle::charges_exactly(&price, quote.amount, "USD")
@@ -589,7 +590,10 @@ async fn close_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Cl
     match pdl.cancel_transaction(&ck.txn_id).await {
         Ok(v) if canceled(&v) => return Ok(Closed::Yes),
         Ok(_) => {}
-        Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => {}
+        // Paddle saying no to this cancel (bad state, conflict, a payment in flight). Not a failure
+        // of the call: 401, 403, 408 and 429 (a rate limit, a key that can't write) say nothing
+        // about the transaction, which may still be payable, so they leave it open.
+        Err(PaddleError::Refused(400 | 404 | 409 | 422, _)) => {}
         Err(e) => {
             tracing::warn!(error = %e.safe(), "couldn't cancel an earlier Paddle checkout");
             return Err(still_open(true));
@@ -597,8 +601,12 @@ async fn close_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Cl
     }
     let now = match pdl.fetch_transaction(&ck.txn_id).await {
         Ok(t) => t,
-        // Paddle has no such transaction: it can't be paid, so it is closed.
-        Err(PaddleError::Refused(404, _)) => return Ok(Closed::Yes),
+        // Paddle has no such transaction: it can't be paid, so it is closed. Logged: with a key of
+        // the wrong environment every transaction would look missing.
+        Err(PaddleError::Refused(404, _)) => {
+            tracing::warn!(transaction = %ck.txn_id, "Paddle has no such transaction; treating the checkout as closed");
+            return Ok(Closed::Yes);
+        }
         Err(e) => {
             tracing::warn!(error = %e.safe(), "couldn't read an earlier Paddle checkout");
             return Err(still_open(true));
@@ -642,7 +650,7 @@ pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], ab
                 return Err(still_open(false));
             }
             tracing::warn!(transaction = %r.txn_id, "Paddle is switched off and an old checkout can't be asked; letting it go");
-            st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
+            st.db.release_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
         }
         return Ok(Paid::No);
     };
@@ -657,8 +665,11 @@ pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], ab
         for r in &rows {
             match close_checkout(st, pdl, r).await? {
                 Closed::Paid => return Ok(Paid::Yes),
-                Closed::Yes | Closed::Stale => {
+                Closed::Yes => {
                     st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
+                }
+                Closed::Stale => {
+                    st.db.release_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
                 }
             }
         }
@@ -1082,6 +1093,8 @@ pub(crate) async fn reconcile(st: &AppState, ids: &[String]) {
     let since = now_ms() - CHECKOUT_RECHECK_MS;
     let mut checkouts = st.db.ready_paddle_checkouts_since(since).unwrap_or_default();
     checkouts.extend(st.db.paid_paddle_checkouts_without_payment(now_ms() - PAYMENT_RECHECK_MS).unwrap_or_default());
+    // Ones let go without Paddle confirming them canceled: a late payment on them still counts.
+    checkouts.extend(st.db.released_paddle_checkouts_since(now_ms() - PAYMENT_RECHECK_MS).unwrap_or_default());
     for ck in checkouts {
         if let Err(e) = settle_checkout(st, pdl, &ck).await {
             tracing::warn!(transaction = %ck.txn_id, ?e, "daily checkout re-check failed (Paddle)");
@@ -1096,9 +1109,14 @@ pub(crate) async fn reconcile(st: &AppState, ids: &[String]) {
             Err(e) => Err(e),
         };
         match outcome {
-            Ok(Closed::Yes | Closed::Stale) => {
+            Ok(Closed::Yes) => {
                 if let Err(e) = st.db.abandon_paddle_checkout(&ck.txn_id) {
                     tracing::warn!(transaction = %ck.txn_id, ?e, "couldn't mark an old Paddle checkout abandoned");
+                }
+            }
+            Ok(Closed::Stale) => {
+                if let Err(e) = st.db.release_paddle_checkout(&ck.txn_id) {
+                    tracing::warn!(transaction = %ck.txn_id, ?e, "couldn't mark an old Paddle checkout released");
                 }
             }
             Ok(Closed::Paid) => {}

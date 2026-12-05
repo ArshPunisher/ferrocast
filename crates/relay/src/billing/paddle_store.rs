@@ -159,10 +159,11 @@ impl Db {
     /// Paddle's status: Paddle may still renew (charge) them.
     pub fn refunded_open_paddle_subs(&self) -> rusqlite::Result<Vec<String>> {
         let c = self.c();
-        let mut q = c.prepare(
-            "SELECT id FROM pro_subs WHERE gateway = 'paddle' AND refunded_at IS NOT NULL
-               AND status IN ('created', 'authenticated', 'active', 'pending', 'past_due', 'halted', 'paused')",
-        )?;
+        // The same list as everywhere else that asks whether a subscription is still open.
+        let open = super::access::OPEN.map(|s| format!("'{s}'")).join(", ");
+        let mut q = c.prepare(&format!(
+            "SELECT id FROM pro_subs WHERE gateway = 'paddle' AND refunded_at IS NOT NULL AND status IN ({open})"
+        ))?;
         let rows = q.query_map([], |r| r.get(0))?;
         rows.collect()
     }
@@ -196,6 +197,26 @@ impl Db {
             "UPDATE paddle_checkouts SET status = 'abandoned', updated_at = ?2 WHERE txn_id = ?1 AND status = 'ready'",
             params![txn, now_ms()],
         )? > 0)
+    }
+
+    /// `ready` → `released`: let go so it stops blocking its owner, but Paddle never said it was
+    /// canceled, so it may still be paid. The daily re-check keeps asking about it (see
+    /// [`Db::released_paddle_checkouts_since`]). `true` if it changed.
+    pub fn release_paddle_checkout(&self, txn: &str) -> rusqlite::Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE paddle_checkouts SET status = 'released', updated_at = ?2 WHERE txn_id = ?1 AND status = 'ready'",
+            params![txn, now_ms()],
+        )? > 0)
+    }
+
+    /// Checkouts let go unconfirmed, made since `since` (ms), for the daily re-check.
+    pub fn released_paddle_checkouts_since(&self, since: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts WHERE status = 'released' AND created_at >= ?1 ORDER BY created_at"
+        ))?;
+        let rows = q.query_map([since], checkout)?;
+        rows.collect()
     }
 
     /// Changes a subscription's plan (a switch made in Paddle's dashboard or portal).

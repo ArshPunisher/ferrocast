@@ -39,6 +39,8 @@ pub struct FakeState {
     pub hold_prices: bool,
     /// Cancelling a transaction is refused (409) while set: a payment is being accepted.
     pub refuse_txn_cancel: bool,
+    /// Cancelling a transaction answers this status instead (429 rate limit, 403 key), while set.
+    pub txn_cancel_status: Option<u16>,
     /// Cancelling a subscription is refused (409) while set: Paddle has changes pending on it.
     pub refuse_sub_cancel: bool,
     /// Fields merged into the price of the next transactions made (Paddle's price changed
@@ -402,6 +404,12 @@ impl FakePaddle {
         self.with(|s| s.refuse_txn_cancel = on);
     }
 
+    /// Cancelling a transaction answers `status` (429, 403, 401, 408 ...) instead of working,
+    /// while `Some`: Paddle's API failing, not Paddle refusing to cancel.
+    pub fn fail_transaction_cancels(&self, status: Option<u16>) {
+        self.with(|s| s.txn_cancel_status = status);
+    }
+
     /// Paddle refuses to cancel any subscription (changes pending) while `on`.
     pub fn refuse_subscription_cancels(&self, on: bool) {
         self.with(|s| s.refuse_sub_cancel = on);
@@ -654,8 +662,13 @@ async fn patch_transaction(
     }
     let mut s = st.lock().unwrap();
     let refuse = s.refuse_txn_cancel;
+    let fail = s.txn_cancel_status;
     let Some(t) = s.transactions.get_mut(&id) else { return not_found("Transaction") };
     if b["status"] == "canceled" {
+        if let Some(code) = fail {
+            let code = StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            return error(code, "rate_limited", "Paddle is not answering this now.");
+        }
         if refuse {
             return error(StatusCode::CONFLICT, "transaction_locked", "A payment is being processed.");
         }
