@@ -854,7 +854,12 @@ async fn pro_moves_to_a_new_install_with_the_id_and_email() {
             Some(json!({ "subscription_id": "sub_01hv8x2k3m4n5p6q7r8s9t0abc", "email": EMAIL })),
         )
         .await;
-    assert_ne!(v["error"]["code"].as_str(), Some("invalid_subscription"), "{s} {v}");
+    assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "well formed, so looked up: {v}");
+    assert_eq!(
+        b.rzp.count("GET", "/v1/subscriptions/sub_01hv8x2k3m4n5p6q7r8s9t0abc"),
+        1,
+        "the id reached the subscription lookup"
+    );
     let (s, v) = b
         .post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": id, "email": "streamer@EXAMPLE.com" })))
         .await;

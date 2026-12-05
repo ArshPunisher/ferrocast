@@ -865,7 +865,9 @@ async fn the_account_answer_names_the_subscriptions_gateway_and_currency() {
     let free = w.app_sign_in(&w.install("f1"), "free@example.com").await;
     let (_, me) = w.api(Method::GET, "/v1/account", Some(&free), None).await;
     assert_eq!(me["plan"], "free");
-    assert!(me["pro"]["gateway"].is_null() && me["pro"]["currency"].is_null(), "{me}");
+    // Present and null, not left out: the dashboard tells "none" from "an older relay".
+    assert_eq!(me["pro"].get("gateway"), Some(&Value::Null), "{me}");
+    assert_eq!(me["pro"].get("currency"), Some(&Value::Null), "{me}");
 
     // A Razorpay subscription, as every older row is.
     let _buyer = w.install("old");
@@ -907,7 +909,7 @@ async fn a_grants_gateway_is_comp_with_no_currency() {
     let (_, me) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
     assert_eq!(me["pro"]["source"], "grant");
     assert_eq!(me["pro"]["gateway"], "comp", "{me}");
-    assert!(me["pro"]["currency"].is_null(), "{me}");
+    assert_eq!(me["pro"].get("currency"), Some(&Value::Null), "{me}");
 }
 
 #[tokio::test]
