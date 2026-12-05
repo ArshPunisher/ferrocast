@@ -581,7 +581,14 @@ fn owner_subs(st: &AppState, owner: &Owner) -> Result<Vec<SubRow>, ApiError> {
             subs.extend(st.db.own_pro_sub(i).map_err(ApiError::db)?);
             st.db.account_for_install(i, now).map_err(ApiError::db)?
         }
-        Owner::Account { id, .. } => Some(id.clone()),
+        Owner::Account { id, .. } => {
+            // The PCs signed in to the account are the same person: their own subscriptions
+            // (an unpaid or paid checkout started on the desktop) count too.
+            for (pc, _, _) in st.db.account_pcs(id, now).map_err(ApiError::db)? {
+                subs.extend(st.db.own_pro_sub(&pc).map_err(ApiError::db)?);
+            }
+            Some(id.clone())
+        }
     };
     if let Some(a) = acct {
         subs.extend(st.db.account_subs(&a).map_err(ApiError::db)?);
@@ -649,7 +656,7 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
     // The same for an unpaid Paddle checkout.
     let owners = match owner {
         Owner::Install(i) => paddle_flow::owners_of_install(st, i),
-        Owner::Account { id, .. } => vec![("account".to_string(), id.clone())],
+        Owner::Account { id, .. } => paddle_flow::owners_of_account(st, id),
     };
     if paddle_flow::clear_pending(st, &owners, true).await? == paddle_flow::Paid::Yes {
         return Err(already_pro(
@@ -964,7 +971,12 @@ pub async fn cancel(State(st): State<AppState>, headers: HeaderMap) -> Result<Re
 
 /// A link to manage one subscription: Razorpay's own manage page (valid 30 minutes), or
 /// Paddle's customer portal. `key` is what the rate limit counts under.
-pub(crate) async fn manage_link_for(st: &AppState, s: &SubRow, key: &str) -> Result<Response, ApiError> {
+pub(crate) async fn manage_link_for(
+    st: &AppState,
+    s: &SubRow,
+    key: &str,
+    account: Option<&str>,
+) -> Result<Response, ApiError> {
     if comp::is_comp(&s.id) {
         return Err(comp_refused("manage at Razorpay"));
     }
@@ -972,7 +984,13 @@ pub(crate) async fn manage_link_for(st: &AppState, s: &SubRow, key: &str) -> Res
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many manage links. Wait a while."));
     }
     if s.is_paddle() {
-        return paddle_flow::portal(st, s).await;
+        let verified = match (account, email_key(st)) {
+            (Some(a), Ok(k)) => st.db.account_emails(a).map_err(ApiError::db)?.iter().any(|e| {
+                bool::from(email_hash(k, e).as_bytes().ct_eq(s.email_hash.as_bytes())) && !s.email_hash.is_empty()
+            }),
+            _ => false,
+        };
+        return paddle_flow::portal(st, s, verified).await;
     }
     let token = crate::random(32);
     let expires = now_ms() + MANAGE_LINK_MS;
@@ -995,13 +1013,14 @@ fn no_sub_to_manage() -> ApiError {
 pub async fn manage_link(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let install = authed(&st, &headers)?;
     let Some(s) = st.db.pro_sub_for_install(&install).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
-    manage_link_for(&st, &s, &install).await
+    let account = st.db.account_for_install(&install, now_ms()).map_err(ApiError::db)?;
+    manage_link_for(&st, &s, &install, account.as_deref()).await
 }
 
 /// The signed-in web account's manage link (`POST /r/v1/pro/manage-link`).
 pub(crate) async fn manage_link_account(st: &AppState, account: &str) -> Result<Response, ApiError> {
     let Some(s) = st.db.account_sub(account, now_ms()).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
-    manage_link_for(st, &s, &format!("acct:{account}")).await
+    manage_link_for(st, &s, &format!("acct:{account}"), Some(account)).await
 }
 
 /// The signed-in web account stops renewing (`POST /r/v1/pro/cancel`); the answer is the new status.
@@ -1054,6 +1073,8 @@ pub async fn restore(
         // know the id, Paddle.
         None => {
             let mut found = None;
+            // Razorpay being down must not hide a Paddle subscription: remember it, ask Paddle.
+            let mut razorpay_down = None;
             if client(&st).is_ok() {
                 match client(&st)?.fetch_subscription(&id).await {
                     Ok(v) => {
@@ -1072,6 +1093,7 @@ pub async fn restore(
                         found = st.db.pro_sub(&id).map_err(ApiError::db)?;
                     }
                     Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {}
+                    Err(e) if paddle_flow::available(&st) => razorpay_down = Some(upstream(&e)),
                     Err(e) => return Err(upstream(&e)),
                 }
             } else if !paddle_flow::available(&st) {
@@ -1079,6 +1101,12 @@ pub async fn restore(
             }
             if found.is_none() && paddle_flow::available(&st) {
                 found = paddle_flow::restore(&st, &install, &id, &hash).await?;
+            }
+            // Not found anywhere, but Razorpay couldn't be asked: "try again", not "no such Pro".
+            if found.is_none()
+                && let Some(e) = razorpay_down
+            {
+                return Err(e);
             }
             found.ok_or_else(not_found)?
         }

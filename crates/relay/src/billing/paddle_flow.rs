@@ -126,7 +126,10 @@ async fn check_price(
     amount: i64,
     id: &str,
 ) -> Result<(), ApiError> {
-    if st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).get(id) == Some(&true) {
+    // Checked per plan, currency and amount: one id set for both plans (a typo) must not pass
+    // for the second just because it passed for the first.
+    let cache_key = format!("pdl:{id}:{}:{currency}:{amount}", plan.key());
+    if st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) == Some(&true) {
         return Ok(());
     }
     let v = pdl.fetch_price(id).await.map_err(|e| upstream(&e))?;
@@ -145,7 +148,7 @@ async fn check_price(
         )
         .hint("Nothing was charged. Try again later."));
     }
-    st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), true);
+    st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(cache_key, true);
     Ok(())
 }
 
@@ -255,11 +258,18 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
-/// Is this Paddle subscription Ferrocast Pro's? One Paddle account may serve several products:
-/// ours carry `custom_data.product` (made by [`checkout`]) or sit on the configured product.
-fn ours(st: &AppState, custom: &Value, product_id: &str) -> bool {
-    custom["product"].as_str() == Some(PRODUCT)
-        || (!product_id.is_empty() && st.paddle_cfg.product_id.as_deref() == Some(product_id))
+/// Is this Paddle subscription Ferrocast Pro's? One Paddle account may serve several products,
+/// and the checkout's client token is public, so anybody can open Paddle's checkout and write
+/// any `custom_data`. Only what Paddle itself says counts: the subscription's item is on Pro's
+/// product AND on a price the relay set up (the configured ones, or one it made for a sale or
+/// a code). `custom_data` is never what makes a subscription ours.
+fn ours(st: &AppState, product_id: &str, price_id: &str) -> bool {
+    !product_id.is_empty()
+        && st.paddle_cfg.product_id.as_deref() == Some(product_id)
+        && !price_id.is_empty()
+        && (st.paddle_cfg.price_monthly.as_deref() == Some(price_id)
+            || st.paddle_cfg.price_yearly.as_deref() == Some(price_id)
+            || st.db.paddle_price_known(price_id).unwrap_or(false))
 }
 
 /// Who a subscription is for, from its own `custom_data` (set by us, never by the buyer).
@@ -285,10 +295,12 @@ pub(crate) async fn settle(
     hint: Option<Checkout>,
 ) -> Result<Option<Applied>, ApiError> {
     let Some(view) = paddle::sub_view(sub) else { return Err(gone("a subscription")) };
-    if !ours(st, &view.custom, &view.product_id) {
+    let existing = st.db.pro_sub(&view.id).map_err(ApiError::db)?;
+    // A subscription the relay already keeps was ours when it was made; a plan switch in the
+    // portal may move it to a price that is still the relay's.
+    if existing.is_none() && !ours(st, &view.product_id, &view.price_id) {
         return Ok(None);
     }
-    let existing = st.db.pro_sub(&view.id).map_err(ApiError::db)?;
     if let Some(e) = &existing
         && e.gateway != GATEWAY_PADDLE
     {
@@ -296,6 +308,7 @@ pub(crate) async fn settle(
         return Ok(None);
     }
     let owner_hint = custom_owner(&view.custom);
+    // `custom_data` only helps find the relay's own checkout row (which must be at this price).
     let ck = match hint {
         Some(c) => Some(c),
         None if existing.is_none() => match &owner_hint {
@@ -304,19 +317,25 @@ pub(crate) async fn settle(
         },
         None => None,
     };
-    if let Some(c) = &ck
-        && c.price_id != view.price_id
-    {
-        tracing::error!(subscription = %view.id, checkout = %c.txn_id, "a Paddle subscription doesn't match its checkout's price");
-        return Ok(None);
+    // The owner comes from a checkout the relay made, never from `custom_data` alone: that is
+    // the buyer's to write. A subscription moved to another price since the checkout (a plan
+    // switch before this event was handled) keeps its owner and payment but not the checkout's
+    // price or plan.
+    let ck_matches = ck.as_ref().is_some_and(|c| c.price_id == view.price_id);
+    if ck.is_some() && !ck_matches {
+        tracing::warn!(subscription = %view.id, "a Paddle subscription is on another price than its checkout's");
     }
-    let owner = ck.as_ref().map(|c| (c.owner_kind.clone(), c.owner_id.clone())).or(owner_hint);
+    // Linking happens once, for the checkout that made the subscription: a late or repeated
+    // event about an old subscription must not take an install back from a newer one.
+    let first_link = ck.as_ref().is_some_and(|c| existing.is_none() || c.status != "completed");
+    let owner = ck.as_ref().filter(|_| first_link).map(|c| (c.owner_kind.clone(), c.owner_id.clone()));
     if existing.is_none() && owner.is_none() {
         tracing::warn!(subscription = %view.id, "a Pro subscription Paddle made that the relay has no checkout for");
         return Ok(None);
     }
     let plan = ck
         .as_ref()
+        .filter(|_| ck_matches)
         .and_then(|c| Plan::parse(&c.plan))
         .or(view.plan)
         .or_else(|| view.custom["plan"].as_str().and_then(Plan::parse))
@@ -347,7 +366,7 @@ pub(crate) async fn settle(
         currency: if view.currency.is_empty() { "USD".into() } else { view.currency.clone() },
         customer_id: view.customer_id.clone(),
         owner: owner.clone(),
-        price: ck.as_ref().map(|c| SubPriceIn {
+        price: ck.as_ref().filter(|_| ck_matches).map(|c| SubPriceIn {
             period: c.plan.clone(),
             amount: c.amount,
             list_amount: c.list_amount,
@@ -438,11 +457,22 @@ async fn settle_txn(
     })
 }
 
-/// The owners a checkout started from `install` could be filed under.
+/// Every owner whose waiting checkout is the same person's as `install`'s: the install, its
+/// signed-in account, and every PC signed in to that account. One person, one payable link.
 pub(crate) fn owners_of_install(st: &AppState, install: &str) -> Vec<(String, String)> {
     let mut v = vec![("install".to_string(), install.to_string())];
     if let Ok(Some(a)) = st.db.account_for_install(install, now_ms()) {
-        v.push(("account".to_string(), a));
+        v.extend(owners_of_account(st, &a));
+    }
+    v.dedup();
+    v
+}
+
+/// The account and the PCs signed in to it.
+pub(crate) fn owners_of_account(st: &AppState, account: &str) -> Vec<(String, String)> {
+    let mut v = vec![("account".to_string(), account.to_string())];
+    for (pc, _, _) in st.db.account_pcs(account, now_ms()).unwrap_or_default() {
+        v.push(("install".to_string(), pc));
     }
     v
 }
@@ -490,10 +520,15 @@ pub(crate) async fn refresh(st: &AppState, id: &str) -> Result<Option<SubRow>, A
 
 /// Stops renewing at the end of the paid period.
 pub(crate) async fn cancel(st: &AppState, s: &SubRow) -> Result<SubRow, ApiError> {
-    let v = client(st)?.cancel_subscription(&s.id, false).await.map_err(|e| match e {
+    // A subscription whose renewal is failing has no paid period left to run out, and Paddle
+    // won't schedule a cancel on it: stop it now so the buyer is never stuck paying.
+    let now = s.status == "past_due";
+    let v = client(st)?.cancel_subscription(&s.id, now).await.map_err(|e| match e {
         PaddleError::Refused(code, d) if (400..500).contains(&code) => {
+            // Paddle's own words stay in the log, not in what the app shows.
+            tracing::warn!(subscription = %s.id, code, detail = %d, "Paddle refused to cancel a subscription");
             err(StatusCode::CONFLICT, "not_cancellable", "Paddle says this subscription can't be cancelled right now.")
-                .hint(format!("Paddle said: {d}"))
+                .hint("Open the billing link in Settings › Pro to cancel it there, or try again later.")
         }
         e => upstream(&e),
     })?;
@@ -502,9 +537,37 @@ pub(crate) async fn cancel(st: &AppState, s: &SubRow) -> Result<SubRow, ApiError
     st.db.pro_sub(&s.id).map_err(ApiError::db)?.ok_or_else(|| ApiError::db(rusqlite::Error::QueryReturnedNoRows))
 }
 
-/// A link into Paddle's customer portal (invoices, payment method, cancel).
-pub(crate) async fn portal(st: &AppState, s: &SubRow) -> Result<Response, ApiError> {
+/// A link to manage a Paddle subscription. A portal session signs in as the whole Paddle
+/// customer (every invoice, address and subscription filed under that email), and Paddle files
+/// a checkout under an existing customer by the typed email. So the portal is only for a buyer
+/// whose email is proven (`verified`: signed in with an account whose verified email is the
+/// one this subscription was bought with). Anybody else gets this one subscription's own
+/// links, which reach nothing else.
+pub(crate) async fn portal(st: &AppState, s: &SubRow, verified: bool) -> Result<Response, ApiError> {
     let pdl = client(st)?;
+    if !verified {
+        let v = pdl.fetch_subscription(&s.id).await.map_err(|e| upstream(&e))?;
+        let url = |k: &str| v.pointer(&format!("/management_urls/{k}")).and_then(Value::as_str).unwrap_or("");
+        let (cancel, update) = (url("cancel"), url("update_payment_method"));
+        if [cancel, update].iter().any(|u| !u.is_empty() && !paddle::paddle_url_ok(u))
+            || (cancel.is_empty() && update.is_empty())
+        {
+            tracing::error!("Paddle's management links aren't usable");
+            return Err(gone("management links"));
+        }
+        let some = |u: &str| if u.is_empty() { Value::Null } else { json!(u) };
+        let first = if update.is_empty() { cancel } else { update };
+        return Ok((
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "url": first,
+                "gateway": "paddle",
+                "urls": { "overview": Value::Null, "cancel": some(cancel), "update_payment_method": some(update) },
+                "expires_at": Value::Null,
+            })),
+        )
+            .into_response());
+    }
     let customer = match s.customer_id.clone() {
         Some(c) => c,
         None => {
@@ -555,7 +618,7 @@ pub(crate) async fn restore(st: &AppState, install: &str, id: &str, hash: &str) 
     };
     let Some(view) = paddle::sub_view(&v) else { return Ok(None) };
     let theirs = str_of(&view.custom, "email_hash");
-    if !ours(st, &view.custom, &view.product_id)
+    if !ours(st, &view.product_id, &view.price_id)
         || view.custom["product"].as_str() != Some(PRODUCT)
         || !bool::from(theirs.as_bytes().ct_eq(hash.as_bytes()))
     {
@@ -659,7 +722,8 @@ async fn subscription_event(st: &AppState, key: &str, event: &str, data: &Value)
             // Another product's subscription on the same Paddle account: not ours to touch,
             // and no call to Paddle for it.
             let product = data.pointer("/items/0/price/product_id").and_then(Value::as_str).unwrap_or("");
-            if !ours(st, &data["custom_data"], product) {
+            let price = data.pointer("/items/0/price/id").and_then(Value::as_str).unwrap_or("");
+            if !ours(st, product, price) {
                 return Ok("ignored");
             }
         }
@@ -701,14 +765,23 @@ async fn adjustment_event(st: &AppState, key: &str, data: &Value) -> Result<&'st
     let Some(txn) = data["transaction_id"].as_str().filter(|i| paddle::is_id(i, "txn_")) else {
         return Ok("ignored");
     };
-    let Some((sub_id, _)) = st.db.pro_payment(txn).map_err(ApiError::db)? else {
+    // A Pro payment the relay kept, a checkout it made (the payment event may never have
+    // arrived), or a renewal of one of its subscriptions. Anything else on the Paddle account
+    // isn't ours, and costs no call to Paddle.
+    let ours_txn = st.db.pro_payment(txn).map_err(ApiError::db)?.is_some()
+        || st.db.paddle_checkout(txn).map_err(ApiError::db)?.is_some()
+        || match data["subscription_id"].as_str().filter(|s| paddle::is_id(s, "sub_")) {
+            Some(s) => st.db.pro_sub(s).map_err(ApiError::db)?.is_some_and(|r| r.gateway == GATEWAY_PADDLE),
+            None => false,
+        };
+    if !ours_txn {
         return Ok("ignored"); // not a Pro payment
-    };
+    }
     let ended = check_refunds(st, txn, Some(key)).await?;
     if !ended {
         st.db.note_billing_event(key).map_err(ApiError::db)?;
     }
-    tracing::info!(subscription = %sub_id, transaction = %txn, ended, "Pro refund handled (Paddle)");
+    tracing::info!(transaction = %txn, ended, "Pro refund handled (Paddle)");
     Ok("ok")
 }
 
@@ -716,8 +789,8 @@ async fn adjustment_event(st: &AppState, key: &str, data: &Value) -> Result<&'st
 /// was paid): cancels the subscription now so it can't charge again. A partial (goodwill)
 /// refund keeps Pro. `true` if it ended.
 pub(crate) async fn check_refunds(st: &AppState, txn: &str, event: Option<&str>) -> Result<bool, ApiError> {
-    let Some((sub_id, paid)) = st.db.pro_payment(txn).map_err(ApiError::db)? else { return Ok(false) };
     let pdl = client(st)?;
+    let Some((sub_id, paid)) = payment_of(st, pdl, txn).await? else { return Ok(false) };
     let adjustments = pdl.transaction_adjustments(txn).await.map_err(|e| upstream(&e))?;
     let seen: Vec<(String, i64, String, i64)> = adjustments.iter().filter_map(paddle::adjustment_row).collect();
     if let Err(e) = st.db.put_refunds(txn, &seen) {
@@ -743,6 +816,26 @@ pub(crate) async fn check_refunds(st: &AppState, txn: &str, event: Option<&str>)
     st.db.refund_pro_sub(event, &sub_id, synced.as_ref()).map_err(ApiError::db)?;
     tracing::info!(subscription = %sub_id, %txn, "Pro ended by a full refund (Paddle)");
     Ok(true)
+}
+
+/// (subscription, amount paid) of a Pro payment. A payment the relay has no row for (its event
+/// was lost, or the row was) is read from Paddle and kept, if it's a paid transaction of a
+/// subscription the relay keeps: a refund must end Pro whether or not the payment was recorded.
+async fn payment_of(st: &AppState, pdl: &Paddle, txn: &str) -> Result<Option<(String, i64)>, ApiError> {
+    if let Some(p) = st.db.pro_payment(txn).map_err(ApiError::db)? {
+        return Ok(Some(p));
+    }
+    let t = pdl.fetch_transaction(txn).await.map_err(|e| upstream(&e))?;
+    let Some(sub_id) = t["subscription_id"].as_str().filter(|s| paddle::is_id(s, "sub_")) else { return Ok(None) };
+    if t["status"].as_str() != Some("completed")
+        || !st.db.pro_sub(sub_id).map_err(ApiError::db)?.is_some_and(|r| r.gateway == GATEWAY_PADDLE)
+    {
+        return Ok(None);
+    }
+    let Some((amount, tax, currency)) = paddle::txn_totals(&t) else { return Ok(None) };
+    let pay = PaddlePay { txn_id: txn.to_string(), amount, tax, currency };
+    st.db.add_paddle_payment(sub_id, &pay).map_err(ApiError::db)?;
+    Ok(Some((sub_id.to_string(), amount)))
 }
 
 // ── The daily safety net ─────────────────────────────────────────────────────────────

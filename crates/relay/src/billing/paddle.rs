@@ -169,11 +169,13 @@ pub fn paddle_url_ok(u: &str) -> bool {
 /// [`SIGNATURE_WINDOW_S`] of `now_s`. An empty secret, a missing or doubled `ts`, or no `h1`
 /// never matches.
 pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64) -> bool {
+    use subtle::ConstantTimeEq;
     if secret.is_empty() {
         return false;
     }
     let mut ts: Option<&str> = None;
     let mut sigs: Vec<Vec<u8>> = Vec::new();
+    let mut h1_parts = 0usize;
     for part in header.split(';') {
         let Some((k, v)) = part.trim().split_once('=') else { return false };
         match k.trim() {
@@ -183,6 +185,12 @@ pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64)
                 }
             }
             "h1" => {
+                // Anybody can send this header: a rotation needs two or three digests, never
+                // hundreds.
+                h1_parts += 1;
+                if h1_parts > MAX_H1 {
+                    return false;
+                }
                 if let Some(b) = hex(v.trim()) {
                     sigs.push(b);
                 }
@@ -191,21 +199,26 @@ pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64)
         }
     }
     let Some(ts_s) = ts.and_then(|t| t.parse::<i64>().ok()) else { return false };
-    if sigs.is_empty() || (now_s - ts_s).abs() > SIGNATURE_WINDOW_S {
+    // `abs_diff` can't overflow, whatever `ts` the sender claims.
+    if sigs.is_empty() || now_s.abs_diff(ts_s) > SIGNATURE_WINDOW_S.unsigned_abs() {
         return false;
     }
     let Some(ts_txt) = ts else { return false };
+    // The body is hashed once; every `h1` is compared against it in constant time.
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+    mac.update(ts_txt.as_bytes());
+    mac.update(b":");
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
     let mut ok = false;
     for sig in &sigs {
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
-        mac.update(ts_txt.as_bytes());
-        mac.update(b":");
-        mac.update(body);
-        // `verify_slice` compares in constant time; every `h1` is tried either way.
-        ok |= mac.verify_slice(sig).is_ok();
+        ok |= bool::from(expected.as_slice().ct_eq(sig));
     }
     ok
 }
+
+/// The most `h1` digests a signature header may carry.
+const MAX_H1: usize = 8;
 
 fn hex(s: &str) -> Option<Vec<u8>> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -313,29 +326,38 @@ impl Paddle {
         self.call(reqwest::Method::POST, "/prices", &[], Some(body)).await
     }
 
-    /// The buyer's customer record (Paddle keeps one per email), made if there isn't one.
+    /// The buyer's customer record (Paddle keeps one per email), made if there isn't one. An
+    /// archived record is made active again: Paddle won't sell to an archived customer, and
+    /// won't make a second one with the same address.
     pub async fn find_or_create_customer(&self, email: &str) -> Result<String, PaddleError> {
-        let found = |v: &Value| {
-            v.as_array()
+        let lookup = || async {
+            let list = self
+                .call(reqwest::Method::GET, "/customers", &[("email", email), ("status", "active,archived")], None)
+                .await?;
+            let Some(c) = list
+                .as_array()
                 .into_iter()
                 .flatten()
                 .find(|c| c["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
-                .and_then(|c| c["id"].as_str())
-                .filter(|id| is_id(id, "ctm_"))
-                .map(String::from)
+            else {
+                return Ok(None);
+            };
+            let Some(id) = c["id"].as_str().filter(|id| is_id(id, "ctm_")).map(String::from) else {
+                return Err(PaddleError::BadAnswer);
+            };
+            if c["status"].as_str() == Some("archived") {
+                let path = format!("/customers/{id}");
+                self.call(reqwest::Method::PATCH, &path, &[], Some(json!({ "status": "active" }))).await?;
+            }
+            Ok(Some(id))
         };
-        let list =
-            self.call(reqwest::Method::GET, "/customers", &[("email", email), ("status", "active")], None).await?;
-        if let Some(id) = found(&list) {
+        if let Some(id) = lookup().await? {
             return Ok(id);
         }
         match self.call(reqwest::Method::POST, "/customers", &[], Some(json!({ "email": email }))).await {
             Ok(v) => v["id"].as_str().filter(|id| is_id(id, "ctm_")).map(String::from).ok_or(PaddleError::BadAnswer),
-            // The address exists already (a race, or an archived record): read it again.
-            Err(PaddleError::Refused(409, _)) => {
-                let list = self.call(reqwest::Method::GET, "/customers", &[("email", email)], None).await?;
-                found(&list).ok_or(PaddleError::BadAnswer)
-            }
+            // The address exists already (a race): read it again.
+            Err(PaddleError::Refused(409, _)) => lookup().await?.ok_or(PaddleError::BadAnswer),
             Err(e) => Err(e),
         }
     }
@@ -444,10 +466,13 @@ pub fn sub_view(v: &Value) -> Option<SubView> {
     let ending = matches!(sched, Some("cancel" | "pause"));
     let period_end = time_ms(&v.pointer("/current_billing_period/ends_at").cloned().unwrap_or(Value::Null));
     let period_start = time_ms(&v.pointer("/current_billing_period/starts_at").cloned().unwrap_or(Value::Null));
+    // Paddle sets `first_billed_at` once it has charged the subscription. Without it nothing was
+    // ever paid, so a failing payment gets no grace.
+    let billed = time_ms(&v["first_billed_at"]).is_some();
     let canceled_at = time_ms(&v["canceled_at"]);
     let (stored, current_end, cancel_at_end, fallback_end) = match status {
         "active" | "trialing" => ("active", period_end, Some(ending), None),
-        "past_due" => ("past_due", None, Some(ending), period_start),
+        "past_due" => ("past_due", None, Some(ending), period_start.filter(|_| billed)),
         "paused" => ("paused", None, Some(false), None),
         "canceled" => {
             let end = match (period_end, canceled_at) {

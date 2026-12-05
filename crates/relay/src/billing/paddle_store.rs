@@ -159,6 +159,16 @@ impl Db {
             .optional()
     }
 
+    /// Keeps a payment (a completed transaction) of a subscription the relay has, once.
+    pub fn add_paddle_payment(&self, sub: &str, p: &PaddlePay) -> rusqlite::Result<()> {
+        self.c().execute(
+            "INSERT OR IGNORE INTO pro_payments(payment_id, sub_id, amount, at, gateway, currency, tax)
+             VALUES (?1, ?2, ?3, ?4, 'paddle', ?5, ?6)",
+            params![p.txn_id, sub, p.amount, now_ms(), p.currency, p.tax],
+        )?;
+        Ok(())
+    }
+
     /// `ready` → `abandoned`: a newer checkout replaced it. `true` if it changed.
     pub fn abandon_paddle_checkout(&self, txn: &str) -> rusqlite::Result<bool> {
         Ok(self.c().execute(

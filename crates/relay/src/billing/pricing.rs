@@ -333,6 +333,12 @@ impl Db {
             .optional()
     }
 
+    /// Is this one of the Paddle prices the relay made?
+    pub fn paddle_price_known(&self, price_id: &str) -> rusqlite::Result<bool> {
+        self.c()
+            .query_row("SELECT EXISTS(SELECT 1 FROM pro_paddle_prices WHERE price_id = ?1)", [price_id], |r| r.get(0))
+    }
+
     pub fn put_paddle_price(
         &self,
         plan: Plan,

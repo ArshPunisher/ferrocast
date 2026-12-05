@@ -1505,7 +1505,11 @@ async fn two_paid_subscriptions_are_both_kept_and_pro_never_lapses() {
 #[tokio::test]
 async fn manage_link_opens_paddles_portal_for_paddle_and_razorpays_page_for_razorpay() {
     let w = world().await;
-    let (auth, sub) = w.paddle_pro("monthly").await;
+    // The portal shows the whole Paddle customer, so only a buyer whose email is proven (signed
+    // in with it) gets it; see `an_unverified_email_never_opens_somebody_elses_paddle_customer_portal`.
+    let auth = w.install().await;
+    sign_in(&w, &auth, EMAIL);
+    let sub = w.paddle_buy(&auth, "monthly").await;
     let (s, v) = w.post("/v1/pro/manage-link", Some(&auth), None).await;
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["gateway"], "paddle");
@@ -1686,4 +1690,387 @@ fn a_comp_grant_made_after_the_migration_is_marked_comp() {
     let g = db.comp_grant_by("i1", comp::Length::Days(3), &comp::GrantBy::cli()).unwrap();
     let row = db.pro_sub(&g.sub_id).unwrap().unwrap();
     assert_eq!((row.gateway.as_str(), row.currency.as_str(), row.is_paddle()), ("comp", "INR", false));
+}
+
+// ── Security review of the Paddle core (notes/reviews/NEON-PADDLE1.md) ───────────────
+
+/// An install signed in to an account whose verified email is `email`; the account's id.
+fn sign_in(w: &W, auth: &str, email: &str) -> String {
+    let now = now_ms();
+    let (acct, _) = w.st.db.account_sign_in(email, None, now).unwrap();
+    w.st.db
+        .account_add_session(
+            &format!("s_{}", install_id(auth)),
+            &acct.id,
+            &format!("th_{}", install_id(auth)),
+            "app",
+            "PC",
+            Some(install_id(auth)),
+            now,
+            86_400_000,
+            86_400_000,
+        )
+        .unwrap();
+    acct.id
+}
+
+fn paddle_txn_of(w: &W, sub: &str) -> String {
+    w.pdl.transaction_ids().into_iter().find(|t| w.pdl.transaction(t).unwrap()["subscription_id"] == sub).unwrap()
+}
+
+// #6: the signature check is reachable by anybody on the internet.
+#[test]
+fn a_hostile_signature_header_cant_panic_or_burn_cpu() {
+    let body = b"{}";
+    let now = 1_800_000_000;
+    for ts in [i64::MIN, i64::MIN + 1, i64::MAX, -1] {
+        let h = format!("ts={ts};h1={}", "0".repeat(64));
+        assert!(!webhook_signature_ok(SECRET, body, &h, now), "ts {ts}");
+    }
+    let good = sign_header(SECRET, now, body);
+    for n in [i64::MIN, i64::MAX] {
+        assert!(!webhook_signature_ok(SECRET, body, &good, n), "now {n}");
+    }
+    let h1 = good.split("h1=").nth(1).unwrap().to_string();
+    let many = |n: usize| {
+        let mut s = format!("ts={now}");
+        for i in 0..n {
+            s += &format!(";h1={i:064x}");
+        }
+        format!("{s};h1={h1}")
+    };
+    assert!(webhook_signature_ok(SECRET, body, &many(3), now), "a secret rotation sends a few");
+    assert!(!webhook_signature_ok(SECRET, body, &many(200), now), "hundreds are an attack, not a rotation");
+    // A big body with a pile of signatures is turned away fast (the body is hashed at most once).
+    let big = vec![b'a'; 2 << 20];
+    let t0 = std::time::Instant::now();
+    assert!(!webhook_signature_ok(SECRET, &big, &many(500), now));
+    assert!(!webhook_signature_ok(SECRET, &big, &many(5), now));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+}
+
+// #2: the client token is public, so anybody can open Paddle's checkout themselves.
+#[tokio::test]
+async fn nobody_can_make_a_pro_subscription_with_paddle_js_and_the_public_token() {
+    let w = world().await;
+    let auth = w.install().await;
+    let me = install_id(&auth).to_string();
+    // The buyer has a real, unpaid checkout of ours, which must not help a forged subscription
+    // on any other price.
+    let (s, _) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201);
+    let custom = json!({ "product": "ferrocast-pro", "plan": "monthly", "install": me });
+    // A cheap price on another product that claims to be Pro in custom_data, and a cheap price on
+    // Pro's own product that the relay never made for a checkout (an old sale's price).
+    let other = w.pdl.add_price_raw("pro_01otherproduct00000000000", "month", 1, "USD", 100);
+    let old = w.pdl.add_price("month", "USD", 100);
+    for (tag, price) in [("other", other), ("old", old)] {
+        let sub = w.pdl.forge_subscription(&price, custom.clone(), 30);
+        let (s, v) =
+            w.hook(&format!("evt_forge_{tag}"), "subscription.created", w.pdl.subscription(&sub).unwrap(), None).await;
+        assert_eq!((s, v["status"].as_str()), (200, Some("ignored")), "{tag}: {v}");
+        assert!(w.st.db.pro_sub(&sub).unwrap().is_none(), "{tag}: no subscription is made");
+        // Neither does asking the relay to re-read it.
+        assert!(super::paddle_flow::refresh(&w.st, &sub).await.unwrap().is_none(), "{tag}");
+    }
+    assert_eq!(w.gate(&auth).await, 402);
+    assert_eq!(w.status(&auth, false).await["pro"], false);
+    // A real checkout still works beside them.
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    w.paid_hooks(&txn, &sub, "real").await;
+    assert_eq!(w.gate(&auth).await, 200);
+}
+
+#[tokio::test]
+async fn restore_only_takes_subscriptions_on_prices_the_relay_made_for_its_own_product() {
+    let w = world().await;
+    let new = w.install().await;
+    let hash = email_hash(EMAIL_KEY, EMAIL);
+    let custom = json!({ "product": "ferrocast-pro", "plan": "monthly", "email_hash": hash });
+    let other = w.pdl.add_price_raw("pro_01otherproduct00000000000", "month", 1, "USD", 100);
+    let old = w.pdl.add_price("month", "USD", 100);
+    for price in [other, old] {
+        let sub = w.pdl.forge_subscription(&price, custom.clone(), 30);
+        let (s, v) =
+            w.post("/v1/pro/restore", Some(&new), Some(json!({ "subscription_id": sub, "email": EMAIL }))).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "{v}");
+        assert!(w.st.db.pro_sub(&sub).unwrap().is_none());
+    }
+    assert_eq!(w.gate(&new).await, 402);
+}
+
+// #3: a refund must end Pro even when the payment was never recorded.
+#[tokio::test]
+async fn a_refund_ends_pro_even_when_the_payment_event_never_arrived() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    // Only subscription.created arrives; transaction.completed is lost.
+    let (s, _) = w.hook("evt_only_sub", "subscription.created", w.pdl.subscription(&sub).unwrap(), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(w.gate(&auth).await, 200);
+    let adj = w.pdl.add_adjustment(&txn, "refund", "approved", "full", 1_300);
+    let (s, v) = w.hook("evt_refund", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.gate(&auth).await, 402, "the refund ended Pro");
+    assert!(w.sub(&sub).refunded_at.is_some());
+    assert_eq!(w.pdl.subscription(&sub).unwrap()["status"], "canceled", "and it can't charge again");
+}
+
+#[tokio::test]
+async fn a_refund_of_a_payment_the_relay_has_no_row_for_is_still_followed_up() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    let txn = paddle_txn_of(&w, &sub);
+    // Whatever lost it (a restore, a rebuilt table): the payment row isn't there.
+    w.st.db.c().execute("DELETE FROM pro_payments WHERE payment_id = ?1", [&txn]).unwrap();
+    assert_eq!(w.st.db.pro_payment(&txn).unwrap(), None);
+    let adj = w.pdl.add_adjustment(&txn, "chargeback", "approved", "full", 1_300);
+    let (s, v) = w.hook("evt_cb2", "adjustment.created", json!({ "id": adj, "transaction_id": txn }), None).await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.gate(&auth).await, 402);
+    // Another product's transaction on the same Paddle account is still none of our business.
+    let before = w.pdl.requests().len();
+    let (_, v) =
+        w.hook("evt_cb3", "adjustment.created", json!({ "id": "adj_01z", "transaction_id": "txn_01nope" }), None).await;
+    assert_eq!(v["status"], "ignored");
+    assert!(w.pdl.requests().len() <= before + 1, "at most one look at the transaction");
+}
+
+// #4: the desktop and the website must see each other's unpaid checkout, in either order.
+#[tokio::test]
+async fn a_desktop_checkout_is_settled_or_replaced_when_the_website_starts_one() {
+    let w = world().await;
+    let auth = w.install().await;
+    let acct = sign_in(&w, &auth, "buyer@example.com");
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let first = v["transaction_id"].as_str().unwrap().to_string();
+    // The website, same person, starts another.
+    let peer: std::net::SocketAddr = "127.0.0.1:5556".parse().unwrap();
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let owner = Owner::Account { id: acct.clone(), email: "buyer@example.com".into() };
+    let r =
+        checkout_as(&w.st, owner, peer, &h, json!({ "plan": "monthly", "gateway": "paddle" }).to_string().as_bytes())
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(
+        w.st.db.paddle_checkout(&first).unwrap().unwrap().status,
+        "abandoned",
+        "the old link is no longer payable"
+    );
+    let open: Vec<_> = [("install", install_id(&auth).to_string()), ("account", acct.clone())]
+        .iter()
+        .flat_map(|(k, o)| w.st.db.open_paddle_checkouts(&[(k.to_string(), o.clone())]).unwrap())
+        .collect();
+    assert_eq!(open.len(), 1, "exactly one payable checkout for one person");
+    // A second PC signed in to the same account sees the same one.
+    let second_pc = w.install().await;
+    sign_in(&w, &second_pc, "buyer@example.com");
+    let (s, v) = w.checkout(&second_pc, "yearly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let open: Vec<_> = [("install", install_id(&auth).to_string()), ("account", acct.clone())]
+        .iter()
+        .flat_map(|(k, o)| w.st.db.open_paddle_checkouts(&[(k.to_string(), o.clone())]).unwrap())
+        .collect();
+    assert_eq!(open.len(), 0, "the other PC's earlier checkouts were replaced");
+    let n: i64 =
+        w.st.db
+            .c()
+            .query_row("SELECT COUNT(*) FROM paddle_checkouts WHERE status = 'ready'", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(n, 1);
+}
+
+// #5: no free Pro for a subscription Paddle never billed.
+#[tokio::test]
+async fn a_subscription_paddle_never_billed_gives_no_pro_even_while_past_due() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    w.pdl.unbill(&sub);
+    w.pdl.past_due(&sub, Some(30));
+    let (s, _) = w.hook("evt_unbilled", "subscription.created", w.pdl.subscription(&sub).unwrap(), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(w.gate(&auth).await, 402, "three days of grace on nothing paid is free Pro");
+    assert_eq!(w.status(&auth, false).await["pro"], false);
+}
+
+// #7: the buyer switches plan in Paddle's portal before a delayed payment event is handled.
+#[tokio::test]
+async fn a_plan_switch_before_the_payment_event_doesnt_drop_the_payment() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    w.pdl.switch_price(&sub, w.st.paddle_cfg.price_yearly.as_deref().unwrap());
+    let (s, v) = w
+        .hook(
+            "evt_late",
+            "transaction.completed",
+            json!({ "id": txn, "status": "completed", "subscription_id": sub }),
+            None,
+        )
+        .await;
+    assert_eq!((s, v["status"].as_str()), (200, Some("ok")), "{v}");
+    assert_eq!(w.st.db.pro_payment(&txn).unwrap().unwrap().1, 1_300, "the payment is kept");
+    assert_eq!(w.gate(&auth).await, 200);
+    assert_eq!(w.sub(&sub).plan, "yearly", "and the plan is the one Paddle bills now");
+}
+
+// #8: a late event for an old subscription must not take the install back from its newer one.
+#[tokio::test]
+async fn a_late_event_for_an_old_subscription_doesnt_take_the_install_back() {
+    let w = world().await;
+    let (auth, old) = w.paddle_pro("monthly").await;
+    w.pdl.cancel_now(&old);
+    w.hook("evt_old_cancel", "subscription.canceled", w.pdl.subscription(&old).unwrap(), None).await;
+    assert_eq!(w.gate(&auth).await, 402);
+    let newer = w.paddle_buy(&auth, "yearly").await;
+    assert_eq!(w.st.db.pro_sub_for_install(install_id(&auth)).unwrap().unwrap().id, newer);
+    // Paddle re-sends / the daily re-check re-reads the old one.
+    w.hook("evt_old_again", "subscription.updated", w.pdl.subscription(&old).unwrap(), None).await;
+    super::paddle_flow::refresh(&w.st, &old).await.unwrap();
+    assert_eq!(w.st.db.pro_sub_for_install(install_id(&auth)).unwrap().unwrap().id, newer, "still the newer one");
+    assert_eq!(w.gate(&auth).await, 200);
+}
+
+// #9: a price id is only good for the plan, currency and amount it was checked for.
+#[tokio::test]
+async fn one_price_id_set_for_both_plans_is_refused_for_the_wrong_one() {
+    let (rzp, pdl) = (FakeRazorpay::start().await, FakePaddle::start().await);
+    let mut cfg = pdl_cfg(&pdl);
+    cfg.price_yearly = cfg.price_monthly.clone(); // a typo in PADDLE_PRICE_YEARLY
+    let w = spawn(rzp.clone(), pdl, rzp_cfg(&rzp, true), cfg).await;
+    let auth = w.install().await;
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let a2 = w.install().await;
+    let (s, v) = w.checkout(&a2, "yearly", Some("paddle")).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (503, Some("billing_misconfigured")),
+        "billed monthly for a yearly plan: {v}"
+    );
+}
+
+// #10: an archived Paddle customer must not block checkout for good.
+#[tokio::test]
+async fn a_returning_buyer_whose_paddle_customer_is_archived_can_still_pay() {
+    let w = world().await;
+    w.pdl.add_customer(EMAIL);
+    let id = w.pdl.archive_customer(EMAIL);
+    let auth = w.install().await;
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(w.pdl.customer(&id).unwrap()["status"], "active", "unarchived so a transaction can use it");
+}
+
+// #11: Paddle's transactions never go to Razorpay's refund check.
+#[tokio::test]
+async fn the_daily_refund_check_keeps_each_gateways_payments_to_itself() {
+    let w = world().await;
+    let (_auth, _sub) = w.paddle_pro("monthly").await;
+    let before = w.rzp.requests().len();
+    reconcile(&w.st).await;
+    let paths: Vec<String> = w.rzp.requests().into_iter().skip(before).map(|r| r.1).collect();
+    assert!(paths.iter().all(|p| !p.contains("txn_")), "{paths:?}");
+}
+
+/// The relay's database forgets a subscription (it was rebuilt).
+fn forget(w: &W, sub: &str) {
+    w.st.db.c().execute("PRAGMA foreign_keys = OFF", []).unwrap();
+    for t in ["pro_installs", "pro_install_subs", "pro_payments", "pro_sub_prices", "account_subs"] {
+        w.st.db.c().execute(&format!("DELETE FROM {t} WHERE sub_id = ?1"), [sub]).unwrap();
+    }
+    w.st.db.c().execute("DELETE FROM pro_subs WHERE id = ?1", [sub]).unwrap();
+}
+
+// #12: Razorpay being down must not stop a Paddle restore.
+#[tokio::test]
+async fn a_razorpay_outage_doesnt_stop_a_paddle_restore() {
+    let w = world().await;
+    let (_a, sub) = w.paddle_pro("monthly").await;
+    forget(&w, &sub);
+    let new = w.install().await;
+    w.rzp.fail_all(Some(500));
+    let (s, v) = w.post("/v1/pro/restore", Some(&new), Some(json!({ "subscription_id": sub, "email": EMAIL }))).await;
+    assert_eq!((s, v["pro"].clone()), (200, json!(true)), "{v}");
+    // With both down, the answer is 502 (try again), never a made-up "not found".
+    forget(&w, &sub);
+    let other = w.install().await;
+    w.pdl.fail_all(Some(500));
+    let (s, v) = w.post("/v1/pro/restore", Some(&other), Some(json!({ "subscription_id": sub, "email": EMAIL }))).await;
+    assert_eq!(s, 502, "{v}");
+}
+
+// #13: a failing payment must not trap the buyer: cancel it at once; and never echo Paddle's text.
+#[tokio::test]
+async fn a_past_due_subscription_can_be_cancelled_and_paddles_words_stay_out_of_the_answer() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    w.pdl.past_due(&sub, None);
+    w.hook("evt_pd", "subscription.past_due", w.pdl.subscription(&sub).unwrap(), None).await;
+    let (s, v) = w.post("/v1/pro/cancel", Some(&auth), None).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(w.pdl.subscription(&sub).unwrap()["status"], "canceled");
+    // Paddle refusing for another reason: a 409 that says nothing from Paddle's own text.
+    let (a2, sub2) = w.paddle_pro("monthly").await;
+    w.pdl.cancel_now(&sub2);
+    let (s, v) = w.post("/v1/pro/cancel", Some(&a2), None).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (409, Some("not_cancellable")), "{v}");
+    let text = v.to_string();
+    assert!(!text.contains("Paddle said") && !text.contains("already canceled"), "{text}");
+}
+
+// #1: an unverified email must never open somebody else's Paddle customer portal.
+#[tokio::test]
+async fn an_unverified_email_never_opens_somebody_elses_paddle_customer_portal() {
+    let w = world().await;
+    // The victim is already a Paddle customer with an address, invoices and a subscription.
+    let victim = w.pdl.add_customer("victim@example.com");
+    // The attacker pays for their own subscription but types the victim's email.
+    let attacker = w.install().await;
+    let body = json!({ "plan": "monthly", "email": "victim@example.com", "gateway": "paddle" });
+    let (s, v) = w.post("/v1/pro/checkout", Some(&attacker), Some(body)).await;
+    assert_eq!(s, 201, "{v}");
+    let txn = v["transaction_id"].as_str().unwrap().to_string();
+    let sub = w.pdl.pay(&txn, 30);
+    w.paid_hooks(&txn, &sub, "atk").await;
+    assert_eq!(w.sub(&sub).customer_id.as_deref(), Some(victim.as_str()), "Paddle files it under the victim");
+    let portals = w.pdl.count("POST", "/customers/");
+    let (s, v) = w.post("/v1/pro/manage-link", Some(&attacker), None).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(w.pdl.count("POST", "/customers/"), portals, "no portal session of the victim's customer is made");
+    let text = v.to_string();
+    assert!(!text.contains(&victim) && !text.contains("cpl_01fake"), "{text}");
+    // What the buyer gets is only this subscription's own management links.
+    assert!(v["url"].as_str().unwrap().contains("paddle.com"), "{v}");
+    assert!(v["urls"]["overview"].is_null());
+    // The attacker can't read the victim's subscription ids either: restore needs the victim's
+    // email hash, which is the victim's.
+}
+
+#[tokio::test]
+async fn a_signed_in_buyer_with_the_same_verified_email_gets_the_full_portal() {
+    let w = world().await;
+    let auth = w.install().await;
+    sign_in(&w, &auth, EMAIL);
+    let sub = w.paddle_buy(&auth, "monthly").await;
+    let portals = w.pdl.count("POST", "/customers/");
+    let (s, v) = w.post("/v1/pro/manage-link", Some(&auth), None).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(w.pdl.count("POST", "/customers/"), portals + 1);
+    assert_eq!(v["urls"]["overview"], v["url"]);
+    assert!(v["urls"]["cancel"].as_str().unwrap().ends_with(&sub));
 }
