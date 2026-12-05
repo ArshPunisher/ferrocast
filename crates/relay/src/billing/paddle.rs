@@ -388,7 +388,7 @@ impl Paddle {
     /// The transactions of one subscription, oldest first: the first is the one that made it.
     pub async fn subscription_transactions(&self, sub: &str) -> Result<Vec<Value>, PaddleError> {
         let sub = path_id(sub, "sub_")?;
-        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "30")];
+        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "200")];
         let v = self.call(reqwest::Method::GET, "/transactions", &q, None).await?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }

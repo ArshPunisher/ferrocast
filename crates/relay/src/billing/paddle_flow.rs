@@ -28,6 +28,16 @@ use crate::{ApiError, AppState, now_ms};
 /// Checkouts waiting to be paid are re-read daily for this long after they were made.
 pub const CHECKOUT_RECHECK_MS: i64 = 48 * 3_600_000;
 
+/// A waiting checkout older than this that Paddle can't or won't cancel (a failed card or 3-D
+/// Secure leaves the transaction in a state Paddle won't cancel, or Paddle was switched off) stops
+/// blocking its owner: it is let go here, after one last look. It stays findable by its
+/// transaction id, so a payment made on it later still becomes the owner's subscription.
+pub const CHECKOUT_STALE_MS: i64 = CHECKOUT_RECHECK_MS;
+
+/// A paid checkout whose payment row is missing is looked for this long (the payment event may be
+/// lost for good, and Paddle's retries are long over).
+const PAYMENT_RECHECK_MS: i64 = 90 * 86_400_000;
+
 // ── Client and errors ────────────────────────────────────────────────────────────────
 
 fn unavailable() -> ApiError {
@@ -195,12 +205,21 @@ pub(crate) async fn checkout(
     // The transaction as Paddle made it: this price, charging exactly the quote (the price may have
     // been edited since it was read).
     let price = v.pointer("/items/0/price").cloned().unwrap_or(Value::Null);
+    // The billing cycle and the product too: the price can be edited between the read above and
+    // the transaction (a yearly price turned monthly would charge the quote for the wrong term).
+    let same_product = price["product_id"].as_str().is_none_or(|p| st.paddle_cfg.product_id.as_deref() == Some(p));
     if !paddle::is_id(txn, "txn_")
         || price["id"].as_str() != Some(price_id.as_str())
         || !paddle::charges_exactly(&price, quote.amount, "USD")
+        || paddle::price_plan(&price) != Some(plan)
+        || !same_product
         || !matches!(status, "draft" | "ready")
     {
         tracing::error!(%txn, "Paddle made a transaction that doesn't match the request");
+        if paddle::is_id(txn, "txn_") {
+            // Nobody has its link, but don't leave a payable transaction behind.
+            let _ = pdl.cancel_transaction(txn).await;
+        }
         return Err(gone("a transaction"));
     }
     let Some(link) = link else {
@@ -282,13 +301,26 @@ enum FirstTxn {
     Unknown,
 }
 
+/// The first paid transaction of a subscription decides whose it is. It is the relay's when the
+/// relay made it: it is one of `paddle_checkouts`, or (after the table was lost) Paddle says it
+/// was made through the API. Only that first one counts: a later transaction can't vouch for a
+/// subscription that a buyer made with Paddle.js.
 async fn first_txn(st: &AppState, sub_id: &str) -> Result<FirstTxn, ApiError> {
-    let list = client(st)?.subscription_transactions(sub_id).await.map_err(|e| upstream(&e))?;
-    let paid = |t: &&Value| matches!(t["status"].as_str(), Some("completed" | "paid"));
-    if let Some(t) = list.iter().filter(paid).find(|t| t["origin"].as_str() == Some("api")) {
-        return Ok(FirstTxn::Ours(t.clone()));
-    }
-    Ok(if list.iter().any(|t| paid(&t)) { FirstTxn::NotOurs } else { FirstTxn::Unknown })
+    let mut list = client(st)?.subscription_transactions(sub_id).await.map_err(|e| upstream(&e))?;
+    // Paddle's ids sort by time. Don't rely on the order of the answer alone.
+    list.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let Some(first) = list.iter().find(|t| matches!(t["status"].as_str(), Some("completed" | "paid"))) else {
+        return Ok(FirstTxn::Unknown);
+    };
+    let ours_by_table = match first["id"].as_str() {
+        Some(id) => st.db.paddle_checkout(id).map_err(ApiError::db)?.is_some(),
+        None => false,
+    };
+    Ok(if ours_by_table || first["origin"].as_str() == Some("api") {
+        FirstTxn::Ours(first.clone())
+    } else {
+        FirstTxn::NotOurs
+    })
 }
 
 /// Copies Paddle's view of one subscription into the relay: makes the `pro_subs` row when it's
@@ -461,7 +493,12 @@ pub(crate) enum Paid {
 
 /// Re-reads a waiting checkout's transaction; if it was paid, makes the subscription.
 pub(crate) async fn settle_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Paid, ApiError> {
-    let txn = pdl.fetch_transaction(&ck.txn_id).await.map_err(|e| upstream(&e))?;
+    let txn = match pdl.fetch_transaction(&ck.txn_id).await {
+        Ok(t) => t,
+        // Paddle has no such transaction (any more): nothing was paid on it.
+        Err(PaddleError::Refused(404, _)) => return Ok(Paid::No),
+        Err(e) => return Err(upstream(&e)),
+    };
     settle_txn(st, pdl, None, &txn, Some(ck.clone())).await
 }
 
@@ -494,6 +531,8 @@ pub(crate) fn owners_of_install(st: &AppState, install: &str) -> Result<Vec<(Str
     if let Some(a) = st.db.account_for_install(install, now_ms()).map_err(ApiError::db)? {
         v.extend(owners_of_account(st, &a)?);
     }
+    // The install shows up again among the account's PCs, not next to itself.
+    v.sort();
     v.dedup();
     Ok(v)
 }
@@ -508,14 +547,24 @@ pub(crate) fn owners_of_account(st: &AppState, account: &str) -> Result<Vec<(Str
 }
 
 /// An earlier payment link that Paddle hasn't confirmed closed: nothing new is started, because
-/// a second payable link could charge twice.
-fn still_open() -> ApiError {
-    err(
+/// a second payable link could charge twice. `can_finish` is whether paying it still works (the
+/// relay hears of the payment): not while Paddle is switched off here.
+fn still_open(can_finish: bool) -> ApiError {
+    let e = err(
         StatusCode::BAD_GATEWAY,
         "paddle_unavailable",
         "Your earlier payment link couldn't be closed just now, so no new one was started.",
-    )
-    .hint("Finish paying with the earlier link, or try again in a minute. You haven't been charged twice.")
+    );
+    if can_finish {
+        e.hint("Finish paying with the earlier link, or try again in a minute. You haven't been charged twice.")
+    } else {
+        e.hint("Try again later. You haven't been charged twice.")
+    }
+}
+
+/// Has this waiting checkout been open so long that it may be let go (see [`CHECKOUT_STALE_MS`])?
+fn stale(ck: &Checkout) -> bool {
+    ck.created_at < now_ms() - CHECKOUT_STALE_MS
 }
 
 /// What closing an unpaid checkout found out.
@@ -524,12 +573,17 @@ enum Closed {
     Yes,
     /// It was paid after all: the subscription is the owner's now.
     Paid,
+    /// Paddle won't cancel it (a failed payment left it in a state it can't leave) but it hasn't
+    /// been paid, and it has been open past [`CHECKOUT_STALE_MS`]: let go, so the buyer isn't
+    /// locked out for good.
+    Stale,
 }
 
 /// Cancels a waiting checkout's transaction and waits for Paddle to say it is canceled. Paddle
 /// refuses to cancel a transaction that is being paid, so a refusal (or any answer that isn't
 /// "canceled") is followed by reading the transaction again: canceled is closed, completed is a
-/// payment to settle, anything else (or no answer) leaves it payable, and that is an error.
+/// payment to settle, anything else (or no answer) leaves it payable, and that is an error until
+/// it is stale. A payment in flight (`paid`) is never let go.
 async fn close_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Closed, ApiError> {
     let canceled = |v: &Value| v["status"].as_str() == Some("canceled");
     match pdl.cancel_transaction(&ck.txn_id).await {
@@ -538,45 +592,72 @@ async fn close_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Cl
         Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => {}
         Err(e) => {
             tracing::warn!(error = %e.safe(), "couldn't cancel an earlier Paddle checkout");
-            return Err(still_open());
+            return Err(still_open(true));
         }
     }
-    let now = pdl.fetch_transaction(&ck.txn_id).await.map_err(|e| {
-        tracing::warn!(error = %e.safe(), "couldn't read an earlier Paddle checkout");
-        still_open()
-    })?;
+    let now = match pdl.fetch_transaction(&ck.txn_id).await {
+        Ok(t) => t,
+        // Paddle has no such transaction: it can't be paid, so it is closed.
+        Err(PaddleError::Refused(404, _)) => return Ok(Closed::Yes),
+        Err(e) => {
+            tracing::warn!(error = %e.safe(), "couldn't read an earlier Paddle checkout");
+            return Err(still_open(true));
+        }
+    };
     if canceled(&now) {
         return Ok(Closed::Yes);
     }
     if settle_txn(st, pdl, None, &now, Some(ck.clone())).await? == Paid::Yes {
         return Ok(Closed::Paid);
     }
-    Err(still_open())
+    let status = now["status"].as_str().unwrap_or("");
+    if stale(ck) && matches!(status, "draft" | "ready" | "billed" | "past_due") {
+        tracing::warn!(transaction = %ck.txn_id, status, "an old Paddle checkout can't be canceled and wasn't paid; letting it go");
+        return Ok(Closed::Stale);
+    }
+    tracing::warn!(transaction = %ck.txn_id, status, "an earlier Paddle checkout is still open");
+    Err(still_open(true))
 }
 
 /// Checks the owner's waiting Paddle checkouts: any that was paid becomes a subscription
 /// (`Paid::Yes`); with `abandon`, the others are canceled at Paddle and, once Paddle confirms,
 /// marked abandoned (a newer checkout replaces them). A checkout that can't be confirmed closed
 /// (Paddle unreachable or switched off, a cancel refused) is an error: starting a second
-/// payment while the first may still be paid could charge twice.
+/// payment while the first may still be paid could charge twice. Only one that has been open past
+/// [`CHECKOUT_STALE_MS`] is let go without that confirmation, so a stuck checkout is never a
+/// permanent lock-out.
 pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], abandon: bool) -> Result<Paid, ApiError> {
     let rows = st.db.open_paddle_checkouts(owners).map_err(ApiError::db)?;
     if rows.is_empty() {
         return Ok(Paid::No);
     }
     let Ok(pdl) = client(st) else {
-        // Paddle was switched off since, but the earlier link still points at a transaction
-        // that may be payable: only a status check (no `abandon`) can carry on without it.
-        return if abandon { Err(still_open()) } else { Ok(Paid::No) };
+        // Paddle was switched off since: the earlier link may still be payable and can't be asked.
+        // Only a status check (no `abandon`) can carry on without it; a stale one is let go.
+        if !abandon {
+            return Ok(Paid::No);
+        }
+        for r in &rows {
+            if !stale(r) {
+                return Err(still_open(false));
+            }
+            tracing::warn!(transaction = %r.txn_id, "Paddle is switched off and an old checkout can't be asked; letting it go");
+            st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
+        }
+        return Ok(Paid::No);
     };
+    // Every waiting checkout is read first: a paid one is the owner's subscription, and a stuck
+    // earlier one must not hide it.
     for r in &rows {
         if settle_checkout(st, pdl, r).await? == Paid::Yes {
             return Ok(Paid::Yes);
         }
-        if abandon {
+    }
+    if abandon {
+        for r in &rows {
             match close_checkout(st, pdl, r).await? {
                 Closed::Paid => return Ok(Paid::Yes),
-                Closed::Yes => {
+                Closed::Yes | Closed::Stale => {
                     st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
                 }
             }
@@ -700,12 +781,9 @@ pub(crate) async fn restore(st: &AppState, install: &str, id: &str, hash: &str) 
     let made = &first["custom_data"];
     let product_ok =
         !view.product_id.is_empty() && st.paddle_cfg.product_id.as_deref() == Some(view.product_id.as_str());
-    // The price it sits on: one the relay knows, or the very one the relay's own transaction used
-    // (the relay's price cache is gone after a rebuild, but Paddle's record of the sale isn't).
-    let sold_price = first.pointer("/items/0/price/id").and_then(Value::as_str);
-    let price_ok =
-        ours(st, &view.product_id, &view.price_id) || (product_ok && sold_price == Some(view.price_id.as_str()));
-    if !price_ok
+    // Whatever price it sits on now (it may have been switched since, to one the relay's lost cache
+    // no longer knows), it is on Pro's product, and the relay made the transaction that started it.
+    if !product_ok
         || made["product"].as_str() != Some(PRODUCT)
         || !bool::from(str_of(made, "email_hash").as_bytes().ct_eq(hash.as_bytes()))
     {
@@ -967,6 +1045,23 @@ async fn payment_of(st: &AppState, pdl: &Paddle, txn: &str) -> Result<Option<(St
     Ok(Some((sub_id.to_string(), amount)))
 }
 
+/// Cancels a refunded subscription at Paddle now, and keeps what Paddle says. Access already ended
+/// with the refund; this is about Paddle never charging again.
+async fn stop_refunded(st: &AppState, pdl: &Paddle, sub_id: &str) -> Result<(), ApiError> {
+    let read = match pdl.cancel_subscription(sub_id, true).await {
+        Ok(v) => Ok(v),
+        Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => pdl.fetch_subscription(sub_id).await,
+        Err(e) => Err(e),
+    };
+    let v = read.map_err(|e| upstream(&e))?;
+    let view = paddle::sub_view(&v).ok_or_else(|| gone("a subscription"))?;
+    st.db.refund_pro_sub(None, sub_id, Some(&view.synced)).map_err(ApiError::db)?;
+    if access::OPEN.contains(&view.synced.status.as_str()) {
+        return Err(err(StatusCode::BAD_GATEWAY, "paddle_unavailable", "Paddle hasn't stopped this subscription yet."));
+    }
+    Ok(())
+}
+
 // ── The daily safety net ─────────────────────────────────────────────────────────────
 
 /// Paddle's part of [`super::reconcile`]: open subscriptions, recent payments' adjustments, and
@@ -986,10 +1081,35 @@ pub(crate) async fn reconcile(st: &AppState, ids: &[String]) {
     // Waiting checkouts, and paid ones whose payment was never recorded.
     let since = now_ms() - CHECKOUT_RECHECK_MS;
     let mut checkouts = st.db.ready_paddle_checkouts_since(since).unwrap_or_default();
-    checkouts.extend(st.db.paid_paddle_checkouts_without_payment(since).unwrap_or_default());
+    checkouts.extend(st.db.paid_paddle_checkouts_without_payment(now_ms() - PAYMENT_RECHECK_MS).unwrap_or_default());
     for ck in checkouts {
         if let Err(e) = settle_checkout(st, pdl, &ck).await {
             tracing::warn!(transaction = %ck.txn_id, ?e, "daily checkout re-check failed (Paddle)");
+        }
+    }
+    // Checkouts open past the stale limit: paid ones become subscriptions, the rest are closed (or
+    // let go when Paddle won't cancel them), so none can lock its owner out for good.
+    for ck in st.db.stale_ready_paddle_checkouts(now_ms() - CHECKOUT_STALE_MS).unwrap_or_default() {
+        let outcome = match settle_checkout(st, pdl, &ck).await {
+            Ok(Paid::Yes) => continue,
+            Ok(Paid::No) => close_checkout(st, pdl, &ck).await,
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(Closed::Yes | Closed::Stale) => {
+                if let Err(e) = st.db.abandon_paddle_checkout(&ck.txn_id) {
+                    tracing::warn!(transaction = %ck.txn_id, ?e, "couldn't mark an old Paddle checkout abandoned");
+                }
+            }
+            Ok(Closed::Paid) => {}
+            Err(e) => tracing::warn!(transaction = %ck.txn_id, ?e, "daily old-checkout re-check failed (Paddle)"),
+        }
+    }
+    // A refunded subscription that Paddle may still renew (the cancel failed, and Paddle's retries
+    // of the refund event are over): try again, whatever the age of the payment.
+    for id in st.db.refunded_open_paddle_subs().unwrap_or_default() {
+        if let Err(e) = stop_refunded(st, pdl, &id).await {
+            tracing::warn!(subscription = %id, ?e, "daily re-check of a refunded subscription failed (Paddle)");
         }
     }
 }

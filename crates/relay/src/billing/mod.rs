@@ -611,14 +611,22 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
         if s.status == "created" && s.gateway == store::GATEWAY_RAZORPAY && !comp::is_comp(&s.id) {
             let Ok(rzp) = client(st) else {
                 // Removing the credentials doesn't close the checkout at Razorpay: it may still be
-                // paid. Refuse until it can be asked.
+                // paid, and the relay can't hear of it. Refuse until it can be asked, but not for
+                // good: one nobody could check for a long time is let go here (reversible: if it
+                // is paid after all, Razorpay's own event or the daily re-check makes it Pro again).
+                if s.synced_at < now_ms() - paddle_flow::CHECKOUT_STALE_MS {
+                    tracing::warn!(subscription = %s.id, "Razorpay isn't set up and an old unpaid checkout can't be asked; letting it go");
+                    let gone = Synced { status: "cancelled".into(), current_end: None, cancel_at_end: None };
+                    st.db.sync_pro_sub(None, &s.id, &gone).map_err(ApiError::db)?;
+                    continue;
+                }
                 tracing::warn!(subscription = %s.id, "an unpaid Razorpay checkout can't be checked: Razorpay isn't set up");
                 return Err(err(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "billing_unavailable",
                     "An earlier rupee payment link is still open and can't be checked right now.",
                 )
-                .hint("Finish paying with it, or try again later. Nothing new was started."));
+                .hint("Try again later. Nothing new was started, and please don't pay the earlier link until then."));
             };
             // Ask Razorpay first: it may have been paid a moment ago (then it's this
             // install's subscription, never cancelled here).

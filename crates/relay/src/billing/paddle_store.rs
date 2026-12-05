@@ -144,6 +144,29 @@ impl Db {
         rows.collect()
     }
 
+    /// Waiting checkouts made before `before` (ms): too old for the daily re-check above, and
+    /// still not paid or closed.
+    pub fn stale_ready_paddle_checkouts(&self, before: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts WHERE status = 'ready' AND created_at < ?1 ORDER BY created_at"
+        ))?;
+        let rows = q.query_map([before], checkout)?;
+        rows.collect()
+    }
+
+    /// Paddle subscriptions that were fully refunded but are still open in the relay's copy of
+    /// Paddle's status: Paddle may still renew (charge) them.
+    pub fn refunded_open_paddle_subs(&self) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT id FROM pro_subs WHERE gateway = 'paddle' AND refunded_at IS NOT NULL
+               AND status IN ('created', 'authenticated', 'active', 'pending', 'past_due', 'halted', 'paused')",
+        )?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
     /// Checkouts made since `since` (ms) that became a subscription but whose payment was never
     /// recorded (its payment event was lost), for the daily re-check.
     pub fn paid_paddle_checkouts_without_payment(&self, since: i64) -> rusqlite::Result<Vec<Checkout>> {
