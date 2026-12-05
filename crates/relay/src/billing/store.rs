@@ -32,9 +32,23 @@ INSERT OR IGNORE INTO pro_install_subs(install_id, sub_id, linked_at) SELECT ins
 /// older relay ignores the new columns and tables, and every existing query names its columns.
 /// Existing rows are Razorpay's (`gateway` defaults to it) except test grants (`comp_…`).
 ///
-/// Rolling back to a relay from before this migration is safe for Razorpay's rows. USD price
-/// rows in `pro_prices` (written from the Control Center) would be read by an old relay as
-/// INR ones, so delete those first if you roll back after setting a USD price.
+/// Rolling back to a relay from before this migration is safe for Razorpay's rows once
+/// [`ROLLBACK_PADDLE_SQL`] has been run first. An old relay doesn't read the new columns, so:
+/// - USD rows in `pro_prices` would be read as INR list prices;
+/// - a sale for USD only (`currencies` without INR) still stores its percentage in
+///   `pro_sales.discounts`, and the old relay would apply that percentage to INR checkouts.
+///
+/// The SQL deletes the USD price rows and stops (never deletes, so history stays) every sale that
+/// doesn't cover INR. Sales that cover INR, alone or with USD, keep running in rupees; their
+/// dollar-only settings (`prices_by_currency`) are simply not read.
+// Run by hand on the server (and by the test that keeps it correct), never by the relay itself.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ROLLBACK_PADDLE_SQL: &str = r#"
+DELETE FROM pro_prices WHERE currency <> 'INR';
+UPDATE pro_sales SET stopped_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, updated_by = 'rollback'
+ WHERE stopped_at IS NULL AND currencies NOT LIKE '%"INR"%';
+"#;
+
 pub(crate) const SCHEMA_PADDLE: &str = r#"
 ALTER TABLE pro_subs ADD COLUMN gateway TEXT NOT NULL DEFAULT 'razorpay';
 ALTER TABLE pro_subs ADD COLUMN customer_id TEXT;

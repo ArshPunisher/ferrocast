@@ -327,6 +327,32 @@ fn sale(id: &str, currencies: &[&str], monthly_pct: i64) -> pricing::SaleRow {
     }
 }
 
+// The documented rollback (store.rs) keeps rupee sales and prices and removes everything an old
+// relay would read as rupees by mistake: USD list prices and USD-only sales.
+#[test]
+fn the_rollback_sql_keeps_rupee_sales_and_stops_dollar_only_ones() {
+    let (_d, db) = db();
+    let now = now_ms();
+    db.put_sale(&sale("sale_inr", &["INR"], 30)).unwrap();
+    db.put_sale(&sale("sale_both", &["INR", "USD"], 20)).unwrap();
+    let mut usd_only = sale("sale_usd", &["USD"], 50);
+    usd_only.starts_at = now - 500; // the newest: the one an old relay would pick
+    db.put_sale(&usd_only).unwrap();
+    db.set_price_in(Plan::Monthly, "USD", 1_500, "o@x.co", now).unwrap();
+    db.set_price(Plan::Monthly, 24_900, "o@x.co", now).unwrap();
+    assert_eq!(db.live_sale(now).unwrap().unwrap().id, "sale_usd", "before: it would drive rupee prices");
+    db.c().execute_batch(store::ROLLBACK_PADDLE_SQL).unwrap();
+    let live = db.live_sale(now).unwrap().unwrap();
+    assert_ne!(live.id, "sale_usd", "the dollar-only sale no longer applies to anything");
+    assert!(db.sale("sale_usd").unwrap().unwrap().stopped_at.is_some(), "stopped, not deleted");
+    assert!(db.sale("sale_inr").unwrap().unwrap().stopped_at.is_none());
+    assert!(db.sale("sale_both").unwrap().unwrap().stopped_at.is_none(), "a sale that covers rupees stays");
+    assert_eq!(db.list_price_in(Plan::Monthly, "INR").unwrap().0, 24_900, "the rupee price stays");
+    assert_eq!(db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_300, "the dollar price row is gone");
+    let n: i64 = db.c().query_row("SELECT COUNT(*) FROM pro_prices WHERE currency <> 'INR'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
 #[test]
 fn usd_prices_default_to_13_and_129_and_never_touch_the_rupee_ones() {
     let (_d, db) = db();
