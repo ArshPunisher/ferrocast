@@ -115,7 +115,9 @@ One subscriber (`sub_…` or `comp_…`). 404 `not_found` if unknown.
 
 Paid subscriptions only (grants are under `/grants`), newest first, at most 500. Without
 `status`, unpaid checkouts (`created`) are left out. `status` must be one of Razorpay's:
-`created authenticated active pending halted paused cancelled completed expired` (else 400).
+`created authenticated active pending halted paused cancelled completed expired past_due` (else 400). `past_due` is Paddle's failed renewal (Pro keeps the 3-day grace after the last paid period).
+
+**Known gap (Session 2):** the subscription rows and `/stats` don't show `gateway` or `currency` yet (stored as `pro_subs.gateway` `razorpay`|`paddle`|`comp`, `pro_subs.currency` `INR`|`USD`). Paddle subscriptions count in `pro.active`, `monthly`, `yearly` and `cancelling`, and `mrr_paise` prices every active subscription at the rupee plan price, so do not read MRR as rupees once Paddle is live. Grant, revoke and refund actions are not wired to Paddle; refund Paddle payments in Paddle's dashboard (the relay picks the adjustment up by webhook).
 
 ```json
 [
@@ -130,7 +132,7 @@ Paid subscriptions only (grants are under `/grants`), newest first, at most 500.
 ### `GET /admin/v1/payments?days=30&refunded_only=false`
 
 Charges in the last `days` (1..3650) with their refunds. Same shape as TransformX's payments
-page (`Payments`). `refunded` = processed refunds (paise); `pending_refunds` = count.
+page (`Payments`). `gateway` is `razorpay` or `paddle`; `currency` is `INR` (amounts in paise) or `USD` (cents); `refunded` = processed refunds in the payment's currency; `pending_refunds` = count. `totals` has one entry per currency, never mixed. A Paddle `amount` is the gross paid (tax included).
 
 ```json
 {
