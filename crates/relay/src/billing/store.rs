@@ -42,15 +42,18 @@ INSERT OR IGNORE INTO pro_install_subs(install_id, sub_id, linked_at) SELECT ins
 /// hold `gateway = 'paddle'` rows, which an old relay would read as Razorpay's and look up at
 /// Razorpay by their `sub_…` and `txn_…` ids. Roll forward instead.
 ///
+/// The two statements run in one transaction, so a failure in the second leaves the first undone.
 /// The SQL deletes the USD price rows and stops (never deletes, so history stays) every sale that
 /// doesn't cover INR. Sales that cover INR, alone or with USD, keep running in rupees; their
 /// dollar-only settings (`prices_by_currency`) are simply not read.
 // Run by hand on the server (and by the test that keeps it correct), never by the relay itself.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const ROLLBACK_PADDLE_SQL: &str = r#"
+BEGIN IMMEDIATE;
 DELETE FROM pro_prices WHERE currency <> 'INR';
 UPDATE pro_sales SET stopped_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, updated_by = 'rollback'
  WHERE stopped_at IS NULL AND currencies NOT LIKE '%"INR"%';
+COMMIT;
 "#;
 
 pub(crate) const SCHEMA_PADDLE: &str = r#"

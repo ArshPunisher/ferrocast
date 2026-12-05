@@ -86,8 +86,9 @@ impl PaddleConfig {
         }
     }
 
-    /// Why Paddle stays off, if it does (for the start-up log; never a secret).
-    pub fn problem(&self) -> Option<&'static str> {
+    /// Why Paddle can't be asked anything, if so: the settings the API client needs. A bad
+    /// checkout page address is not among them (see [`PaddleConfig::problem`]).
+    pub fn api_problem(&self) -> Option<&'static str> {
         let Some(mode) = self.mode() else {
             return Some(if self.env.is_some() {
                 "PADDLE_ENV must be sandbox or live"
@@ -112,17 +113,31 @@ impl PaddleConfig {
         if !self.client_token.as_deref().unwrap_or("").starts_with(token_prefix) {
             return Some("PADDLE_CLIENT_TOKEN doesn't match PADDLE_ENV");
         }
-        // A payment page that can't be linked to would only be found out after a buyer's
-        // transaction was made: switch Paddle off instead of advertising it.
+        None
+    }
+
+    /// Why Paddle takes no new checkouts, if so (for the start-up log; never a secret): any
+    /// [`PaddleConfig::api_problem`], or a payment page that can't be linked to, which would only
+    /// be found out after a buyer's transaction was made.
+    pub fn problem(&self) -> Option<&'static str> {
+        if let Some(p) = self.api_problem() {
+            return Some(p);
+        }
         if self.checkout_url.is_some() && self.checkout_link("txn_check").is_none() {
             return Some("PADDLE_CHECKOUT_URL must be an https address (http only for a local sandbox page)");
         }
         None
     }
 
-    /// Whether Paddle can take checkouts.
+    /// Whether Paddle can take new checkouts.
     pub fn ready(&self) -> bool {
         self.problem().is_none()
+    }
+
+    /// Whether the relay can ask Paddle about subscriptions it already has (cancel, refresh,
+    /// restore, the daily check): a bad checkout page address doesn't stop those.
+    pub fn api_ready(&self) -> bool {
+        self.api_problem().is_none()
     }
 
     pub fn api_base(&self) -> String {
@@ -306,6 +321,17 @@ impl Paddle {
         query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value, PaddleError> {
+        Ok(self.call_envelope(method, path, query, body).await?["data"].clone())
+    }
+
+    /// The whole answer (`data` and `meta`), for lists that are paged.
+    async fn call_envelope(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, PaddleError> {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -329,7 +355,32 @@ impl Paddle {
         if v.get("data").is_none() {
             return Err(PaddleError::BadAnswer);
         }
-        Ok(v["data"].clone())
+        Ok(v)
+    }
+
+    /// Every item of a paged list: follows `meta.pagination.next` (a URL carrying the cursor).
+    /// Stops after [`MAX_PAGES`], which no honest transaction comes near.
+    async fn list_all(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>, PaddleError> {
+        let mut out = Vec::new();
+        let mut after = String::new();
+        for _ in 0..MAX_PAGES {
+            let mut q: Vec<(&str, &str)> = query.to_vec();
+            if !after.is_empty() {
+                q.push(("after", after.as_str()));
+            }
+            let v = self.call_envelope(reqwest::Method::GET, path, &q, None).await?;
+            out.extend(v["data"].as_array().cloned().unwrap_or_default());
+            let page = &v["meta"]["pagination"];
+            let next = page["next"]
+                .as_str()
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "after").map(|(_, v)| v.into_owned()));
+            match (page["has_more"].as_bool(), next) {
+                (Some(true), Some(n)) if n != after => after = n,
+                _ => return Ok(out),
+            }
+        }
+        Err(PaddleError::BadAnswer)
     }
 
     pub async fn fetch_price(&self, id: &str) -> Result<Value, PaddleError> {
@@ -420,12 +471,14 @@ impl Paddle {
     /// Every adjustment (refund, credit, chargeback) on a transaction.
     pub async fn transaction_adjustments(&self, txn: &str) -> Result<Vec<Value>, PaddleError> {
         let txn = path_id(txn, "txn_")?;
-        let v = self
-            .call(reqwest::Method::GET, "/adjustments", &[("transaction_id", txn), ("per_page", "30")], None)
-            .await?;
-        Ok(v.as_array().cloned().unwrap_or_default())
+        // 50 is Paddle's page size for adjustments; the rest comes with the cursor. Missing a refund
+        // would make a full refund look partial and leave the subscription renewing.
+        self.list_all("/adjustments", &[("transaction_id", txn), ("per_page", "50")]).await
     }
 }
+
+/// Pages of a list that are read before giving up (50 adjustments each).
+const MAX_PAGES: usize = 40;
 
 /// Ids go into URL paths: only Paddle's own id characters and the expected prefix.
 fn path_id<'a>(id: &'a str, prefix: &str) -> Result<&'a str, PaddleError> {

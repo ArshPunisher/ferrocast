@@ -57,12 +57,19 @@ pub(crate) fn available(st: &AppState) -> bool {
     st.paddle_cfg.ready() && st.billing_cfg.email_key.as_deref().is_some_and(|k| !k.is_empty())
 }
 
+/// Paddle can be asked about subscriptions the relay already keeps: the same, but a bad checkout
+/// page address doesn't count. Cancelling, refreshing, restoring and the daily check use this,
+/// so a mistyped address stops new checkouts and never the people who already pay.
+pub(crate) fn api_available(st: &AppState) -> bool {
+    st.paddle_cfg.api_ready() && st.billing_cfg.email_key.as_deref().is_some_and(|k| !k.is_empty())
+}
+
 pub(crate) fn client(st: &AppState) -> Result<&Paddle, ApiError> {
     st.billing
         .paddle
         .get_or_init(|| {
             let c = &st.paddle_cfg;
-            match (c.ready(), &c.api_key) {
+            match (c.api_ready(), &c.api_key) {
                 (true, Some(key)) => Some(Paddle::new(&c.api_base(), key)),
                 _ => None,
             }
@@ -172,6 +179,10 @@ pub(crate) async fn checkout(
     email: &str,
     code: Option<&Code>,
 ) -> Result<Response, ApiError> {
+    // New links only with a payment page to send the buyer to.
+    if !available(st) {
+        return Err(unavailable());
+    }
     let pdl = client(st)?;
     let now = now_ms();
     let quote = st.db.quote_in(plan, "USD", now, code.map(|(c, pct)| (c.as_str(), *pct))).map_err(ApiError::db)?;
@@ -656,10 +667,20 @@ pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], ab
     };
     // Every waiting checkout is read first: a paid one is the owner's subscription, and a stuck
     // earlier one must not hide it.
+    // One that can't be read doesn't stop the others being read: the error is kept, and given
+    // only if none was paid (nothing is abandoned while one is unknown).
+    let mut unread = None;
     for r in &rows {
-        if settle_checkout(st, pdl, r).await? == Paid::Yes {
-            return Ok(Paid::Yes);
+        match settle_checkout(st, pdl, r).await {
+            Ok(Paid::Yes) => return Ok(Paid::Yes),
+            Ok(Paid::No) => {}
+            Err(e) => {
+                unread.get_or_insert(e);
+            }
         }
+    }
+    if let Some(e) = unread {
+        return Err(e);
     }
     if abandon {
         for r in &rows {

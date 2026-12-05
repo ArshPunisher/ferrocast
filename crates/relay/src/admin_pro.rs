@@ -1065,7 +1065,10 @@ async fn put_price(
     // Stamped now, after the gateway's (possibly slow) answer: a price another admin saved while
     // this request waited is older than this save, so the last write is the one that stands.
     let saved_at = now_ms();
-    let Some(r) = st.db.set_price_if(p, currency, amount, expected, &actor, saved_at).map_err(db)? else {
+    // Only an editor who sent the price they saw is held to it, and to the revision that was in
+    // force when it was checked above: another save and a change back in between still counts.
+    let revision = expected.map(|_| row.as_ref().map(|r| r.id.as_str()));
+    let Some(r) = st.db.set_price_if(p, currency, amount, revision, &actor, saved_at).map_err(db)? else {
         let now_at = st.db.list_price_in(p, currency).map_err(db)?.0;
         return Err(changed(now_at));
     };

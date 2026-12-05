@@ -289,22 +289,24 @@ impl Db {
         self.set_price_if(plan, currency, amount, None, actor, now)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
-    /// [`Db::set_price_in`] only if the price in force still is `expected` (checked in the same
-    /// transaction that saves, so a price saved meanwhile is never overwritten): `Ok(None)` if
-    /// it changed. `expected: None` saves unconditionally.
+    /// [`Db::set_price_in`] only if the price in force still is the revision the editor saw
+    /// (checked in the same transaction that saves, so a price saved meanwhile is never
+    /// overwritten, even one saved and then changed back to the same amount): `Ok(None)` if it
+    /// changed. `expected` is `None` to save unconditionally, `Some(None)` when the default price
+    /// was in force, or `Some(Some(id))` for the saved price [`PriceRow::id`] that was.
     pub fn set_price_if(
         &self,
         plan: Plan,
         currency: &str,
         amount: i64,
-        expected: Option<i64>,
+        expected: Option<Option<&str>>,
         actor: &str,
         now: i64,
     ) -> rusqlite::Result<Option<PriceRow>> {
         let mut c = self.c();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(want) = expected
-            && list_price_on(&tx, plan, currency)?.0 != want
+            && list_price_on(&tx, plan, currency)?.1.as_ref().map(|r| r.id.as_str()) != want
         {
             return Ok(None);
         }

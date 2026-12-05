@@ -353,6 +353,47 @@ fn the_rollback_sql_keeps_rupee_sales_and_stops_dollar_only_ones() {
     assert_eq!(n, 0);
 }
 
+fn new_db() -> (tempfile::TempDir, Db) {
+    db()
+}
+
+// The rollback is all or nothing: if the second statement fails, the first one must not stay done
+// (a shell that hits an error leaves the transaction open and exits, which rolls it back).
+#[test]
+fn the_rollback_sql_is_one_transaction() {
+    let (_d, db) = db();
+    let now = now_ms();
+    db.set_price_in(Plan::Monthly, "USD", 1_500, "o@x.co", now).unwrap();
+    db.c().execute_batch("ALTER TABLE pro_sales RENAME TO pro_sales_gone").unwrap();
+    assert!(db.c().execute_batch(store::ROLLBACK_PADDLE_SQL).is_err(), "the sale statement fails");
+    // What exiting the shell does with a transaction left open.
+    let _ = db.c().execute_batch("ROLLBACK");
+    assert_eq!(db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_500, "the dollar price is still there");
+}
+
+// An editor's save is held to the revision they saw, not only the amount: another save and a change
+// back to the same amount, while the gateway was being asked, must not be overwritten.
+#[test]
+fn a_price_saved_and_changed_back_meanwhile_is_not_overwritten() {
+    let (_d, db) = db();
+    let seen = db.set_price(Plan::Monthly, 24_900, "a@x.co", 10).unwrap();
+    // Another editor saves 29,900 and then goes back to 24,900.
+    db.set_price(Plan::Monthly, 29_900, "b@x.co", 20).unwrap();
+    db.set_price(Plan::Monthly, 24_900, "b@x.co", 30).unwrap();
+    let r = db.set_price_if(Plan::Monthly, "INR", 19_900, Some(Some(seen.id.as_str())), "a@x.co", 40).unwrap();
+    assert!(r.is_none(), "the revision changed, though the amount looks the same");
+    assert_eq!(db.list_price(Plan::Monthly).unwrap().0, 24_900);
+    // With no change in between the save goes through, from a saved price and from the default.
+    let now_rev = db.list_price(Plan::Monthly).unwrap().1.unwrap();
+    let r = db.set_price_if(Plan::Monthly, "INR", 19_900, Some(Some(now_rev.id.as_str())), "a@x.co", 50).unwrap();
+    assert_eq!(r.unwrap().amount, 19_900);
+    let (_d2, fresh) = new_db();
+    let r = fresh.set_price_if(Plan::Monthly, "INR", 19_900, Some(None), "a@x.co", 1).unwrap();
+    assert!(r.is_some(), "the default price was in force and still is");
+    let r = fresh.set_price_if(Plan::Monthly, "INR", 18_900, Some(None), "a@x.co", 2).unwrap();
+    assert!(r.is_none(), "the default is no longer the price in force");
+}
+
 #[test]
 fn usd_prices_default_to_13_and_129_and_never_touch_the_rupee_ones() {
     let (_d, db) = db();
@@ -1125,6 +1166,86 @@ async fn paused_subscriptions_give_no_pro_and_resuming_gives_it_back() {
     assert_eq!(w.gate(&auth).await, 200);
 }
 
+/// The same relay (same database) restarted with another Paddle setting.
+async fn reopen(w: &W, paddle: PaddleConfig) -> W {
+    let db = Db::open(&w._dir.path().join("relay.db")).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let cfg = crate::Config {
+        public_url: base.clone(),
+        tip_url: None,
+        kick_client_id: None,
+        kick_client_secret: None,
+        kick_id_url: base.clone(),
+        kick_api_url: base.clone(),
+    };
+    let st = AppState::new(cfg, db).with_billing(rzp_cfg(&w.rzp, true)).with_paddle(paddle);
+    let app = router(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    W {
+        base,
+        rzp: w.rzp.clone(),
+        pdl: w.pdl.clone(),
+        st,
+        http: reqwest::Client::new(),
+        _dir: tempfile::tempdir().unwrap(),
+    }
+}
+
+// A mistyped checkout page address must stop new Paddle checkouts, not the people who already pay:
+// they can still cancel, refresh, restore and be reconciled, as the API settings are fine.
+#[tokio::test]
+async fn a_bad_checkout_page_address_stops_new_checkouts_but_not_existing_subscribers() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    let bad = reopen(&w, PaddleConfig { checkout_url: Some("http://evil.example/x".into()), ..pdl_cfg(&w.pdl) }).await;
+    assert!(!bad.st.paddle_cfg.ready() && bad.st.paddle_cfg.api_ready());
+    // No new link, and nothing was made at Paddle for it.
+    let before = w.pdl.transaction_ids().len();
+    let other = bad.install().await;
+    let (s, v) = bad.checkout(&other, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (503, Some("paddle_unavailable")), "{v}");
+    assert_eq!(w.pdl.transaction_ids().len(), before, "no transaction was made");
+    // The subscriber cancels through the relay.
+    let (s, v) = bad.post("/v1/pro/cancel", Some(&auth), None).await;
+    assert_eq!((s, v["cancel_at_period_end"].as_bool()), (200, Some(true)), "{v}");
+    assert_eq!(w.pdl.count("POST", &format!("/subscriptions/{sub}/cancel")), 1);
+    // The daily run still reads Paddle: the subscription ended there, and the relay learns of it.
+    w.pdl.set_period(&sub, 30, 0);
+    w.pdl.cancel_now(&sub);
+    assert!(reconcile(&bad.st).await >= 1, "the daily run read the subscription");
+    assert_eq!(bad.sub(&sub).status, "cancelled");
+}
+
+// A waiting checkout that can't be read must not hide a later one that was paid: every waiting
+// checkout is read, and only if none is paid is the error given.
+#[tokio::test]
+async fn a_checkout_that_cant_be_read_doesnt_hide_a_paid_one() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let paid_txn = v["transaction_id"].as_str().unwrap().to_string();
+    let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let stuck_txn = v["transaction_id"].as_str().unwrap().to_string();
+    // The first link (older, so read second) was open in a tab and gets paid; no event arrives.
+    w.st.db.c().execute("UPDATE paddle_checkouts SET status = 'ready' WHERE txn_id = ?1", [&paid_txn]).unwrap();
+    w.pdl.set_transaction_status(&paid_txn, "ready");
+    w.pdl.pay(&paid_txn, 30);
+    w.pdl.fail_reading_transaction(Some(&stuck_txn));
+    assert_eq!(ck_status(&w, &stuck_txn), "ready");
+    let owners = vec![("install".to_string(), install_id(&auth).to_string())];
+    let paid = paddle_flow::clear_pending(&w.st, &owners, false).await;
+    assert!(matches!(paid, Ok(paddle_flow::Paid::Yes)), "the paid one was found despite the other failing");
+    assert_eq!(w.gate(&auth).await, 200);
+    // With nothing paid, the failure is still reported, never hidden as "nothing waiting".
+    let w2 = world().await;
+    let a2 = w2.install().await;
+    let (_, v) = w2.checkout(&a2, "monthly", Some("paddle")).await;
+    w2.pdl.fail_reading_transaction(v["transaction_id"].as_str());
+    let owners = vec![("install".to_string(), install_id(&a2).to_string())];
+    assert!(paddle_flow::clear_pending(&w2.st, &owners, false).await.is_err());
+}
+
 #[tokio::test]
 async fn cancelling_stops_renewal_but_keeps_the_paid_period() {
     let w = world().await;
@@ -1217,6 +1338,128 @@ async fn a_full_refund_or_chargeback_ends_pro_at_once_and_a_partial_one_doesnt()
     let (s, _) = w.hook("evt_cb", "adjustment.created", json!({ "id": cb, "transaction_id": txn3 }), None).await;
     assert_eq!(s, 200);
     assert_eq!(w.gate(&a3).await, 402);
+}
+
+// A payment refunded in many small parts is fully refunded once they add up, however many pages
+// Paddle splits the adjustments over; seeing only the newest page would call it partial and leave
+// the subscription renewing.
+#[tokio::test]
+async fn a_refund_in_more_parts_than_one_page_holds_still_ends_pro() {
+    let w = world().await;
+    let (auth, sub) = w.paddle_pro("monthly").await;
+    let txn = w.pdl.transaction_ids()[0].clone();
+    // 50 refunds of 26 cents make the US$13.00 paid; 20 rejected ones are noise.
+    let mut last = String::new();
+    for _ in 0..50 {
+        last = w.pdl.add_adjustment(&txn, "refund", "approved", "partial", 26);
+    }
+    for _ in 0..20 {
+        w.pdl.add_adjustment(&txn, "refund", "rejected", "partial", 1);
+    }
+    let ev = json!({ "id": last, "transaction_id": txn, "action": "refund", "status": "approved" });
+    let (s, _) = w.hook("evt_many", "adjustment.created", ev, None).await;
+    assert_eq!(s, 200);
+    assert_eq!(w.gate(&auth).await, 402, "fully refunded across several pages");
+    assert!(w.sub(&sub).refunded_at.is_some());
+    assert!(w.pdl.count("GET", "/adjustments") >= 2, "the second page was read");
+}
+
+// The fake answers as Paddle does, or the tests that lean on it prove nothing: lists come newest
+// first unless asked otherwise, 30 transactions a page at most (a larger `per_page` is clamped),
+// with a cursor; a cancel follows Paddle's rules; each failure has the code Paddle gives it.
+#[tokio::test]
+async fn the_fake_paddle_orders_pages_and_refuses_like_paddle() {
+    let w = world().await;
+    let (_auth, sub) = w.paddle_pro("monthly").await;
+    let first = w.pdl.transaction_ids()[0].clone();
+    let mut renewals = Vec::new();
+    for _ in 0..35 {
+        renewals.push(w.pdl.renew(&sub, 30));
+    }
+    let get = |q: String| {
+        let (http, url) = (w.http.clone(), format!("{}/transactions?{q}", w.pdl.base));
+        async move { http.get(url).bearer_auth(fp::API_KEY).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    // The default is newest first: the original checkout is NOT first, and a page holds 30.
+    let v = get(format!("subscription_id={sub}")).await;
+    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 30);
+    assert_eq!(ids[0], renewals[34], "newest first by default");
+    assert_eq!(v["meta"]["pagination"]["has_more"], true);
+    // A larger per_page is clamped, not obeyed.
+    let v = get(format!("subscription_id={sub}&per_page=200")).await;
+    assert_eq!(v["data"].as_array().unwrap().len(), 30);
+    // Oldest first, and the original checkout leads; the cursor reaches the rest.
+    let v = get(format!("subscription_id={sub}&order_by=id[ASC]")).await;
+    assert_eq!(v["data"][0]["id"], first.as_str());
+    let next = v["meta"]["pagination"]["next"].as_str().unwrap().to_string();
+    let after = next.split("after=").nth(1).unwrap().to_string();
+    let v = get(format!("subscription_id={sub}&order_by=id[ASC]&after={after}")).await;
+    assert_eq!(v["data"].as_array().unwrap().len(), 6, "36 transactions: 30 then 6");
+    assert_eq!(v["meta"]["pagination"]["has_more"], false);
+
+    // Cancelling: a draft or ready transaction yes; a payment in flight, a done one, and an
+    // automatically collected past_due one no.
+    let auth = w.install().await;
+    let (_, c) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    let txn = c["transaction_id"].as_str().unwrap().to_string();
+    let patch = |status: &'static str| {
+        let (http, url, txn) = (w.http.clone(), format!("{}/transactions", w.pdl.base), txn.clone());
+        async move {
+            let r = http
+                .patch(format!("{url}/{txn}"))
+                .bearer_auth(fp::API_KEY)
+                .json(&json!({ "status": status }))
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    for status in ["paid", "completed", "past_due"] {
+        w.pdl.set_transaction_status(&txn, status);
+        let (s, v) = patch("canceled").await;
+        assert_eq!((s, v["error"]["code"].as_str()), (409, Some("transaction_immutable")), "{status}: {v}");
+    }
+    w.pdl.set_transaction_status(&txn, "ready");
+    let (s, _) = patch("canceled").await;
+    assert_eq!(s, 200, "a ready transaction can be canceled");
+
+    // Failures carry the code Paddle documents for them, not one shared body.
+    let (c2, c3) = (w.install().await, w.install().await);
+    let _ = (c2, c3);
+    for (code, name) in
+        [(403, "forbidden"), (429, "too_many_requests"), (401, "authentication_failed"), (408, "request_timeout")]
+    {
+        w.pdl.fail_transaction_cancels(Some(code));
+        let (s, v) = patch("canceled").await;
+        assert_eq!((s, v["error"]["code"].as_str()), (code, Some(name)), "{v}");
+    }
+}
+
+// A subscription with more transactions than one page holds still shows its original checkout, so
+// a restore is decided by the right transaction (not by a renewal that came first in a default order).
+#[tokio::test]
+async fn restore_finds_the_original_checkout_among_many_renewals() {
+    let w = world().await;
+    let (_auth, sub) = w.paddle_pro("monthly").await;
+    for _ in 0..35 {
+        w.pdl.renew(&sub, 30);
+    }
+    // The relay has no row for it (lost), so restore has to work out whose it is from Paddle.
+    {
+        let c = w.st.db.c();
+        c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for t in ["pro_payments", "pro_subs"] {
+            let col = if t == "pro_subs" { "id" } else { "sub_id" };
+            c.execute(&format!("DELETE FROM {t} WHERE {col} = ?1"), [&sub]).unwrap();
+        }
+        c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    }
+    let fresh = w.install().await;
+    let (s, v) = w.post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": sub, "email": EMAIL }))).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["pro"], true);
 }
 
 #[tokio::test]
@@ -2309,11 +2552,13 @@ async fn a_subscription_that_settles_while_the_guard_waits_still_blocks_the_chec
     // A Razorpay checkout replaces it (abandons the Paddle one) ...
     let (s, v) = w.checkout(&auth, "monthly", None).await;
     assert_eq!(s, 201, "{v}");
+    let rzp_sub = v["subscription_id"].as_str().unwrap().to_string();
     // ... and the Paddle one turns out to be payable after all (it was open in a tab).
     w.st.db.c().execute("UPDATE paddle_checkouts SET status = 'ready' WHERE txn_id = ?1", [&paddle_txn]).unwrap();
     w.pdl.set_transaction_status(&paddle_txn, "ready");
     // A new Paddle checkout: the guard waits on Razorpay (the unpaid one) ...
     w.rzp.hold_fetches(true);
+    let asked_before = w.rzp.count("GET", &format!("/v1/subscriptions/{rzp_sub}"));
     let (http, base, a) = (w.http.clone(), w.base.clone(), auth.clone());
     let again = tokio::spawn(async move {
         let res = http
@@ -2326,12 +2571,16 @@ async fn a_subscription_that_settles_while_the_guard_waits_still_blocks_the_chec
         let s = res.status().as_u16();
         (s, res.json::<Value>().await.unwrap())
     });
-    for _ in 0..300 {
-        if w.rzp.count("GET", "/v1/subscriptions/") > 0 {
+    // The guard is really waiting on Razorpay for this subscription before the payment is made.
+    let mut waiting = false;
+    for _ in 0..500 {
+        if w.rzp.count("GET", &format!("/v1/subscriptions/{rzp_sub}")) > asked_before {
+            waiting = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert!(waiting, "the new checkout never reached Razorpay, so the test would prove nothing");
     // ... while the earlier Paddle payment is made and its webhooks settle it.
     let sub = w.pdl.pay(&paddle_txn, 30);
     w.paid_hooks(&paddle_txn, &sub, "late").await;
@@ -2575,7 +2824,6 @@ async fn a_checkout_paddle_cant_cancel_stops_blocking_its_buyer_after_a_while() 
     let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     let first = v["transaction_id"].as_str().unwrap().to_string();
     w.pdl.set_transaction_status(&first, "past_due");
-    w.pdl.refuse_transaction_cancels(true);
     // Young: still blocks.
     let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
@@ -2726,7 +2974,6 @@ async fn the_daily_recheck_finds_old_paid_checkouts_and_lets_go_of_stuck_ones() 
     let (_, v) = w.checkout(&stuck, "monthly", Some("paddle")).await;
     let stuck_txn = v["transaction_id"].as_str().unwrap().to_string();
     w.pdl.set_transaction_status(&stuck_txn, "past_due");
-    w.pdl.refuse_transaction_cancels(true);
     for t in [&paid_txn, &stuck_txn] {
         age_checkout(&w, t, 5);
     }
@@ -2747,12 +2994,10 @@ async fn a_checkout_let_go_unconfirmed_is_still_found_when_paid_with_every_event
     let (_, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     let stuck = v["transaction_id"].as_str().unwrap().to_string();
     w.pdl.set_transaction_status(&stuck, "past_due");
-    w.pdl.refuse_transaction_cancels(true);
     age_checkout(&w, &stuck, 3);
     // Let go (not confirmed canceled), so the buyer can try again.
     let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     assert_eq!(s, 201, "{v}");
-    w.pdl.refuse_transaction_cancels(false);
     // Weeks later, the first link is paid and none of Paddle's events reach the relay.
     age_checkout(&w, &stuck, 20);
     w.st.db.prune_billing().unwrap();
@@ -2923,7 +3168,6 @@ async fn a_stuck_earlier_checkout_doesnt_hide_a_paid_one() {
     w.pdl.pay(&a, 30);
     w.st.db.c().execute("UPDATE paddle_checkouts SET status = 'ready' WHERE txn_id = ?1", [&a]).unwrap();
     w.pdl.set_transaction_status(&b, "past_due");
-    w.pdl.refuse_transaction_cancels(true);
     let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     assert_eq!((s, v["error"]["code"].as_str()), (409, Some("already_pro")), "{v}");
     assert_eq!(w.gate(&auth).await, 200);

@@ -41,6 +41,8 @@ pub struct FakeState {
     pub refuse_txn_cancel: bool,
     /// Cancelling a transaction answers this status instead (429 rate limit, 403 key), while set.
     pub txn_cancel_status: Option<u16>,
+    /// Reading this one transaction answers 500 (every other one works).
+    pub fail_read_txn: Option<String>,
     /// Cancelling a subscription is refused (409) while set: Paddle has changes pending on it.
     pub refuse_sub_cancel: bool,
     /// Fields merged into the price of the next transactions made (Paddle's price changed
@@ -410,6 +412,11 @@ impl FakePaddle {
         self.with(|s| s.txn_cancel_status = status);
     }
 
+    /// Reading this transaction (`GET /transactions/{id}`) answers 500 while `Some`; others work.
+    pub fn fail_reading_transaction(&self, txn: Option<&str>) {
+        self.with(|s| s.fail_read_txn = txn.map(str::to_string));
+    }
+
     /// Paddle refuses to cancel any subscription (changes pending) while `on`.
     pub fn refuse_subscription_cancels(&self, on: bool) {
         self.with(|s| s.refuse_sub_cancel = on);
@@ -486,6 +493,39 @@ fn gate(st: &St, headers: &HeaderMap, method: &str, path: String) -> Option<Resp
         ));
     }
     None
+}
+
+/// Paddle's list answers: ordered by `order_by` (default `id[DESC]`), at most `max` to a page
+/// (a larger `per_page` is clamped, as Paddle does), and a cursor (`after`, the last id of the
+/// page before) with `meta.pagination.next` and `has_more`.
+fn page(mut items: Vec<Value>, q: &HashMap<String, String>, default_per_page: usize, max: usize) -> Response {
+    let desc = q.get("order_by").is_none_or(|o| !o.ends_with("[ASC]"));
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    if desc {
+        items.reverse();
+    }
+    if let Some(after) = q.get("after") {
+        items.retain(|i| {
+            let id = i["id"].as_str().unwrap_or("");
+            if desc { id < after.as_str() } else { id > after.as_str() }
+        });
+    }
+    let per_page = q.get("per_page").and_then(|n| n.parse().ok()).unwrap_or(default_per_page).clamp(1, max);
+    let more = items.len() > per_page;
+    items.truncate(per_page);
+    let next = match (more, items.last()) {
+        (true, Some(last)) => {
+            let mut qs: Vec<String> =
+                q.iter().filter(|(k, _)| k.as_str() != "after").map(|(k, v)| format!("{k}={v}")).collect();
+            qs.sort();
+            qs.push(format!("after={}", last["id"].as_str().unwrap_or("")));
+            json!(format!("https://sandbox-api.paddle.com/list?{}", qs.join("&")))
+        }
+        _ => Value::Null,
+    };
+    axum::Json(json!({ "data": items, "meta": { "request_id": "fake",
+        "pagination": { "per_page": per_page, "next": next, "has_more": more, "estimated_total": 0 } } }))
+    .into_response()
 }
 
 fn data(v: Value) -> Response {
@@ -631,21 +671,25 @@ async fn list_transactions(st: St, headers: HeaderMap, Query(q): Query<HashMap<S
     }
     let s = st.lock().unwrap();
     let any_of = |key: &str, v: &Value| q.get(key).is_none_or(|w| w.split(',').any(|x| v.as_str() == Some(x.trim())));
-    let mut items: Vec<Value> = s
+    let items: Vec<Value> = s
         .transactions
         .values()
         .filter(|t| any_of("subscription_id", &t["subscription_id"]) && any_of("origin", &t["origin"]))
         .cloned()
         .collect();
-    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    data(json!(items))
+    // Transactions: 30 a page, at most.
+    page(items, &q, 30, 30)
 }
 
 async fn fetch_transaction(st: St, headers: HeaderMap, Path(id): Path<String>) -> Response {
     if let Some(r) = gate(&st, &headers, "GET", format!("/transactions/{id}")) {
         return r;
     }
-    match st.lock().unwrap().transactions.get(&id) {
+    let s = st.lock().unwrap();
+    if s.fail_read_txn.as_deref() == Some(id.as_str()) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "The fake fails this one read.");
+    }
+    match s.transactions.get(&id) {
         Some(t) => data(t.clone()),
         None => not_found("Transaction"),
     }
@@ -666,14 +710,32 @@ async fn patch_transaction(
     let Some(t) = s.transactions.get_mut(&id) else { return not_found("Transaction") };
     if b["status"] == "canceled" {
         if let Some(code) = fail {
-            let code = StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
-            return error(code, "rate_limited", "Paddle is not answering this now.");
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            // The codes Paddle documents for each: a missing permission is not a rate limit.
+            let (name, detail) = match code {
+                401 => ("authentication_failed", "Authentication header included, but token was invalid."),
+                403 => ("forbidden", "You aren't permitted to perform this action."),
+                408 => ("request_timeout", "The request took too long."),
+                _ => ("too_many_requests", "Too many requests were made."),
+            };
+            return error(status, name, detail);
         }
         if refuse {
             return error(StatusCode::CONFLICT, "transaction_locked", "A payment is being processed.");
         }
-        if t["status"] == "completed" {
-            return error(StatusCode::CONFLICT, "transaction_immutable", "A completed transaction can't be canceled.");
+        // Paddle cancels only `draft`, `ready`, `billed`, and `past_due` ones, and not a `past_due`
+        // one that is collected automatically (a card is retried, not cancelled); a payment being
+        // made (`paid`) or made (`completed`) can't be cancelled either.
+        let status = t["status"].as_str().unwrap_or("");
+        let automatic = t["collection_mode"].as_str().unwrap_or("automatic") == "automatic";
+        if !matches!(status, "draft" | "ready" | "billed" | "past_due" | "canceled")
+            || (status == "past_due" && automatic)
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "transaction_immutable",
+                "A transaction in this state can't be canceled.",
+            );
         }
         t["status"] = json!("canceled");
     }
@@ -766,5 +828,6 @@ async fn list_adjustments(st: St, headers: HeaderMap, Query(q): Query<HashMap<St
         .filter(|a| want.is_none_or(|w| a["transaction_id"].as_str() == Some(w.as_str())))
         .cloned()
         .collect();
-    data(json!(items))
+    // Adjustments: 50 a page, at most.
+    page(items, &q, 50, 50)
 }

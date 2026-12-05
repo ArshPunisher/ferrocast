@@ -503,7 +503,7 @@ pub async fn status(
         // A Paddle payment made a moment ago may not have reached the webhook yet.
         let owners = paddle_flow::owners_of_install(&st, &install)?;
         let waiting =
-            paddle_flow::available(&st) && !st.db.open_paddle_checkouts(&owners).map_err(ApiError::db)?.is_empty();
+            paddle_flow::api_available(&st) && !st.db.open_paddle_checkouts(&owners).map_err(ApiError::db)?.is_empty();
         if (open || waiting) && st.billing.allow("refresh", &install, 1, 10_000) {
             if waiting {
                 match paddle_flow::clear_pending(&st, &owners, false).await {
@@ -1131,13 +1131,13 @@ pub async fn restore(
                         found = st.db.pro_sub(&id).map_err(ApiError::db)?;
                     }
                     Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {}
-                    Err(e) if paddle_flow::available(&st) => razorpay_down = Some(upstream(&e)),
+                    Err(e) if paddle_flow::api_available(&st) => razorpay_down = Some(upstream(&e)),
                     Err(e) => return Err(upstream(&e)),
                 }
-            } else if !paddle_flow::available(&st) {
+            } else if !paddle_flow::api_available(&st) {
                 client(&st)?;
             }
-            if found.is_none() && paddle_flow::available(&st) {
+            if found.is_none() && paddle_flow::api_available(&st) {
                 found = paddle_flow::restore(&st, &install, &id, &hash).await?;
             }
             // Not found anywhere, but Razorpay couldn't be asked: "try again", not "no such Pro".
@@ -1161,7 +1161,7 @@ pub async fn restore(
 
 /// Whether the subscription's own gateway can be asked about it.
 fn gateway_ready(st: &AppState, s: &SubRow) -> bool {
-    if s.is_paddle() { paddle_flow::available(st) } else { client(st).is_ok() }
+    if s.is_paddle() { paddle_flow::api_available(st) } else { client(st).is_ok() }
 }
 
 /// A discount code for checkout: (code, percent off), or why it can't be used.
@@ -1498,7 +1498,7 @@ async fn check_refunds(st: &AppState, payment: &str, event: Option<&str>) -> Res
 /// subscriptions checked.
 pub async fn reconcile(st: &AppState) -> usize {
     let rzp = client(st).is_ok();
-    let pdl = paddle_flow::available(st);
+    let pdl = paddle_flow::api_available(st);
     if !rzp && !pdl {
         return 0;
     }
