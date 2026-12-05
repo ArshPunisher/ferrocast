@@ -279,11 +279,23 @@ impl Db {
         self.c().query_row("SELECT COUNT(*) FROM pro_installs WHERE sub_id = ?1", [sub], |r| r.get(0))
     }
 
-    /// Lets go of an unpaid Razorpay checkout nobody could ask about: `created` → `cancelled`, and
-    /// only if it is still `created` (a payment recorded meanwhile stays). `true` if it changed.
+    /// Razorpay checkouts let go unconfirmed, made since `since` (ms), for the daily re-check.
+    pub fn released_rzp_subs_since(&self, since: i64) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT id FROM pro_subs WHERE status = 'released' AND gateway = 'razorpay' AND created_at >= ?1",
+        )?;
+        let rows = q.query_map([since], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Lets go of an unpaid Razorpay checkout nobody could ask about: `created` → `released`, and
+    /// only if it is still `created` (a payment recorded meanwhile stays). It no longer blocks
+    /// anything, but Razorpay never said it was cancelled, so the daily re-check keeps asking
+    /// about it ([`Db::released_rzp_subs_since`]). `true` if it changed.
     pub fn release_unpaid_rzp_sub(&self, id: &str) -> rusqlite::Result<bool> {
         Ok(self.c().execute(
-            "UPDATE pro_subs SET status = 'cancelled', synced_at = ?2
+            "UPDATE pro_subs SET status = 'released', synced_at = ?2
               WHERE id = ?1 AND status = 'created' AND gateway = 'razorpay'",
             params![id, now_ms()],
         )? > 0)

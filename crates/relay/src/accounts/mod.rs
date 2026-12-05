@@ -439,7 +439,7 @@ pub(crate) fn pro_json(st: &AppState, account: &str) -> Result<(bool, Value), Ap
         json!({
             "active": active,
             "source": if grant { "grant" } else { "subscription" },
-            "plan": s.plan, "status": s.status, "subscription_id": s.id,
+            "plan": s.plan, "status": crate::billing::public_status(&s.status), "subscription_id": s.id,
             // Which gateway bills it (`razorpay`, `paddle`, or `comp` for a grant) and in what
             // currency, so the dashboard describes the right receipts. A grant pays nothing.
             "gateway": s.gateway, "currency": if grant { Value::Null } else { json!(s.currency) },

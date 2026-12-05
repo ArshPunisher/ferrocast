@@ -2597,6 +2597,45 @@ async fn a_checkout_paddle_cant_cancel_stops_blocking_its_buyer_after_a_while() 
     assert_eq!(w.gate(&auth).await, 200);
 }
 
+// A rupee checkout let go while Razorpay's credentials were off may still be paid. With the
+// webhook lost too, the daily re-check finds the payment, and it is one subscription, not two.
+#[tokio::test]
+async fn a_released_rupee_checkout_paid_with_the_webhook_lost_is_found_by_the_daily_recheck() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (_, v) = w.checkout(&auth, "monthly", None).await;
+    let id = v["subscription_id"].as_str().unwrap().to_string();
+    // What the credentials-off path did days ago.
+    assert!(w.st.db.release_unpaid_rzp_sub(&id).unwrap());
+    assert_eq!(w.gate(&auth).await, 402, "not Pro while unpaid");
+    // Still unpaid at Razorpay: the re-check leaves it released (it doesn't block or revive it).
+    reconcile(&w.st).await;
+    assert_eq!(w.sub(&id).status, "released");
+    // Paid on the old link; no webhook ever arrives.
+    w.rzp.activate(&id, 30);
+    reconcile(&w.st).await;
+    assert_eq!(w.sub(&id).status, "active");
+    assert_eq!(w.gate(&auth).await, 200, "the payment is recovered");
+    let n: i64 = w.st.db.c().query_row("SELECT COUNT(*) FROM pro_subs", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "one subscription, no double");
+    assert_eq!(w.rzp.count("POST", &format!("/subscriptions/{id}/cancel")), 0, "never cancelled at Razorpay");
+    // The app is told "cancelled" for a released one, not a status it has never heard of.
+    let b = w.install().await;
+    let (_, v) = w.checkout(&b, "monthly", None).await;
+    let old = v["subscription_id"].as_str().unwrap().to_string();
+    assert!(w.st.db.release_unpaid_rzp_sub(&old).unwrap());
+    let (_, st, _) = w.get("/v1/pro/status", Some(&b), None).await;
+    assert_eq!(st["status"], "cancelled", "{st}");
+    // Past the 90 days it is no longer asked about.
+    w.st.db
+        .c()
+        .execute("UPDATE pro_subs SET created_at = created_at - ?2 WHERE id = ?1", params![old, 100 * DAY])
+        .unwrap();
+    w.rzp.activate(&old, 30);
+    reconcile(&w.st).await;
+    assert_eq!(w.sub(&old).status, "released");
+}
+
 // Letting an unchecked rupee checkout go must not undo a payment that a webhook records at the same
 // moment: only a subscription still `created` is released, and an active one is left alone.
 #[tokio::test]
@@ -2608,7 +2647,7 @@ async fn letting_go_of_an_old_rupee_checkout_never_overwrites_one_that_was_paid(
     w.st.db.c().execute("UPDATE pro_subs SET status = 'active' WHERE id = 'sub_rzp_paid'", []).unwrap();
     assert!(w.st.db.release_unpaid_rzp_sub("sub_rzp_open").unwrap());
     assert!(!w.st.db.release_unpaid_rzp_sub("sub_rzp_paid").unwrap(), "already paid: not released");
-    assert_eq!(w.sub("sub_rzp_open").status, "cancelled");
+    assert_eq!(w.sub("sub_rzp_open").status, "released");
     assert_eq!(w.sub("sub_rzp_paid").status, "active");
 }
 
@@ -2671,7 +2710,7 @@ async fn with_razorpay_off_an_old_unpaid_rupee_checkout_stops_blocking_paddle() 
     w.st.db.c().execute("UPDATE pro_subs SET synced_at = synced_at - ?1", [3 * DAY]).unwrap();
     let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
     assert_eq!(s, 201, "{v}");
-    assert_eq!(w.sub("sub_rzp_unpaid").status, "cancelled");
+    assert_eq!(w.sub("sub_rzp_unpaid").status, "released", "let go, but still looked for by the daily re-check");
 }
 
 // The daily re-check closes checkouts that are too old for the 48-hour one, and settles one that was

@@ -313,6 +313,19 @@ async fn refresh(st: &AppState, id: &str) -> Result<Option<SubRow>, ApiError> {
     st.db.pro_sub(id).map_err(ApiError::db)
 }
 
+/// Asks Razorpay about a checkout that was let go: a payment (or any state past `created`) is
+/// stored like any sync, so Pro follows; still unpaid, it stays released.
+async fn recheck_released(st: &AppState, id: &str) -> Result<(), ApiError> {
+    let v = client(st)?.fetch_subscription(id).await.map_err(|e| upstream(&e))?;
+    let s = synced(&v, None)?;
+    if s.status == "created" {
+        return Ok(());
+    }
+    st.db.sync_pro_sub(None, id, &s).map_err(ApiError::db)?;
+    carry::after_sync(st, id).await;
+    Ok(())
+}
+
 /// Which Pro features work on this server: built and configured (the dashboard shows a Pro
 /// panel only for these). Each feature module answers for itself.
 pub(crate) fn features(st: &AppState) -> Value {
@@ -355,6 +368,11 @@ fn quotas(st: &AppState, sub: &str) -> Value {
     Value::Object(m)
 }
 
+/// The status the app is told: a released checkout (let go unpaid) is `cancelled` to it.
+pub(crate) fn public_status(status: &str) -> &str {
+    if status == "released" { "cancelled" } else { status }
+}
+
 /// What the app and the manage page show.
 fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
     let now = now_ms();
@@ -374,7 +392,7 @@ fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
     let a = s.access();
     json!({
         "pro": access::is_pro(&a, now),
-        "status": s.status,
+        "status": public_status(&s.status),
         "plan": s.plan,
         "subscription_id": s.id,
         "gateway": s.gateway,
@@ -1496,6 +1514,12 @@ pub async fn reconcile(st: &AppState) -> usize {
         for id in &razorpay_subs {
             if let Err(e) = refresh(st, id).await {
                 tracing::warn!(subscription = %id, ?e, "daily re-check failed");
+            }
+        }
+        // Checkouts let go while Razorpay couldn't be asked: a payment made on one is still found.
+        for id in st.db.released_rzp_subs_since(now_ms() - paddle_flow::PAYMENT_RECHECK_MS).unwrap_or_default() {
+            if let Err(e) = recheck_released(st, &id).await {
+                tracing::warn!(subscription = %id, ?e, "daily re-check of a released checkout failed");
             }
         }
         for payment in st.db.recent_pro_payments(now_ms() - REFUND_RECHECK_MS).unwrap_or_default() {
