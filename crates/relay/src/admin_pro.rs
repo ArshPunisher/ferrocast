@@ -20,8 +20,18 @@ use crate::billing::pricing::{self, SaleRow};
 use crate::{ApiError, AppState, now_ms};
 
 const DAY_MS: i64 = 86_400_000;
-const STATUSES: [&str; 9] =
-    ["created", "authenticated", "active", "pending", "halted", "paused", "cancelled", "completed", "expired"];
+const STATUSES: [&str; 10] = [
+    "created",
+    "authenticated",
+    "active",
+    "pending",
+    "past_due",
+    "halted",
+    "paused",
+    "cancelled",
+    "completed",
+    "expired",
+];
 
 pub(crate) fn routes() -> axum::Router<AppState> {
     use axum::routing::{get, post, put};
@@ -1051,6 +1061,8 @@ async fn create_sale(
         updated_by: actor.clone(),
         created_at: now,
         updated_at: now,
+        currencies: vec!["INR".into()],
+        prices_by_currency: BTreeMap::new(),
     };
     let s = sale_from(&b, base, now)?;
     save_sale(&st, &s, now).await?;

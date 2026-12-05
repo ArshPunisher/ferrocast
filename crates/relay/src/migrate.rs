@@ -71,6 +71,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration { version: 17, name: "Guest cameras: invites", sql: &[crate::guests::SCHEMA] },
     Migration { version: 18, name: "Opt-in crash reports", sql: &[crate::crash::SCHEMA] },
+    Migration {
+        version: 19,
+        name: "Paddle: gateway and currency columns, Paddle prices, pending Paddle checkouts",
+        sql: &[crate::billing::store::SCHEMA_PADDLE],
+    },
 ];
 
 pub(crate) fn latest() -> i64 {

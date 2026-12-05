@@ -15,6 +15,12 @@
 //! products, so events for subscriptions and payments that aren't Ferrocast Pro's are
 //! answered 200 and ignored, without calling Razorpay.
 //!
+//! Outside India, Pro is billed by Paddle Billing instead (`paddle`, `paddle_flow`): the same
+//! shape, in US dollars, with Paddle as merchant of record. Each subscription says which
+//! gateway it belongs to (`pro_subs.gateway`); both Razorpay's and Paddle's ids start `sub_`,
+//! so nothing here tells them apart by the id. One person never pays on both: checkout
+//! refuses (`already_pro`) while either gateway has a subscription or a payment under way.
+//!
 //! `PRO_SALES_OPEN` is off by default: checkout answers 409 until Pro's features exist.
 
 pub mod access;
@@ -22,6 +28,9 @@ pub(crate) mod carry;
 pub mod codes;
 pub mod comp;
 pub(crate) mod gate;
+pub mod paddle;
+mod paddle_flow;
+pub mod paddle_store;
 mod pages;
 pub mod pricing;
 pub mod razorpay;
@@ -59,6 +68,7 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         .route("/pro/manage/{token}", get(manage_page))
         .route("/pro/manage/{token}/cancel", post(manage_cancel))
         .route("/billing/razorpay/webhook", post(webhook))
+        .route("/billing/paddle/webhook", post(paddle_flow::webhook))
 }
 
 /// `notes.product` on every plan and subscription Pro makes, to tell them apart from the
@@ -170,6 +180,9 @@ pub struct Runtime {
     checkouts: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// One Razorpay plan made at a time, so two checkouts can't make two for one amount.
     plan_lock: tokio::sync::Mutex<()>,
+    /// The same for Paddle prices.
+    price_lock: tokio::sync::Mutex<()>,
+    paddle: OnceLock<Option<paddle::Paddle>>,
 }
 
 impl Runtime {
@@ -290,6 +303,9 @@ async fn refresh(st: &AppState, id: &str) -> Result<Option<SubRow>, ApiError> {
     if comp::is_comp(id) {
         return st.db.pro_sub(id).map_err(ApiError::db);
     }
+    if st.db.pro_sub(id).map_err(ApiError::db)?.is_some_and(|s| s.is_paddle()) {
+        return paddle_flow::refresh(st, id).await;
+    }
     let v = client(st)?.fetch_subscription(id).await.map_err(|e| upstream(&e))?;
     let s = synced(&v, None)?;
     st.db.sync_pro_sub(None, id, &s).map_err(ApiError::db)?;
@@ -350,6 +366,7 @@ fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
     let (prices, list_prices, sale) = (p["prices"].clone(), p["list_prices"].clone(), p["sale"].clone());
     let Some(s) = sub else {
         return json!({ "pro": false, "status": "none", "plan": null, "subscription_id": null, "current_end": null,
+                       "gateway": null, "currency": null,
                        "access_until": null, "cancel_at_period_end": false, "refunded": false, "installs": 0,
                        "sales_open": st.billing_cfg.sales_open, "prices": prices, "list_prices": list_prices,
                        "sale": sale, "checked_at": now, "features": features(st), "quotas": {} });
@@ -360,6 +377,8 @@ fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
         "status": s.status,
         "plan": s.plan,
         "subscription_id": s.id,
+        "gateway": s.gateway,
+        "currency": s.currency,
         "current_end": s.current_end,
         "access_until": access::access_until(&a),
         "cancel_at_period_end": s.cancel_at_end,
@@ -393,31 +412,114 @@ pub struct StatusQuery {
     refresh: Option<String>,
 }
 
+/// The visitor's country from Cloudflare, only when the request really came through our own
+/// proxy (the same trust rule as [`crate::client_ip`]). Read in memory to suggest a currency;
+/// never stored or logged.
+fn country(peer: std::net::SocketAddr, headers: &HeaderMap) -> Option<String> {
+    if !crate::is_private(peer.ip()) {
+        return None;
+    }
+    let c = headers.get("cf-ipcountry")?.to_str().ok()?.trim().to_ascii_uppercase();
+    (c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(c)
+}
+
+fn razorpay_available(st: &AppState) -> bool {
+    st.billing_cfg.key_id.is_some()
+        && st.billing_cfg.key_secret.is_some()
+        && st.billing_cfg.plan_monthly.is_some()
+        && st.billing_cfg.plan_yearly.is_some()
+}
+
+/// India pays in rupees through Razorpay, everywhere else in dollars through Paddle; if the
+/// suggested gateway isn't set up, the other one. `None` when neither is.
+fn recommended_gateway(country: Option<&str>, razorpay: bool, paddle: bool) -> Option<&'static str> {
+    let wanted = if country == Some("IN") { "razorpay" } else { "paddle" };
+    match (wanted, razorpay, paddle) {
+        ("razorpay", true, _) | ("paddle", _, true) => Some(wanted),
+        (_, true, _) => Some("razorpay"),
+        (_, _, true) => Some("paddle"),
+        _ => None,
+    }
+}
+
+/// Each gateway's catalogue: what the new apps and the website read (`gateways[selected]`).
+/// The top-level `prices` stay INR so apps from before Paddle never show dollars as rupees.
+fn gateways(st: &AppState, now: i64) -> Value {
+    let one = |currency: &str, available: bool| -> Value {
+        let p = if available { pricing::public_prices_in(&st.db, now, currency).ok() } else { None };
+        match p {
+            Some(p) => json!({ "available": true, "currency": currency, "prices": p["prices"],
+                               "list_prices": p["list_prices"], "sale": p["sale"] }),
+            None => json!({ "available": false, "currency": currency, "prices": null,
+                            "list_prices": null, "sale": null }),
+        }
+    };
+    let mut paddle = one("USD", paddle_flow::available(st));
+    paddle["env"] = json!(if paddle["available"] == true { st.paddle_cfg.mode() } else { None });
+    paddle["client_token"] = if paddle["available"] == true { json!(st.paddle_cfg.client_token) } else { Value::Null };
+    json!({ "razorpay": one("INR", razorpay_available(st)), "paddle": paddle })
+}
+
+/// Adds `country`, `recommended_gateway` and `gateways` to an answer.
+fn with_gateways(st: &AppState, mut v: Value, country: Option<String>, now: i64) -> Value {
+    v["recommended_gateway"] =
+        json!(recommended_gateway(country.as_deref(), razorpay_available(st), paddle_flow::available(st)));
+    v["country"] = json!(country);
+    v["gateways"] = gateways(st, now);
+    v
+}
+
 /// `GET /v1/pro/status`: this install's Pro, from the relay's copy; `?refresh=1` asks
-/// Razorpay first (at most every 10 s per install), e.g. right after checkout.
+/// the gateway first (at most every 10 s per install), e.g. right after checkout.
 pub async fn status(
     State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<StatusQuery>,
 ) -> Result<Response, ApiError> {
     let install = authed(&st, &headers)?;
     let mut sub = st.db.pro_sub_for_install(&install).map_err(ApiError::db)?;
     let mut warning = None;
-    if q.refresh.as_deref().is_some_and(|r| r == "1" || r == "true")
-        && let Some(s) = &sub
-        && access::OPEN.contains(&s.status.as_str())
-        && s.refunded_at.is_none()
-        && st.billing.allow("refresh", &install, 1, 10_000)
-    {
-        match refresh(&st, &s.id).await {
-            Ok(fresh) => sub = fresh,
-            Err(e) => {
-                tracing::debug!(?e, "status refresh failed");
-                warning = Some("Razorpay couldn't be reached just now, so this is the last known state.");
+    if q.refresh.as_deref().is_some_and(|r| r == "1" || r == "true") {
+        let open = sub.as_ref().is_some_and(|s| access::OPEN.contains(&s.status.as_str()) && s.refunded_at.is_none());
+        // A Paddle payment made a moment ago may not have reached the webhook yet.
+        let waiting = paddle_flow::available(&st)
+            && !st
+                .db
+                .open_paddle_checkouts(&paddle_flow::owners_of_install(&st, &install))
+                .map_err(ApiError::db)?
+                .is_empty();
+        if (open || waiting) && st.billing.allow("refresh", &install, 1, 10_000) {
+            if waiting {
+                match paddle_flow::clear_pending(&st, &paddle_flow::owners_of_install(&st, &install), false).await {
+                    Ok(_) => sub = st.db.pro_sub_for_install(&install).map_err(ApiError::db)?,
+                    Err(e) => {
+                        tracing::debug!(?e, "status refresh of a Paddle checkout failed");
+                        warning = Some("Paddle couldn't be reached just now, so this is the last known state.");
+                    }
+                }
+            }
+            if let Some(s) = &sub
+                && access::OPEN.contains(&s.status.as_str())
+                && s.refunded_at.is_none()
+            {
+                let gateway = if s.is_paddle() { "Paddle" } else { "Razorpay" };
+                match refresh(&st, &s.id).await {
+                    Ok(fresh) => sub = fresh,
+                    Err(e) => {
+                        tracing::debug!(?e, "status refresh failed");
+                        warning = Some(if gateway == "Paddle" {
+                            "Paddle couldn't be reached just now, so this is the last known state."
+                        } else {
+                            "Razorpay couldn't be reached just now, so this is the last known state."
+                        });
+                    }
+                }
             }
         }
     }
-    let mut v = view(&st, sub.as_ref());
+    let now = now_ms();
+    let mut v = with_gateways(&st, view(&st, sub.as_ref()), country(peer, &headers), now);
     if let Some(w) = warning {
         v["warning"] = json!(w);
     }
@@ -453,13 +555,117 @@ impl Owner {
             Owner::Account { id, .. } => format!("acct:{id}"),
         }
     }
+}
 
-    fn current_sub(&self, st: &AppState) -> Result<Option<SubRow>, ApiError> {
-        match self {
-            Owner::Install(i) => st.db.pro_sub_for_install(i).map_err(ApiError::db),
-            Owner::Account { id, .. } => st.db.account_sub(id, now_ms()).map_err(ApiError::db),
+/// The key that serializes checkouts for one person: their account's when the install is
+/// signed in to one (so the desktop and the website can't both start paying at once), else the
+/// install's own.
+fn canonical_key(st: &AppState, owner: &Owner) -> Result<String, ApiError> {
+    match owner {
+        Owner::Install(i) => Ok(st
+            .db
+            .account_for_install(i, now_ms())
+            .map_err(ApiError::db)?
+            .map_or_else(|| i.clone(), |a| format!("acct:{a}"))),
+        Owner::Account { .. } => Ok(owner.key()),
+    }
+}
+
+/// Every subscription a new checkout must not sit on top of: the install's own and its
+/// account's, whichever gateway they're on.
+fn owner_subs(st: &AppState, owner: &Owner) -> Result<Vec<SubRow>, ApiError> {
+    let now = now_ms();
+    let mut subs: Vec<SubRow> = Vec::new();
+    let acct = match owner {
+        Owner::Install(i) => {
+            subs.extend(st.db.own_pro_sub(i).map_err(ApiError::db)?);
+            st.db.account_for_install(i, now).map_err(ApiError::db)?
+        }
+        Owner::Account { id, .. } => Some(id.clone()),
+    };
+    if let Some(a) = acct {
+        subs.extend(st.db.account_subs(&a).map_err(ApiError::db)?);
+    }
+    subs.sort_by(|a, b| a.id.cmp(&b.id));
+    subs.dedup_by(|a, b| a.id == b.id);
+    Ok(subs)
+}
+
+fn already_pro(message: &'static str, hint: &'static str) -> ApiError {
+    err(StatusCode::CONFLICT, "already_pro", message).hint(hint)
+}
+
+/// One checkout at a time per person, on either gateway: refuses (409 `already_pro`) when any
+/// of their subscriptions, Razorpay's or Paddle's, is in force or paid for, and settles or
+/// cancels an earlier unpaid checkout on either gateway first, so that two payable links never
+/// exist side by side.
+async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
+    for s in owner_subs(st, owner)? {
+        let a = s.access();
+        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
+            return Err(already_pro(
+                "This install already has a Ferrocast Pro subscription.",
+                "Manage it from Settings › Pro.",
+            ));
+        }
+        if access::is_pro(&a, now_ms()) {
+            return Err(already_pro(
+                "Your Pro is paid until the end of this period.",
+                "You can subscribe again once it ends.",
+            ));
         }
     }
+    // An unpaid earlier Razorpay checkout must not stay payable (and invisible) once a new one
+    // replaces it: cancel it at Razorpay first.
+    for s in owner_subs(st, owner)? {
+        if s.status == "created" && s.gateway == store::GATEWAY_RAZORPAY && !comp::is_comp(&s.id) {
+            let Ok(rzp) = client(st) else {
+                tracing::warn!(subscription = %s.id, "an unpaid Razorpay checkout can't be checked: Razorpay isn't set up");
+                continue;
+            };
+            // Ask Razorpay first: it may have been paid a moment ago (then it's this
+            // install's subscription, never cancelled here).
+            let now = rzp.fetch_subscription(&s.id).await.map_err(|e| upstream(&e))?;
+            let mut current = synced(&now, None)?;
+            if current.status == "created" {
+                let v = match rzp.cancel_subscription(&s.id, false).await {
+                    Ok(v) => v,
+                    Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {
+                        rzp.fetch_subscription(&s.id).await.map_err(|e| upstream(&e))?
+                    }
+                    Err(e) => return Err(upstream(&e)),
+                };
+                current = synced(&v, None)?;
+            }
+            st.db.sync_pro_sub(None, &s.id, &current).map_err(ApiError::db)?;
+            if !matches!(current.status.as_str(), "cancelled" | "expired") {
+                return Err(already_pro(
+                    "Your earlier checkout just went through, so this install has Pro.",
+                    "Press Check again in Settings › Pro.",
+                ));
+            }
+        }
+    }
+    // The same for an unpaid Paddle checkout.
+    let owners = match owner {
+        Owner::Install(i) => paddle_flow::owners_of_install(st, i),
+        Owner::Account { id, .. } => vec![("account".to_string(), id.clone())],
+    };
+    if paddle_flow::clear_pending(st, &owners, true).await? == paddle_flow::Paid::Yes {
+        return Err(already_pro(
+            "Your earlier checkout just went through, so this install has Pro.",
+            "Press Check again in Settings › Pro.",
+        ));
+    }
+    Ok(())
+}
+
+/// Which gateway a checkout asks for: `razorpay` (also when not given, for apps from before
+/// Paddle) or `paddle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gateway {
+    Razorpay,
+    Paddle,
 }
 
 /// [`checkout`] for either kind of [`Owner`].
@@ -477,8 +683,25 @@ pub(crate) async fn checkout_as(
         return Err(err(StatusCode::CONFLICT, "pro_not_on_sale", "Ferrocast Pro isn't on sale yet.")
             .hint("Pro launches after version 1. Everything Ferrocast does today is free, and stays free."));
     }
-    let rzp = client(&st)?;
+    // Which gateway is asked for decides which one must be set up, before the rest is read.
+    let asks_paddle =
+        serde_json::from_slice::<Value>(body).ok().is_some_and(|v| v["gateway"].as_str() == Some("paddle"));
+    let rzp = if asks_paddle {
+        paddle_flow::client(&st)?;
+        None
+    } else {
+        Some(client(&st)?)
+    };
     let b = json_body(&headers, body)?;
+    let gateway = match &b["gateway"] {
+        Value::Null => Gateway::Razorpay,
+        Value::String(g) if g == "razorpay" => Gateway::Razorpay,
+        Value::String(g) if g == "paddle" => Gateway::Paddle,
+        _ => {
+            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_gateway", "Pick razorpay or paddle.")
+                .hint("Leave it out to pay in rupees through Razorpay."));
+        }
+    };
     let Some(plan) = b["plan"].as_str().and_then(Plan::parse) else {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_plan", "Pick the monthly or the yearly plan."));
     };
@@ -487,10 +710,11 @@ pub(crate) async fn checkout_as(
         Owner::Install(_) => b["email"].as_str().unwrap_or("").trim().to_string(),
     };
     if !valid_email(&email) {
+        let who = if gateway == Gateway::Paddle { "Paddle's" } else { "Razorpay's" };
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email", "That email address doesn't look right.")
-            .hint("Use the email you want Razorpay's receipts at; it also lets you move Pro to a new PC."));
+            .hint(format!("Use the email you want {who} receipts at; it also lets you move Pro to a new PC.")));
     }
-    if st.billing_cfg.plan_id(plan).is_none() {
+    if gateway == Gateway::Razorpay && st.billing_cfg.plan_id(plan).is_none() {
         return Err(not_set_up());
     }
     if !st.billing.allow("checkout", &install, 10, 3_600_000) {
@@ -511,51 +735,15 @@ pub(crate) async fn checkout_as(
         Some(c) => Some(discount_code(&st, c, plan)?),
         None => None,
     };
-    // One checkout at a time per install, so two quick clicks can't make two subscriptions.
-    let lock = st.billing.checkout_lock(&install);
+    // One checkout at a time per person (their account's key when signed in), so two quick
+    // clicks, or the desktop and the website together, can't make two subscriptions.
+    let lock = st.billing.checkout_lock(&canonical_key(&st, &owner)?);
     let _held = lock.lock().await;
-    if let Some(s) = owner.current_sub(&st)? {
-        let a = s.access();
-        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
-            return Err(err(
-                StatusCode::CONFLICT,
-                "already_pro",
-                "This install already has a Ferrocast Pro subscription.",
-            )
-            .hint("Manage it from Settings › Pro."));
-        }
-        if access::is_pro(&a, now_ms()) {
-            return Err(err(StatusCode::CONFLICT, "already_pro", "Your Pro is paid until the end of this period.")
-                .hint("You can subscribe again once it ends."));
-        }
-        // An unpaid earlier checkout must not stay payable (and invisible) once a new one
-        // replaces it: cancel it at Razorpay first.
-        if s.status == "created" {
-            // Ask Razorpay first: it may have been paid a moment ago (then it's this
-            // install's subscription, never cancelled here).
-            let now = rzp.fetch_subscription(&s.id).await.map_err(|e| upstream(&e))?;
-            let mut current = synced(&now, None)?;
-            if current.status == "created" {
-                let v = match rzp.cancel_subscription(&s.id, false).await {
-                    Ok(v) => v,
-                    Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {
-                        rzp.fetch_subscription(&s.id).await.map_err(|e| upstream(&e))?
-                    }
-                    Err(e) => return Err(upstream(&e)),
-                };
-                current = synced(&v, None)?;
-            }
-            st.db.sync_pro_sub(None, &s.id, &current).map_err(ApiError::db)?;
-            if !matches!(current.status.as_str(), "cancelled" | "expired") {
-                return Err(err(
-                    StatusCode::CONFLICT,
-                    "already_pro",
-                    "Your earlier checkout just went through, so this install has Pro.",
-                )
-                .hint("Press Check again in Settings › Pro."));
-            }
-        }
+    guard_no_double_pro(&st, &owner).await?;
+    if gateway == Gateway::Paddle {
+        return paddle_flow::checkout(&st, &owner, &install, plan, &email, code.as_ref()).await;
     }
+    let Some(rzp) = rzp else { return Err(not_set_up()) };
     let now = now_ms();
     let quote = st.db.quote(plan, now, code.as_ref().map(|(c, pct)| (c.as_str(), *pct))).map_err(ApiError::db)?;
     let plan_id = plan_for(&st, rzp, plan, quote.amount).await?;
@@ -607,6 +795,7 @@ pub(crate) async fn checkout_as(
     Ok((
         StatusCode::CREATED,
         axum::Json(json!({
+            "gateway": "razorpay",
             "subscription_id": id,
             "checkout_url": url,
             "key_id": st.billing_cfg.key_id,
@@ -701,6 +890,9 @@ async fn cancel_sub(st: &AppState, s: &SubRow) -> Result<SubRow, ApiError> {
         return Err(err(StatusCode::CONFLICT, "already_cancelled", "Pro is already set to end with this period.")
             .hint("Nothing more to do: it won't renew."));
     }
+    if s.is_paddle() {
+        return paddle_flow::cancel(st, s).await;
+    }
     let v = client(st)?.cancel_subscription(&s.id, true).await.map_err(|e| match e {
         RzpError::Refused(code, d) if (400..500).contains(&code) => err(
             StatusCode::CONFLICT,
@@ -726,27 +918,55 @@ pub async fn cancel(State(st): State<AppState>, headers: HeaderMap) -> Result<Re
     Ok(axum::Json(view(&st, Some(&s))).into_response())
 }
 
-/// `POST /v1/pro/manage-link` → a link to the manage page, valid for 30 minutes.
-pub async fn manage_link(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let install = authed(&st, &headers)?;
-    let Some(s) = st.db.pro_sub_for_install(&install).map_err(ApiError::db)? else {
-        return Err(err(StatusCode::NOT_FOUND, "no_subscription", "This install has no Pro subscription to manage.")
-            .hint("Buy Pro, or restore it with your subscription id, in Settings › Pro."));
-    };
+/// A link to manage one subscription: Razorpay's own manage page (valid 30 minutes), or
+/// Paddle's customer portal. `key` is what the rate limit counts under.
+pub(crate) async fn manage_link_for(st: &AppState, s: &SubRow, key: &str) -> Result<Response, ApiError> {
     if comp::is_comp(&s.id) {
         return Err(comp_refused("manage at Razorpay"));
     }
-    if !st.billing.allow("manage", &install, 20, 3_600_000) {
+    if !st.billing.allow("manage", key, 20, 3_600_000) {
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many manage links. Wait a while."));
+    }
+    if s.is_paddle() {
+        return paddle_flow::portal(st, s).await;
     }
     let token = crate::random(32);
     let expires = now_ms() + MANAGE_LINK_MS;
     st.db.put_pro_manage(&crate::hash(&token), &s.id, expires).map_err(ApiError::db)?;
     Ok((
         StatusCode::CREATED,
-        axum::Json(json!({ "url": format!("{}/pro/manage/{token}", st.cfg.public_url), "expires_at": expires })),
+        axum::Json(json!({ "url": format!("{}/pro/manage/{token}", st.cfg.public_url), "gateway": "razorpay",
+                           "expires_at": expires })),
     )
         .into_response())
+}
+
+fn no_sub_to_manage() -> ApiError {
+    err(StatusCode::NOT_FOUND, "no_subscription", "This install has no Pro subscription to manage.")
+        .hint("Buy Pro, or restore it with your subscription id, in Settings › Pro.")
+}
+
+/// `POST /v1/pro/manage-link` → a link to manage billing: Razorpay's page (valid 30 minutes) or
+/// Paddle's customer portal.
+pub async fn manage_link(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let install = authed(&st, &headers)?;
+    let Some(s) = st.db.pro_sub_for_install(&install).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
+    manage_link_for(&st, &s, &install).await
+}
+
+/// The signed-in web account's manage link (`POST /r/v1/pro/manage-link`).
+pub(crate) async fn manage_link_account(st: &AppState, account: &str) -> Result<Response, ApiError> {
+    let Some(s) = st.db.account_sub(account, now_ms()).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
+    manage_link_for(st, &s, &format!("acct:{account}")).await
+}
+
+/// The signed-in web account stops renewing (`POST /r/v1/pro/cancel`); the answer is the new status.
+pub(crate) async fn cancel_account(st: &AppState, account: &str) -> Result<Response, ApiError> {
+    let Some(s) = st.db.account_sub(account, now_ms()).map_err(ApiError::db)? else {
+        return Err(err(StatusCode::NOT_FOUND, "no_subscription", "This account has no Pro subscription."));
+    };
+    let s = cancel_sub(st, &s).await?;
+    Ok(axum::Json(view(st, Some(&s))).into_response())
 }
 
 /// `POST /v1/pro/restore` `{subscription_id, email}`: moves Pro onto this install (a new
@@ -776,7 +996,7 @@ pub async fn restore(
     let hash = email_hash(email_key(&st)?, &email);
     let not_found = || {
         err(StatusCode::NOT_FOUND, "not_found", "We couldn't find Ferrocast Pro with that subscription id and email.")
-            .hint("Check the id (sub_…) in Razorpay's email, and use the email you gave at checkout.")
+            .hint("Check the id (sub_…) in the payment email, and use the email you gave at checkout.")
     };
     let sub = match st.db.pro_sub(&id).map_err(ApiError::db)? {
         Some(s) => {
@@ -785,32 +1005,53 @@ pub async fn restore(
             }
             s
         }
-        // Not in the relay's database (it was rebuilt): Razorpay's notes carry the same hash.
+        // Not in the relay's database (it was rebuilt): the gateway's own notes carry the same
+        // hash. Both gateways' ids start `sub_`, so Razorpay is asked first and, if it doesn't
+        // know the id, Paddle.
         None => {
-            let v = match client(&st)?.fetch_subscription(&id).await {
-                Ok(v) => v,
-                Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => return Err(not_found()),
-                Err(e) => return Err(upstream(&e)),
-            };
-            let note = |k: &str| v.pointer(&format!("/notes/{k}")).and_then(Value::as_str).unwrap_or("").to_string();
-            if note("product") != PRODUCT || !bool::from(note("email_hash").as_bytes().ct_eq(hash.as_bytes())) {
-                return Err(not_found());
+            let mut found = None;
+            if client(&st).is_ok() {
+                match client(&st)?.fetch_subscription(&id).await {
+                    Ok(v) => {
+                        let note = |k: &str| {
+                            v.pointer(&format!("/notes/{k}")).and_then(Value::as_str).unwrap_or("").to_string()
+                        };
+                        if note("product") != PRODUCT
+                            || !bool::from(note("email_hash").as_bytes().ct_eq(hash.as_bytes()))
+                        {
+                            return Err(not_found());
+                        }
+                        let plan = Plan::parse(&note("plan")).unwrap_or(Plan::Monthly);
+                        let s = synced(&v, None)?;
+                        st.db.add_pro_sub(&id, plan.key(), &hash, &s.status, &install).map_err(ApiError::db)?;
+                        st.db.sync_pro_sub(None, &id, &s).map_err(ApiError::db)?;
+                        found = st.db.pro_sub(&id).map_err(ApiError::db)?;
+                    }
+                    Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {}
+                    Err(e) => return Err(upstream(&e)),
+                }
+            } else if !paddle_flow::available(&st) {
+                client(&st)?;
             }
-            let plan = Plan::parse(&note("plan")).unwrap_or(Plan::Monthly);
-            let s = synced(&v, None)?;
-            st.db.add_pro_sub(&id, plan.key(), &hash, &s.status, &install).map_err(ApiError::db)?;
-            st.db.sync_pro_sub(None, &id, &s).map_err(ApiError::db)?;
-            st.db.pro_sub(&id).map_err(ApiError::db)?.ok_or_else(not_found)?
+            if found.is_none() && paddle_flow::available(&st) {
+                found = paddle_flow::restore(&st, &install, &id, &hash).await?;
+            }
+            found.ok_or_else(not_found)?
         }
     };
     st.db.link_pro_install(&install, &sub.id).map_err(ApiError::db)?;
-    let fresh = if access::OPEN.contains(&sub.status.as_str()) && client(&st).is_ok() {
+    let fresh = if access::OPEN.contains(&sub.status.as_str()) && gateway_ready(&st, &sub) {
         refresh(&st, &sub.id).await.ok().flatten().unwrap_or(sub)
     } else {
         sub
     };
     tracing::info!(subscription = %fresh.id, "Pro restored on another install");
     Ok(axum::Json(view(&st, Some(&fresh))).into_response())
+}
+
+/// Whether the subscription's own gateway can be asked about it.
+fn gateway_ready(st: &AppState, s: &SubRow) -> bool {
+    if s.is_paddle() { paddle_flow::available(st) } else { client(st).is_ok() }
 }
 
 /// A discount code for checkout: (code, percent off), or why it can't be used.
@@ -897,15 +1138,22 @@ pub async fn redeem(
             Ok(axum::Json(v).into_response())
         }
         Err(codes::RedeemError::Discount(row)) => {
-            let mut prices = serde_json::Map::new();
-            for p in Plan::ALL {
-                let pct = if row.applies_to(p.key()) { row.percent_off } else { None };
-                let q = st.db.quote(p, now, pct.map(|x| (row.code.as_str(), x))).map_err(ApiError::db)?;
-                prices.insert(
-                    p.key().into(),
-                    json!({ "list": q.list, "amount": q.amount, "code_applies": q.code.is_some() }),
-                );
+            // `prices` stays INR (apps from before Paddle read it); `by_currency` has both.
+            let mut by_currency = serde_json::Map::new();
+            for currency in pricing::CURRENCIES {
+                let mut prices = serde_json::Map::new();
+                for p in Plan::ALL {
+                    let pct = if row.applies_to(p.key()) { row.percent_off } else { None };
+                    let q =
+                        st.db.quote_in(p, currency, now, pct.map(|x| (row.code.as_str(), x))).map_err(ApiError::db)?;
+                    prices.insert(
+                        p.key().into(),
+                        json!({ "list": q.list, "amount": q.amount, "code_applies": q.code.is_some() }),
+                    );
+                }
+                by_currency.insert(currency.into(), json!({ "currency": currency, "prices": prices }));
             }
+            let prices = by_currency["INR"]["prices"].clone();
             Ok(axum::Json(json!({
                 "kind": "discount",
                 "code": row.code,
@@ -914,6 +1162,7 @@ pub async fn redeem(
                 "valid_until": row.valid_until,
                 "currency": "INR",
                 "prices": prices,
+                "by_currency": by_currency,
             }))
             .into_response())
         }
@@ -953,8 +1202,12 @@ fn with_cors(mut res: Response, headers: &HeaderMap) -> Response {
     res
 }
 
-/// `GET /v1/pro/prices`: what Pro costs now, for the website (no install needed). Cached a
-/// minute by browsers and Cloudflare; readable from the site's origin (CORS).
+/// `GET /v1/pro/prices`: what Pro costs now, for the website (no install needed). Readable
+/// from the site's origin (CORS). The top-level `prices`, `list_prices` and `sale` stay INR for
+/// the apps already out; `country`, `recommended_gateway` and `gateways` (each with its own
+/// currency, prices, sale and, for Paddle, `env` and `client_token`) are for the new ones.
+/// Cached a minute by the browser only (`private`): the answer depends on the visitor's
+/// country, which a shared cache (Cloudflare) would hand to the next visitor.
 pub async fn public_prices(
     State(st): State<AppState>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
@@ -967,12 +1220,14 @@ pub async fn public_prices(
             .header(header::RETRY_AFTER, "60")
             .into_response()
     } else {
-        match pricing::public_prices(&st.db, now_ms()) {
+        let now = now_ms();
+        match pricing::public_prices(&st.db, now) {
             Ok(mut v) => {
                 v["sales_open"] = json!(st.billing_cfg.sales_open);
+                let v = with_gateways(&st, v, country(peer, &headers), now);
                 let mut r = axum::Json(v).into_response();
                 r.headers_mut()
-                    .insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("public, max-age=60"));
+                    .insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, max-age=60"));
                 r
             }
             Err(e) => ApiError::db(e).into_response(),
@@ -1128,24 +1383,39 @@ async fn check_refunds(st: &AppState, payment: &str, event: Option<&str>) -> Res
     Ok(true)
 }
 
-/// The daily safety net: re-read unfinished subscriptions and recent payments' refunds,
-/// so access is right even if webhooks were lost. Returns subscriptions checked.
+/// The daily safety net: re-read unfinished subscriptions and recent payments' refunds (and
+/// Paddle checkouts still waiting), so access is right even if webhooks were lost. Returns
+/// subscriptions checked.
 pub async fn reconcile(st: &AppState) -> usize {
-    if client(st).is_err() {
+    let rzp = client(st).is_ok();
+    let pdl = paddle_flow::available(st);
+    if !rzp && !pdl {
         return 0;
     }
-    let subs = st.db.open_pro_subs().unwrap_or_default();
-    for id in &subs {
-        if let Err(e) = refresh(st, id).await {
-            tracing::warn!(subscription = %id, ?e, "daily re-check failed");
+    let (mut razorpay_subs, mut paddle_subs) = (Vec::new(), Vec::new());
+    for id in st.db.open_pro_subs().unwrap_or_default() {
+        match st.db.pro_sub(&id) {
+            Ok(Some(s)) if s.is_paddle() => paddle_subs.push(id),
+            Ok(Some(_)) => razorpay_subs.push(id),
+            _ => {}
         }
     }
-    for payment in st.db.recent_pro_payments(now_ms() - REFUND_RECHECK_MS).unwrap_or_default() {
-        if let Err(e) = check_refunds(st, &payment, None).await {
-            tracing::warn!(%payment, ?e, "daily refund re-check failed");
+    if rzp {
+        for id in &razorpay_subs {
+            if let Err(e) = refresh(st, id).await {
+                tracing::warn!(subscription = %id, ?e, "daily re-check failed");
+            }
+        }
+        for payment in st.db.recent_pro_payments(now_ms() - REFUND_RECHECK_MS).unwrap_or_default() {
+            if let Err(e) = check_refunds(st, &payment, None).await {
+                tracing::warn!(%payment, ?e, "daily refund re-check failed");
+            }
         }
     }
-    subs.len()
+    if pdl {
+        paddle_flow::reconcile(st, &paddle_subs).await;
+    }
+    razorpay_subs.len() * usize::from(rzp) + paddle_subs.len() * usize::from(pdl)
 }
 
 /// `GET /pro/manage/{token}`: the streamer's page to see and cancel Pro.
@@ -1201,7 +1471,7 @@ async fn manage_sub(st: &AppState, token: &str) -> Result<SubRow, Box<Response>>
     };
     let Ok(Some(sub)) = st.db.pro_sub(&sub_id) else { return Err(expired()) };
     // Fresh from Razorpay when it's been a minute (a failure just shows the stored state).
-    if access::OPEN.contains(&sub.status.as_str()) && now_ms() - sub.synced_at > 60_000 && client(st).is_ok() {
+    if access::OPEN.contains(&sub.status.as_str()) && now_ms() - sub.synced_at > 60_000 && gateway_ready(st, &sub) {
         return Ok(refresh(st, &sub.id).await.ok().flatten().unwrap_or(sub));
     }
     Ok(sub)

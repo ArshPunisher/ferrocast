@@ -356,7 +356,7 @@ impl Db {
         let mut q = tx.prepare(
             "SELECT s.id, s.plan, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at,
                     (SELECT MIN(p.at) FROM pro_payments p WHERE p.sub_id = s.id),
-                    (SELECT COUNT(*) FROM pro_installs i WHERE i.sub_id = s.id)
+                    (SELECT COUNT(*) FROM pro_installs i WHERE i.sub_id = s.id), s.gateway, s.currency
                FROM pro_subs s",
         )?;
         let subs = q
@@ -371,6 +371,9 @@ impl Db {
                         cancel_at_end: r.get::<_, i64>(4)? != 0,
                         refunded_at: r.get(5)?,
                         synced_at: r.get(6)?,
+                        gateway: r.get(9)?,
+                        customer_id: None,
+                        currency: r.get(10)?,
                     },
                     first_paid: r.get(7)?,
                     installs: r.get(8)?,

@@ -157,6 +157,9 @@ fn pro_stops_at_the_end_of_access_never_at_the_last_sync() {
         cancel_at_end: false,
         refunded_at,
         synced_at,
+        gateway: "razorpay".into(),
+        customer_id: None,
+        currency: "INR".into(),
     };
     let (end, g) = (1_000_000_000_000, access::GRACE_MS);
     assert_eq!(row("cancelled", Some(end), None, end + 99).stopped_at(), end, "the paid period");
