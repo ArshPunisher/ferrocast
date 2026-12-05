@@ -457,50 +457,97 @@ async fn settle_txn(
 
 /// Every owner whose waiting checkout is the same person's as `install`'s: the install, its
 /// signed-in account, and every PC signed in to that account. One person, one payable link.
-pub(crate) fn owners_of_install(st: &AppState, install: &str) -> Vec<(String, String)> {
+/// A failed lookup is an error, never a shorter list: a missing PC could hide a payable link.
+pub(crate) fn owners_of_install(st: &AppState, install: &str) -> Result<Vec<(String, String)>, ApiError> {
     let mut v = vec![("install".to_string(), install.to_string())];
-    if let Ok(Some(a)) = st.db.account_for_install(install, now_ms()) {
-        v.extend(owners_of_account(st, &a));
+    if let Some(a) = st.db.account_for_install(install, now_ms()).map_err(ApiError::db)? {
+        v.extend(owners_of_account(st, &a)?);
     }
     v.dedup();
-    v
+    Ok(v)
 }
 
 /// The account and the PCs signed in to it.
-pub(crate) fn owners_of_account(st: &AppState, account: &str) -> Vec<(String, String)> {
+pub(crate) fn owners_of_account(st: &AppState, account: &str) -> Result<Vec<(String, String)>, ApiError> {
     let mut v = vec![("account".to_string(), account.to_string())];
-    for (pc, _, _) in st.db.account_pcs(account, now_ms()).unwrap_or_default() {
+    for (pc, _, _) in st.db.account_pcs(account, now_ms()).map_err(ApiError::db)? {
         v.push(("install".to_string(), pc));
     }
-    v
+    Ok(v)
+}
+
+/// An earlier payment link that Paddle hasn't confirmed closed: nothing new is started, because
+/// a second payable link could charge twice.
+fn still_open() -> ApiError {
+    err(
+        StatusCode::BAD_GATEWAY,
+        "paddle_unavailable",
+        "Your earlier payment link couldn't be closed just now, so no new one was started.",
+    )
+    .hint("Finish paying with the earlier link, or try again in a minute. You haven't been charged twice.")
+}
+
+/// What closing an unpaid checkout found out.
+enum Closed {
+    /// Paddle confirms it was canceled: it can't be paid any more.
+    Yes,
+    /// It was paid after all: the subscription is the owner's now.
+    Paid,
+}
+
+/// Cancels a waiting checkout's transaction and waits for Paddle to say it is canceled. Paddle
+/// refuses to cancel a transaction that is being paid, so a refusal (or any answer that isn't
+/// "canceled") is followed by reading the transaction again: canceled is closed, completed is a
+/// payment to settle, anything else (or no answer) leaves it payable, and that is an error.
+async fn close_checkout(st: &AppState, pdl: &Paddle, ck: &Checkout) -> Result<Closed, ApiError> {
+    let canceled = |v: &Value| v["status"].as_str() == Some("canceled");
+    match pdl.cancel_transaction(&ck.txn_id).await {
+        Ok(v) if canceled(&v) => return Ok(Closed::Yes),
+        Ok(_) => {}
+        Err(PaddleError::Refused(code, _)) if (400..500).contains(&code) => {}
+        Err(e) => {
+            tracing::warn!(error = %e.safe(), "couldn't cancel an earlier Paddle checkout");
+            return Err(still_open());
+        }
+    }
+    let now = pdl.fetch_transaction(&ck.txn_id).await.map_err(|e| {
+        tracing::warn!(error = %e.safe(), "couldn't read an earlier Paddle checkout");
+        still_open()
+    })?;
+    if canceled(&now) {
+        return Ok(Closed::Yes);
+    }
+    if settle_txn(st, pdl, None, &now, Some(ck.clone())).await? == Paid::Yes {
+        return Ok(Closed::Paid);
+    }
+    Err(still_open())
 }
 
 /// Checks the owner's waiting Paddle checkouts: any that was paid becomes a subscription
-/// (`Paid::Yes`); the others are abandoned (a newer checkout replaces them) and Paddle is told
-/// to cancel them where it allows. An unreachable Paddle is an error: starting a second
-/// payment without knowing the first one wasn't paid could charge twice.
+/// (`Paid::Yes`); with `abandon`, the others are canceled at Paddle and, once Paddle confirms,
+/// marked abandoned (a newer checkout replaces them). A checkout that can't be confirmed closed
+/// (Paddle unreachable or switched off, a cancel refused) is an error: starting a second
+/// payment while the first may still be paid could charge twice.
 pub(crate) async fn clear_pending(st: &AppState, owners: &[(String, String)], abandon: bool) -> Result<Paid, ApiError> {
     let rows = st.db.open_paddle_checkouts(owners).map_err(ApiError::db)?;
     if rows.is_empty() {
         return Ok(Paid::No);
     }
     let Ok(pdl) = client(st) else {
-        // Paddle was switched off since: nothing can be paid there through us any more.
-        if abandon {
-            for r in &rows {
-                st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
-            }
-        }
-        return Ok(Paid::No);
+        // Paddle was switched off since, but the earlier link still points at a transaction
+        // that may be payable: only a status check (no `abandon`) can carry on without it.
+        return if abandon { Err(still_open()) } else { Ok(Paid::No) };
     };
     for r in &rows {
         if settle_checkout(st, pdl, r).await? == Paid::Yes {
             return Ok(Paid::Yes);
         }
-        if abandon && st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)? {
-            // Best effort: Paddle only cancels a transaction in some states.
-            if let Err(e) = pdl.cancel_transaction(&r.txn_id).await {
-                tracing::debug!(error = %e.safe(), "Paddle kept an abandoned transaction");
+        if abandon {
+            match close_checkout(st, pdl, r).await? {
+                Closed::Paid => return Ok(Paid::Yes),
+                Closed::Yes => {
+                    st.db.abandon_paddle_checkout(&r.txn_id).map_err(ApiError::db)?;
+                }
             }
         }
     }

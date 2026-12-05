@@ -37,6 +37,10 @@ pub struct FakeState {
     pub fail_prefix: Option<String>,
     /// Creating a price waits (after being recorded) while this is set: a slow Paddle.
     pub hold_prices: bool,
+    /// Cancelling a transaction is refused (409) while set: a payment is being accepted.
+    pub refuse_txn_cancel: bool,
+    /// Cancelling a subscription is refused (409) while set: Paddle has changes pending on it.
+    pub refuse_sub_cancel: bool,
     /// Fields merged into the price of the next transactions made (Paddle's price changed
     /// between the relay's check and its transaction).
     pub tamper_price: Option<Value>,
@@ -383,6 +387,23 @@ impl FakePaddle {
         self.with(|s| s.tamper_price = price_fields);
     }
 
+    /// Paddle refuses to cancel any transaction (a payment is in flight) while `on`.
+    pub fn refuse_transaction_cancels(&self, on: bool) {
+        self.with(|s| s.refuse_txn_cancel = on);
+    }
+
+    /// Paddle refuses to cancel any subscription (changes pending) while `on`.
+    pub fn refuse_subscription_cancels(&self, on: bool) {
+        self.with(|s| s.refuse_sub_cancel = on);
+    }
+
+    /// Sets a transaction's status as Paddle would have moved it (`ready`, `canceled`, `paid`, ...).
+    pub fn set_transaction_status(&self, txn: &str, status: &str) {
+        self.with(|s| {
+            s.transactions.get_mut(txn).expect("no such fake transaction")["status"] = json!(status);
+        });
+    }
+
     /// Makes `POST /prices` wait until released (a slow Paddle), to test what happens meanwhile.
     pub fn hold_prices(&self, on: bool) {
         self.with(|s| s.hold_prices = on);
@@ -594,8 +615,12 @@ async fn patch_transaction(
         return r;
     }
     let mut s = st.lock().unwrap();
+    let refuse = s.refuse_txn_cancel;
     let Some(t) = s.transactions.get_mut(&id) else { return not_found("Transaction") };
     if b["status"] == "canceled" {
+        if refuse {
+            return error(StatusCode::CONFLICT, "transaction_locked", "A payment is being processed.");
+        }
         if t["status"] == "completed" {
             return error(StatusCode::CONFLICT, "transaction_immutable", "A completed transaction can't be canceled.");
         }
@@ -624,7 +649,11 @@ async fn cancel_subscription(
         return r;
     }
     let mut s = st.lock().unwrap();
+    let refuse = s.refuse_sub_cancel;
     let Some(e) = s.subscriptions.get_mut(&id) else { return not_found("Subscription") };
+    if refuse {
+        return error(StatusCode::CONFLICT, "subscription_locked_pending_changes", "Subscription has changes pending.");
+    }
     if e["status"] == "canceled" {
         return error(StatusCode::CONFLICT, "subscription_locked_pending_changes", "Subscription is already canceled.");
     }

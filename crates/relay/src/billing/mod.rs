@@ -483,15 +483,12 @@ pub async fn status(
     if q.refresh.as_deref().is_some_and(|r| r == "1" || r == "true") {
         let open = sub.as_ref().is_some_and(|s| access::OPEN.contains(&s.status.as_str()) && s.refunded_at.is_none());
         // A Paddle payment made a moment ago may not have reached the webhook yet.
-        let waiting = paddle_flow::available(&st)
-            && !st
-                .db
-                .open_paddle_checkouts(&paddle_flow::owners_of_install(&st, &install))
-                .map_err(ApiError::db)?
-                .is_empty();
+        let owners = paddle_flow::owners_of_install(&st, &install)?;
+        let waiting =
+            paddle_flow::available(&st) && !st.db.open_paddle_checkouts(&owners).map_err(ApiError::db)?.is_empty();
         if (open || waiting) && st.billing.allow("refresh", &install, 1, 10_000) {
             if waiting {
-                match paddle_flow::clear_pending(&st, &paddle_flow::owners_of_install(&st, &install), false).await {
+                match paddle_flow::clear_pending(&st, &owners, false).await {
                     Ok(_) => sub = st.db.pro_sub_for_install(&install).map_err(ApiError::db)?,
                     Err(e) => {
                         tracing::debug!(?e, "status refresh of a Paddle checkout failed");
@@ -607,28 +604,21 @@ fn already_pro(message: &'static str, hint: &'static str) -> ApiError {
 /// cancels an earlier unpaid checkout on either gateway first, so that two payable links never
 /// exist side by side.
 async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
-    for s in owner_subs(st, owner)? {
-        let a = s.access();
-        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
-            return Err(already_pro(
-                "This install already has a Ferrocast Pro subscription.",
-                "Manage it from Settings › Pro.",
-            ));
-        }
-        if access::is_pro(&a, now_ms()) {
-            return Err(already_pro(
-                "Your Pro is paid until the end of this period.",
-                "You can subscribe again once it ends.",
-            ));
-        }
-    }
+    check_blocking(st, owner)?;
     // An unpaid earlier Razorpay checkout must not stay payable (and invisible) once a new one
     // replaces it: cancel it at Razorpay first.
     for s in owner_subs(st, owner)? {
         if s.status == "created" && s.gateway == store::GATEWAY_RAZORPAY && !comp::is_comp(&s.id) {
             let Ok(rzp) = client(st) else {
+                // Removing the credentials doesn't close the checkout at Razorpay: it may still be
+                // paid. Refuse until it can be asked.
                 tracing::warn!(subscription = %s.id, "an unpaid Razorpay checkout can't be checked: Razorpay isn't set up");
-                continue;
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "billing_unavailable",
+                    "An earlier rupee payment link is still open and can't be checked right now.",
+                )
+                .hint("Finish paying with it, or try again later. Nothing new was started."));
             };
             // Ask Razorpay first: it may have been paid a moment ago (then it's this
             // install's subscription, never cancelled here).
@@ -655,14 +645,36 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
     }
     // The same for an unpaid Paddle checkout.
     let owners = match owner {
-        Owner::Install(i) => paddle_flow::owners_of_install(st, i),
-        Owner::Account { id, .. } => paddle_flow::owners_of_account(st, id),
+        Owner::Install(i) => paddle_flow::owners_of_install(st, i)?,
+        Owner::Account { id, .. } => paddle_flow::owners_of_account(st, id)?,
     };
     if paddle_flow::clear_pending(st, &owners, true).await? == paddle_flow::Paid::Yes {
         return Err(already_pro(
             "Your earlier checkout just went through, so this install has Pro.",
             "Press Check again in Settings › Pro.",
         ));
+    }
+    // A webhook may have settled a checkout while the steps above waited on a gateway: that
+    // checkout is no longer waiting, so only the subscriptions can say so.
+    check_blocking(st, owner)
+}
+
+/// 409 `already_pro` when one of the person's subscriptions is in force or paid for.
+fn check_blocking(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
+    for s in owner_subs(st, owner)? {
+        let a = s.access();
+        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
+            return Err(already_pro(
+                "This install already has a Ferrocast Pro subscription.",
+                "Manage it from Settings › Pro.",
+            ));
+        }
+        if access::is_pro(&a, now_ms()) {
+            return Err(already_pro(
+                "Your Pro is paid until the end of this period.",
+                "You can subscribe again once it ends.",
+            ));
+        }
     }
     Ok(())
 }

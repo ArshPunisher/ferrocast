@@ -2162,3 +2162,149 @@ async fn a_signed_in_buyer_with_the_same_verified_email_gets_the_full_portal() {
     assert_eq!(v["urls"]["overview"], v["url"]);
     assert!(v["urls"]["cancel"].as_str().unwrap().ends_with(&sub));
 }
+
+// ── CodeRabbit round: the checkout guard ─────────────────────────────────────────────
+
+fn pending_row(w: &W, auth: &str, txn: &str) {
+    w.st.db
+        .add_paddle_checkout(&paddle_store::Checkout {
+            txn_id: txn.into(),
+            owner_kind: "install".into(),
+            owner_id: install_id(auth).into(),
+            plan: "monthly".into(),
+            currency: "USD".into(),
+            amount: 1_300,
+            list_amount: 1_300,
+            price_id: "pri_01configured".into(),
+            email_hash: "h".into(),
+            code: None,
+            sale_id: None,
+            status: "ready".into(),
+            sub_id: None,
+            created_at: now_ms(),
+        })
+        .unwrap();
+}
+
+// A replacement checkout starts only once Paddle confirms the earlier one can't be paid.
+#[tokio::test]
+async fn an_earlier_paddle_checkout_stays_payable_until_paddle_confirms_it_is_closed() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let first = v["transaction_id"].as_str().unwrap().to_string();
+    let still_open = |txn: &str| w.st.db.paddle_checkout(txn).unwrap().unwrap().status == "ready";
+    // Paddle refuses to cancel (a payment is in flight): no second link, the first one stays.
+    w.pdl.refuse_transaction_cancels(true);
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+    assert_eq!(w.pdl.transaction_ids().len(), 1, "no second transaction");
+    assert!(still_open(&first));
+    // Paddle unreachable for the cancel itself: the same.
+    w.pdl.refuse_transaction_cancels(false);
+    w.pdl.fail_under("/transactions/", Some(500));
+    // (the read fails first here, which is just as unknown)
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+    w.pdl.fail_all(None);
+    assert_eq!(w.pdl.transaction_ids().len(), 1);
+    assert!(still_open(&first));
+    // Paddle says it is already canceled (a cancel that was answered but not recorded): that is
+    // confirmation, not a lock-out.
+    w.pdl.set_transaction_status(&first, "canceled");
+    w.pdl.refuse_transaction_cancels(true);
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    assert!(!still_open(&first));
+    assert_eq!(w.pdl.transaction_ids().len(), 2);
+}
+
+// Paddle switched off since: the earlier link may still be payable, and can't be closed.
+#[tokio::test]
+async fn an_open_paddle_checkout_blocks_a_new_one_while_paddle_cant_be_asked() {
+    let (rzp, pdl) = (FakeRazorpay::start().await, FakePaddle::start().await);
+    let w = spawn(rzp.clone(), pdl, rzp_cfg(&rzp, true), PaddleConfig::default()).await;
+    let auth = w.install().await;
+    pending_row(&w, &auth, "txn_01openearlier");
+    let (s, v) = w.checkout(&auth, "monthly", None).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+    assert_eq!(w.st.db.paddle_checkout("txn_01openearlier").unwrap().unwrap().status, "ready");
+    assert_eq!(w.rzp.count("POST", "/v1/subscriptions"), 0, "nothing new was started");
+}
+
+// A Razorpay checkout that can't be looked up (credentials removed) may still be payable.
+#[tokio::test]
+async fn an_unpaid_razorpay_checkout_blocks_paddle_while_razorpay_cant_be_asked() {
+    let (rzp, pdl) = (FakeRazorpay::start().await, FakePaddle::start().await);
+    let mut billing = rzp_cfg(&rzp, true);
+    billing.key_id = None;
+    billing.key_secret = None;
+    let w = spawn(rzp, pdl.clone(), billing, pdl_cfg(&pdl)).await;
+    let auth = w.install().await;
+    // Paddle-only, nothing earlier: fine.
+    let free = w.install().await;
+    assert_eq!(w.checkout(&free, "monthly", Some("paddle")).await.0, 201);
+    // An earlier unpaid Razorpay checkout of this install, from before the credentials went.
+    w.st.db.add_pro_sub("sub_rzp_unpaid", "monthly", "h", "created", install_id(&auth)).unwrap();
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (503, Some("billing_unavailable")), "{v}");
+    assert_eq!(w.pdl.transaction_ids().len(), 1, "no second link for the install with the open one");
+}
+
+// An owner lookup that fails must not look like "no other PCs".
+#[tokio::test]
+async fn a_failed_lookup_of_the_accounts_pcs_stops_a_new_checkout() {
+    let w = world().await;
+    let auth = w.install().await;
+    sign_in(&w, &auth, "buyer@example.com");
+    assert_eq!(w.checkout(&auth, "monthly", Some("paddle")).await.0, 201, "control: it works");
+    w.st.db.c().execute("ALTER TABLE account_sessions RENAME COLUMN label TO label_gone", []).unwrap();
+    let before = w.pdl.transaction_ids().len();
+    let (s, v) = w.checkout(&auth, "yearly", Some("paddle")).await;
+    assert!(s >= 500, "{s} {v}");
+    assert_eq!(w.pdl.transaction_ids().len(), before, "no new link");
+}
+
+// A subscription that settles while the guard waits on the other gateway still blocks.
+#[tokio::test]
+async fn a_subscription_that_settles_while_the_guard_waits_still_blocks_the_checkout() {
+    let w = world().await;
+    let auth = w.install().await;
+    let (s, v) = w.checkout(&auth, "monthly", Some("paddle")).await;
+    assert_eq!(s, 201, "{v}");
+    let paddle_txn = v["transaction_id"].as_str().unwrap().to_string();
+    // A Razorpay checkout replaces it (abandons the Paddle one) ...
+    let (s, v) = w.checkout(&auth, "monthly", None).await;
+    assert_eq!(s, 201, "{v}");
+    // ... and the Paddle one turns out to be payable after all (it was open in a tab).
+    w.st.db.c().execute("UPDATE paddle_checkouts SET status = 'ready' WHERE txn_id = ?1", [&paddle_txn]).unwrap();
+    w.pdl.set_transaction_status(&paddle_txn, "ready");
+    // A new Paddle checkout: the guard waits on Razorpay (the unpaid one) ...
+    w.rzp.hold_fetches(true);
+    let (http, base, a) = (w.http.clone(), w.base.clone(), auth.clone());
+    let again = tokio::spawn(async move {
+        let res = http
+            .post(format!("{base}/v1/pro/checkout"))
+            .bearer_auth(a)
+            .json(&json!({ "plan": "monthly", "email": EMAIL, "gateway": "paddle" }))
+            .send()
+            .await
+            .unwrap();
+        let s = res.status().as_u16();
+        (s, res.json::<Value>().await.unwrap())
+    });
+    for _ in 0..300 {
+        if w.rzp.count("GET", "/v1/subscriptions/") > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // ... while the earlier Paddle payment is made and its webhooks settle it.
+    let sub = w.pdl.pay(&paddle_txn, 30);
+    w.paid_hooks(&paddle_txn, &sub, "late").await;
+    w.rzp.hold_fetches(false);
+    let (s, v) = again.await.unwrap();
+    assert_eq!((s, v["error"]["code"].as_str()), (409, Some("already_pro")), "{v}");
+    assert_eq!(w.pdl.transaction_ids().len(), 1, "no second Paddle link was made");
+}
