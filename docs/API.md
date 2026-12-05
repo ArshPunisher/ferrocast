@@ -238,7 +238,8 @@ type DesignVariation = { id: string; name: string /* 1–40 */; condition: Condi
 type AlertLook = {
   frame: "plate" | "neon" | "comic" | "glass" | "pixel" | "banner" | "pill" | "none";
   layout: "above" | "left" | "right" | "over" | "text" | "custom";
-  media: { kind: "none" | "emblem" | "image" | "video"; ref: MediaRef | null; alt_ref?: MediaRef /* video only: the Mac copy (HEVC MP4 with alpha) for Safari and the Mac app; older apps ignore it */ }; media_size: number /* 24–480, on an 800×450 alert canvas */;
+  media: { kind: "none" | "emblem" | "image" | "video" | "graphic"; ref: MediaRef | null; alt_ref?: MediaRef /* video only: the Mac copy (HEVC MP4 with alpha) for Safari and the Mac app; older apps ignore it */;
+           graphic?: "spark-buddy" | "spark-burst" | "spark-glow" | "spark-snap" | "sparky-cheers" | "sparky-reacts" | "sparky-peeks" | "sparky-presents" /* 4.2, additive: with kind "graphic", one of Ferrocast's own drawn, looping characters; the overlay draws it as SVG and changes what it does per event (no file, no `ref`). Built-in designs only: a save or import of your own design that uses it is 422 `invalid_design` (`look.media.graphic: Ferrocast's own characters are only in built-in designs…`), and Duplicate (and create) swaps it for kind "emblem". Absent from every file written before 4.2 and from every look that doesn't use one, so those read and write exactly as before; the design format number does not change, because a design with a character never leaves the built-in catalogue */ }; media_size: number /* 24–480, on an 800×450 alert canvas */;
   offsets: { text_x, text_y, media_x, media_y } /* -400…400, used by layout "custom" */;
   title: string /* template, ≤300 */; body: string /* template, ≤500 */;
   font: { family: FontFamily; source: "bundled" | "google" | "system"; size: 10–160; weight: 100–900; uppercase: boolean; italic: boolean; letter_spacing: -0.2…0.5 };
