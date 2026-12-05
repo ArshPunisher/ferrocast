@@ -507,7 +507,7 @@ type ProView = {
   recommended_gateway: "razorpay" | "paddle" | null // offer this one first (India: Razorpay; elsewhere: Paddle)
   gateways: {                                       // null from an older relay; each is {available, currency, prices, list_prices, sale}
     razorpay?: { available: boolean; currency: "INR"; prices: { monthly: number; yearly: number } | null; list_prices; sale }
-    paddle?:   { available: boolean; currency: "USD"; env: "sandbox" | "live"; client_token: string; prices: { monthly: 1300; yearly: 12900 } | null /* cents */; list_prices; sale }
+    paddle?:   { available: boolean; currency: "USD"; env: "sandbox" | "live" | null; client_token: string | null; prices: { currency: "USD"; monthly: 1300; yearly: 12900 } | null /* US cents, before tax */; list_prices; sale }
   } | null
   checked_at: number                   // when the relay said this (ms; 0 = never)
   stale: boolean                       // the relay couldn't be reached; this is the remembered answer
@@ -526,7 +526,7 @@ Show a Pro feature's panel only when `features.<name>` is true and `active || sa
 |---|---|---|
 | GET | `/api/v1/pro` | → `ProView` (never an error: no relay answer at all is `status: "none"`, `stale: true`, with a `warning`) |
 | POST | `/api/v1/pro/refresh` | → `ProView`, asking the relay and the payment gateway now (e.g. after paying) |
-| POST | `/api/v1/pro/checkout` | `{ plan: "monthly" \| "yearly", email, code?, gateway?: "razorpay" \| "paddle" }` → 201 `{ checkout_url, subscription_id, plan, amount, list_amount, currency, gateway, code_applied }`. `gateway` is optional: left out, the relay uses Razorpay (every older app). Any other value is 422 `invalid_gateway`. Open `checkout_url` (Razorpay's hosted page, or Ferrocast's own `/checkout/` page for Paddle) in the browser, then POST `/pro/refresh`. |
+| POST | `/api/v1/pro/checkout` | `{ plan: "monthly" \| "yearly", email, code?, gateway?: "razorpay" \| "paddle" }` → 201 `{ checkout_url, subscription_id, transaction_id, plan, amount, list_amount, currency, gateway, code_applied }` (for Paddle `subscription_id` is `null` until the payment completes, which Refresh picks up; `transaction_id` is Paddle's `txn_…`, `null` for Razorpay). `gateway` is optional: left out, the relay uses Razorpay (every older app). Any other value is 422 `invalid_gateway`. Open `checkout_url` (Razorpay's hosted page, or Ferrocast's own `/checkout/` page for Paddle) in the browser, then POST `/pro/refresh`. |
 | POST | `/api/v1/pro/manage` | → 201 `{ url, gateway, urls, expires_at }`: Razorpay: the relay's manage page (status, stop renewing), valid 30 minutes. Paddle: the customer portal (`urls` has `overview`, `cancel`, `update_payment_method` when Paddle gave them; `expires_at` is null). Only https links are passed on. Open `url` in the browser. |
 | POST | `/api/v1/pro/cancel` | → `ProView`: stops renewing; Pro lasts until `current_end` |
 | POST | `/api/v1/pro/restore` | `{ subscription_id, email }` → `ProView`: moves Pro onto this install (new PC, reinstall). At most 3 installs share one subscription; the oldest drops off. |
@@ -537,7 +537,7 @@ Show a Pro feature's panel only when `features.<name>` is true and `active || sa
 | GET, PUT, DELETE | `/api/v1/pro/tips/domain` | The tip page's own address: its status and DNS records (CNAME + TXT proof), add `{ hostname }` (201; 200 for the same one), remove (§9.2) |
 | GET, POST, … | `/api/v1/pro/backups…` | Cloud backups: list, back up now, recovery key, passphrase, restore, delete (§9.3) |
 
-Errors pass the relay's code, message and hint through: 409 `pro_not_on_sale` (hint: launches after version 1), 409 `already_pro`, 409 `already_cancelled`, 409 `not_cancellable`, 404 `no_subscription`, 404 `not_found` (restore: id and email don't match, always the same answer), 422 `invalid_plan` / `invalid_email` / `invalid_subscription`, 429 `rate_limited`, 502 `razorpay_unavailable` / `paddle_unavailable`, 422 `invalid_gateway`, 503 `billing_unavailable` (no keys on the relay yet) / `billing_misconfigured`, 503 `relay_unrecognised` (the relay forgot this install; it re-registers by itself), 502 `relay_unreachable`. Pro feature calls (§9) also pass through 402 `pro_required`, 413 `too_large`, 415 `unsupported_type`, 429 with the relay's `Retry-After`, 503 `vault_unavailable` / `storage_unavailable`. 400 for a body that isn't JSON or misses a field, 415 without `Content-Type: application/json`.
+Errors pass the relay's code, message and hint through: 409 `pro_not_on_sale` (hint: launches after version 1), 409 `already_pro`, 409 `already_cancelled`, 409 `not_cancellable`, 404 `no_subscription`, 404 `not_found` (restore: id and email don't match, always the same answer), 422 `invalid_plan` / `invalid_email` / `invalid_subscription`, 429 `rate_limited`, 502 `razorpay_unavailable`, 502 or 503 `paddle_unavailable` (Paddle refused, or isn't set up on the relay), 422 `invalid_gateway`, 503 `billing_unavailable` (no keys on the relay yet) / `billing_misconfigured`, 503 `relay_unrecognised` (the relay forgot this install; it re-registers by itself), 502 `relay_unreachable`. Pro feature calls (§9) also pass through 402 `pro_required`, 413 `too_large`, 415 `unsupported_type`, 429 with the relay's `Retry-After`, 503 `vault_unavailable` / `storage_unavailable`. 400 for a body that isn't JSON or misses a field, 415 without `Content-Type: application/json`.
 
 ### Smart features (Pro, 1.4)
 Smart moderation, smart replies and the written stream recap (`crates/engine/src/smart.rs`; the relay side is §9.10). The dashboard never calls them "AI": they're *smart moderation*, *smart replies* and the *stream recap*. They run only with Pro and `features.smart` (the relay has a free-tier model set up); otherwise nothing leaves the PC and the switches say why.
@@ -1266,6 +1266,7 @@ The relay's own HTTP API for Pro (`crates/relay/src/billing`), at `https://ferro
 | POST | `/v1/pro/restore` | `{ subscription_id, email }` → status (Razorpay `sub_…` first, then Paddle `sub_01…`; the answer's `gateway` says which; both start with `sub_`, so the gateway is never guessed from the prefix). 5 tries per install and 20 per address per hour. |
 | GET | `/pro/manage/{token}` | HTML: plan, status in words, renewal or end date, "Stop renewing". `no-store`, `no-referrer`, no scripts. 404 page once expired. |
 | POST | `/pro/manage/{token}/cancel` | HTML result (409 page if already cancelled) |
+| POST | `/billing/paddle/webhook` | Paddle → relay. `Paddle-Signature: ts=<unix s>;h1=<hex>` (HMAC-SHA256 of `ts:body` with `PADDLE_WEBHOOK_SECRET`, constant-time, timestamp within the tolerance) else 401 `bad_signature`; body JSON with `event_id` and `event_type` (400). Each `event_id` is handled once (`duplicate`). `transaction.completed` records the payment (amount incl. tax, `tax` apart); `subscription.*` copies Paddle's state (`past_due`: grace, `canceled` stored as `cancelled`); `adjustment.*` records refunds. 503 `paddle_unavailable` without a secret. |
 | POST | `/billing/razorpay/webhook` | Razorpay → relay. `X-Razorpay-Signature` = hex HMAC-SHA256 of the raw body with `RAZORPAY_WEBHOOK_SECRET` (constant-time compare) else 401; `X-Razorpay-Event-Id` required (400); body must be JSON with `event` (400). Each event id is handled once (`{status:"duplicate"}`), recorded in the same transaction as its effect. `subscription.*` re-reads the subscription from Razorpay and copies that state; `subscription.charged` also records the payment id and amount; `refund.*` re-reads the payment's refunds and ends Pro (and cancels the subscription now) once refunds that didn't fail add up to the payment. Subscriptions and payments that aren't Pro's (the Razorpay account is shared with other products) → 200 `{status:"ignored"}`, no Razorpay call. Razorpay unreachable → 502, storage → 503, without recording the event, so Razorpay's retry gets another go. 503 `billing_unavailable` until the secret is set. |
 | POST | `/billing/paddle/webhook` | Paddle → relay. `Paddle-Signature: ts=<unix>;h1=<hex>[;h1=<hex>]` where each `h1` is HMAC-SHA256 of `"<ts>:<raw body>"` with `PADDLE_WEBHOOK_SECRET`: constant-time compare, any one `h1` may match (secret rotation), `ts` within 300 s either way, an empty secret never matches; else 401 `bad_signature`. Body must be JSON with `event_id` and `event_type` (400 `bad_json`/`bad_event`). Each event is handled once as `pdl:<event_id>` (`{status:"duplicate"}`), recorded in the same transaction as its effect. The body is only a pointer: every event re-reads the subscription, transaction or adjustments from Paddle's API and copies that state (`past_due` never advances the paid period; `canceled` ends at the earlier of the period end and `canceled_at`; a full refund or chargeback ends Pro at once and cancels at Paddle). Other products on the same Paddle account (checked by `custom_data.product == "ferrocast-pro"` or the product id) → 200 `{status:"ignored"}`, no Paddle call. Paddle unreachable → 502 `paddle_unavailable`, storage → 503, without recording the event, so Paddle's retry gets another go. 503 `paddle_unavailable` until Paddle is set up. |
 
@@ -1794,14 +1795,17 @@ The dashboard (`#/history`, at the end of the history panel, shown when `feature
 ```ts
 interface AdminStats {
   relay: { version: string; started_at: number /* ms */; uptime_seconds: number; now: number }
-  billing: { mode: "live" | "test" | null; sales_open: boolean }
+  billing: { mode: "live" | "test" | null; sales_open: boolean; paddle_env: "live" | "sandbox" | null; paddle_ready: boolean }
   features: Features                      // as /v1/pro/status features
   installs: { total: number; active_7d: number; active_30d: number; new_7d: number; new_30d: number }
   pro: {
     active: number; monthly: number; yearly: number; other: number  // paying subscriptions with Pro now
     cancelling: number                    // of those, set to stop at the period end
-    currency: "INR"; mrr_paise: number    // monthly × ₹199 + yearly × ₹1,999 / 12, rounded once
+    currency: "INR"; mrr_paise: number    // Razorpay subscribers only (rupees): monthly × list + yearly × list / 12, rounded once
+    mrr_by_currency: { INR: number /* paise */; USD: number /* cents, Paddle subscribers */ }  // never added together
+    by_gateway: { razorpay: { active: number; monthly: number; yearly: number }; paddle: { active: number; monthly: number; yearly: number } }
     prices: { monthly: number; yearly: number }
+    prices_usd: { monthly: number; yearly: number }  // built-in US-cent list prices (1300, 12900)
     new_this_month: number                // first charge in this UTC month
     ended_this_month: number              // paid once, Pro stopped this UTC month (cancelled, refunded, renewals failed)
     installs: number                      // installs on those subscriptions

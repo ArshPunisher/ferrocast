@@ -17,8 +17,13 @@ has the same thing. Code: `crates/relay/src/admin.rs` (guard, stats) and
 - Times in responses are UTC RFC 3339 strings (`"2026-10-20T10:00:00Z"`) or `null`.
   Times in requests: RFC 3339 (`"2026-10-20T10:00:00.000Z"`, any offset), Unix ms, or for
   `until`/`valid_until` a date `"2026-10-31"` (valid through the end of that UTC day).
-- Money is always **paise** (integer), currency `INR`. Plan `pro`; periods `monthly`, `yearly`.
-  Sale/code keys are `pro_monthly`, `pro_yearly`.
+- Money is always an integer in the currency's **minor unit**, and every row says its
+  `currency`: `INR` in **paise** (Razorpay, India) or `USD` in **cents** (Paddle, everywhere
+  else). Never add the two together: lists give a total per currency. Plan `pro`; periods
+  `monthly`, `yearly`. Sale/code keys are `pro_monthly`, `pro_yearly`.
+- Who bills a subscription is its `gateway`: `razorpay`, `paddle`, or `comp` (a free grant).
+  Razorpay's and Paddle's subscription ids both start with `sub_`: tell them apart by
+  `gateway`, never by the id.
 
 ### Errors
 
@@ -33,9 +38,9 @@ Always `{"error": {"code": "...", "message": "...", "hint": "..." | null}}`, nev
 | 404 | `not_found`, `unknown_install`, `unknown_price` | no such subscriber, grant, code, sale, install or price |
 | 409 | `has_subscription`, `already_ended`, `code_taken`, `price_changed`, `sale_overlap`, `sale_over` | conflicts (see each route) |
 | 415 | `unsupported_type` | body sent with a non-JSON `Content-Type` |
-| 422 | `invalid_days`, `invalid_code`, `invalid_kind`, `invalid_percent`, `invalid_amount`, `invalid_dates`, `invalid_name`, `invalid_theme`, `unsupported_currency`, `unsupported`, `nothing_on_sale` | a field is wrong; `message` says which and the allowed range |
+| 422 | `invalid_days`, `invalid_code`, `invalid_kind`, `invalid_percent`, `invalid_amount`, `invalid_dates`, `invalid_name`, `invalid_theme`, `unsupported_currency`, `unsupported`, `nothing_on_sale` | a field is wrong; `message` says which and the allowed range (`unsupported_currency`: anything but INR or USD, or a set price in a currency the sale doesn't cover) |
 | 429 | `rate_limited` | over 60 a minute; `Retry-After` header |
-| 502 | `razorpay_unavailable` | Razorpay refused or didn't answer while making a plan (nothing was saved) |
+| 502 | `razorpay_unavailable`, `paddle_unavailable` | Razorpay refused or didn't answer while making a plan, or Paddle while making a price (nothing was saved). A gateway that isn't set up on the relay is skipped instead (its price is made at checkout) |
 | 503 | `admin_off`, `storage` | `RELAY_ADMIN_TOKEN` unset/too short; database busy |
 
 ## Privacy
@@ -55,10 +60,11 @@ Accounts have a verified email, shown in the Accounts tab (§ Accounts at the en
 
 ## Reads
 
-### `GET /admin/v1/users?q=&source=&page=1&per_page=50`
+### `GET /admin/v1/users?q=&source=&gateway=&page=1&per_page=50`
 
 Pro subscribers (unpaid checkouts left out). `q`: part of a subscription id, or a full install
-id. `source`: `paid` | `grant` (optional). `per_page` 1..100.
+id. `source`: `paid` | `grant` (optional). `gateway`: `razorpay` | `paddle` | `comp`
+(optional, 400 `bad_query` otherwise). `per_page` 1..100.
 
 ```json
 {
@@ -66,15 +72,23 @@ id. `source`: `paid` | `grant` (optional). `per_page` 1..100.
   "items": [
     {
       "id": "sub_Pq1x2y3z4a5b6c", "email": null, "email_on_file": true, "display_name": null,
-      "auth_provider": "razorpay", "source": "paid", "plan": "pro", "pro": true,
+      "auth_provider": "razorpay", "gateway": "razorpay", "source": "paid", "plan": "pro", "pro": true,
       "period": "monthly", "status": "active", "amount": 13900, "currency": "INR",
       "current_end": "2026-11-20T10:00:00Z", "access_until": "2026-11-23T10:00:00Z",
       "cancel_at_period_end": false, "refunded_at": null,
       "created_at": "2026-10-20T10:00:00Z", "jobs": 0, "accounts": 1, "installs": 1
     },
     {
+      "id": "sub_01hxample0000000000000000", "email": "buyer@example.com", "email_on_file": true,
+      "display_name": null, "auth_provider": "paddle", "gateway": "paddle", "source": "paid",
+      "plan": "pro", "pro": true, "period": "yearly", "status": "past_due", "amount": 12900,
+      "currency": "USD", "current_end": "2026-11-20T10:00:00Z", "access_until": "2026-11-23T10:00:00Z",
+      "cancel_at_period_end": false, "refunded_at": null,
+      "created_at": "2025-11-20T10:00:00Z", "jobs": 0, "accounts": 1, "installs": 1
+    },
+    {
       "id": "comp_Xy12ab34cd56", "email": null, "email_on_file": false, "display_name": null,
-      "auth_provider": "grant", "source": "grant", "plan": "pro", "pro": true,
+      "auth_provider": "grant", "gateway": "comp", "source": "grant", "plan": "pro", "pro": true,
       "period": null, "status": "active", "amount": null, "currency": "INR",
       "current_end": "2026-11-03T10:00:00Z", "access_until": "2026-11-03T10:00:00Z",
       "cancel_at_period_end": true, "refunded_at": null,
@@ -85,7 +99,10 @@ id. `source`: `paid` | `grant` (optional). `per_page` 1..100.
 ```
 
 `plan` is `"pro"` when it gives Pro now, else `"free"`. `amount` is what the subscription is
-charged each period (its checkout price; `null` for a grant).
+charged each period (its checkout price, before tax; `null` for a grant) in `currency`.
+`auth_provider` is the gateway (`razorpay`, `paddle`) or `grant`; `gateway` is the same with
+`comp` for a grant. A Paddle subscription whose card failed is `past_due`: Pro lasts only
+the 3-day grace after the last paid period, then stops.
 
 ### `GET /admin/v1/users/{id}`
 
@@ -95,15 +112,15 @@ One subscriber (`sub_…` or `comp_…`). 404 `not_found` if unknown.
 {
   "user": { "id": "sub_Pq1x2y3z4a5b6c", "email": null, "email_on_file": true, "display_name": null,
             "auth_provider": "razorpay", "created_at": "2026-10-20T10:00:00Z" },
-  "subscription": { "id": "sub_Pq1x2y3z4a5b6c", "source": "paid", "pro": true, "period": "monthly",
+  "subscription": { "id": "sub_Pq1x2y3z4a5b6c", "gateway": "razorpay", "source": "paid", "pro": true, "period": "monthly",
                     "status": "active", "amount": 13900, "list_amount": 19900, "currency": "INR",
                     "code": "DIWALI30", "sale_id": null, "current_end": "...", "access_until": "...",
                     "cancel_at_period_end": false, "refunded_at": null, "created_at": "..." },
   "subscriptions": [ /* SubscriptionRow (below); [] for a grant */ ],
   "entitlements": [ /* Grant (below); [] for a paid subscription */ ],
-  "payments": [ { "payment_id": "pay_...", "amount": 13900, "currency": "INR", "paid_at": "...",
-                  "refunded": 0, "pending_refunds": 0 } ],
-  "refunds": [ { "refund_id": "rfnd_...", "payment_id": "pay_...", "amount": 13900,
+  "payments": [ { "payment_id": "pay_...", "gateway": "razorpay", "amount": 13900, "tax": 0,
+                  "currency": "INR", "paid_at": "...", "refunded": 0, "pending_refunds": 0 } ],
+  "refunds": [ { "refund_id": "rfnd_...", "payment_id": "pay_...", "amount": 13900, "currency": "INR",
                  "status": "processed", "refunded_at": "..." } ],
   "installs": [ { "install": "AbC1…", "current": true, "linked_at": "...", "last_seen": "..." } ],
   "redemptions": [ { "code": "DIWALI30", "kind": "discount", "redeemed_at": "..." } ],
@@ -111,17 +128,21 @@ One subscriber (`sub_…` or `comp_…`). 404 `not_found` if unknown.
 }
 ```
 
-### `GET /admin/v1/subscriptions?status=`
+### `GET /admin/v1/subscriptions?status=&gateway=`
 
 Paid subscriptions only (grants are under `/grants`), newest first, at most 500. Without
-`status`, unpaid checkouts (`created`) are left out. `status` must be one of Razorpay's:
-`created authenticated active pending halted paused cancelled completed expired past_due` (else 400). `past_due` is Paddle's failed renewal (Pro keeps the 3-day grace after the last paid period).
+`status`, unpaid checkouts (`created`) are left out. `status` must be one of:
+`created authenticated active pending past_due halted paused cancelled completed expired`
+(else 400); `past_due` is Paddle's (a renewal it is retrying), and Paddle's `canceled` is
+stored and shown as `cancelled`. `gateway`: `razorpay` | `paddle` (optional; `comp` has no rows
+here, grants are under `/grants`).
 
-**Known gap (Session 2):** the subscription rows and `/stats` don't show `gateway` or `currency` yet (stored as `pro_subs.gateway` `razorpay`|`paddle`|`comp`, `pro_subs.currency` `INR`|`USD`). Paddle subscriptions count in `pro.active`, `monthly`, `yearly` and `cancelling`, and `mrr_paise` prices every active subscription at the rupee plan price, so do not read MRR as rupees once Paddle is live. Grant, revoke and refund actions are not wired to Paddle; refund Paddle payments in Paddle's dashboard (the relay picks the adjustment up by webhook).
+Grant, revoke and refund actions are not wired to Paddle: refund a Paddle payment in Paddle's
+dashboard (the relay picks the adjustment up by webhook).
 
 ```json
 [
-  { "gateway_subscription_id": "sub_Pq1x2y3z4a5b6c", "plan": "pro", "period": "monthly",
+  { "gateway": "razorpay", "gateway_subscription_id": "sub_Pq1x2y3z4a5b6c", "plan": "pro", "period": "monthly",
     "status": "active", "amount": 13900, "list_amount": 19900, "currency": "INR",
     "current_end": "2026-11-20T10:00:00Z", "access_until": "2026-11-23T10:00:00Z",
     "cancel_at_period_end": false, "refunded_at": null, "code": "DIWALI30", "sale_id": null,
@@ -129,26 +150,37 @@ Paid subscriptions only (grants are under `/grants`), newest first, at most 500.
 ]
 ```
 
-### `GET /admin/v1/payments?days=30&refunded_only=false`
+### `GET /admin/v1/payments?days=30&refunded_only=false&gateway=`
 
 Charges in the last `days` (1..3650) with their refunds. Same shape as TransformX's payments
-page (`Payments`). `gateway` is `razorpay` or `paddle`; `currency` is `INR` (amounts in paise) or `USD` (cents); `refunded` = processed refunds in the payment's currency; `pending_refunds` = count. `totals` has one entry per currency, never mixed. A Paddle `amount` is the gross paid (tax included).
+page (`Payments`). `refunded` = processed refunds (minor units); `pending_refunds` = count.
+`gateway`: `razorpay` | `paddle` (optional). `amount` is what the buyer was charged, tax
+included; `tax` is the part of it that is tax (Paddle collects it; always 0 for Razorpay).
+`totals` has one row per currency, so rupees and dollars are never added together:
+`gross` = sum of `amount`, `tax` its tax part, `net` = `gross` − `refunded`.
 
 ```json
 {
   "payments": [
     { "payment_id": "pay_...", "gateway": "razorpay", "email": null,
-      "subscription_id": "sub_...", "plan": "pro", "period": "monthly", "amount": 19900,
+      "subscription_id": "sub_...", "plan": "pro", "period": "monthly", "amount": 19900, "tax": 0,
       "currency": "INR", "paid_at": "2026-10-20T10:00:00Z", "refunded": 0, "pending_refunds": 0,
+      "last_refund_at": null, "plan_ended_at": null },
+    { "payment_id": "txn_01h...", "gateway": "paddle", "email": null,
+      "subscription_id": "sub_01h...", "plan": "pro", "period": "yearly", "amount": 15222, "tax": 2322,
+      "currency": "USD", "paid_at": "2026-10-21T10:00:00Z", "refunded": 0, "pending_refunds": 0,
       "last_refund_at": null, "plan_ended_at": null }
   ],
-  "totals": [ { "currency": "INR", "payments": 1, "gross": 19900, "refunded": 0, "net": 19900 } ],
+  "totals": [ { "currency": "INR", "payments": 1, "gross": 19900, "tax": 0, "refunded": 0, "net": 19900 },
+              { "currency": "USD", "payments": 1, "gross": 15222, "tax": 2322, "refunded": 0, "net": 15222 } ],
   "unmatched_refunds": []
 }
 ```
 
 Refunds are copied from Razorpay whenever the relay checks a payment's refunds (refund
-webhooks and the daily re-check), so refunds made before this release don't show.
+webhooks and the daily re-check), so refunds made before this release don't show. Paddle's
+refunds and chargebacks come from its adjustments, the same way (webhook and daily re-check);
+a full one ends Pro at once.
 
 ### `GET /admin/v1/grants`
 
@@ -195,15 +227,19 @@ holds a use for two days, then gives it back).
 ```json
 {
   "prices": [
-    { "plan": "pro", "period": "monthly", "currency": "INR", "amount": 19900, "default": true,
-      "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": 13900 },
-    { "plan": "pro", "period": "yearly", "currency": "INR", "amount": 199900, "default": true,
-      "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": null }
+    { "plan": "pro", "period": "monthly", "currency": "INR", "gateway": "razorpay", "amount": 19900,
+      "default": true, "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": 13900 },
+    { "plan": "pro", "period": "yearly", "currency": "INR", "gateway": "razorpay", "amount": 199900,
+      "default": true, "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": null },
+    { "plan": "pro", "period": "monthly", "currency": "USD", "gateway": "paddle", "amount": 1300,
+      "default": true, "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": null },
+    { "plan": "pro", "period": "yearly", "currency": "USD", "gateway": "paddle", "amount": 12900,
+      "default": true, "gateway_ready": true, "changed_by": null, "changed_at": null, "sale_amount": null }
   ],
   "history": [ { "id": "price_...", "plan": "pro", "period": "monthly", "currency": "INR",
                  "amount": 24900, "active": false, "created_by": "owner@example.com",
                  "created_at": "...", "retired_at": "..." } ],
-  "gateways": { "INR": true },
+  "gateways": { "INR": true, "USD": true },
   "sales_open": false,
   "sales": [ /* Sale (below) */ ],
   "themes": ["violet", "sunset", "emerald", "midnight", "festive"],
@@ -211,9 +247,14 @@ holds a use for two days, then gives it back).
 }
 ```
 
-`amount` is the list price; `default: true` means never changed (₹199 / ₹1,999).
-`gateway_ready`: a Razorpay plan exists for that amount (otherwise one is made at the next
-checkout). `sale_amount`: today's price under the live sale, or `null`.
+Four prices: INR (paise, Razorpay) first, then USD (cents, Paddle). `amount` is the list
+price (USD is before tax: Paddle adds the buyer's VAT or sales tax at checkout); `default:
+true` means never changed (the relay's built-in price: ₹199 / ₹1,999 and US$13 / US$129).
+`gateway_ready`: the gateway has a plan or price for that amount (otherwise one is made at the
+next checkout). `gateways`: whether Razorpay (`INR`) and Paddle (`USD`) are set up on the relay
+at all (`deploy/paddle-keys.sh`); an off gateway still lets you save its prices. `sale_amount`:
+today's price under the live sale in that currency, or `null`. `history` has every price
+change in both currencies, newest first.
 
 ### `GET /admin/v1/audit?limit=100`
 
@@ -225,7 +266,8 @@ Every admin change, newest first (`limit` 1..500).
 ```
 
 Actions: `grant.create`, `grant.revoke`, `code.create`, `code.disable`, `price.set`,
-`sale.create`, `sale.update`, `sale.stop`.
+`sale.create`, `sale.update`, `sale.stop`. A `price.set` has `currency` in its `detail`; its
+`target` is `pro_monthly` for INR and `pro_monthly:USD` for USD.
 
 ---
 
@@ -270,9 +312,13 @@ Ends a `comp_…` grant now. → 200 `{ "id": "comp_...", "revoked_at": "..." }`
 
 → 201 the `Code` object (as in GET). 409 `code_taken`; 422 for a bad field.
 
-How a discount works: checkout makes the subscription on a Razorpay plan for the discounted
-amount (made through Razorpay's Plans API, free, once per amount). **The buyer keeps that
-price on every renewal** for the life of the subscription. If a live sale is cheaper than the
+How a discount works: checkout makes the subscription on a Razorpay plan (India) or a Paddle
+price (everywhere else) for the discounted amount (made through the gateway's API, free, once
+per amount, and also made when the code is created so the first buyer doesn't wait; 502
+`razorpay_unavailable` / `paddle_unavailable` if a gateway that is set up refuses, and the code
+isn't saved). The percent applies to both currencies' list prices and rounds down to a whole
+rupee or dollar. **The buyer keeps that price on every renewal** for the life of the
+subscription. If a live sale is cheaper than the
 code, the sale price is used and the code isn't counted. `max_uses` for discount codes is
 checked at checkout and can be exceeded by one under exactly simultaneous checkouts.
 
@@ -280,20 +326,23 @@ checked at checkout and can be exceeded by one under exactly simultaneous checko
 
 → 200 `{ "code": "FRIENDS", "active": false }`. 404 `not_found`. Already-disabled is fine (200).
 
-### Price: `PUT /admin/v1/prices/pro/{monthly|yearly}/INR`
+### Price: `PUT /admin/v1/prices/pro/{monthly|yearly}/{INR|USD}`
 
 ```json
 { "amount": 24900, "expected_amount": 19900 }
 ```
 
-`amount` 100..1,499,999 paise (under ₹15,000: RBI's no-OTP e-mandate limit).
+INR: `amount` 100..1,499,999 paise (under ₹15,000: RBI's no-OTP e-mandate limit). USD:
+`amount` 100..50,000 cents (US$1 to US$500), before tax.
 `expected_amount` (optional) is the price the editor saw: 409 `price_changed` if it differs.
-The relay first makes the Razorpay plan for the new amount (502 if Razorpay fails; nothing
-saved). **Only new checkouts pay the new price; existing subscribers keep their plan.**
+The relay first makes the gateway's plan (INR, Razorpay) or price (USD, Paddle) for the new
+amount (502 `razorpay_unavailable` / `paddle_unavailable` if that gateway is set up and fails;
+nothing saved; a gateway that isn't set up on the relay is skipped). **Only new checkouts pay
+the new price; existing subscribers keep theirs.**
 Same amount as now → 200, nothing changes. Other plan/period/currency → 404 `unknown_price`.
 
-→ 200 `{ "id": "price_...", "plan": "pro", "period": "monthly", "currency": "INR", "amount": 24900,
-"active": true, "gateway_ready": true, "created_by": "owner@example.com", "created_at": "...", "retired_at": null }`
+→ 200 `{ "id": "price_...", "plan": "pro", "period": "monthly", "currency": "INR", "gateway": "razorpay",
+"amount": 24900, "active": true, "gateway_ready": true, "created_by": "owner@example.com", "created_at": "...", "retired_at": null }`
 
 ### Sales: `POST /admin/v1/sales`, `PUT /admin/v1/sales/{id}`, `POST /admin/v1/sales/{id}/stop`
 
@@ -304,21 +353,28 @@ Body (the Control Center's `SaleBody`):
   "name": "Diwali 2026", "headline": "30% off Pro for Diwali", "message": null,
   "discounts": { "pro_monthly": 30, "pro_yearly": 25 },
   "prices": { "pro_yearly": 149900 },
-  "currencies": ["INR"],
+  "prices_by_currency": { "USD": { "pro_yearly": 9900 } },
+  "currencies": ["INR", "USD"],
   "starts_at": "2026-10-28T00:00:00.000Z", "ends_at": "2026-11-05T00:00:00.000Z",
   "show_countdown": true, "show_banner": false, "theme": "festive"
 }
 ```
 
-- `discounts`: percent 1..90 per key. Optional `prices`: a set price (paise) per key instead
-  of a percent (wins over `discounts` for that key). Hookline's `percent_off` + `periods`
-  also work. At least one plan must be on sale (422 `nothing_on_sale`).
-- Percent prices round down to whole rupees (₹199 − 30% = ₹139).
+- `currencies`: `["INR"]`, `["USD"]` or `["INR","USD"]`: where the sale applies. Left out: a
+  new sale is INR's only, an updated one keeps its currencies. Anything else: 422
+  `unsupported_currency`. Buyers outside a sale's currencies pay list price.
+- `discounts`: percent 1..90 per key, applied to **every** currency the sale covers. Optional
+  set prices instead of a percent (they win over `discounts` for that key): `prices` is INR's
+  (paise), `prices_by_currency` has any currency's (`{"USD": {"pro_yearly": 9900}}`, cents,
+  US$1..US$500; a currency the sale doesn't cover is 422 `unsupported_currency`). Hookline's
+  `percent_off` + `periods` also work. At least one plan must be on sale (422 `nothing_on_sale`).
+- Percent prices round down to a whole rupee or dollar (₹199 − 30% = ₹139; US$13 − 30% = US$9).
 - `starts_at` null = now; `ends_at` null = until stopped; `ends_at` must be after `starts_at`
-  and in the future. `currencies` may only be `["INR"]`; `plans` (if sent) only `["pro"]`.
+  and in the future. `plans` (if sent) only `["pro"]`.
 - Two sales can't overlap in time: 409 `sale_overlap`.
 - Updating or stopping an ended/stopped sale: 409 `sale_over`.
-- Razorpay plans for the sale prices are made on save (502 if Razorpay fails; nothing saved).
+- Razorpay plans (INR) and Paddle prices (USD) for the sale prices are made on save (502
+  `razorpay_unavailable` / `paddle_unavailable` if a gateway that is set up fails; nothing saved).
 - **Buyers during the sale keep the sale price on renewals** (their subscription is on the
   sale's plan); when it ends, new checkouts go back to the list price.
 
@@ -328,8 +384,11 @@ Body (the Control Center's `SaleBody`):
 {
   "id": "sale_...", "name": "Diwali 2026", "headline": "30% off Pro for Diwali", "message": null,
   "percent_off": 30, "discounts": { "pro_monthly": 30, "pro_yearly": 25 },
-  "prices": { "pro_yearly": 149900 }, "amounts": { "pro_monthly": 13900, "pro_yearly": 149900 },
-  "plans": ["pro"], "periods": ["monthly", "yearly"], "currencies": ["INR"],
+  "prices": { "pro_yearly": 149900 }, "prices_by_currency": { "USD": { "pro_yearly": 9900 } },
+  "amounts": { "pro_monthly": 13900, "pro_yearly": 149900 },
+  "amounts_by_currency": { "INR": { "pro_monthly": 13900, "pro_yearly": 149900 },
+                           "USD": { "pro_monthly": 900, "pro_yearly": 9900 } },
+  "plans": ["pro"], "periods": ["monthly", "yearly"], "currencies": ["INR", "USD"],
   "starts_at": "...", "ends_at": "...", "stopped_at": null,
   "show_countdown": true, "show_banner": false, "theme": "festive",
   "state": "scheduled", "created_by": "owner@example.com", "updated_by": "owner@example.com",
@@ -337,8 +396,9 @@ Body (the Control Center's `SaleBody`):
 }
 ```
 
-`state`: `scheduled` | `live` | `ended` | `stopped`. `amounts`: today's sale price per key at
-the current list prices.
+`state`: `scheduled` | `live` | `ended` | `stopped`. `amounts`: today's INR sale price per key
+at the current list prices (as before Paddle); `amounts_by_currency`: the same for every
+currency the sale covers. `percent_off` is the largest percent off in any of them.
 
 ---
 
@@ -346,7 +406,8 @@ the current list prices.
 
 ### `GET /v1/pro/prices` (no auth)
 
-For the website. `Cache-Control: public, max-age=60`; CORS for
+For the website. `Cache-Control: private, max-age=60` (the answer depends on the visitor's
+country, so a shared cache such as Cloudflare must not keep it); CORS for
 `https://ferrocast.clearcraftlabs.com` (and `localhost:4321` for the site's dev server);
 120 a minute per address.
 
@@ -365,10 +426,32 @@ For the website. `Cache-Control: public, max-age=60`; CORS for
 `prices` = what a buyer pays now. `sale` is `null` with no live sale. `was` lists only the
 plans the sale lowers. `ends_at` is Unix ms (or null).
 
+These top-level fields stay in rupees for the apps and site pages from before Paddle. New
+fields: `country` (Cloudflare's `CF-IPCountry`, read per request, never stored; `null`
+without it), `recommended_gateway` (`razorpay` for `IN`, else `paddle`; falls back to the one
+that is set up, `null` with neither) and `gateways`:
+
+```json
+"gateways": {
+  "razorpay": { "available": true, "currency": "INR", "prices": { "currency": "INR", "monthly": 19900, "yearly": 199900 },
+                "list_prices": { }, "sale": null },
+  "paddle":   { "available": true, "currency": "USD", "env": "live", "client_token": "live_...",
+                "prices": { "currency": "USD", "monthly": 1300, "yearly": 12900 },
+                "list_prices": { }, "sale": null }
+}
+```
+
+Paddle amounts are US cents before tax; Paddle adds the buyer's tax at checkout. `env` and
+`client_token` (Paddle's public client-side token, not a secret) are only there when Paddle
+is set up. A sale shows in a gateway only when it covers that gateway's currency.
+
 ### `GET /v1/pro/status` (install auth)
 
 Unchanged, plus: `prices` are now the effective prices (sale applied), and new
-`list_prices` and `sale` (same shapes as above).
+`list_prices` and `sale` (same shapes as above). With Paddle: `gateway` (`razorpay`, `paddle`
+or `comp`, for the subscription), `currency`, `country`, `recommended_gateway` and
+`gateways` (as above), and `status` can be `past_due` (Paddle is retrying a renewal; Pro
+keeps working for the 3-day grace, then stops).
 
 ### `POST /v1/pro/redeem` `{ "code": "FRIENDS" }` (install auth)
 
@@ -381,8 +464,12 @@ A **discount** code changes nothing and answers what it does, for the app to pas
 { "kind": "discount", "code": "DIWALI30", "percent_off": 30, "applies_period": "monthly",
   "valid_until": null, "currency": "INR",
   "prices": { "monthly": { "list": 19900, "amount": 13900, "code_applies": true },
-              "yearly": { "list": 199900, "amount": 199900, "code_applies": false } } }
+              "yearly": { "list": 199900, "amount": 199900, "code_applies": false } },
+  "by_currency": { "INR": { "currency": "INR", "prices": { } },
+                   "USD": { "currency": "USD", "prices": { "monthly": { "list": 1300, "amount": 900, "code_applies": true } } } } }
 ```
+
+`currency` and `prices` stay rupees for older apps; `by_currency` has the same for both.
 
 Errors: 404 `code_not_found` (unknown or disabled), 410 `code_expired`, 409 `code_used_up`,
 409 `already_redeemed` (this install used it), 409 `already_pro` (this install pays for Pro),
@@ -390,15 +477,24 @@ Errors: 404 `code_not_found` (unknown or disabled), 410 `code_expired`, 409 `cod
 
 ### `POST /v1/pro/checkout` `{ "plan", "email", "code"? }`
 
-Optional `code` (a discount code). Answers as before plus `list_amount`, `sale`, `code`,
-`code_applied`. `amount` is what the buyer pays each period. Code errors as for redeem, plus
+Optional `code` (a discount code), optional `gateway` (`razorpay` or `paddle`; left out means
+Razorpay, so older apps work; anything else is 422 `invalid_gateway`). Answers as before plus
+`list_amount`, `sale`, `code`, `code_applied`, `gateway`. `amount` is what the buyer pays
+each period (paise for Razorpay, US cents before tax for Paddle). A Paddle checkout answers
+`subscription_id: null` and a `transaction_id` (`txn_...`); its `checkout_url` is Ferrocast's
+own page on the website. 503 `paddle_unavailable` when Paddle isn't set up. Code errors as for redeem, plus
 422 `grant_code` (a free-Pro code: redeem it instead) and 422 `code_not_for_plan`.
 
 ## What the owner runs
 
-Nothing new to configure: no new env vars. The relay's database migrates itself to v14 on
-start (a copy is taken first). Deploy as usual: after the "Build relay" workflow passes,
-`gh workflow run relay-deploy.yml` in the ferrocast repo.
+Paddle (buyers outside India) is optional and off until the owner runs
+`deploy/paddle-keys.sh` on the server (keys are typed there only; `--status` shows what is
+set without printing secrets, `--disable` turns Paddle off). The admin API shows its state in
+`GET /admin/v1/stats` (`billing.paddle_env`, `billing.paddle_ready`) and in `gateways` on
+`GET /admin/v1/pricing`. Until it is on, the dollar prices can still be set and saved here;
+their Paddle prices are then made at the first checkout. The relay's database migrates
+itself on start (a copy is taken first). Deploy as usual: after the "Build relay" workflow
+passes, `gh workflow run relay-deploy.yml` in the ferrocast repo.
 
 ## Accounts (1.3)
 
@@ -431,8 +527,12 @@ The list row plus:
 - `sessions` (last 50, newest use first): `[{ id, kind: "app"|"web", label, install: "AbC1…"|null,
   created_at, last_used_at, expires_at, revoked_at, revoked_by: "user"|"admin:<email>"|null, active }]`
 - `installs` (PCs ever signed in): `[{ install: "AbC1…", first_at, last_at, signed_in }]`
-- `subscriptions` (paid, belonging to the account): `[{ id: "sub_…", plan, status, pro, current_end,
-  access_until, cancel_at_period_end, refunded_at, linked_by: "checkout"|"email_match", linked_at }]`
+- `subscriptions` (paid, belonging to the account): `[{ id: "sub_…", gateway: "razorpay"|"paddle", currency,
+  plan, status, pro, current_end, access_until, cancel_at_period_end, refunded_at,
+  linked_by: "checkout"|"email_match", linked_at }]`
+- `duplicate_active` (bool) and `duplicate_active_subscriptions` (ids): more than one paid
+  subscription giving Pro to this account (for example one on each gateway). Nothing merges
+  or cancels them by itself; look and refund or cancel one by hand
 - `grants` (free Pro given to the account): same fields plus `history` (as in Give Pro)
 - `codes_used`: `[{ code, kind, used_at }]` (by the account, its subscriptions or its PCs)
 
@@ -482,8 +582,8 @@ PCs, the web dashboard refused. The app keeps working without the account. Enabl
 }
 ```
 
-`active_*`: used the app or the web within the days. `paid_ever`: accounts with a Razorpay
-subscription that was charged at least once. `rate_*`: a fraction (0..1, 4 decimals) or `null`
+`active_*`: used the app or the web within the days. `paid_ever`: accounts with a paid
+subscription (Razorpay or Paddle) that was charged at least once. `rate_*`: a fraction (0..1, 4 decimals) or `null`
 with nothing to divide by. `per_day` has one entry per UTC day, oldest first, zeros included.
 
 ## Pro in 1.4 (for the Control Center)
