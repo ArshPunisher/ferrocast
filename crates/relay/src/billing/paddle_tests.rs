@@ -234,10 +234,10 @@ fn the_payment_page_must_be_on_the_sites_own_host() {
         c.checkout_link("txn_01abc").as_deref(),
         Some("https://ferrocast.clearcraftlabs.com/checkout/?_ptxn=txn_01abc")
     );
-    assert!(paddle::checkout_url_ok("https://ferrocast.clearcraftlabs.com/checkout/?_ptxn=txn_1", None));
-    assert!(!paddle::checkout_url_ok("http://ferrocast.clearcraftlabs.com/checkout/", None), "https only");
-    assert!(!paddle::checkout_url_ok("https://evil.example/checkout/", None));
-    assert!(!paddle::checkout_url_ok("https://ferrocast.clearcraftlabs.com.evil.example/", None));
+    assert!(paddle::checkout_url_ok("https://ferrocast.clearcraftlabs.com/checkout/?_ptxn=txn_1", None, false));
+    assert!(!paddle::checkout_url_ok("http://ferrocast.clearcraftlabs.com/checkout/", None, true), "https only");
+    assert!(!paddle::checkout_url_ok("https://evil.example/checkout/", None, true));
+    assert!(!paddle::checkout_url_ok("https://ferrocast.clearcraftlabs.com.evil.example/", None, true));
     let staging = PaddleConfig { checkout_url: Some(CHECKOUT_BASE.into()), ..good() };
     assert_eq!(
         staging.checkout_link("txn_01abc").as_deref(),
@@ -249,6 +249,40 @@ fn the_payment_page_must_be_on_the_sites_own_host() {
     assert!(!paddle::paddle_url_ok("https://paddle.com.evil.example/x"));
     assert!(!paddle::paddle_url_ok("http://sandbox-customer-portal.paddle.com/x"));
     assert!(!paddle::paddle_url_ok("https://evilpaddle.com/x"));
+}
+
+// A custom payment page (PADDLE_CHECKOUT_URL) carries the transaction id: in live mode it must be
+// https on the configured host, without credentials; plain http only for a local test or sandbox.
+#[test]
+fn a_custom_payment_page_in_live_mode_must_be_https_without_credentials() {
+    let live = |url: &str| PaddleConfig {
+        env: Some("live".into()),
+        api_key: Some("pdl_live_apikey_x".into()),
+        client_token: Some("live_x".into()),
+        checkout_url: Some(url.into()),
+        ..good()
+    };
+    assert!(live("https://billing.example.com/checkout").ready());
+    assert_eq!(
+        live("https://billing.example.com/checkout").checkout_link("txn_01abc").as_deref(),
+        Some("https://billing.example.com/checkout?_ptxn=txn_01abc")
+    );
+    for bad in [
+        "http://billing.example.com/checkout",
+        "http://localhost:8080/checkout",
+        "http://127.0.0.1/checkout",
+        "https://user:pw@billing.example.com/checkout",
+        "ftp://billing.example.com/checkout",
+    ] {
+        assert_eq!(live(bad).checkout_link("txn_01abc"), None, "{bad}");
+        assert!(!live(bad).ready(), "Paddle isn't advertised with a payment page it can't use: {bad}");
+    }
+    // Sandbox may use a local http page for development, but never plain http to a real host.
+    let sandbox = |url: &str| PaddleConfig { checkout_url: Some(url.into()), ..good() };
+    assert!(sandbox("http://localhost:8080/checkout").checkout_link("txn_01abc").is_some());
+    assert!(sandbox("http://127.0.0.1:9/checkout").checkout_link("txn_01abc").is_some());
+    assert_eq!(sandbox("http://billing.example.com/checkout").checkout_link("txn_01abc"), None);
+    assert_eq!(sandbox("https://user:pw@billing.example.com/checkout").checkout_link("txn_01abc"), None);
 }
 
 #[test]

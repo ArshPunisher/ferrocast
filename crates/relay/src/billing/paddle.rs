@@ -112,6 +112,11 @@ impl PaddleConfig {
         if !self.client_token.as_deref().unwrap_or("").starts_with(token_prefix) {
             return Some("PADDLE_CLIENT_TOKEN doesn't match PADDLE_ENV");
         }
+        // A payment page that can't be linked to would only be found out after a buyer's
+        // transaction was made: switch Paddle off instead of advertising it.
+        if self.checkout_url.is_some() && self.checkout_link("txn_check").is_none() {
+            return Some("PADDLE_CHECKOUT_URL must be an https address (http only for a local sandbox page)");
+        }
         None
     }
 
@@ -140,18 +145,28 @@ impl PaddleConfig {
         let base = self.checkout_url.as_deref().unwrap_or(DEFAULT_CHECKOUT_URL);
         let mut u = url::Url::parse(base).ok()?;
         u.query_pairs_mut().append_pair("_ptxn", txn);
-        checkout_url_ok(u.as_str(), self.checkout_url.as_deref()).then(|| u.to_string())
+        checkout_url_ok(u.as_str(), self.checkout_url.as_deref(), self.mode() != Some("live")).then(|| u.to_string())
     }
 }
 
-/// The payment page must be on the site's own host (or the one the settings name, in tests).
-pub fn checkout_url_ok(u: &str, override_base: Option<&str>) -> bool {
+/// The payment page must be on the site's own host (or the one the settings name, in tests and
+/// staging), over https and without credentials in the address. `local_http`: a plain-http page
+/// on this machine (`localhost`, `127.0.0.1`, `::1`) is fine too, for a sandbox or tests; never
+/// for live money.
+pub fn checkout_url_ok(u: &str, override_base: Option<&str>, local_http: bool) -> bool {
     let Ok(u) = url::Url::parse(u) else { return false };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
     let host = u.host_str().unwrap_or("");
     if host == "ferrocast.clearcraftlabs.com" {
         return u.scheme() == "https";
     }
-    override_base.and_then(|b| url::Url::parse(b).ok()).is_some_and(|b| b.host_str() == Some(host) && !host.is_empty())
+    let same_host = override_base
+        .and_then(|b| url::Url::parse(b).ok())
+        .is_some_and(|b| b.host_str() == Some(host) && !host.is_empty());
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    same_host && (u.scheme() == "https" || (local_http && u.scheme() == "http" && local))
 }
 
 /// Paddle's own pages (the customer portal) live on paddle.com hosts.
