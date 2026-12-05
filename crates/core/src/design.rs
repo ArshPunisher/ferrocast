@@ -325,6 +325,9 @@ pub enum MediaKind {
     Graphic,
 }
 
+/// The alert design a new install (a new database, a new cloud account) starts with.
+pub const DEFAULT_ALERT: &str = "builtin.sparky-peeks";
+
 /// The characters a built-in alert design may name in `media.graphic` (drawn by the overlay).
 pub const GRAPHIC_IDS: [&str; 8] = [
     "spark-buddy",

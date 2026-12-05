@@ -625,6 +625,36 @@ async fn limits_and_rates() {
 }
 
 #[tokio::test]
+async fn a_new_cloud_account_starts_with_sparky_peeks_and_nobody_else_changes() {
+    let w = world().await;
+    let active = |u: &User| docs::settings(&w.state, &u.account.id).unwrap().active_alert_design;
+
+    // New: the first time turns it on, Sparky peeks is the alert design (seen by the dashboard too).
+    let new = w.cloud_user("new@example.com").await;
+    assert_eq!(active(&new).as_deref(), Some("builtin.sparky-peeks"));
+    let (_, v) = w.web(&new, Method::GET, "/c/api/v1/designs/active-alert", None).await;
+    assert_eq!(v["design_id"], "builtin.sparky-peeks");
+
+    // Turning it on again changes nothing, and "the rules' own look" is a choice that stays.
+    let (s, _) = w.web(&new, Method::PUT, "/c/api/v1/designs/active-alert", Some(json!({ "design_id": null }))).await;
+    assert_eq!(s, 200);
+    w.web(&new, Method::POST, "/c/v1/cloud/enable", None).await;
+    assert_eq!(active(&new), None, "a later enable never puts the default back");
+
+    // Existing: cloud turned on before this default existed (no settings document) stays as it was.
+    let old = w.user("old@example.com");
+    assert!(w.db.cloud_enable(&old.account.id, 1).unwrap());
+    let (s, _) = w.web(&old, Method::POST, "/c/v1/cloud/enable", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(active(&old), None, "an account that was already on keeps no alert design");
+
+    // The default is stored: it is the same one read back later (it survives a restart).
+    let again = w.cloud_user("again@example.com").await;
+    let doc = w.db.cloud_doc(&again.account.id, "settings", "main").unwrap().expect("stored");
+    assert!(doc.json.unwrap().contains("builtin.sparky-peeks"));
+}
+
+#[tokio::test]
 async fn enabling_again_never_reseeds_and_a_deleted_overlays_url_never_comes_back() {
     let w = world().await;
     let u = w.cloud_user("a@example.com").await;

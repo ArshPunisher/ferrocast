@@ -12,7 +12,7 @@ use crate::{Store, now_ms};
 /// Settings key for the alert design every alert plays with (`null` = the rules' own look).
 pub const ACTIVE_ALERT_KEY: &str = "alert_design";
 /// The alert design a new install starts with (a built-in drawn character).
-pub const DEFAULT_ALERT: &str = "builtin.sparky-peeks";
+pub const DEFAULT_ALERT: &str = ferrocast_core::design::DEFAULT_ALERT;
 
 fn checked(d: &Design) -> Result<()> {
     if d.built_in || d.branded {

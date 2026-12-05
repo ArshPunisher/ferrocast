@@ -422,7 +422,7 @@ The dashboard's own client talks to `https://<web host>/c` with the same paths a
 | Route | Notes |
 |---|---|
 | `GET /c/v1/cloud` | `{ enabled, sleeping, overlay_origin, usage: { bytes, bytes_limit, overlays, rules, designs, goals }, limits, channels: [...], features, youtube }`. 404 when cloud mode isn't on this relay (the dashboard hides it) |
-| `POST /c/v1/cloud/enable` | turns cloud mode on for the account (free, idempotent) → the same |
+| `POST /c/v1/cloud/enable` | turns cloud mode on for the account (free, idempotent) → the same. The first time seeds the default rules, a Starter overlay and, when the account has no settings yet, `builtin.sparky-peeks` as its alert design (accounts that turned it on earlier keep what they had) |
 | `GET /c/api/v1/status` | an engine-like `Status` with `cloud: true` and the connectors from the channels |
 | `GET /c/api/v1/accounts` · `POST …/{twitch\|kick\|youtube}/connect` · `DELETE …/{platform}` | §4; YouTube is Pro (§11) |
 | `GET/POST /c/api/v1/overlays`, `GET/PUT/DELETE …/{id}`, `POST …/{id}/regenerate-url` | as API.md §4 Overlays; `url` is the cloud URL |

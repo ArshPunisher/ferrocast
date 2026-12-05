@@ -124,6 +124,16 @@ pub(crate) fn seed(st: &AppState, account: &str) -> Result<(), ApiError> {
     if count(st, account, OVERLAY)? == 0 {
         create_overlay(st, account, "Starter", Preset::Starter)?;
     }
+    // Only a brand-new account: one that already has settings (a choice, even "none") keeps them.
+    // This runs when cloud mode is first turned on, so the read default below stays `None` for
+    // every account that turned it on before.
+    if live_doc(st, account, SETTINGS, MAIN)?.is_none() {
+        let s = Settings {
+            active_alert_design: Some(ferrocast_core::design::DEFAULT_ALERT.to_string()),
+            ..Settings::default()
+        };
+        save_settings(st, account, &s)?;
+    }
     Ok(())
 }
 
