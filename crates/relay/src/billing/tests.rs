@@ -843,6 +843,18 @@ async fn pro_moves_to_a_new_install_with_the_id_and_email() {
     let (s, v) =
         b.post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": "../plans", "email": EMAIL }))).await;
     assert_eq!((s, v["error"]["code"].as_str()), (422, Some("invalid_subscription")));
+    // The hint is for either gateway's buyer: a Paddle customer's id is not in Razorpay's emails.
+    let hint = v["error"]["hint"].as_str().unwrap_or_default().to_string();
+    assert!(!hint.contains("Razorpay"), "hint: {hint}");
+    // A Paddle subscription id (`sub_01…`, 30 characters) is well formed: it is looked up, not refused.
+    let (s, v) = b
+        .post(
+            "/v1/pro/restore",
+            Some(&fresh),
+            Some(json!({ "subscription_id": "sub_01hv8x2k3m4n5p6q7r8s9t0abc", "email": EMAIL })),
+        )
+        .await;
+    assert_ne!(v["error"]["code"].as_str(), Some("invalid_subscription"), "{s} {v}");
     let (s, v) = b
         .post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": id, "email": "streamer@EXAMPLE.com" })))
         .await;

@@ -1066,7 +1066,7 @@ pub async fn restore(
     let email = b["email"].as_str().unwrap_or("").trim().to_string();
     if !razorpay::is_id(&id, "sub_") {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_subscription", "That isn't a subscription id.")
-            .hint("It starts with sub_ and is in Razorpay's emails about your Pro subscription."));
+            .hint("It starts with sub_ and is in the email about your Pro subscription."));
     }
     if !valid_email(&email) {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email", "That email address doesn't look right."));
