@@ -38,6 +38,10 @@ INSERT OR IGNORE INTO pro_install_subs(install_id, sub_id, linked_at) SELECT ins
 /// - a sale for USD only (`currencies` without INR) still stores its percentage in
 ///   `pro_sales.discounts`, and the old relay would apply that percentage to INR checkouts.
 ///
+/// This is only for a rollback before any Paddle sale. After one, `pro_subs` and `pro_payments`
+/// hold `gateway = 'paddle'` rows, which an old relay would read as Razorpay's and look up at
+/// Razorpay by their `sub_…` and `txn_…` ids. Roll forward instead.
+///
 /// The SQL deletes the USD price rows and stops (never deletes, so history stays) every sale that
 /// doesn't cover INR. Sales that cover INR, alone or with USD, keep running in rupees; their
 /// dollar-only settings (`prices_by_currency`) are simply not read.
