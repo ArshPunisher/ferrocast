@@ -532,6 +532,7 @@ mod tests {
                 kind: ferrocast_core::design::MediaKind::Image,
                 media_ref: Some(m.id.clone()),
                 alt_ref: None,
+                graphic: None,
             };
         }
         repo::designs::insert(s, &d).unwrap()

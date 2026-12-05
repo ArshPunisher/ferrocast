@@ -320,7 +320,22 @@ pub enum MediaKind {
     Emblem,
     Image,
     Video,
+    /// One of the app's own drawn, animated characters (`MediaSlot::graphic`). The overlay
+    /// draws it as SVG; there is no file. Only in built-in designs.
+    Graphic,
 }
+
+/// The characters a built-in alert design may name in `media.graphic` (drawn by the overlay).
+pub const GRAPHIC_IDS: [&str; 8] = [
+    "spark-buddy",
+    "spark-burst",
+    "spark-glow",
+    "spark-snap",
+    "sparky-cheers",
+    "sparky-reacts",
+    "sparky-peeks",
+    "sparky-presents",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSlot {
@@ -333,6 +348,10 @@ pub struct MediaSlot {
     /// layer's `alt_media`. Older apps ignore it (they play the WebM, as before).
     #[serde(rename = "alt_ref", default, skip_serializing_if = "Option::is_none")]
     pub alt_ref: Option<String>,
+    /// For `MediaKind::Graphic`: which of the app's own drawn characters to show (one of
+    /// `GRAPHIC_IDS`). Built-in designs only; the streamer's copy swaps it for the event icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -956,7 +975,15 @@ impl Design {
             return Err(invalid("content: the Ferrocast mark layer is only in built-in designs; remove it."));
         }
         match &self.content {
-            DesignContent::Alert(a) => a.validate().map_err(invalid),
+            DesignContent::Alert(a) => {
+                a.validate().map_err(invalid)?;
+                if !self.built_in && a.uses_graphic() {
+                    return Err(invalid(
+                        "look.media.graphic: Ferrocast's own characters are only in built-in designs; pick the event art or your own file.",
+                    ));
+                }
+                Ok(())
+            }
             DesignContent::Theme(t) => t.validate().map_err(invalid),
             DesignContent::Scene(s) => s.validate("content").map_err(invalid),
             DesignContent::Widget(w) => w.validate().map_err(invalid),
@@ -1031,7 +1058,20 @@ impl Design {
         self.updated_at = now;
         self.schema = self.required_schema();
         self.strip_brand_layers();
+        self.strip_graphics();
         self
+    }
+
+    /// Swaps the app's own characters (`MediaKind::Graphic`) for the event icon. The character
+    /// is Ferrocast's branding, so like the mark it never reaches the streamer's own copy.
+    pub fn strip_graphics(&mut self) {
+        if let DesignContent::Alert(a) = &mut self.content {
+            for look in a.all_looks_mut() {
+                if look.media.kind == MediaKind::Graphic {
+                    look.media = MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None, graphic: None };
+                }
+            }
+        }
     }
 
     /// Removes the Spark mark layers a built-in theme or scene carries.
@@ -1173,6 +1213,22 @@ fn validate_event_looks(base: &str, looks: &EventLooks) -> Check {
 }
 
 impl AlertContent {
+    fn all_looks_mut(&mut self) -> impl Iterator<Item = &mut AlertLook> {
+        self.events
+            .values_mut()
+            .chain(self.platform_events.values_mut().flat_map(|m| m.values_mut()))
+            .flat_map(|e| e.variations.iter_mut().map(|v| &mut v.look))
+    }
+
+    /// True when any look draws one of the app's own characters (`MediaKind::Graphic`).
+    pub fn uses_graphic(&self) -> bool {
+        self.events
+            .values()
+            .chain(self.platform_events.values().flat_map(|m| m.values()))
+            .flat_map(|e| &e.variations)
+            .any(|v| v.look.media.kind == MediaKind::Graphic)
+    }
+
     fn validate(&self) -> Check {
         if self.events.is_empty() && self.platform_events.values().all(BTreeMap::is_empty) {
             return Err("content.events: add a look for at least one event.".into());
@@ -1287,6 +1343,24 @@ impl AlertLook {
                     media_ref(&format!("{path}.media.ref"), r)?;
                 }
             }
+            MediaKind::Graphic => {
+                if let Some(r) = &self.media.media_ref {
+                    media_ref(&format!("{path}.media.ref"), r)?;
+                }
+                match self.media.graphic.as_deref() {
+                    Some(g) if GRAPHIC_IDS.contains(&g) => {}
+                    Some(g) => {
+                        return Err(format!(
+                            "{path}.media.graphic: \"{}\" isn't one of Ferrocast's characters.",
+                            g.chars().take(40).collect::<String>()
+                        ));
+                    }
+                    None => return Err(format!("{path}.media.graphic: pick the character to show.")),
+                }
+            }
+        }
+        if self.media.kind != MediaKind::Graphic && self.media.graphic.is_some() {
+            return Err(format!("{path}.media.graphic: only the Character picture takes one."));
         }
         if let Some(r) = &self.media.alt_ref {
             if self.media.kind != MediaKind::Video {
@@ -1567,7 +1641,7 @@ pub fn render_onto(alert: &mut RenderedAlert, design: &Design, key: EventKey, v:
     let user_media = |r: &Option<String>| r.clone().filter(|r| !r.starts_with("asset:"));
     alert.image = match look.media.kind {
         MediaKind::Image | MediaKind::Video => user_media(&look.media.media_ref),
-        MediaKind::None | MediaKind::Emblem => None,
+        MediaKind::None | MediaKind::Emblem | MediaKind::Graphic => None,
     };
     alert.sound = user_media(&look.sound.media_ref);
     alert.volume = look.sound.volume.min(100);
@@ -1633,7 +1707,7 @@ pub(crate) mod tests {
         AlertLook {
             frame: Frame::Plate,
             layout: Layout::Above,
-            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None },
+            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None, graphic: None },
             media_size: 150,
             offsets: Offsets::default(),
             title: title.into(),
@@ -1801,8 +1875,12 @@ pub(crate) mod tests {
         if let DesignContent::Alert(c) = &mut d.content {
             let l = &mut c.events.get_mut(&EventKey::Tip).unwrap().variations[0].look;
             l.title = "{name} tipped {amount}!".into();
-            l.media =
-                MediaSlot { kind: MediaKind::Image, media_ref: Some("asset:alerts/coin.png".into()), alt_ref: None };
+            l.media = MediaSlot {
+                kind: MediaKind::Image,
+                media_ref: Some("asset:alerts/coin.png".into()),
+                alt_ref: None,
+                graphic: None,
+            };
             l.sound = Sound { media_ref: Some("01hzsound".into()), builtin: BuiltinSound::Coin, volume: 55 };
             l.duration_ms = 999_999;
         }
@@ -1890,12 +1968,19 @@ pub(crate) mod tests {
         let cases: Vec<(Edit, &str)> = vec![
             (Box::new(|l| l.media_size = 9_000), "look.media_size"),
             (
-                Box::new(|l| l.media = MediaSlot { kind: MediaKind::Image, media_ref: None, alt_ref: None }),
+                Box::new(|l| {
+                    l.media = MediaSlot { kind: MediaKind::Image, media_ref: None, alt_ref: None, graphic: None }
+                }),
                 "look.media.ref",
             ),
             (
                 Box::new(|l| {
-                    l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("https://x".into()), alt_ref: None }
+                    l.media = MediaSlot {
+                        kind: MediaKind::Video,
+                        media_ref: Some("https://x".into()),
+                        alt_ref: None,
+                        graphic: None,
+                    }
                 }),
                 "look.media.ref",
             ),
@@ -2121,8 +2206,12 @@ pub(crate) mod tests {
         // A see-through alert video comes as a WebM plus a Mac copy (HEVC with alpha), like a
         // video layer's `alt_media`: the look keeps both, remaps both and checks both.
         let mut d = with_tip_look(|l| {
-            l.media =
-                MediaSlot { kind: MediaKind::Video, media_ref: Some("webm1".into()), alt_ref: Some("mp41".into()) };
+            l.media = MediaSlot {
+                kind: MediaKind::Video,
+                media_ref: Some("webm1".into()),
+                alt_ref: Some("mp41".into()),
+                graphic: None,
+            };
         });
         assert_eq!(d.validate(), Ok(()));
         assert_eq!(d.media_ids(), vec!["webm1".to_string(), "mp41".to_string()]);
@@ -2139,6 +2228,7 @@ pub(crate) mod tests {
                 kind: MediaKind::Video,
                 media_ref: Some("asset:alerts/a.webm".into()),
                 alt_ref: Some("asset:alerts/a.mp4".into()),
+                graphic: None,
             };
         });
         assert_eq!(bundled.validate(), Ok(()));
@@ -2148,7 +2238,7 @@ pub(crate) mod tests {
     #[test]
     fn a_look_without_a_mac_copy_saves_exactly_as_before() {
         let d = with_tip_look(|l| {
-            l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: None };
+            l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: None, graphic: None };
         });
         let json = serde_json::to_string(&d).unwrap();
         assert!(!json.contains("alt_ref"), "older apps must see the same file: {json}");
@@ -2162,13 +2252,25 @@ pub(crate) mod tests {
         type Edit = Box<dyn Fn(&mut AlertLook)>;
         let cases: Vec<Edit> = vec![
             Box::new(|l| {
-                l.media =
-                    MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: Some("../x".into()) }
+                l.media = MediaSlot {
+                    kind: MediaKind::Video,
+                    media_ref: Some("v1".into()),
+                    alt_ref: Some("../x".into()),
+                    graphic: None,
+                }
             }),
             Box::new(|l| {
-                l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("i1".into()), alt_ref: Some("m1".into()) }
+                l.media = MediaSlot {
+                    kind: MediaKind::Image,
+                    media_ref: Some("i1".into()),
+                    alt_ref: Some("m1".into()),
+                    graphic: None,
+                }
             }),
-            Box::new(|l| l.media = MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: Some("m1".into()) }),
+            Box::new(|l| {
+                l.media =
+                    MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: Some("m1".into()), graphic: None }
+            }),
         ];
         for f in cases {
             let m = err(&with_tip_look(f));
@@ -2176,10 +2278,130 @@ pub(crate) mod tests {
         }
     }
 
+    fn graphic_slot(id: &str) -> MediaSlot {
+        MediaSlot { kind: MediaKind::Graphic, media_ref: None, alt_ref: None, graphic: Some(id.into()) }
+    }
+
+    #[test]
+    fn a_built_in_may_draw_one_of_the_apps_characters_and_nobody_else() {
+        for id in GRAPHIC_IDS {
+            let mut d = with_tip_look(|l| l.media = graphic_slot(id));
+            d.built_in = true;
+            d.branded = true;
+            assert_eq!(d.validate(), Ok(()), "{id}");
+            assert!(d.media_ids().is_empty(), "a character is not a library file");
+            assert_eq!(d.required_schema(), 1, "it never leaves the built-in catalogue, so no new format");
+            // The file shape: `graphic` is there for a character, absent for everything else.
+            let j = serde_json::to_value(&d).unwrap();
+            let media = &j["content"]["events"]["tip"]["variations"][0]["look"]["media"];
+            assert_eq!(media["kind"], "graphic");
+            assert_eq!(media["graphic"], id);
+            let back: Design = serde_json::from_value(j).unwrap();
+            assert_eq!(back, d);
+        }
+        // The streamer's own design (a save, an import, a pack) is refused with a clear message.
+        let mine = with_tip_look(|l| l.media = graphic_slot("spark-buddy"));
+        let m = err(&mine);
+        assert!(m.starts_with("look.media.graphic:") && m.contains("built-in"), "{m}");
+        // Old files (no `graphic` key) load, and an event icon doesn't write the key.
+        let plain = alert_design("old");
+        let j = serde_json::to_value(&plain).unwrap();
+        let media = &j["content"]["events"]["tip"]["variations"][0]["look"]["media"];
+        assert!(media.get("graphic").is_none());
+        assert_eq!(serde_json::from_value::<Design>(j).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_character_needs_a_known_id_and_nothing_else_takes_one() {
+        let cases: Vec<(MediaSlot, &str)> = vec![
+            (
+                MediaSlot { kind: MediaKind::Graphic, media_ref: None, alt_ref: None, graphic: None },
+                "pick the character",
+            ),
+            (graphic_slot("sparky-dances"), "isn't one of Ferrocast's characters"),
+            (graphic_slot("../x"), "isn't one of Ferrocast's characters"),
+            (
+                MediaSlot {
+                    kind: MediaKind::Emblem,
+                    media_ref: None,
+                    alt_ref: None,
+                    graphic: Some("spark-buddy".into()),
+                },
+                "only the Character picture takes one",
+            ),
+            (
+                MediaSlot {
+                    kind: MediaKind::Image,
+                    media_ref: Some("i1".into()),
+                    alt_ref: None,
+                    graphic: Some("spark-buddy".into()),
+                },
+                "only the Character picture takes one",
+            ),
+        ];
+        for (slot, want) in cases {
+            let mut d = with_tip_look(|l| l.media = slot.clone());
+            d.built_in = true;
+            d.branded = true;
+            let m = err(&d);
+            assert!(m.starts_with("content.events.tip.variations[0].look.media.graphic:") && m.contains(want), "{m}");
+        }
+    }
+
+    #[test]
+    fn duplicating_swaps_the_character_for_the_event_icon() {
+        let mut d = with_tip_look(|l| l.media = graphic_slot("sparky-reacts"));
+        d.built_in = true;
+        d.branded = true;
+        if let DesignContent::Alert(a) = &mut d.content {
+            // Every look goes, the platform ones and the conditional ones included.
+            let extra = a.events[&EventKey::Tip].variations[0].clone();
+            a.platform_events
+                .insert(Platform::Twitch, BTreeMap::from([(EventKey::Tip, EventLooks { variations: vec![extra] })]));
+        }
+        let mine = d.into_user(
+            "01abc".into(),
+            Origin { kind: OriginKind::Duplicate, from: Some("Sparky reacts".into()), source: None },
+            7,
+        );
+        assert_eq!(mine.validate(), Ok(()));
+        let DesignContent::Alert(a) = &mine.content else { panic!("alert") };
+        assert!(!a.uses_graphic());
+        let all = a.events.values().chain(a.platform_events.values().flat_map(|m| m.values()));
+        let mut seen = 0;
+        for e in all {
+            for v in &e.variations {
+                assert_ne!(v.look.media.kind, MediaKind::Graphic);
+                assert_eq!(v.look.media.graphic, None);
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2, "the platform look was checked too");
+    }
+
+    #[test]
+    fn a_character_alert_carries_no_media_id() {
+        let e = live("tip", Platform::Twitch);
+        let mut d = alert_design("builtin.x");
+        d.built_in = true;
+        d.branded = true;
+        if let DesignContent::Alert(c) = &mut d.content {
+            c.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.media = graphic_slot("spark-snap");
+        }
+        let rules = crate::alert::default_rules();
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a1", rule, var, &e);
+        let (key, v) = pick(&d, &e).unwrap();
+        render_onto(&mut a, &d, key, v, &e);
+        assert_eq!(a.image, None);
+        assert_eq!(a.design.as_ref().unwrap().look.media.graphic.as_deref(), Some("spark-snap"));
+    }
+
     #[test]
     fn media_ids_and_remapping_skip_bundled_files() {
         let mut d = with_tip_look(|l| {
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()), alt_ref: None };
+            l.media =
+                MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()), alt_ref: None, graphic: None };
             l.sound.media_ref = Some("asset:sounds/coin.mp3".into());
         });
         assert_eq!(d.media_ids(), vec!["old1".to_string()]);
@@ -2596,7 +2818,7 @@ pub(crate) mod tests {
         let mid = "m12345".to_string();
         if let DesignContent::Alert(a) = &mut d.content {
             let mut l = look("{name} on YouTube");
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()), alt_ref: None };
+            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()), alt_ref: None, graphic: None };
             a.platform_events.insert(
                 Platform::Youtube,
                 BTreeMap::from([(
