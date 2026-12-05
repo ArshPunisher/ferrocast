@@ -11,6 +11,8 @@ use crate::{Store, now_ms};
 
 /// Settings key for the alert design every alert plays with (`null` = the rules' own look).
 pub const ACTIVE_ALERT_KEY: &str = "alert_design";
+/// The alert design a new install starts with (a built-in drawn character).
+pub const DEFAULT_ALERT: &str = "builtin.sparky-peeks";
 
 fn checked(d: &Design) -> Result<()> {
     if d.built_in || d.branded {
@@ -234,7 +236,7 @@ mod tests {
     fn the_active_alert_design_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
-        assert_eq!(active_alert(&s).unwrap(), None);
+        assert_eq!(active_alert(&s).unwrap().as_deref(), Some(DEFAULT_ALERT), "a new install starts with one");
         set_active_alert(&s, Some("builtin.molten")).unwrap();
         assert_eq!(active_alert(&s).unwrap().as_deref(), Some("builtin.molten"));
         set_active_alert(&s, None).unwrap();

@@ -58,6 +58,11 @@ impl Store {
             backup::snapshot(&writer, dir, &format!("before-v{SCHEMA_VERSION}"))?;
         }
         migrate(&mut writer, version)?;
+        if version == 0 {
+            // A brand-new database starts with Sparky peeks as its alert design. An existing
+            // one is never touched: its owner's choice (or "the rules' own look") stays.
+            seed_default_alert(&writer)?;
+        }
         let readers = (0..READERS).map(|_| connect(&path, false).map(Mutex::new)).collect::<Result<Vec<_>>>()?;
         Ok(Store { dir: dir.to_path_buf(), writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
     }
@@ -129,6 +134,16 @@ fn connect(path: &Path, check: bool) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Writes the alert design a new install starts with (the settings row `alert_design`).
+fn seed_default_alert(conn: &Connection) -> Result<()> {
+    let json = serde_json::to_string(&Some(crate::repo::designs::DEFAULT_ALERT))?;
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![crate::repo::designs::ACTIVE_ALERT_KEY, json, crate::now_ms()],
+    )?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection, from: i64) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = i as i64 + 1;
@@ -167,6 +182,39 @@ mod tests {
         drop(s);
         Store::open(dir.path()).unwrap();
         assert!(!dir.path().join("backups").exists(), "no backup when nothing migrated");
+    }
+
+    #[test]
+    fn a_new_database_starts_with_sparky_peeks_as_its_alert_and_keeps_a_later_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(crate::repo::designs::active_alert(&s).unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        // Choosing "the rules' own look" is a choice too: it survives a restart.
+        crate::repo::designs::set_active_alert(&s, None).unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(crate::repo::designs::active_alert(&s).unwrap(), None);
+        crate::repo::designs::set_active_alert(&s, Some("builtin.molten")).unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(crate::repo::designs::active_alert(&s).unwrap().as_deref(), Some("builtin.molten"));
+    }
+
+    #[test]
+    fn an_existing_database_keeps_no_alert_design_when_it_never_chose_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ferrocast.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            for (i, sql) in MIGRATIONS.iter().take(14).enumerate() {
+                let tx = c.transaction().unwrap();
+                tx.execute_batch(sql).unwrap();
+                tx.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+                tx.commit().unwrap();
+            }
+        }
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(crate::repo::designs::active_alert(&s).unwrap(), None, "an upgrade changes nothing");
     }
 
     #[test]

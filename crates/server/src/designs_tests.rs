@@ -222,8 +222,8 @@ async fn duplicate_use_active_and_delete() {
     assert_eq!(code(res).await.0, StatusCode::BAD_REQUEST);
 
     // The alert design in use.
-    let none: Value = r.get("/designs/active-alert").await.json().await.unwrap();
-    assert_eq!(none["design_id"], Value::Null);
+    let start: Value = r.get("/designs/active-alert").await.json().await.unwrap();
+    assert_eq!(start["design_id"], "builtin.sparky-peeks", "a new install starts with Sparky peeks");
     let used: Value = r.post_empty("/designs/builtin.molten/use").await.json().await.unwrap();
     assert_eq!(used["alert_design"], "builtin.molten");
     let (s, c, m) = code(r.put("/designs/active-alert", json!({ "design_id": "builtin.brb" })).await).await;

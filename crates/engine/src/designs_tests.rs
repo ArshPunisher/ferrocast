@@ -507,3 +507,19 @@ async fn update_design_if_holds_config_lock_across_save_and_overlay_refresh() {
     assert_eq!(saved.name, "Updated Scene");
     assert_eq!(e.overlay(&overlay_id).await.unwrap().widgets[1].config["text"], "Back soon");
 }
+
+#[tokio::test]
+async fn a_new_install_plays_alerts_with_sparky_peeks_and_a_choice_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = || std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default());
+    let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+    // The app loads its built-ins after start: the design in use is picked up then.
+    e.set_builtin_designs(vec![with_character("builtin.sparky-peeks", "sparky-peeks")]).await;
+    assert_eq!(e.state_mut().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+    // "The rules' own look" is a choice: it stays after a restart.
+    e.set_active_alert_design(None).await.unwrap();
+    drop(e);
+    let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap(), None);
+}

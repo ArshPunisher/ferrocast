@@ -53,7 +53,12 @@ fn molten() -> Design {
 
 async fn setup() -> (Engine, tempfile::TempDir, St) {
     let (e, d) = engine().await;
-    e.set_builtin_designs(vec![molten(), theme("builtin.forge", "Forge"), theme("builtin.prism", "Prism")]).await;
+    // A new install's alert (Sparky peeks) is in the catalogue too, as in the real app.
+    let mut peeks = molten();
+    peeks.id = "builtin.sparky-peeks".into();
+    peeks.name = "Sparky peeks".into();
+    e.set_builtin_designs(vec![molten(), peeks, theme("builtin.forge", "Forge"), theme("builtin.prism", "Prism")])
+        .await;
     let st = FakeObs::studio();
     {
         // An old Streamlabs alert box in Gameplay, with its key in the address.
@@ -185,7 +190,11 @@ async fn one_click_puts_every_screen_in_obs_and_undo_takes_only_that_away() {
     assert_eq!(show.ending_scene, None);
     assert_eq!(e.scenes_config().brb_scene, None);
     assert_eq!(st.lock().unwrap().current, "Starting Soon", "OBS is back on the scene it was on");
-    assert_eq!(e.active_alert_design().await.unwrap(), None, "the alert look is back to none");
+    assert_eq!(
+        e.active_alert_design().await.unwrap().as_deref(),
+        Some("builtin.sparky-peeks"),
+        "the alert look is back to what a new install starts with"
+    );
     assert!(e.obs_theme().await.unwrap().is_none());
     assert!(matches!(e.undo_theme_in_obs().await, Err(EngineError::Missing { code: "no_theme_in_obs", .. })));
 }
