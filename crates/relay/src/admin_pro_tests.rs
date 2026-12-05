@@ -823,3 +823,45 @@ async fn a_second_paid_subscription_is_flagged_on_the_account() {
     let v = t.get("/accounts/ac_dup").await;
     assert_eq!((v["duplicate_active"].clone(), v["duplicate_active_subscriptions"].clone()), (json!(false), json!([])));
 }
+
+// A save that waited on Paddle is stamped when it is saved, not when it arrived: with no expected
+// amount the last write wins, and the price history never shows a price retired before it was made.
+#[tokio::test]
+async fn a_price_save_that_waited_on_paddle_is_the_newest_save() {
+    let t = start_with(true, true).await;
+    t.paddle().hold_prices(true);
+    let (base, http) = (t.base.clone(), t.http.clone());
+    let slow = tokio::spawn(async move {
+        let res = http
+            .put(format!("{base}/admin/v1/prices/pro/monthly/USD"))
+            .bearer_auth(token())
+            .header("x-admin-email", ADMIN)
+            .json(&json!({ "amount": 1_500 }))
+            .send()
+            .await
+            .unwrap();
+        res.status().as_u16()
+    });
+    for _ in 0..200 {
+        if t.paddle().count("POST", "/prices") > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(t.paddle().count("POST", "/prices") > 0);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    t.st.db.set_price_in(Plan::Monthly, "USD", 1_600, "other@example.com", crate::now_ms()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    t.paddle().hold_prices(false);
+    assert_eq!(slow.await.unwrap(), 200);
+    assert_eq!(t.st.db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_500, "the later save stands");
+    // The history reads in order: a price isn't retired before it was made.
+    let (made, retired): (i64, i64) =
+        t.st.db
+            .c()
+            .query_row("SELECT created_at, retired_at FROM pro_prices WHERE amount = 1600", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+    assert!(retired >= made, "retired {retired} before it was made {made}");
+}

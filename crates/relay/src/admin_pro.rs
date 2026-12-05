@@ -1062,7 +1062,10 @@ async fn put_price(
     make_gateway_price(&st, p, currency, amount).await?;
     // The check above was before the gateway's answer; the save checks again, in the same
     // transaction, so a price another admin saved meanwhile is never overwritten.
-    let Some(r) = st.db.set_price_if(p, currency, amount, expected, &actor, now).map_err(db)? else {
+    // Stamped now, after the gateway's (possibly slow) answer: a price another admin saved while
+    // this request waited is older than this save, so the last write is the one that stands.
+    let saved_at = now_ms();
+    let Some(r) = st.db.set_price_if(p, currency, amount, expected, &actor, saved_at).map_err(db)? else {
         let now_at = st.db.list_price_in(p, currency).map_err(db)?.0;
         return Err(changed(now_at));
     };
