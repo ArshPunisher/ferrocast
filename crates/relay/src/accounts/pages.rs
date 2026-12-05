@@ -656,7 +656,7 @@ pub(super) async fn finish_core(
             StatusCode::FORBIDDEN,
             "account_disabled",
             "This account is turned off",
-            "Write to support@clearcraftlabs.com if you think that's a mistake. The Ferrocast app still works without an account.",
+            "Write to hello@clearcraftlabs.com if you think that's a mistake. The Ferrocast app still works without an account.",
             "/login",
         ));
     }

@@ -828,6 +828,10 @@ async fn a_disabled_account_is_refused_everywhere() {
     w.db.c().execute("UPDATE accounts SET disabled_at = 1 WHERE id = ?1", [&id]).unwrap();
     let (s, v) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
     assert_eq!((s, v["error"]["code"].as_str()), (403, Some("account_disabled")));
+    // The one mailbox a user can really write to: support@ and privacy@ are not read.
+    let hint = v["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("hello@clearcraftlabs.com"), "hint: {hint}");
+    assert!(!hint.contains("support@"), "hint: {hint}");
     assert_eq!(w.db.account_for_install("i1", now_ms()).unwrap(), None, "no account Pro either");
     let mut b = Browser::default();
     let (_, mid, _, code) = w.ask_email(&mut b, "a@b.co", "").await;
@@ -836,6 +840,9 @@ async fn a_disabled_account_is_refused_everywhere() {
         w.req(&mut b, Method::POST, "/login/code", Some(&[("csrf", &token), ("m", &mid), ("code", &code)]), &[]).await;
     assert_eq!(r.status, 403);
     assert!(!b.cookies.contains_key(SESSION_COOKIE));
+    let page = r.body.clone();
+    assert!(page.contains("hello@clearcraftlabs.com"), "the sign-in page names the real mailbox");
+    assert!(!page.contains("support@"), "no unread mailbox on the sign-in page");
 }
 
 #[tokio::test]

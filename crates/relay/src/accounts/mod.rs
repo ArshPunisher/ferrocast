@@ -141,7 +141,7 @@ pub(crate) fn signed_out() -> ApiError {
 
 pub(crate) fn disabled() -> ApiError {
     e(StatusCode::FORBIDDEN, "account_disabled", "This Ferrocast account is turned off.")
-        .hint("Write to support@clearcraftlabs.com if you think that's a mistake. The app still works without it.")
+        .hint("Write to hello@clearcraftlabs.com if you think that's a mistake. The app still works without it.")
 }
 
 fn csrf_refused() -> ApiError {
