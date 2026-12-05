@@ -103,6 +103,17 @@ impl From<StoreError> for ApiError {
         match e {
             StoreError::NotFound(what) => ApiError::not_found(what),
             StoreError::Conflict(m) => ApiError::new(StatusCode::CONFLICT, "conflict", m),
+            StoreError::Changed("design") => ApiError::new(
+                StatusCode::CONFLICT,
+                "design_changed",
+                "This design changed in another screen. Reload to get the latest.",
+            )
+            .hint("Your edits here are not saved. Reload, then make them again."),
+            StoreError::Changed(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "changed",
+                "This changed in another screen. Reload to get the latest.",
+            ),
             StoreError::Pack(p) => ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "bad_pack", p.to_string()),
             other => {
                 tracing::error!(error = %other, "storage error");

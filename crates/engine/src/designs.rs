@@ -57,6 +57,17 @@ fn store_err(e: StoreError) -> EngineError {
     }
 }
 
+/// A save based on an out-of-date copy of a design (409 `design_changed`).
+pub fn design_changed() -> EngineError {
+    EngineError::Refused {
+        status: 409,
+        code: "design_changed",
+        message: "This design changed in another screen. Reload to get the latest.".into(),
+        hint: "Your edits here are not saved. Reload, then make them again.".into(),
+        retry_after: None,
+    }
+}
+
 /// A design-file problem as an API error with its own status.
 pub fn design_file_error(e: DesignFileError) -> EngineError {
     let message = e.to_string();
@@ -86,6 +97,28 @@ pub fn design_file_error(e: DesignFileError) -> EngineError {
 
 fn short(name: &str, max: usize) -> String {
     name.trim().chars().take(max).collect::<String>().trim_end().to_string()
+}
+
+pub(crate) fn unique_overlay_name(existing: &[Overlay], raw: &str) -> String {
+    let base = short(raw, 60);
+    let base = if base.is_empty() { "Overlay".to_string() } else { base };
+    let taken = |cand: &str| {
+        let lower = cand.to_lowercase();
+        existing.iter().any(|o| o.name.to_lowercase() == lower)
+    };
+    if !taken(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!(" {n}");
+        let prefix = short(&base, 60usize.saturating_sub(suffix.chars().count()));
+        let cand = format!("{prefix}{suffix}");
+        if !taken(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
 }
 
 impl Engine {
@@ -144,7 +177,7 @@ impl Engine {
             OriginKind::BuiltIn | OriginKind::Import => OriginKind::Scratch,
         };
         let from = d.origin.from.as_deref().map(|f| short(f, 120));
-        let mine = d.into_user(ferrocast_store::new_id(), Origin { kind, from }, now().0);
+        let mine = d.into_user(ferrocast_store::new_id(), Origin { kind, from, source: None }, now().0);
         let saved = mine.clone();
         self.db(move |s| repo::designs::insert(s, &saved)).await.map_err(|e| match e {
             EngineError::Store(s) => store_err(s),
@@ -152,7 +185,19 @@ impl Engine {
         })
     }
 
-    pub async fn update_design(&self, id: &str, mut d: Design) -> Result<Design, EngineError> {
+    pub async fn update_design(&self, id: &str, d: Design) -> Result<Design, EngineError> {
+        self.update_design_if(id, d, None).await
+    }
+
+    /// Saves an edit. With `base_updated_at` (the `updated_at` the editor loaded) a design that
+    /// changed since is refused with 409 `design_changed` and nothing is written, so a stale
+    /// screen can't silently undo another screen's save. Without it, the save always lands.
+    pub async fn update_design_if(
+        &self,
+        id: &str,
+        mut d: Design,
+        base_updated_at: Option<i64>,
+    ) -> Result<Design, EngineError> {
         if id.starts_with(BUILTIN_PREFIX) {
             return Err(built_in_refusal("changed"));
         }
@@ -161,31 +206,48 @@ impl Engine {
         if d.built_in || d.branded {
             return Err(EngineError::Invalid("branded: only built-in designs carry the Ferrocast mark.".into()));
         }
-        let saved = self.db(move |s| repo::designs::update(s, &d)).await.map_err(|e| match e {
-            EngineError::Store(s) => store_err(s),
-            other => other,
-        })?;
+        d.schema = d.required_schema();
+        // Hold config_lock across DB save, active_design update, and following overlay refreshes so
+        // no concurrent rule/design change can interleave and leave overlays out of sync.
+        let _one_at_a_time = self.config_lock().await;
+        let saved = self.db(move |s| repo::designs::update_if_unchanged(s, &d, base_updated_at)).await.map_err(
+            |e| match e {
+                EngineError::Store(StoreError::Changed(_)) => design_changed(),
+                EngineError::Store(s) => store_err(s),
+                other => other,
+            },
+        )?;
         self.refresh_active_design().await;
-        self.refresh_following(&saved).await;
+        self.refresh_following_locked(&saved).await;
         Ok(saved)
     }
 
     /// Overlays made from `design` that still follow it get its new layout (their URLs stay).
-    async fn refresh_following(&self, design: &Design) {
+    async fn refresh_following_locked(&self, design: &Design) {
+        if let Err(e) = self.refresh_following_checked_locked(design).await {
+            tracing::warn!(error = %e, design = %design.id, "overlays couldn't follow their design");
+        }
+    }
+
+    /// The same, saying so when an overlay couldn't be read or refreshed (every one is still tried).
+    /// The caller holds `config_lock`.
+    async fn refresh_following_checked_locked(&self, design: &Design) -> Result<(), EngineError> {
         let scenes: Vec<&ferrocast_core::design::Scene> = match &design.content {
             DesignContent::Theme(t) => t.scenes.iter().collect(),
             DesignContent::Scene(s) => vec![s],
-            _ => return,
+            _ => return Ok(()),
         };
-        let Ok(list) = self.db(repo::overlays::list).await else { return };
+        let list = self.db(repo::overlays::list).await?;
+        let mut first: Option<EngineError> = None;
         for o in list {
             let Some(link) = o.design.as_ref().filter(|d| d.follows && d.id == design.id) else { continue };
             let Some(scene) = scenes.iter().find(|s| s.key == link.scene) else { continue };
-            let _one_at_a_time = self.config_lock().await;
             if let Err(e) = self.place_scene(design, scene, &o.name, Some(&o.id)).await {
                 tracing::warn!(error = %e, overlay = %o.id, "an overlay couldn't follow its design");
+                first.get_or_insert(e);
             }
         }
+        first.map_or(Ok(()), Err)
     }
 
     /// "Follow the theme again": the overlay takes its design's layout and follows it.
@@ -238,7 +300,7 @@ impl Engine {
                 None => None,
             };
         }
-        let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)) };
+        let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: None };
         let mine = copy.into_user(ferrocast_store::new_id(), origin, now().0);
         let saved = mine.clone();
         self.db(move |s| repo::designs::insert(s, &saved)).await.map_err(|e| match e {
@@ -391,13 +453,19 @@ impl Engine {
                 let o2 = o.clone();
                 let saved = self.db(move |s| repo::overlays::update(s, &o2)).await?;
                 let view = self.overlay_view(&saved);
-                self.push_config(&saved);
+                self.push_config(&saved).await;
                 Ok(view)
             }
             None => {
-                let o = Overlay { widgets: layers, ..scene.as_overlay("new", Some(link)) };
-                let o = Overlay { name: name.to_string(), ..o };
-                let made = self.db(move |s| repo::overlays::create_from(s, o)).await?;
+                let mut o = Overlay { widgets: layers, ..scene.as_overlay("new", Some(link)) };
+                let raw = name.to_string();
+                let made = self
+                    .db(move |s| {
+                        let existing = repo::overlays::list(s)?;
+                        o.name = unique_overlay_name(&existing, &raw);
+                        repo::overlays::create_from(s, o)
+                    })
+                    .await?;
                 Ok(self.overlay_view(&made))
             }
         }
@@ -453,15 +521,50 @@ impl Engine {
 
     /// Imports a `.ferrodesign` as new designs of the streamer's own.
     pub async fn import_design_file(&self, path: &Path) -> Result<designfile::ImportReport, EngineError> {
+        self.import_design_file_over(path, Vec::new()).await
+    }
+
+    /// Imports a `.ferrodesign`; a design in it that matches one of `existing` replaces it in
+    /// place (the id stays), and what points at it is refreshed (the alert design in use, and
+    /// overlays that follow it).
+    pub(crate) async fn import_design_file_over(
+        &self,
+        path: &Path,
+        existing: Vec<ferrocast_core::design::Design>,
+    ) -> Result<designfile::ImportReport, EngineError> {
         let p = path.to_path_buf();
         let store = self.store();
-        tokio::task::spawn_blocking(move || designfile::import(&store, &p))
+        let report = tokio::task::spawn_blocking(move || designfile::import_into(&store, &p, &existing))
             .await
             .map_err(|e| EngineError::Internal(e.to_string()))?
             .map_err(|e| match e {
                 designfile::Error::File(f) => design_file_error(f),
                 designfile::Error::Store(s) => EngineError::from(s),
-            })
+            })?;
+        Ok(report)
+    }
+
+    /// After designs were replaced in place: the alert design in use and the overlays that follow
+    /// them take the new content.
+    pub(crate) async fn refresh_after_replace(&self, designs: &[Design], ids: &[String]) -> Result<(), EngineError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _one_at_a_time = self.config_lock().await;
+        self.refresh_active_design().await;
+        let mut first: Option<EngineError> = None;
+        for d in designs.iter().filter(|d| ids.contains(&d.id)) {
+            if let Err(e) = self.refresh_following_checked_locked(d).await {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Overlays with a layer that uses a library file (so deleting it can say where it's used).
+    pub async fn overlays_using_media(&self, media_id: &str) -> Result<Vec<String>, EngineError> {
+        let all = self.db(repo::overlays::list).await?;
+        Ok(all.into_iter().filter(|o| o.uses_media(media_id)).map(|o| o.name).collect())
     }
 
     /// Designs that use a library file (so deleting it can say where it's used).
@@ -487,6 +590,10 @@ impl WidgetKey for ferrocast_core::design::WidgetContent {
             K::Viewers => "viewers",
             K::Poll => "poll",
             K::Giveaway => "giveaway",
+            K::EndCredits => "end_credits",
+            K::EmoteWall => "emote_wall",
+            K::ChatHighlight => "chat_highlight",
+            K::Counter => "counter",
             K::Layer => "layer",
         }
     }

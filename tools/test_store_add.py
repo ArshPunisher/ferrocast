@@ -1,0 +1,1573 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/store-add.py using temporary directories and stubbed signing."""
+
+from __future__ import annotations
+
+import copy
+import gc
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+try:  # POSIX only: the lock test holds the store directory's lock itself.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+STORE_CATALOG_RS = REPO_ROOT / "crates" / "engine" / "src" / "store_catalog.rs"
+
+_SPEC = importlib.util.spec_from_file_location("store_add", TOOLS_DIR / "store-add.py")
+assert _SPEC and _SPEC.loader
+store_add = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(store_add)
+
+PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4"
+    b"\x00\x00\x00\rIDATx\xdac\xfc\xff\xff?\x00\x05\xfe\x02\xfe\xdc\xccY\xe7"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _base_catalog(generated_at: int = 1_796_218_426_784) -> dict:
+    return {
+        "version": 1,
+        "generated_at": generated_at,
+        "creators": [
+            {
+                "id": "ferrocast",
+                "name": "Ferrocast",
+                "handle": "@ferrocast",
+                "bio": "Official Ferrocast overlay themes, alerts and widgets.",
+                "verified": True,
+                "links": {
+                    "website": "https://ferrocast.clearcraftlabs.com/",
+                    "github": "https://github.com/ArshPunisher",
+                },
+            }
+        ],
+        "items": [],
+    }
+
+
+def _make_ferrodesign_bytes(
+    *,
+    design_id: str = "aurora-theme",
+    kind: str = "theme",
+    manifest_kind: str = "theme",
+    built_in: bool = False,
+    branded: bool = False,
+    extra_entries: dict[str, bytes] | None = None,
+    css: str = "",
+) -> bytes:
+    buf = io.BytesIO()
+    design = {
+        "schema": 1,
+        "id": design_id,
+        "name": "Aurora Test",
+        "description": "Balanced cyan stream theme",
+        "tags": {"style": "tech", "motion": "smooth"},
+        "pro": False,
+        "built_in": built_in,
+        "branded": branded,
+        "origin": {"type": "import", "from": "Studio"},
+        "kind": kind,
+        "content": {
+            "scenes": [
+                {
+                    "key": "in_game",
+                    "name": "In game",
+                    "width": 1920,
+                    "height": 1080,
+                    "background": "#0a0b0d",
+                    "layers": [
+                        {
+                            "id": "bg",
+                            "kind": "layer",
+                            "x": 0,
+                            "y": 0,
+                            "w": 1920,
+                            "h": 1080,
+                            "config": {"type": "shape", "shape": "rect", "fill": "#101216", "css": css},
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    manifest = {
+        "format": "ferrodesign",
+        "version": 1,
+        "app_version": "4.0.0",
+        "created_at": 1_796_000_000_000,
+        "name": "Aurora Test",
+        "kind": manifest_kind,
+        "designs": 1,
+        "files": {},
+    }
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if extra_entries is None or "manifest.json" not in extra_entries:
+            zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr("designs/1.json", json.dumps(design))
+        if extra_entries:
+            for name, raw in extra_entries.items():
+                zf.writestr(name, raw)
+    return buf.getvalue()
+
+
+def _make_ferroalert_bytes(
+    *,
+    bundle_id: str = "arcade-ticker",
+    name: str = "Arcade Ticker",
+    events: list[str] | None = None,
+    html: str = '<div class="card"><b>{name}</b><span style="color: #33d4ff">{badge_text}</span></div>',
+    css: str = ".card { color: #eef0f4; }",
+    duration_ms: int = 6000,
+    volume: int = 75,
+    weight: int = 1,
+) -> bytes:
+    bundle = {
+        "schema": 1,
+        "id": bundle_id,
+        "name": name,
+        "events": events if events is not None else ["follow"],
+        "variations": [
+            {
+                "id": "default",
+                "name": "Default",
+                "condition": None,
+                "priority": 0,
+                "weight": weight,
+                "title": "{name} joined!",
+                "body": "{message}",
+                "image": None,
+                "sound": None,
+                "volume": volume,
+                "duration_ms": duration_ms,
+                "tts": False,
+                "layout": "stack",
+                "css": css,
+                "anim": {
+                    "enter": "fade",
+                    "exit": "fade",
+                    "text": "none",
+                    "in_ms": 400,
+                    "out_ms": 350,
+                    "text_delay_ms": 150,
+                },
+                "custom_enabled": True,
+                "html": html,
+                "fields": [
+                    {"key": "badge_text", "label": "Badge", "type": "text", "default": "NEW"},
+                ],
+                "field_values": {"badge_text": "SUB"},
+            }
+        ],
+    }
+    return json.dumps(bundle).encode("utf-8")
+
+
+def _rust_const(path: Path, name: str, seen: tuple[str, ...] = ()) -> int:
+    """The value of `const NAME: <int type> = <expr>;` in a Rust file, read from its source."""
+    src = path.read_text("utf-8")
+    m = re.search(rf"(?:pub(?:\([a-z]+\))?\s+)?const\s+{name}\s*:\s*[iu](?:\d+|size)\s*=\s*([^;]+);", src)
+    if m is None:
+        raise AssertionError(f"constant {name} not found in {path}")
+    expr = re.sub(r"\s+as\s+[iu](?:\d+|size)", "", m.group(1).strip())
+    total = 1
+    for part in expr.split("*"):
+        part = part.strip()
+        if part.replace("_", "").isdigit():
+            total *= int(part.replace("_", ""))
+        elif part.startswith("designfile::"):
+            total *= _rust_const(REPO_ROOT / "crates" / "store" / "src" / "designfile.rs", part.split("::")[1])
+        elif part in seen:
+            raise AssertionError(f"constant {name} refers to itself")
+        else:
+            # `use ... as` renames: `MAX_ZIP as MAX_PLUGIN_ZIP` in store_catalog.rs.
+            alias = re.search(rf"\b(\w+)\s+as\s+{part}\b", src)
+            real = alias.group(1) if alias else part
+            home = REPO_ROOT / "crates" / "engine" / "src" / ("plugins.rs" if real == "MAX_ZIP" else path.name)
+            total *= _rust_const(home, real, seen + (name,))
+    return total
+
+
+class StoreAddBoundsTest(unittest.TestCase):
+    def test_bounds_match_store_catalog_rs(self) -> None:
+        rs = STORE_CATALOG_RS.read_text("utf-8")
+        const = lambda name: _rust_const(STORE_CATALOG_RS, name)  # noqa: E731
+
+        self.assertEqual(store_add.MAX_CATALOG_BYTES, const("MAX_CATALOG_BYTES"))
+        self.assertEqual(store_add.MAX_SIG_BYTES, const("MAX_SIG_BYTES"))
+        self.assertEqual(store_add.MAX_CREATORS, const("MAX_CREATORS"))
+        self.assertEqual(store_add.MAX_ITEMS, const("MAX_ITEMS"))
+        self.assertEqual(store_add.MAX_DESIGN_PACKAGE_BYTES, const("MAX_DESIGN_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_ALERT_PACKAGE_BYTES, const("MAX_ALERT_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_PLUGIN_PACKAGE_BYTES, const("MAX_PLUGIN_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_ASSET_BYTES, const("MAX_ASSET_BYTES"))
+        self.assertIn("if item.tags.len() > 8", rs)
+        self.assertEqual(store_add.MAX_TAGS_PER_ITEM, 8)
+        self.assertIn("if item.assets.len() > 16", rs)
+        self.assertEqual(store_add.MAX_ASSETS_PER_ITEM, 16)
+
+    def test_the_two_indirect_limits_come_from_their_rust_definitions(self) -> None:
+        # MAX_DESIGN_PACKAGE_BYTES is `designfile::MAX_FILE`, MAX_PLUGIN_PACKAGE_BYTES is
+        # `plugins::MAX_ZIP`: read both where they are defined, not copied here as numbers.
+        max_file = _rust_const(REPO_ROOT / "crates" / "store" / "src" / "designfile.rs", "MAX_FILE")
+        max_zip = _rust_const(REPO_ROOT / "crates" / "engine" / "src" / "plugins.rs", "MAX_ZIP")
+        self.assertEqual(store_add.MAX_DESIGN_PACKAGE_BYTES, max_file)
+        self.assertEqual(store_add.MAX_PLUGIN_PACKAGE_BYTES, max_zip)
+        self.assertGreater(max_file, max_zip)
+
+
+class StoreAddWorkflowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "ferrocast-store"
+        self.repo.mkdir()
+        self.key = self.root / "catalog.key"
+        self.key.write_text("dummy-secret-key", encoding="utf-8")
+        (self.repo / "store-catalog.json").write_text(
+            json.dumps(_base_catalog(), indent=2) + "\n", encoding="utf-8"
+        )
+        self.src = self.root / "inputs"
+        self.src.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_cli(self, argv: list[str], *, stub_sign: bool = True) -> tuple[int, str, str, list[dict]]:
+        calls: list[dict] = []
+
+        def fake_sign(cmd, cwd=None, env=None, **_kwargs):
+            calls.append({"cmd": cmd, "cwd": cwd, "env": env})
+            sig_file = Path(cwd) / "store-catalog.json.sig"
+            sig_file.write_text("dW50cnVzdGVkIGNvbW1lbnQ6IGZpbGU6c3RvcmUtY2F0YWxvZy5qc29uCg==\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        out, err = io.StringIO(), io.StringIO()
+        patcher = mock.patch.object(store_add.subprocess, "run", side_effect=fake_sign) if stub_sign else None
+        if patcher:
+            patcher.start()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = store_add.main(argv)
+        finally:
+            if patcher:
+                patcher.stop()
+        return rc, out.getvalue(), err.getvalue(), calls
+
+    def test_add_ferrodesign_copies_hashes_signs_and_prints_git(self) -> None:
+        pack = self.src / "aurora.ferrodesign"
+        pack_bytes = _make_ferrodesign_bytes()
+        pack.write_bytes(pack_bytes)
+        prev = self.src / "preview.png"
+        prev.write_bytes(PNG_BYTES)
+
+        with mock.patch.dict(os.environ, {"TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "test-pw"}):
+            rc, out, err, calls = self._run_cli(
+                [
+                    "add",
+                    str(pack),
+                    "--repo",
+                    str(self.repo),
+                    "--key",
+                    str(self.key),
+                    "--id",
+                    "aurora-pulse",
+                    "--title",
+                    "Aurora Pulse",
+                    "--summary",
+                    "Obsidian and cyan stream pack.",
+                    "--version",
+                    "1.0.0",
+                    "--tags",
+                    "minimal,dark,scifi",
+                    "--preview",
+                    str(prev),
+                    "--featured",
+                    "--min-app-version",
+                    "4.0.0",
+                ]
+            )
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0]["cmd"],
+            ["cargo", "tauri", "signer", "sign", "-f", str(self.key), "store-catalog.json"],
+        )
+        # The catalog is signed in a staging directory inside the store, under its final name,
+        # and the staging directory is gone when the run ends.
+        self.assertEqual(Path(calls[0]["cwd"]).resolve().parent, self.repo.resolve())
+        self.assertFalse(Path(calls[0]["cwd"]).exists())
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".store-add-")], [])
+        self.assertIn(os.path.expanduser("~/.cargo/bin"), calls[0]["env"]["PATH"].split(os.pathsep))
+        self.assertEqual(calls[0]["env"]["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"], "test-pw")
+
+        cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertGreater(cat["generated_at"], 1_796_218_426_784)
+        self.assertEqual(len(cat["items"]), 1)
+        item = cat["items"][0]
+        self.assertEqual(item["id"], "aurora-pulse")
+        self.assertEqual(item["kind"], "theme")
+        self.assertEqual(item["tags"], ["minimal", "dark", "scifi"])
+        self.assertTrue(item["featured"])
+        self.assertFalse(item["sandboxed"])
+        self.assertEqual(item["min_app_version"], "4.0.0")
+        self.assertEqual(item["package"]["format"], "ferrodesign")
+        self.assertEqual(item["package"]["url"], "packages/aurora-pulse-1.0.0.ferrodesign")
+        self.assertEqual(item["package"]["sha256"], _sha256(pack_bytes))
+        self.assertEqual(item["package"]["size"], len(pack_bytes))
+        self.assertTrue((self.repo / item["package"]["url"]).is_file())
+        self.assertEqual(len(item["assets"]), 1)
+        asset = item["assets"][0]
+        self.assertEqual(asset["mime"], "image/png")
+        self.assertEqual(asset["sha256"], _sha256(PNG_BYTES))
+        self.assertEqual(asset["size"], len(PNG_BYTES))
+        self.assertTrue((self.repo / asset["url"]).is_file())
+        self.assertIn("git -C", out)
+        self.assertIn("git -C " + str(self.repo) + " commit", out)
+        self.assertIn("push", out)
+
+    def test_add_ferroalert_defaults_sandboxed_and_allows_override(self) -> None:
+        pack = self.src / "arcade.ferroalert"
+        pack.write_bytes(_make_ferroalert_bytes())
+
+        rc, _out, err, _ = self._run_cli(
+            [
+                "add",
+                str(pack),
+                "--repo",
+                str(self.repo),
+                "--key",
+                str(self.key),
+                "--id",
+                "arcade-ticker-alert",
+                "--title",
+                "Arcade Ticker Alert",
+                "--summary",
+                "Sandboxed HTML follower alert.",
+                "--version",
+                "1.0.0",
+                "--tags",
+                "retro",
+                "custom-html",
+            ]
+        )
+        self.assertEqual(rc, 0, err)
+        cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        item = cat["items"][0]
+        self.assertEqual(item["kind"], "alert")
+        self.assertEqual(item["package"]["format"], "ferroalert")
+        self.assertTrue(item["sandboxed"])
+        self.assertEqual(item["alert_events"], ["follow"])
+
+        # Explicit --no-sandboxed override works when needed on alert update.
+        rc2, _out2, err2, _ = self._run_cli(
+            [
+                "add",
+                str(pack),
+                "--repo",
+                str(self.repo),
+                "--key",
+                str(self.key),
+                "--id",
+                "arcade-ticker-alert",
+                "--version",
+                "1.0.1",
+                "--no-sandboxed",
+            ]
+        )
+        self.assertEqual(rc2, 0, err2)
+        cat2 = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertFalse(cat2["items"][0]["sandboxed"])
+
+    def test_update_and_remove_cleanup_files(self) -> None:
+        p1 = self.src / "pack-v1.ferrodesign"
+        p1.write_bytes(_make_ferrodesign_bytes(design_id="pack-v1"))
+        p2 = self.src / "pack-v2.ferrodesign"
+        p2.write_bytes(_make_ferrodesign_bytes(design_id="pack-v2"))
+        img1 = self.src / "one.png"
+        img1.write_bytes(PNG_BYTES)
+        img2 = self.src / "two.png"
+        img2.write_bytes(PNG_BYTES)
+
+        rc, _, err, _ = self._run_cli(
+            [
+                "add",
+                str(p1),
+                "--repo",
+                str(self.repo),
+                "--no-sign",
+                "--id",
+                "clean-pack",
+                "--title",
+                "Clean Pack",
+                "--summary",
+                "First release",
+                "--version",
+                "1.0.0",
+                "--preview",
+                str(img1),
+            ],
+            stub_sign=False,
+        )
+        self.assertEqual(rc, 0, err)
+        first_cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        created_at = first_cat["items"][0]["created_at"]
+        first_gen = first_cat["generated_at"]
+
+        rc2, _, err2, _ = self._run_cli(
+            [
+                "add",
+                str(p2),
+                "--repo",
+                str(self.repo),
+                "--no-sign",
+                "--id",
+                "clean-pack",
+                "--summary",
+                "Second release",
+                "--version",
+                "1.1.0",
+                "--preview",
+                str(img2),
+            ],
+            stub_sign=False,
+        )
+        self.assertEqual(rc2, 0, err2)
+        second_cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertEqual(len(second_cat["items"]), 1)
+        updated = second_cat["items"][0]
+        self.assertEqual(updated["created_at"], created_at)
+        self.assertGreater(second_cat["generated_at"], first_gen)
+        self.assertFalse((self.repo / "packages/clean-pack-1.0.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "assets/clean-pack-one.png").exists())
+        self.assertTrue((self.repo / "packages/clean-pack-1.1.0.ferrodesign").is_file())
+        self.assertTrue((self.repo / "assets/clean-pack-two.png").is_file())
+
+        # List command validates and prints without bumping/signing.
+        rc_ls, out_ls, err_ls, calls_ls = self._run_cli(["list", "--repo", str(self.repo)])
+        self.assertEqual(rc_ls, 0, err_ls)
+        self.assertEqual(len(calls_ls), 0)
+        self.assertIn("clean-pack v1.1.0", out_ls)
+
+        # Remove command deletes files cleanly.
+        rc_rm, out_rm, err_rm, calls_rm = self._run_cli(
+            ["--repo", str(self.repo), "--key", str(self.key), "remove", "clean-pack"]
+        )
+        self.assertEqual(rc_rm, 0, err_rm)
+        self.assertEqual(len(calls_rm), 1)
+        self.assertFalse((self.repo / "packages/clean-pack-1.1.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "assets/clean-pack-two.png").exists())
+        final_cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertEqual(final_cat["items"], [])
+        self.assertIn("removed clean-pack", out_rm)
+
+    def test_add_and_remove_without_resource_warnings(self) -> None:
+        design_pack = self.src / "clean-design.ferrodesign"
+        design_pack.write_bytes(_make_ferrodesign_bytes(design_id="clean-design"))
+        prev = self.src / "preview.png"
+        prev.write_bytes(PNG_BYTES)
+        alert_pack = self.src / "clean-alert.ferroalert"
+        alert_pack.write_bytes(_make_ferroalert_bytes(bundle_id="clean-alert"))
+
+        filters_before = warnings.filters[:]
+        unraisable: list[str] = []
+        orig_unraisablehook = sys.unraisablehook
+
+        def record_unraisable(args: sys.UnraisableHookArgs) -> None:
+            exc_name = getattr(args.exc_type, "__name__", repr(args.exc_type))
+            unraisable.append(f"{exc_name}: {args.exc_value}")
+            orig_unraisablehook(args)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ResourceWarning)
+            sys.unraisablehook = record_unraisable
+            try:
+                rc_add, _, err_add, calls_add = self._run_cli(
+                    [
+                        "add",
+                        str(design_pack),
+                        "--repo",
+                        str(self.repo),
+                        "--key",
+                        str(self.key),
+                        "--id",
+                        "clean-design",
+                        "--title",
+                        "Clean Design",
+                        "--summary",
+                        "Resource-safe design pack.",
+                        "--version",
+                        "1.0.0",
+                        "--tags",
+                        "minimal,dark",
+                        "--preview",
+                        str(prev),
+                    ]
+                )
+                self.assertEqual(rc_add, 0, err_add)
+                self.assertEqual(err_add, "")
+                self.assertEqual(len(calls_add), 1)
+                self.assertTrue((self.repo / "packages/clean-design-1.0.0.ferrodesign").is_file())
+                self.assertTrue((self.repo / "assets/clean-design-preview.png").is_file())
+
+                rc_alert, _, err_alert, calls_alert = self._run_cli(
+                    [
+                        "add",
+                        str(alert_pack),
+                        "--repo",
+                        str(self.repo),
+                        "--key",
+                        str(self.key),
+                        "--id",
+                        "clean-alert",
+                        "--title",
+                        "Clean Alert",
+                        "--summary",
+                        "Resource-safe alert bundle.",
+                        "--version",
+                        "1.0.0",
+                        "--tags",
+                        "retro",
+                    ]
+                )
+                self.assertEqual(rc_alert, 0, err_alert)
+                self.assertEqual(err_alert, "")
+                self.assertEqual(len(calls_alert), 1)
+                self.assertTrue((self.repo / "packages/clean-alert-1.0.0.ferroalert").is_file())
+
+                rc_ls, out_ls, err_ls, calls_ls = self._run_cli(["list", "--repo", str(self.repo)])
+                self.assertEqual(rc_ls, 0, err_ls)
+                self.assertEqual(err_ls, "")
+                self.assertEqual(calls_ls, [])
+                self.assertIn("clean-design v1.0.0", out_ls)
+                self.assertIn("clean-alert v1.0.0", out_ls)
+
+                rc_rm1, out_rm1, err_rm1, calls_rm1 = self._run_cli(
+                    ["--repo", str(self.repo), "--key", str(self.key), "remove", "clean-design"]
+                )
+                self.assertEqual(rc_rm1, 0, err_rm1)
+                self.assertEqual(err_rm1, "")
+                self.assertEqual(len(calls_rm1), 1)
+                self.assertIn("removed clean-design", out_rm1)
+                self.assertFalse((self.repo / "packages/clean-design-1.0.0.ferrodesign").exists())
+                self.assertFalse((self.repo / "assets/clean-design-preview.png").exists())
+
+                rc_rm2, out_rm2, err_rm2, calls_rm2 = self._run_cli(
+                    ["--repo", str(self.repo), "--key", str(self.key), "remove", "clean-alert"]
+                )
+                self.assertEqual(rc_rm2, 0, err_rm2)
+                self.assertEqual(err_rm2, "")
+                self.assertEqual(len(calls_rm2), 1)
+                self.assertIn("removed clean-alert", out_rm2)
+                self.assertFalse((self.repo / "packages/clean-alert-1.0.0.ferroalert").exists())
+
+                final_cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+                self.assertEqual(final_cat["items"], [])
+                gc.collect()
+            finally:
+                sys.unraisablehook = orig_unraisablehook
+
+        self.assertEqual(warnings.filters, filters_before)
+        self.assertIs(sys.unraisablehook, orig_unraisablehook)
+        self.assertEqual(unraisable, [])
+
+
+class StoreAddValidationRefusalsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "store"
+        self.repo.mkdir()
+        (self.repo / "store-catalog.json").write_text(
+            json.dumps(_base_catalog(), indent=2) + "\n", encoding="utf-8"
+        )
+        self.src = self.root / "src"
+        self.src.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _valid_item(self) -> tuple[dict, bytes]:
+        pkg_bytes = _make_ferroalert_bytes(bundle_id="valid-alert")
+        rel = "packages/valid-alert-1.0.0.ferroalert"
+        dest = self.repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(pkg_bytes)
+        item = {
+            "id": "valid-alert",
+            "kind": "alert",
+            "title": "Valid Alert",
+            "summary": "Clean sandboxed alert bundle.",
+            "version": "1.0.0",
+            "creator_id": "ferrocast",
+            "tags": ["retro"],
+            "license": "MIT",
+            "sandboxed": True,
+            "featured": False,
+            "alert_events": ["follow"],
+            "created_at": 1_796_218_426_784,
+            "updated_at": 1_796_218_426_784,
+            "package": {
+                "format": "ferroalert",
+                "url": rel,
+                "sha256": _sha256(pkg_bytes),
+                "size": len(pkg_bytes),
+            },
+            "assets": [],
+            "stats": {"installs": 0, "rating_avg": 0.0, "rating_count": 0},
+            "preview": {"palette": ["#101216", "#33d4ff", "#ffa424"], "style": "retro", "motion": "smooth"},
+        }
+        return item, pkg_bytes
+
+    def _assert_invalid(self, cat: dict, needle: str, **kwargs) -> None:
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.validate_catalog(cat, store_dir=str(self.repo), **kwargs)
+        self.assertIn(needle.lower(), str(ctx.exception).lower())
+
+    def test_refuses_bad_ids_versions_text_tags_license(self) -> None:
+        item, _ = self._valid_item()
+
+        bad_ids = ["ab", "BadUpper", "bad..dot", "-starts-dash"]
+        for bid in bad_ids:
+            cat = _base_catalog()
+            bad = copy.deepcopy(item)
+            bad["id"] = bid
+            cat["items"].append(bad)
+            self._assert_invalid(cat, "item id", verify_disk_files=False)
+
+        dup = _base_catalog()
+        dup["items"] = [copy.deepcopy(item), copy.deepcopy(item)]
+        self._assert_invalid(dup, "duplicate item", verify_disk_files=False)
+
+        for field, bad_val in [
+            ("title", ""),
+            ("title", "x" * 61),
+            ("title", "<script>Title</script>"),
+            ("summary", "bad\x07ctrl"),
+            ("license", "x" * 41),
+        ]:
+            cat = _base_catalog()
+            bad = copy.deepcopy(item)
+            bad[field] = bad_val
+            cat["items"].append(bad)
+            self._assert_invalid(cat, field, verify_disk_files=False)
+
+        for field in ("version", "min_app_version"):
+            cat = _base_catalog()
+            bad = copy.deepcopy(item)
+            bad[field] = "v1.0.0"
+            cat["items"].append(bad)
+            self._assert_invalid(cat, field, verify_disk_files=False)
+
+        # >8 tags or invalid tag format.
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["tags"] = [f"tag-{i}" for i in range(9)]
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "tags", verify_disk_files=False)
+
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["tags"] = ["Bad_Tag"]
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "bad tag", verify_disk_files=False)
+
+    def test_refuses_unknown_creator_and_unsafe_creator_links(self) -> None:
+        item, _ = self._valid_item()
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["creator_id"] = "ghost"
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "unknown creator", verify_disk_files=False)
+
+        for bad_url in [
+            "http://example.com",
+            "https://user:pw@github.com/a",
+            "https://localhost/home",
+            "https://127.0.0.1/home",
+            "https://100.64.0.5/cgnat",
+            "https://[::1]/v6",
+            "https://[fd00::1]/ula",
+        ]:
+            cat = _base_catalog()
+            cat["creators"][0]["links"]["website"] = bad_url
+            self._assert_invalid(cat, "links.website")
+
+        cat = _base_catalog()
+        cat["creators"][0]["handle"] = "no-at-sign"
+        self._assert_invalid(cat, "creator.handle")
+
+    def test_refuses_bad_urls_hashes_sizes_assets_mime_and_pairing(self) -> None:
+        item, _ = self._valid_item()
+
+        for bad_url in [
+            "https://evil.example.com/pkg.ferroalert",
+            "https://user@github.com/a/b",
+            "/etc/passwd",
+            "packages/../escape.ferroalert",
+            r"packages\win.ferroalert",
+        ]:
+            cat = _base_catalog()
+            bad = copy.deepcopy(item)
+            bad["package"]["url"] = bad_url
+            cat["items"].append(bad)
+            self._assert_invalid(cat, "package.url", verify_disk_files=False)
+
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["kind"] = "theme"
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "cannot use package format", verify_disk_files=False)
+
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["package"]["sha256"] = "A" * 64
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "package.sha256", verify_disk_files=False)
+
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["package"]["size"] = store_add.MAX_ALERT_PACKAGE_BYTES + 1
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "package.size", verify_disk_files=False)
+
+        # >16 companion assets.
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["assets"] = [
+            {
+                "name": f"img-{i}.png",
+                "role": "preview",
+                "url": f"assets/img-{i}.png",
+                "sha256": _sha256(PNG_BYTES),
+                "size": len(PNG_BYTES),
+                "mime": "image/png",
+            }
+            for i in range(17)
+        ]
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "16 companion assets", verify_disk_files=False)
+
+        # Disguised SVG uploaded as .png is refused before adding.
+        evil_svg = self.src / "fake.png"
+        evil_svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+        alert_file = self.src / "ok.ferroalert"
+        alert_file.write_bytes(_make_ferroalert_bytes())
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = store_add.main(
+                [
+                    "add",
+                    str(alert_file),
+                    "--repo",
+                    str(self.repo),
+                    "--no-sign",
+                    "--id",
+                    "bad-asset",
+                    "--title",
+                    "Bad Asset",
+                    "--summary",
+                    "Has disguised SVG",
+                    "--version",
+                    "1.0.0",
+                    "--preview",
+                    str(evil_svg),
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("unsupported or disguised", err.getvalue().lower())
+
+    def test_refuses_sandbox_violations_in_ferroalert_and_ferrodesign(self) -> None:
+        for evil_name, html, css, reason in [
+            ("script", '<script>fetch("https://evil.test")</script>', "", "can't use <script>"),
+            ("event_handler", '<div onclick="alert(1)">{name}</div>', "", 'can\'t use "onclick" attribute'),
+            ("css_import", "<div>{name}</div>", "@import url(https://evil.test/x.css);", "@import isn't allowed"),
+            (
+                "css_escape",
+                "<div>{name}</div>",
+                r"div{background:u\72l(https://evil.test/p.gif)}",
+                "url() can only use data:image/",
+            ),
+            ("unknown_token", "<div>{secret_token}</div>", "", "unknown template token '{secret_token}'"),
+        ]:
+            bad_alert = self.src / f"{evil_name}.ferroalert"
+            bad_alert.write_bytes(_make_ferroalert_bytes(html=html, css=css))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = store_add.main(
+                    [
+                        "add",
+                        str(bad_alert),
+                        "--repo",
+                        str(self.repo),
+                        "--no-sign",
+                        "--id",
+                        "evil-alert",
+                        "--title",
+                        "Evil Alert",
+                        "--summary",
+                        "Must fail sandbox",
+                        "--version",
+                        "1.0.0",
+                    ]
+                )
+            self.assertEqual(rc, 1, f"{evil_name} unexpectedly passed")
+            self.assertIn(reason.lower(), err.getvalue().lower(), f"{evil_name}: wrong reason")
+
+        # `.ferrodesign` with risky .js file is refused.
+        evil_zip = self.src / "evil.ferrodesign"
+        evil_zip.write_bytes(_make_ferrodesign_bytes(extra_entries={"payload.js": b"alert(1)"}))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = store_add.main(
+                [
+                    "add",
+                    str(evil_zip),
+                    "--repo",
+                    str(self.repo),
+                    "--no-sign",
+                    "--id",
+                    "evil-theme",
+                    "--title",
+                    "Evil Theme",
+                    "--summary",
+                    "Has js",
+                    "--version",
+                    "1.0.0",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("forbidden file", err.getvalue().lower())
+
+        # `preview.design` cannot set built_in or branded.
+        item, _ = self._valid_item()
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["preview"]["design"] = {
+            "schema": 1,
+            "id": "built-in-test",
+            "name": "Fake Builtin",
+            "description": "",
+            "tags": {"style": "tech", "motion": "smooth"},
+            "built_in": True,
+            "branded": True,
+            "kind": "theme",
+            "content": {},
+        }
+        cat["items"].append(bad)
+        self._assert_invalid(cat, "built_in", verify_disk_files=False)
+
+    def test_refuses_floor_rollback_bounds_and_missing_key(self) -> None:
+        cat = _base_catalog(generated_at=1_000)
+        self._assert_invalid(cat, "cannot go backwards", previous_generated_at=2_000)
+
+        cat_creators = _base_catalog()
+        c0 = cat_creators["creators"][0]
+        cat_creators["creators"] = [{**c0, "id": f"creator-{i}"} for i in range(store_add.MAX_CREATORS + 1)]
+        self._assert_invalid(cat_creators, "max is 500", verify_disk_files=False)
+
+        item, _ = self._valid_item()
+        cat_items = _base_catalog()
+        cat_items["items"] = [{**copy.deepcopy(item), "id": f"item-{i}"} for i in range(store_add.MAX_ITEMS + 1)]
+        self._assert_invalid(cat_items, "max is 1000", verify_disk_files=False)
+
+        # Missing signing key must refuse plainly when --no-sign is not passed.
+        alert_file = self.src / "ok-sign.ferroalert"
+        alert_file.write_bytes(_make_ferroalert_bytes())
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = store_add.main(
+                [
+                    "add",
+                    str(alert_file),
+                    "--repo",
+                    str(self.repo),
+                    "--key",
+                    str(self.root / "missing.key"),
+                    "--id",
+                    "good-alert",
+                    "--title",
+                    "Good Alert",
+                    "--summary",
+                    "Refuses without key",
+                    "--version",
+                    "1.0.0",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("no catalog key", err.getvalue().lower())
+        untouched = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertEqual(untouched["items"], [])
+
+
+def _png(tag: bytes = b"") -> bytes:
+    """A valid-looking PNG whose bytes differ with `tag` (the tool checks the signature bytes)."""
+    return PNG_BYTES + tag
+
+
+def _patch_zip_entry(data: bytes, name: str, change) -> bytes:
+    src = zipfile.ZipFile(io.BytesIO(data))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            raw = src.read(info)
+            dst.writestr(info.filename, change(raw) if info.filename == name else raw)
+    src.close()
+    return out.getvalue()
+
+
+class StoreBase(unittest.TestCase):
+    """A throwaway store, a throwaway key file and helpers to run the tool on them."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "store"
+        self.repo.mkdir()
+        self.key = self.root / "catalog.key"
+        self.key.write_text("dummy-secret-key", encoding="utf-8")
+        (self.repo / "store-catalog.json").write_text(json.dumps(_base_catalog(), indent=2) + "\n", encoding="utf-8")
+        self.src = self.root / "inputs"
+        self.src.mkdir()
+        self.sign_calls: list[dict] = []
+        self.sign_ok = True
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _fake_sign(self, cmd, cwd=None, env=None, **_kw):
+        self.sign_calls.append({"cmd": cmd, "cwd": cwd})
+        if not self.sign_ok:
+            return subprocess.CompletedProcess(cmd, 1)
+        (Path(cwd) / "store-catalog.json.sig").write_text("SIGNATURE-OF-CANDIDATE\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def run_cli(self, argv: list[str], *, sign: bool = False) -> tuple[int, str, str]:
+        """Runs the tool with `--repo` set. `sign=False` adds `--no-sign`; signing is stubbed."""
+        full = list(argv)
+        full[1:1] = ["--repo", str(self.repo)] if argv[0] != "remove" else []
+        if argv[0] == "remove":
+            full = ["--repo", str(self.repo), "--key", str(self.key)] + (["--no-sign"] if not sign else []) + argv
+        else:
+            full += ["--key", str(self.key)] + ([] if sign else ["--no-sign"])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(store_add.subprocess, "run", side_effect=self._fake_sign):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = store_add.main(full)
+        return rc, out.getvalue(), err.getvalue()
+
+    def add(self, pack_name: str, item_id: str, version: str = "1.0.0", *extra: str, sign: bool = False, pack: bytes | None = None):
+        path = self.src / pack_name
+        path.write_bytes(pack if pack is not None else _make_ferrodesign_bytes(design_id=item_id))
+        return self.run_cli(
+            ["add", str(path), "--id", item_id, "--title", f"Title {item_id}", "--summary", "A summary.", "--version", version, *extra],
+            sign=sign,
+        )
+
+    def catalog(self) -> dict:
+        return json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+
+    def snapshot(self) -> dict[str, bytes]:
+        return {str(p.relative_to(self.repo)): p.read_bytes() for p in sorted(self.repo.rglob("*")) if p.is_file()}
+
+
+class StoreAddTransactionTest(StoreBase):
+    def test_failed_signing_keeps_the_published_catalog_and_a_retried_remove_works(self) -> None:
+        png = self.src / "p.png"
+        png.write_bytes(PNG_BYTES)
+        rc, _, err = self.add("a.ferrodesign", "keep-me", "1.0.0", "--preview", str(png), sign=True)
+        self.assertEqual(rc, 0, err)
+        before = self.snapshot()
+        self.assertIn("store-catalog.json.sig", before)
+
+        self.sign_ok = False
+        rc, _, err = self.run_cli(["remove", "keep-me"], sign=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("signing failed", err)
+        # Catalog, signature, package and asset are all as they were; no staging left behind.
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".store-add-")], [])
+
+        self.sign_ok = True
+        rc, out, err = self.run_cli(["remove", "keep-me"], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.catalog()["items"], [])
+        self.assertFalse((self.repo / "packages/keep-me-1.0.0.ferrodesign").exists())
+        self.assertEqual((self.repo / "store-catalog.json.sig").read_text("utf-8"), "SIGNATURE-OF-CANDIDATE\n")
+
+    def test_failed_signing_on_add_changes_nothing(self) -> None:
+        before = self.snapshot()
+        self.sign_ok = False
+        rc, _, err = self.add("a.ferrodesign", "new-one", "1.0.0", sign=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("signing failed", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.repo / "packages").exists() and any((self.repo / "packages").iterdir()))
+
+    def test_a_rollback_that_fails_keeps_the_backup_and_names_it(self) -> None:
+        real_write = store_add._atomic_write
+
+        def failing(dest, data):
+            # The signature cannot be written, and the old catalog cannot be put back either.
+            if str(dest).endswith(("store-catalog.json.sig", "store-catalog.json")):
+                raise OSError("disk gone")
+            return real_write(dest, data)
+
+        with mock.patch.object(store_add, "_atomic_write", side_effect=failing):
+            rc, _, err = self.add("a.ferrodesign", "half-done", "1.0.0", sign=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not put everything back", err)
+        kept = [p for p in self.repo.iterdir() if p.name.startswith(".store-add-")]
+        self.assertEqual(len(kept), 1, "the staging folder with the backup is kept")
+        self.assertIn(str(kept[0]), err)
+        self.assertTrue((kept[0] / "backup").is_dir())
+
+    def test_sign_signs_the_catalog_as_it_is_after_an_unsigned_add_or_remove(self) -> None:
+        rc, out, err = self.add("a.ferrodesign", "later-signed", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("store-add.py sign", out)
+        self.assertFalse((self.repo / "store-catalog.json.sig").exists())
+        before = (self.repo / "store-catalog.json").read_bytes()
+        pkg = self.repo / "packages/later-signed-1.0.0.ferrodesign"
+        pkg_before = pkg.read_bytes()
+        rc, out, err = self.run_cli(["sign"], sign=True)
+        self.assertEqual(rc, 0, err)
+        # The catalog and the package are untouched; only the signature is new.
+        self.assertEqual((self.repo / "store-catalog.json").read_bytes(), before)
+        self.assertEqual(pkg.read_bytes(), pkg_before)
+        self.assertEqual((self.repo / "store-catalog.json.sig").read_text("utf-8"), "SIGNATURE-OF-CANDIDATE\n")
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.startswith(".store-add-")], [])
+        # It also works after an unsigned remove, which cannot be repeated.
+        rc, _, err = self.run_cli(["remove", "later-signed"])
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_cli(["sign"], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.catalog()["items"], [])
+
+    def test_sign_signs_the_bytes_it_validated_even_if_the_file_changes_meanwhile(self) -> None:
+        rc, _, err = self.add("a.ferrodesign", "swap-during-validate", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        cat_path = self.repo / "store-catalog.json"
+        validated = cat_path.read_bytes()
+        real_validate = store_add.validate_catalog
+        signed: list[bytes] = []
+
+        def validate_then_swap(*a, **k):
+            real_validate(*a, **k)
+            cat_path.write_bytes(validated.replace(b'"swap-during-validate"', b'"other-one-here-now"'))
+
+        def sign_and_record(cmd, cwd=None, env=None, **_kw):
+            signed.append((Path(cwd) / "store-catalog.json").read_bytes())
+            return self._fake_sign(cmd, cwd=cwd, env=env)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(store_add, "validate_catalog", side_effect=validate_then_swap), \
+                mock.patch.object(store_add.subprocess, "run", side_effect=sign_and_record), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["sign", "--repo", str(self.repo), "--key", str(self.key)])
+        # What was signed is what was validated, and the swap is noticed: no signature is published.
+        self.assertEqual(signed, [validated])
+        self.assertEqual(rc, 1)
+        self.assertIn("changed while it was being signed", err.getvalue())
+        self.assertFalse((self.repo / "store-catalog.json.sig").exists())
+
+    def test_sign_refuses_without_a_key_or_with_no_sign(self) -> None:
+        rc, _, err = self.run_cli(["sign"], sign=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("leave out --no-sign", err)
+
+    def test_the_signed_file_is_the_one_published_under_its_final_name(self) -> None:
+        rc, _, err = self.add("a.ferrodesign", "signed-one", "1.0.0", sign=True)
+        self.assertEqual(rc, 0, err)
+        call = self.sign_calls[0]
+        self.assertEqual(call["cmd"][-1], "store-catalog.json")
+        self.assertEqual(Path(call["cwd"]).parent.resolve(), self.repo.resolve())
+        self.assertTrue((self.repo / "store-catalog.json.sig").is_file())
+
+    def test_a_failed_catalog_write_puts_every_file_back(self) -> None:
+        for no_sign in (True, False):
+            with self.subTest(no_sign=no_sign):
+                self.tearDown()
+                self.setUp()
+                png = self.src / "p.png"
+                png.write_bytes(PNG_BYTES)
+                self.assertEqual(self.add("a.ferrodesign", "swap-me", "1.0.0", "--preview", str(png), sign=not no_sign)[0], 0)
+                before = self.snapshot()
+                real_replace = os.replace
+
+                def failing(src, dst, *a, **k):
+                    if str(dst).endswith("store-catalog.json") and ".store-add-" in str(src):
+                        raise OSError("disk full")
+                    return real_replace(src, dst, *a, **k)
+
+                # Update to 1.1.0 with a new preview: old files must survive a failed write.
+                png2 = self.src / "q.png"
+                png2.write_bytes(_png(b"2"))
+                with mock.patch.object(store_add.os, "replace", side_effect=failing):
+                    rc, _, err = self.add("b.ferrodesign", "swap-me", "1.1.0", "--preview", str(png2), sign=not no_sign)
+                self.assertEqual(rc, 1)
+                self.assertIn("disk full", err)
+                self.assertEqual(self.snapshot(), before)
+
+                # A failed remove keeps its files too.
+                with mock.patch.object(store_add.os, "replace", side_effect=failing):
+                    rc, _, err = self.run_cli(["remove", "swap-me"], sign=not no_sign)
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.snapshot(), before)
+                self.assertTrue((self.repo / "packages/swap-me-1.0.0.ferrodesign").is_file())
+                self.assertEqual(self.run_cli(["remove", "swap-me"], sign=not no_sign)[0], 0)
+
+    def test_a_failed_asset_write_leaves_catalog_and_files_alone(self) -> None:
+        self.assertEqual(self.add("a.ferrodesign", "first-one", "1.0.0")[0], 0)
+        before = self.snapshot()
+        png = self.src / "p.png"
+        png.write_bytes(PNG_BYTES)
+        real = store_add._atomic_write
+
+        def boom(dest, data):
+            if dest.endswith(".png"):
+                raise OSError("no space")
+            return real(dest, data)
+
+        with mock.patch.object(store_add, "_atomic_write", side_effect=boom):
+            rc, _, err = self.add("b.ferrodesign", "first-one", "1.1.0", "--preview", str(png))
+        self.assertEqual(rc, 1)
+        self.assertIn("no space", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_git_commands_are_quoted_list_only_changed_paths_and_say_when_unsigned(self) -> None:
+        spaced = self.root / "my store"
+        self.repo.rename(spaced)
+        self.repo = spaced
+        png = self.src / "p.png"
+        png.write_bytes(PNG_BYTES)
+        rc, out, err = self.add("a.ferrodesign", "path-pack", "1.0.0", "--preview", str(png))
+        self.assertEqual(rc, 0, err)
+        add_line = next(l for l in out.splitlines() if " add -- " in l)
+        words = shlex.split(add_line)
+        self.assertEqual(words[:4], ["git", "-C", str(self.repo), "add"])
+        self.assertEqual(
+            sorted(words[5:]),
+            ["assets/path-pack-p.png", "packages/path-pack-1.0.0.ferrodesign", "store-catalog.json"],
+        )
+        self.assertNotIn(" packages assets", out)
+        commit = next(l for l in out.splitlines() if " commit -m " in l)
+        self.assertEqual(shlex.split(commit)[:4], ["git", "-C", str(self.repo), "commit"])
+        self.assertIn("WARNING: store-catalog.json.sig is missing", out)
+
+        # Update with a signature already there: it is stale, deletions are listed.
+        (self.repo / "store-catalog.json.sig").write_text("old\n")
+        png2 = self.src / "q.png"
+        png2.write_bytes(_png(b"2"))
+        rc, out, err = self.add("b.ferrodesign", "path-pack", "1.1.0", "--preview", str(png2))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("WARNING: store-catalog.json.sig is stale", out)
+        words = shlex.split(next(l for l in out.splitlines() if " add -- " in l))
+        self.assertIn("packages/path-pack-1.0.0.ferrodesign", words, "the deleted old package is listed")
+        self.assertIn("assets/path-pack-p.png", words)
+        self.assertNotIn("store-catalog.json.sig", words)
+
+        rc, out, _ = self.add("c.ferrodesign", "path-pack", "1.2.0", "--preview", str(png2), sign=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("WARNING", out)
+        self.assertIn("store-catalog.json.sig", shlex.split(next(l for l in out.splitlines() if " add -- " in l)))
+
+    def test_a_relative_key_path_is_made_absolute_for_the_signer(self) -> None:
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            rc, _, err = self.add("a.ferrodesign", "rel-key", "1.0.0", sign=True)
+            self.assertEqual(rc, 0, err)
+        finally:
+            os.chdir(cwd)
+        # run_cli passes an absolute path, so go through the parser with a relative one.
+        os.chdir(self.root)
+        try:
+            pack = self.src / "z.ferrodesign"
+            pack.write_bytes(_make_ferrodesign_bytes(design_id="rel-key-2"))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(store_add.subprocess, "run", side_effect=self._fake_sign):
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = store_add.main(
+                        ["add", str(pack), "--repo", str(self.repo), "--key", "catalog.key", "--id", "rel-key-2",
+                         "--title", "T", "--summary", "S", "--version", "1.0.0"]
+                    )
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(rc, 0, err.getvalue())
+        key_arg = self.sign_calls[-1]["cmd"][self.sign_calls[-1]["cmd"].index("-f") + 1]
+        self.assertTrue(os.path.isabs(key_arg), key_arg)
+        self.assertEqual(Path(key_arg).resolve(), self.key.resolve())
+
+
+class StoreAddSymlinkTest(StoreBase):
+    def test_a_symlinked_file_is_refused_and_never_deleted_through(self) -> None:
+        png = self.src / "p.png"
+        png.write_bytes(PNG_BYTES)
+        self.assertEqual(self.add("a.ferrodesign", "owner-item", "1.0.0", "--preview", str(png))[0], 0)
+        self.assertEqual(self.add("b.ferrodesign", "alias-item", "1.0.0", "--preview", str(png))[0], 0)
+        shared = self.repo / "assets/owner-item-p.png"
+        alias = self.repo / "assets/alias-item-p.png"
+        alias.unlink()
+        alias.symlink_to(shared)
+        before = self.snapshot()
+        self.assertTrue(shared.is_file())
+
+        rc, _, err = self.run_cli(["remove", "alias-item"])
+        self.assertEqual(rc, 1)
+        self.assertIn("symlink", err.lower())
+        self.assertTrue(shared.is_file(), "the file the link pointed at is untouched")
+        self.assertEqual(self.snapshot(), before)
+
+        # Cleanup itself never follows a link either.
+        with self.assertRaises(store_add.ValidationError):
+            store_add._resolve_inside(str(self.repo), "assets/alias-item-p.png", "cleanup path")
+        deleted, failed = store_add._delete_unreferenced_files(str(self.repo), {"assets/alias-item-p.png"}, set())
+        self.assertEqual((deleted, failed), ([], ["assets/alias-item-p.png"]))
+        self.assertTrue(shared.is_file())
+
+    def test_a_symlinked_directory_in_the_path_is_refused(self) -> None:
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.repo / "packages").symlink_to(elsewhere)
+        rc, _, err = self.add("a.ferrodesign", "via-link", "1.0.0")
+        self.assertEqual(rc, 1)
+        self.assertIn("symlink", err.lower())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+
+class StoreAddCollisionTest(StoreBase):
+    def test_same_destination_across_items_needs_identical_bytes(self) -> None:
+        one = self.src / "blue.png"
+        one.write_bytes(_png(b"one"))
+        other = self.src / "banner-blue.png"
+        other.write_bytes(_png(b"two"))
+        self.assertEqual(self.add("a.ferrodesign", "pack-banner", "1.0.0", "--preview", str(one))[0], 0)
+        before = self.snapshot()
+        # assets/pack-banner-blue.png is what both would be saved as.
+        rc, _, err = self.add("b.ferrodesign", "pack", "1.0.0", "--preview", str(other))
+        self.assertEqual(rc, 1)
+        self.assertIn("already used by another item", err)
+        self.assertEqual(self.snapshot(), before, "nothing was written")
+
+        same = self.src / "banner-blue.png"
+        same.write_bytes(_png(b"one"))
+        rc, _, err = self.add("b.ferrodesign", "pack", "1.0.0", "--preview", str(same))
+        self.assertEqual(rc, 0, err)
+        cat = self.catalog()
+        urls = {i["id"]: i["assets"][0]["url"] for i in cat["items"]}
+        self.assertEqual(urls["pack"], urls["pack-banner"], "identical bytes are one shared file")
+        # Removing one item keeps the file the other still uses.
+        self.assertEqual(self.run_cli(["remove", "pack-banner"])[0], 0)
+        self.assertTrue((self.repo / urls["pack"]).is_file())
+        self.assertEqual(self.run_cli(["remove", "pack"])[0], 0)
+        self.assertFalse((self.repo / urls["pack"]).exists())
+
+    def test_same_destination_inside_one_item(self) -> None:
+        a = self.src / "card-blue.png"
+        a.write_bytes(_png(b"a"))
+        b = self.src / "card blue.png"
+        b.write_bytes(_png(b"b"))
+        before = self.snapshot()
+        rc, _, err = self.add("a.ferrodesign", "card-pack", "1.0.0", "--preview", str(a), str(b))
+        self.assertEqual(rc, 1)
+        self.assertIn("same place with different content", err)
+        self.assertEqual(self.snapshot(), before)
+
+        b.write_bytes(_png(b"a"))
+        rc, _, err = self.add("a.ferrodesign", "card-pack", "1.0.0", "--preview", str(a), str(b))
+        self.assertEqual(rc, 0, err)
+        item = self.catalog()["items"][0]
+        self.assertEqual([x["name"] for x in item["assets"]], ["card-blue.png", "card blue.png"])
+        self.assertEqual(item["assets"][0]["url"], item["assets"][1]["url"])
+
+    def test_paths_that_differ_only_by_case_collide(self) -> None:
+        a = self.src / "Card.png"
+        a.write_bytes(_png(b"a"))
+        b = self.src / "card.png"
+        b.write_bytes(_png(b"a"))
+        rc, _, err = self.add("a.ferrodesign", "case-pack", "1.0.0", "--preview", str(a), str(b))
+        self.assertEqual(rc, 1)
+        self.assertIn("same place", err)
+
+
+class StoreAddLimitsAndJsonTest(StoreBase):
+    def test_files_are_read_at_most_limit_plus_one(self) -> None:
+        big = self.src / "big.bin"
+        big.write_bytes(b"x" * 5000)
+        asked: list[int] = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, f):
+                self._f = f
+
+            def read(self, n=-1):
+                asked.append(n)
+                return self._f.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self._f.close()
+
+        with mock.patch("builtins.open", lambda *a, **k: Spy(real_open(*a, **k))):
+            with self.assertRaises(store_add.ValidationError) as ctx:
+                store_add._read_bytes(str(big), 100, "the file")
+        self.assertEqual(asked, [101])
+        self.assertIn("100 byte limit", str(ctx.exception))
+        self.assertEqual(store_add._read_bytes(str(big), 5000), b"x" * 5000)
+
+    def test_pack_asset_and_catalog_are_read_with_their_limits(self) -> None:
+        asked: list[int] = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, f):
+                self._f = f
+
+            def read(self, n=-1):
+                asked.append(n)
+                return self._f.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self._f.close()
+
+        # An alert pack over its 512 KB limit, an asset over a tiny limit, a catalog over its limit.
+        huge_alert = self.src / "huge.ferroalert"
+        huge_alert.write_bytes(b"{" + b" " * (store_add.MAX_ALERT_PACKAGE_BYTES + 10) + b"}")
+        with mock.patch("builtins.open", lambda *a, **k: Spy(real_open(*a, **k))):
+            out, errs = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(errs):
+                rc = store_add.main(
+                    ["add", str(huge_alert), "--repo", str(self.repo), "--no-sign", "--id", "huge-alert",
+                     "--title", "T", "--summary", "S", "--version", "1.0.0"]
+                )
+        self.assertEqual(rc, 1)
+        self.assertIn("byte limit", errs.getvalue())
+        self.assertNotIn(-1, asked, "no file is read without a size limit")
+        self.assertTrue(all(n <= store_add.MAX_DESIGN_PACKAGE_BYTES + 1 for n in asked))
+        self.assertIn(store_add.MAX_ALERT_PACKAGE_BYTES + 1, asked)
+
+        (self.repo / "store-catalog.json").write_bytes(b" " * (store_add.MAX_CATALOG_BYTES + 5))
+        asked.clear()
+        with mock.patch("builtins.open", lambda *a, **k: Spy(real_open(*a, **k))):
+            errs = io.StringIO()
+            with redirect_stderr(errs):
+                rc = store_add.main(["list", "--repo", str(self.repo)])
+        self.assertEqual(rc, 1)
+        self.assertIn("byte limit", errs.getvalue())
+        self.assertEqual(asked, [store_add.MAX_CATALOG_BYTES + 1])
+
+    def test_an_oversized_asset_is_refused_while_reading(self) -> None:
+        png = self.src / "p.png"
+        png.write_bytes(_png(b"y" * 300))
+        with mock.patch.object(store_add, "MAX_ASSET_BYTES", 100):
+            rc, _, err = self.add("a.ferrodesign", "big-asset", "1.0.0", "--preview", str(png))
+        self.assertEqual(rc, 1)
+        self.assertIn("100 byte limit", err)
+
+    def test_non_finite_numbers_are_refused_before_anything_is_written(self) -> None:
+        before = self.snapshot()
+        for raw, label in [(b'"x": NaN', "NaN"), (b'"x": Infinity', "Infinity"), (b'"x": -Infinity', "-Infinity"), (b'"x": 1e999', "1e999")]:
+            pack = _patch_zip_entry(
+                _make_ferrodesign_bytes(design_id="nan-pack"),
+                "designs/1.json",
+                lambda d, raw=raw: d.replace(b'"description"', raw + b', "description"', 1),
+            )
+            rc, _, err = self.add("n.ferrodesign", "nan-pack", "1.0.0", pack=pack)
+            self.assertEqual(rc, 1, label)
+            self.assertIn("finite", err, label)
+            self.assertEqual(self.snapshot(), before, label)
+
+    def test_a_catalog_with_a_non_finite_number_is_refused_when_loaded(self) -> None:
+        text = (self.repo / "store-catalog.json").read_text("utf-8").replace('"items": []', '"items": [], "x": NaN')
+        (self.repo / "store-catalog.json").write_text(text, "utf-8")
+        rc, _, err = self.run_cli(["list"])
+        self.assertEqual(rc, 1)
+        self.assertIn("finite", err)
+
+    def test_the_catalog_is_never_serialised_with_nan(self) -> None:
+        with self.assertRaises(store_add.ValidationError):
+            store_add.catalog_bytes({"a": float("nan")})
+        with self.assertRaises(store_add.ValidationError):
+            store_add.catalog_bytes({"a": [float("inf")]})
+
+
+class StoreAddLockTest(StoreBase):
+    @unittest.skipIf(fcntl is None, "the directory lock is POSIX only")
+    def test_a_second_run_waits_and_then_refuses_while_the_store_is_locked(self) -> None:
+        fd = os.open(self.repo, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with mock.patch.object(store_add, "LOCK_WAIT_SECONDS", 0.2):
+                rc, _, err = self.add("a.ferrodesign", "locked-out", "1.0.0")
+            self.assertEqual(rc, 1)
+            self.assertIn("another store-add run", err)
+            self.assertEqual(self.catalog()["items"], [])
+            with mock.patch.object(store_add, "LOCK_WAIT_SECONDS", 0.2):
+                rc, _, err = self.run_cli(["remove", "whatever"])
+            self.assertEqual(rc, 1)
+            self.assertIn("another store-add run", err)
+        finally:
+            os.close(fd)
+        rc, out, err = self.add("a.ferrodesign", "locked-out", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("added locked-out v1.0.0", out)
+
+    def test_two_runs_at_once_keep_both_items(self) -> None:
+        results: dict[str, int] = {}
+        gate = threading.Barrier(2)
+        real_validate = store_add.validate_catalog
+
+        def slow_validate(*a, **k):
+            # Each run lingers between loading and writing, where an unlocked run would lose the other's item.
+            time.sleep(0.15)
+            return real_validate(*a, **k)
+
+        def run(item_id: str) -> None:
+            pack = self.src / f"{item_id}.ferrodesign"
+            pack.write_bytes(_make_ferrodesign_bytes(design_id=item_id))
+            gate.wait()
+            results[item_id] = store_add.main(
+                ["add", str(pack), "--repo", str(self.repo), "--no-sign", "--id", item_id, "--title", item_id,
+                 "--summary", "S", "--version", "1.0.0"]
+            )
+
+        with mock.patch.object(store_add, "validate_catalog", side_effect=slow_validate):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                threads = [threading.Thread(target=run, args=(i,)) for i in ("item-one", "item-two")]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+        self.assertEqual(results, {"item-one": 0, "item-two": 0})
+        self.assertEqual(sorted(i["id"] for i in self.catalog()["items"]), ["item-one", "item-two"])
+
+
+class StoreAddInputShapeTest(StoreBase):
+    def test_anchors_do_not_accept_a_trailing_newline(self) -> None:
+        self.assertFalse(store_add.good_store_id("good-id\n"))
+        self.assertFalse(store_add.good_plugin_id("dev.you.name\n"))
+        with self.assertRaises(store_add.ValidationError):
+            store_add.check_sha256("sha", "a" * 64 + "\n")
+        self.assertIsNone(store_add.RE_TAG.fullmatch("tag\n"))
+        self.assertIsNone(store_add.RE_FIELD_KEY.fullmatch("key\n"))
+        self.assertTrue(store_add.good_store_id("good-id"))
+
+    def test_a_tag_or_id_with_a_trailing_newline_is_refused_in_a_catalog(self) -> None:
+        item, _ = StoreAddValidationRefusalsTest._valid_item(self._holder())
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["tags"] = ["retro\n"]
+        cat["items"].append(bad)
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("bad tag", str(ctx.exception).lower())
+
+    def _holder(self):
+        # `_valid_item` only needs `self.repo` to write the package file it describes.
+        return self
+
+    def test_build_metadata_versions_get_a_path_safe_package_name(self) -> None:
+        rc, out, err = self.add("a.ferrodesign", "build-pack", "1.0.0+build.5")
+        self.assertEqual(rc, 0, err)
+        item = self.catalog()["items"][0]
+        self.assertEqual(item["version"], "1.0.0+build.5")
+        self.assertEqual(item["package"]["url"], "packages/build-pack-1.0.0_build.5.ferrodesign")
+        self.assertTrue((self.repo / item["package"]["url"]).is_file())
+        self.assertEqual(self.run_cli(["list"])[0], 0)
+        # "+" and "-" never name the same file.
+        self.assertNotEqual(
+            store_add._package_rel_url("x", "1.0.0+a", "ferrodesign"),
+            store_add._package_rel_url("x", "1.0.0-a", "ferrodesign"),
+        )
+
+    def test_an_item_for_jewels_alerts_is_accepted(self) -> None:
+        item, _ = StoreAddValidationRefusalsTest._valid_item(self._holder())
+        item = {**copy.deepcopy(item), "alert_events": ["jewels"]}
+        cat = _base_catalog()
+        cat["items"].append(item)
+        store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+
+    def test_unhashable_or_non_text_values_give_a_plain_refusal_not_a_traceback(self) -> None:
+        item, _ = StoreAddValidationRefusalsTest._valid_item(self._holder())
+        for field_path, value, needle in [
+            (("alert_events",), [["follow"]], "alert_events"),
+            (("alert_events",), [{"a": 1}], "alert_events"),
+            (("alert_events",), [7], "alert_events"),
+        ]:
+            cat = _base_catalog()
+            bad = copy.deepcopy(item)
+            bad[field_path[0]] = value
+            cat["items"].append(bad)
+            with self.assertRaises(store_add.ValidationError) as ctx:
+                store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+            self.assertIn(needle, str(ctx.exception))
+
+        plugin = copy.deepcopy(item)
+        plugin.update({"kind": "plugin", "plugin_id": "dev.you.name", "plugin_kind": "panel"})
+        plugin["package"] = {**plugin["package"], "format": "ferroplugin", "url": "packages/valid-alert-1.0.0.ferroalert"}
+        for patch, needle in [
+            ({"plugin_kind": ["panel"]}, "plugin_kind"),
+            ({"plugin_kind": {"x": 1}}, "plugin_kind"),
+            ({"plugin_actions": [["scene"]]}, "plugin_actions"),
+            ({"plugin_actions": [{"a": 1}]}, "plugin_actions"),
+        ]:
+            cat = _base_catalog()
+            bad = {**copy.deepcopy(plugin), **patch}
+            cat["items"].append(bad)
+            with self.assertRaises(store_add.ValidationError) as ctx:
+                store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+            self.assertIn(needle, str(ctx.exception))
+
+        cat = _base_catalog()
+        bad = copy.deepcopy(item)
+        bad["assets"] = [{"name": "a.png", "role": "preview", "url": "assets/a.png", "sha256": "0" * 64, "size": 3, "mime": ["image/png"]}]
+        cat["items"].append(bad)
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("asset.mime", str(ctx.exception))
+
+        # And through the tool: an alert bundle whose events hold a list.
+        bundle = json.loads(_make_ferroalert_bytes())
+        bundle["events"] = [["follow"]]
+        rc, _, err = self.add("bad.ferroalert", "bad-events", "1.0.0", pack=json.dumps(bundle).encode())
+        self.assertEqual(rc, 1)
+        self.assertIn("unsupported event key", err)
+        self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

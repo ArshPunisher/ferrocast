@@ -111,6 +111,54 @@ fn fs_shadow(i: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb + f.color.rgb * behind, c.a + behind);
 }
 
+// A wide shadow is made at a smaller size, as a wide blur is (`fs_blur_area`). Its three steps:
+//
+// 1. `fs_shadow_half`: the picture's see-through-ness, grown by `pad` on every side and made half
+//    its size, each pixel the even mean of the four it covers. p0, p1: the grown picture's size;
+//    p2: `pad`. (The target is half of p0, p1; its uv covers all of it.)
+// 2. `fs_shadow_blur`: that blurred, as `fs_shadow` does it (48 samples, nearer ones weighed
+//    more), p0 the radius in its own pixels. Its picture is the one before (`size` = `out_size`).
+// 3. `fs_shadow_over`: the crisp picture over its shadow, as `fs_shadow` ends: color, p1 x, p2 y
+//    (the shadow is the blurred one moved by them, in full-size pixels); `second` is step 2's.
+@fragment
+fn fs_shadow_half(i: Out) -> @location(0) vec4<f32> {
+    let p = i.uv * vec2<f32>(f.p0, f.p1) - vec2<f32>(f.p2, f.p2);
+    var a = 0.0;
+    a += src_at(p + vec2<f32>(-0.5, -0.5)).a;
+    a += src_at(p + vec2<f32>(0.5, -0.5)).a;
+    a += src_at(p + vec2<f32>(-0.5, 0.5)).a;
+    a += src_at(p + vec2<f32>(0.5, 0.5)).a;
+    return vec4<f32>(0.0, 0.0, 0.0, a * 0.25);
+}
+
+@fragment
+fn fs_shadow_blur(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    var acc = 0.0;
+    var total = 0.0;
+    for (var n = 0; n < 48; n++) {
+        let t = (f32(n) + 0.5) / 48.0;
+        let ang = f32(n) * 2.39996323;
+        let o = vec2<f32>(cos(ang), sin(ang)) * (sqrt(t) * f.p0);
+        let w = 1.0 - t * 0.5;
+        acc += src_at(p + o).a * w;
+        total += w;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, acc / total);
+}
+
+@fragment
+fn fs_shadow_over(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    let c = src_at(p);
+    // Where the shadow's own picture is, in the grown picture's uv.
+    let uv = (i.uv * f.out_size - vec2<f32>(f.p1, f.p2)) / f.out_size;
+    let inside = step(0.0, uv.x) * step(0.0, uv.y) * step(uv.x, 1.0) * step(uv.y, 1.0);
+    let sa = textureSampleLevel(second, pick, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a * inside * f.color.a;
+    let behind = sa * (1.0 - c.a);
+    return vec4<f32>(c.rgb + f.color.rgb * behind, c.a + behind);
+}
+
 fn sd_hexagon(p_in: vec2<f32>) -> f32 {
     var p = abs(p_in);
     let k = vec2<f32>(-0.866025404, 0.5);
@@ -198,6 +246,27 @@ fn fs_blur_area(i: Out) -> @location(0) vec4<f32> {
     return acc / 64.0;
 }
 
+// A picture at half its size: each pixel the even mean of the four it covers.
+@fragment
+fn fs_half(i: Out) -> @location(0) vec4<f32> {
+    return textureSampleLevel(image, pick, clamp(i.uv, 0.5 / f.size, 1.0 - 0.5 / f.size), 0.0);
+}
+
+// The area blurred at a smaller size (`second`), over the picture: p2..p5 as fs_blur_area.
+@fragment
+fn fs_blur_over(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    let c = src_at(p);
+    let lo = vec2<f32>(f.p2, f.p3) * 0.01 * f.size;
+    let hi = lo + vec2<f32>(f.p4, f.p5) * 0.01 * f.size;
+    let inside = step(lo.x, p.x) * step(lo.y, p.y) * step(p.x, hi.x) * step(p.y, hi.y);
+    if inside < 0.5 {
+        return c;
+    }
+    let px = 0.5 / vec2<f32>(textureDimensions(second));
+    return textureSampleLevel(second, pick, clamp(p / f.size, px, 1.0 - px), 0.0);
+}
+
 // Colour look: p0 look, p1 strength (percent).
 @fragment
 fn fs_look(i: Out) -> @location(0) vec4<f32> {
@@ -283,13 +352,13 @@ fn fs_chroma_key(i: Out) -> @location(0) vec4<f32> {
     d += chroma_dist(nonlinear3(rgba.rgb));
     d /= 9.0;
     let base = d - f.r.x;
-    let full = pow(saturate(base / f.r.y), 1.5);
-    let spill = pow(saturate(base / f.r.z), 1.5);
+    let full = pow(saturate(base / max(f.r.y, 0.0001)), 1.5);
+    let spill = pow(saturate(base / max(f.r.z, 0.0001)), 1.5);
     rgba.a *= f.r.w;
     rgba.a *= full;
     let desat = dot(rgba.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgba = vec4<f32>(mix(vec3<f32>(desat), rgba.rgb, spill), rgba.a);
-    rgba = vec4<f32>(pow(rgba.rgb, vec3<f32>(f.p2)) * f.p0 + f.p1, rgba.a);
+    rgba = vec4<f32>(pow(max(rgba.rgb, vec3<f32>(0.0)), vec3<f32>(f.p2)) * f.p0 + f.p1, rgba.a);
     return vec4<f32>(rgba.rgb * rgba.a, rgba.a);
 }
 
@@ -302,7 +371,7 @@ fn fs_color_correction(i: Out) -> @location(0) vec4<f32> {
     } else {
         c = vec4<f32>(0.0, 0.0, 0.0, c.a);
     }
-    c = vec4<f32>(pow(c.rgb, vec3<f32>(f.p0)), c.a);
+    c = vec4<f32>(pow(max(c.rgb, vec3<f32>(0.0)), vec3<f32>(f.p0)), c.a);
     c = f.m * c;
     return vec4<f32>(c.rgb * c.a, c.a);
 }
@@ -321,8 +390,8 @@ fn fs_color_key(i: Out) -> @location(0) vec4<f32> {
     var rgba = unpremultiplied(textureSampleLevel(image, pick, i.uv, 0.0));
     rgba.a *= f.r.z;
     let dist = distance(f.q.rgb, nonlinear3(rgba.rgb));
-    rgba.a *= saturate(max(dist - f.r.x, 0.0) / f.r.y);
-    rgba = vec4<f32>(pow(rgba.rgb, vec3<f32>(f.p2)) * f.p0 + f.p1, rgba.a);
+    rgba.a *= saturate(max(dist - f.r.x, 0.0) / max(f.r.y, 0.0001));
+    rgba = vec4<f32>(pow(max(rgba.rgb, vec3<f32>(0.0)), vec3<f32>(f.p2)) * f.p0 + f.p1, rgba.a);
     return vec4<f32>(rgba.rgb * rgba.a, rgba.a);
 }
 

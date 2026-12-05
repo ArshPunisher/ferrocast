@@ -25,12 +25,13 @@ impl Millis {
 }
 
 /// Where an event came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Twitch,
     Youtube,
     Kick,
+    Facebook,
     /// A tip page payment (the provider is on the `Tip` kind).
     Tips,
     /// Generated inside Ferrocast (bot replies, timers, panic mode notices).
@@ -47,11 +48,23 @@ impl Platform {
     /// The platforms viewers chat on. Tips and internal events are not chat platforms.
     pub const CHAT: [Platform; 3] = [Platform::Twitch, Platform::Youtube, Platform::Kick];
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Platform::Twitch => "twitch",
+            Platform::Youtube => "youtube",
+            Platform::Kick => "kick",
+            Platform::Facebook => "facebook",
+            Platform::Tips => "tips",
+            Platform::Ferrocast => "ferrocast",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Platform::Twitch => "Twitch",
             Platform::Youtube => "YouTube",
             Platform::Kick => "Kick",
+            Platform::Facebook => "Facebook",
             Platform::Tips => "Tips",
             Platform::Ferrocast => "Ferrocast",
         }
@@ -357,6 +370,12 @@ pub enum EventKind {
     AdBreak {
         seconds: u32,
     },
+    /// Live tally update or closure pushed by a platform-native poll.
+    NativePoll {
+        poll_id: String,
+        counts: Vec<u64>,
+        ended: bool,
+    },
 
     // connection health
     Connector(ConnectorStatus),
@@ -391,6 +410,7 @@ impl EventKind {
             EventKind::StreamOnline { .. } => "stream_online",
             EventKind::StreamOffline => "stream_offline",
             EventKind::AdBreak { .. } => "ad_break",
+            EventKind::NativePoll { .. } => "native_poll",
             EventKind::Connector(_) => "connector",
             EventKind::Unknown { .. } => "unknown",
         }

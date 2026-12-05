@@ -6,8 +6,8 @@
 //! scale filter's shader and the blend mode. Following the same path keeps every rounding the
 //! same, so both engines' pictures match pixel for pixel.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::transform::{Affine, cropped, draw_transform, output_scale};
@@ -28,6 +28,82 @@ const BGRA_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 const MAX: u32 = 16_384;
 /// libobs's `EPSILON` for "scaled at all".
 const EPSILON: f32 = 0.0001;
+/// Custom shader pipeline cache cap: live-editing WGSL code can never leak GPU pipelines forever.
+const MAX_CUSTOM_PIPELINES: usize = 64;
+/// Period at which custom shader `time()` wraps (1 hour in ms) so `f32` retains sub-millisecond
+/// precision and trig hashes stay crisp after 4–8+ hours live.
+pub const SHADER_TIME_WRAP_MS: u64 = 3_600_000;
+
+/// Shader `time()` in seconds, wrapped modulo [`SHADER_TIME_WRAP_MS`] in `f64` before narrowing
+/// to `f32` so 8-hour or week-long streams never lose millisecond step precision.
+pub fn shader_time_s(elapsed_ms: u64) -> f32 {
+    ((elapsed_ms % SHADER_TIME_WRAP_MS) as f64 / 1000.0) as f32
+}
+
+/// Bounded FIFO cache for compiled custom shader pipelines (or `None` when a shader failed validation).
+#[derive(Debug, Default)]
+struct CustomPipelineCache {
+    map: HashMap<u64, Option<wgpu::RenderPipeline>>,
+    order: VecDeque<u64>,
+}
+
+impl CustomPipelineCache {
+    fn get(&self, key: u64) -> Option<Option<wgpu::RenderPipeline>> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: u64, value: Option<wgpu::RenderPipeline>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= MAX_CUSTOM_PIPELINES {
+            let Some(oldest) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Every transition pipeline the compositor makes: the fragment entry and whether it draws the
+/// linear view of its target.
+const TRANSITION_PIPELINES: [(&str, bool); 5] =
+    [("fs_fade", false), ("fs_fade_to_color", false), ("fs_slide", true), ("fs_swipe", true), ("fs_luma", true)];
+
+/// Every filter's fragment entry in `effects.wgsl`.
+const EFFECT_ENTRIES: [&str; 22] = [
+    "fs_rounded",
+    "fs_border",
+    "fs_shadow",
+    "fs_shadow_half",
+    "fs_shadow_blur",
+    "fs_shadow_over",
+    "fs_shape",
+    "fs_blur_area",
+    "fs_blur_over",
+    "fs_half",
+    "fs_look",
+    "fs_chroma_key",
+    "fs_color_correction",
+    "fs_color_key",
+    "fs_luma_key",
+    "fs_sharpen",
+    "fs_crop",
+    "fs_mask",
+    "fs_cutout",
+    "fs_lut",
+    "fs_scroll",
+    "fs_adjust",
+];
 
 /// The fragment shaders: libobs's effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,7 +172,7 @@ struct Planes {
 
 /// NV12 → RGB as three rows, each `dot(row.xyz, (y, u, v)) + row.w` on values 0-1: BT.709's or
 /// BT.601's matrix, TV range (Y 16-235, U and V 16-240) or full.
-fn yuv_rows(bt709: bool, full: bool) -> [f32; 12] {
+pub(crate) fn yuv_rows(bt709: bool, full: bool) -> [f32; 12] {
     let (kr, kb) = if bt709 { (0.2126_f32, 0.0722_f32) } else { (0.299, 0.114) };
     let kg = 1.0 - kr - kb;
     // Y' = sy·Y + oy, and each colour difference C = sc·U + oc.
@@ -128,7 +204,8 @@ fn yuv_rows(bt709: bool, full: bool) -> [f32; 12] {
 /// and freeing these through the driver each frame (35 MB of memory to allocate, zero and give
 /// back, 30 or 60 times a second) was most of the engine's system time.
 struct Rig {
-    canvas: Target,
+    /// Shared with the previews that show it: drawn over again only once none does.
+    canvas: Arc<Target>,
     y: wgpu::Texture,
     uv: wgpu::Texture,
     ubuf: wgpu::Buffer,
@@ -150,6 +227,42 @@ pub struct PendingNv12 {
     state: Arc<Readback>,
     /// Its own work on the card: waiting for it doesn't wait for frames drawn after it.
     done_at: wgpu::SubmissionIndex,
+    /// Drawn straight into this pooled surface (no readback buffers): `state` then turns ready when
+    /// the card's work is done.
+    #[cfg(target_os = "macos")]
+    surface: Option<crate::apple::surface::PixelFrame>,
+}
+
+/// A frame the card finished: host planes, or (Mac) a pooled surface shared by reference.
+#[derive(Debug)]
+pub enum Drawn {
+    Host(Nv12),
+    #[cfg(target_os = "macos")]
+    Surface {
+        px: crate::apple::surface::PixelFrame,
+        /// Host planes, made once if a consumer needs them.
+        host: std::sync::OnceLock<Option<Nv12>>,
+    },
+}
+
+impl Drawn {
+    /// What an encoder takes: the surface itself, or the host planes (`stride` is the row width).
+    pub fn as_frame(&self, stride: usize) -> crate::video::Frame<'_> {
+        match self {
+            Self::Host(f) => crate::video::Frame::Nv12 { y: &f.y, y_stride: stride, uv: &f.uv, uv_stride: stride },
+            #[cfg(target_os = "macos")]
+            Self::Surface { px, .. } => crate::video::Frame::Surface(px),
+        }
+    }
+
+    /// Host planes for a consumer that needs the bytes (a tap): made once, counted.
+    pub fn host(&self) -> Option<&Nv12> {
+        match self {
+            Self::Host(f) => Some(f),
+            #[cfg(target_os = "macos")]
+            Self::Surface { px, host } => host.get_or_init(|| px.to_host()).as_ref(),
+        }
+    }
 }
 
 impl PendingNv12 {
@@ -161,6 +274,29 @@ impl PendingNv12 {
     pub fn size(&self) -> (u32, u32) {
         (self.rig.canvas.width, self.rig.canvas.height)
     }
+
+    /// The picture drawn (its work is submitted): for a preview to show as it is. It isn't drawn
+    /// over while this is held.
+    pub fn canvas(&self) -> DrawnCanvas {
+        DrawnCanvas(self.rig.canvas.clone())
+    }
+}
+
+/// A canvas an output drew, for a preview to show without drawing it again. Not drawn over
+/// while it is held.
+#[derive(Clone)]
+pub struct DrawnCanvas(pub(crate) Arc<Target>);
+
+impl DrawnCanvas {
+    pub fn size(&self) -> (u32, u32) {
+        (self.0.width, self.0.height)
+    }
+}
+
+impl std::fmt::Debug for DrawnCanvas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DrawnCanvas({}x{})", self.0.width, self.0.height)
+    }
 }
 
 impl std::fmt::Debug for Rig {
@@ -169,11 +305,43 @@ impl std::fmt::Debug for Rig {
     }
 }
 
+/// Tests: a closure run by the compositor (it has no `Debug`).
+#[cfg(test)]
+pub(crate) struct TestHook(pub(crate) Box<dyn Fn(&Compositor) + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestHook")
+    }
+}
+
 /// Rigs kept at most. Each size an output draws at needs one per frame on the card plus the one
-/// being drawn ([`crate::engine::IN_FLIGHT`] + 1); this covers four sizes (main, two Twitch
-/// Enhanced Broadcasting qualities and a vertical or virtual-camera canvas) without remaking
-/// textures every frame.
-const RIGS: usize = 4 * (crate::engine::IN_FLIGHT + 1) + 2;
+/// being drawn ([`crate::engine::IN_FLIGHT`] + 1); this covers eight sizes (main, up to four
+/// Twitch Enhanced Broadcasting qualities, a vertical and a virtual-camera canvas) without
+/// remaking textures every frame.
+const RIGS: usize = 8 * (crate::engine::IN_FLIGHT + 1) + 2;
+
+/// Whether frames are drawn into pooled surfaces (Mac) from the start: on unless
+/// FERROCORE_COPY_FRAMES is set (to compare against the copying path).
+#[cfg(target_os = "macos")]
+fn surfaces_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERROCORE_COPY_FRAMES").is_none())
+}
+
+/// An uploaded source texture kept on the card between frames.
+#[derive(Debug)]
+struct Upload {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    /// True when backed by an external OS surface (`zerocopy::texture` pinning a `CVImageBuffer`):
+    /// copied onto a private GPU texture when hidden or frozen so buffer pools don't starve.
+    pinned: bool,
+    /// Which picture it holds: another number with every one sent, never used twice.
+    rev: u64,
+}
 
 /// The compositor: a graphics card and what drawing needs on it.
 #[derive(Debug)]
@@ -191,6 +359,8 @@ pub struct Compositor {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<(Shader, Blend, bool), wgpu::RenderPipeline>>,
+    /// Textures kept for the filter chains.
+    pool: Arc<TexPool>,
     /// Alpha blends as libobs's Metal renderer does (see `blend_state`).
     metal_alpha: bool,
     pub(crate) bilinear: wgpu::Sampler,
@@ -212,13 +382,30 @@ pub struct Compositor {
     luts: Mutex<HashMap<usize, (std::sync::Weak<crate::lut::Lut>, wgpu::Texture)>>,
     effect_pipelines: Mutex<HashMap<(&'static str, bool), wgpu::RenderPipeline>>,
     /// Shader effects of one's own, by their code's key: None when the card refused it.
-    custom_pipelines: Mutex<HashMap<u64, Option<wgpu::RenderPipeline>>>,
-    /// Pictures kept on the card between frames, by the caller's id: texture, width, height.
-    uploads: Mutex<HashMap<u64, (wgpu::Texture, u32, u32)>>,
+    custom_pipelines: Mutex<CustomPipelineCache>,
+    /// Pictures kept on the card between frames, by the caller's id.
+    uploads: Mutex<HashMap<u64, Upload>>,
+    /// The last picture's number (`Upload::rev`).
+    upload_rev: AtomicU64,
+    /// Filter chains' results kept until their source has a new picture (`KeptChain`).
+    kept: Mutex<Vec<KeptChain>>,
+    /// How much slower the previews draw now, as a shift (0, 1 or 2): set by the frame loop
+    /// while the card can't keep up, so the outputs come first.
+    pub(crate) preview_rest: std::sync::atomic::AtomicU8,
     /// Buffers kept between frames to send each upload through (see `write_staged`).
     staging: Mutex<HashMap<u64, Staging>>,
     /// NV12 frames' resources, kept between frames (see `Rig`).
     rigs: Mutex<Vec<Rig>>,
+    /// Pooled IOSurface frames the card draws into, one pool per size (the newest few).
+    #[cfg(target_os = "macos")]
+    surfaces: Mutex<Vec<crate::apple::surface::SurfacePool>>,
+    /// Tests: run between a frame's submit and its completion callback (other threads submit
+    /// there too).
+    #[cfg(test)]
+    after_submit: Mutex<Option<TestHook>>,
+    /// Whether frames go into those (see `surfaces_default`).
+    #[cfg(target_os = "macos")]
+    surfaces_on: AtomicBool,
     /// NV12 out: the Y and UV pipelines.
     nv12: (wgpu::RenderPipeline, wgpu::RenderPipeline),
     /// NV12 in (a file's pictures, `upload_nv12`): the pipeline and its layout, made when first
@@ -229,6 +416,15 @@ pub struct Compositor {
     pub(crate) preview_pipelines: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     /// Held to submit and to configure a window surface (see `configure`).
     submitting: Mutex<()>,
+    /// True once `device` has reported a device-lost event (see `set_device_lost_callback`).
+    pub(crate) device_lost: std::sync::Arc<AtomicBool>,
+    /// Number of GPU errors reported by `device` or caught by `configure` on this compositor.
+    pub(crate) uncaptured_errors: std::sync::Arc<AtomicU64>,
+    /// Tests: draw wide shadows whole, and count the ones drawn small.
+    #[cfg(test)]
+    force_full_shadow: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    small_shadows: std::sync::atomic::AtomicU64,
 }
 
 /// What an item draws: a picture, a texture made on the GPU (filtered), or other items.
@@ -236,7 +432,7 @@ enum Src<'a> {
     Pic(&'a Picture),
     /// An uploaded picture: its id, and whether it's premultiplied.
     Up(u64, bool),
-    Tex(Box<Target>),
+    Tex(Arc<Target>),
     Items(&'a [Item]),
 }
 
@@ -247,6 +443,166 @@ pub(crate) struct Target {
     pub(crate) gamma: wgpu::TextureView,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// The pool it goes back to when dropped (filter intermediates), if it came from one.
+    home: Option<Arc<TexPool>>,
+}
+
+type PooledTexture = (wgpu::Texture, wgpu::TextureView, wgpu::TextureView);
+
+/// Textures the filter chains draw into, kept between frames by size so each frame reuses
+/// them (a fresh texture for every filter of every item every frame was ~hundreds of
+/// allocations a second). Only plain render targets (no readback or copy usage), which a
+/// chain always clears before drawing.
+#[derive(Default)]
+struct TexPool {
+    free: Mutex<HashMap<(u32, u32), Vec<PooledTexture>>>,
+    /// Counters for `Compositor::texture_stats`.
+    created: std::sync::atomic::AtomicU64,
+    reused: std::sync::atomic::AtomicU64,
+    shared: std::sync::atomic::AtomicU64,
+    /// Measuring switches (default on): the pool, and one chain shared by identical items.
+    pool_off: std::sync::atomic::AtomicBool,
+    share_off: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for TexPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TexPool")
+    }
+}
+
+/// Most textures kept for one size, and in all.
+const POOL_PER_SIZE: usize = 8;
+const POOL_TOTAL: usize = 48;
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let Some(pool) = self.home.take() else { return };
+        let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = free.values().map(Vec::len).sum();
+        if total >= POOL_TOTAL {
+            return;
+        }
+        let list = free.entry((self.width, self.height)).or_default();
+        if list.len() < POOL_PER_SIZE {
+            list.push((self.texture.clone(), self.linear.clone(), self.gamma.clone()));
+        }
+    }
+}
+
+/// What a frame's filter chains made, by what they were made from, so an item with the same
+/// picture and the same filters as another (copy-on-add gives a camera in two scenes identical
+/// lists) draws the first one's result. Per thread, cleared at the start and end of each render.
+#[derive(Clone)]
+struct ChainKey {
+    id: u64,
+    /// Which picture of it, and of each other upload its filters read (a mask): `Upload::rev`.
+    revs: Vec<u64>,
+    size: (u32, u32),
+    premultiplied: bool,
+    linear: bool,
+    effects: Vec<Effect>,
+}
+
+impl ChainKey {
+    fn same(&self, o: &Self) -> bool {
+        self.id == o.id
+            && self.revs == o.revs
+            && self.size == o.size
+            && self.premultiplied == o.premultiplied
+            && self.linear == o.linear
+            && same_effects(&self.effects, &o.effects)
+    }
+
+    /// Whether what it makes is worth keeping for later frames: not when its filters move by
+    /// themselves (another result every frame).
+    fn lasts(&self) -> bool {
+        !self.effects.iter().any(|e| matches!(e, Effect::Scroll { .. } | Effect::Custom { .. }))
+    }
+}
+
+/// As `==`, without comparing a LUT's table (hundreds of thousands of numbers) with itself.
+fn same_effects(a: &[Effect], b: &[Effect]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (
+                Effect::Lut { lut: l, amount: n, passthrough_alpha: c },
+                Effect::Lut { lut: m, amount: o, passthrough_alpha: d },
+            ) if Arc::ptr_eq(l, m) => n == o && c == d,
+            _ => x == y,
+        })
+}
+
+/// A filter chain's result kept between frames, for every canvas and preview that shows the
+/// same picture with the same filters: a camera's filters run once per picture of the camera,
+/// not once per canvas per frame (1 Dec: the same blur and shadow ran for the stream, its copy,
+/// the vertical picture and both previews, 60 times a second, and filled the card).
+///
+/// Put here only once the work that draws it was submitted, so a later submit always reads it
+/// finished; and whoever reads it holds it until their own submit, so it isn't drawn over
+/// before (`ChainScope`).
+struct KeptChain {
+    key: ChainKey,
+    target: Arc<Target>,
+    used: std::time::Instant,
+}
+
+impl std::fmt::Debug for KeptChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeptChain({})", self.key.id)
+    }
+}
+
+/// A kept chain nothing has drawn for this long goes (its source is hidden, or has a new picture).
+const CHAIN_UNUSED: std::time::Duration = std::time::Duration::from_millis(150);
+/// Most kept at once.
+const CHAINS_KEPT: usize = 24;
+
+thread_local! {
+    static CHAINS: std::cell::RefCell<Vec<(ChainKey, Arc<Target>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Renders in progress on this thread (chains are kept only inside one, or they would go stale).
+    static SCOPES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears the thread's chain cache when made and when dropped (a render's start and end).
+pub(crate) struct ChainScope;
+
+impl ChainScope {
+    pub(crate) fn new() -> Self {
+        CHAINS.with(|c| c.borrow_mut().clear());
+        SCOPES.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+
+impl Drop for ChainScope {
+    fn drop(&mut self) {
+        SCOPES.with(|n| n.set(n.get().saturating_sub(1)));
+        CHAINS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// How many times a picture is halved before it is blurred by `strength` pixels: a wide blur has
+/// nothing as fine as a pixel left to keep.
+fn blur_halvings(strength: f32) -> u8 {
+    match strength {
+        s if s >= 32.0 => 2,
+        s if s >= 16.0 => 1,
+        _ => 0,
+    }
+}
+
+/// How a picture drawn `sx` by `sy` times its size is sampled (libobs's render_item_texture).
+fn scale_shader(filter: Filter, sx: f32, sy: f32) -> Shader {
+    let scaled = (sx - 1.0).abs() > EPSILON || (sy - 1.0).abs() > EPSILON;
+    match filter {
+        Filter::Bicubic | Filter::Lanczos | Filter::Area if scaled && (sx < 0.5 || sy < 0.5) => Shader::Lowres,
+        Filter::Bicubic if scaled => Shader::Bicubic,
+        Filter::Lanczos if scaled => Shader::Lanczos,
+        Filter::Area if scaled && sx >= 1.0 && sy >= 1.0 => Shader::AreaUpscale,
+        Filter::Area if scaled => Shader::Area,
+        _ => Shader::Default,
+    }
 }
 
 /// One quad to draw: where it goes and how.
@@ -271,13 +627,72 @@ impl Compositor {
         self.queue.submit(work)
     }
 
-    /// Configures a window surface (the preview's). wgpu waits for the card to be idle first
-    /// and refuses if another thread submitted meanwhile ("Failed to wait for GPU to come idle
-    /// before reconfiguring the Surface", logged on Windows while resizing: the engine's frame
-    /// loop draws the outputs as the main thread resizes the preview). Submits wait for it.
-    pub(crate) fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+    /// Sends work to the card and runs `after` (for attaching `on_submitted_work_done` /
+    /// `map_async`, both of which flush pending queue writes in wgpu) under `self.submitting`
+    /// so no concurrent `configure` can see a mid-flight flush (`GpuWaitTimeout`). Never blocks on GPU.
+    pub(crate) fn submit_with<I, F>(&self, work: I, after: F) -> wgpu::SubmissionIndex
+    where
+        I: IntoIterator<Item = wgpu::CommandBuffer>,
+        F: FnOnce(),
+    {
         let _turn = self.submitting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = self.queue.submit(work);
+        after();
+        idx
+    }
+
+    /// Stages a texture write. Not under `submitting`: in wgpu-core 30.0.1 `Queue::write_texture`
+    /// and `write_buffer` only record into the queue's pending writes (a staging copy, which for a
+    /// 1080p frame is megabytes); they never submit or wait, so they can't race `configure`, and
+    /// holding the lock for the copy would only make every upload wait for a preview's resize.
+    /// What flushes the pending writes (`submit`, `submit_with`, `present`) takes the lock.
+    pub(crate) fn write_texture(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        data_layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        self.queue.write_texture(texture, data, data_layout, size);
+    }
+
+    /// Stages a buffer write; not under `submitting` (see [`Self::write_texture`]).
+    pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
+    /// Configures a window surface (the preview's) and returns whether configuring succeeded
+    /// without a GPU error or device loss. Uses thread-local wgpu error scopes around
+    /// `surface.configure` so unrelated errors on other threads never falsely fail a resize, and
+    /// forwards any caught error to the compositor's log and error counter. wgpu waits for the card
+    /// to be idle first and refuses if another thread submitted meanwhile ("Failed to wait for GPU
+    /// to come idle before reconfiguring the Surface"). Submits and presents wait for it.
+    pub(crate) fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) -> bool {
+        let _turn = self.submitting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.device_lost.load(Ordering::Acquire) {
+            return false;
+        }
+        let s_validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let s_oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let s_internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
         surface.configure(&self.device, config);
+        // Pop in strict reverse push order so nested thread-local error scopes always balance.
+        let e_internal = pollster::block_on(s_internal.pop());
+        let e_oom = pollster::block_on(s_oom.pop());
+        let e_validation = pollster::block_on(s_validation.pop());
+        if let Some(err) = e_internal.or(e_oom).or(e_validation) {
+            record_gpu_error(&self.uncaptured_errors, &self.gpu_error, &err);
+            return false;
+        }
+        !self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Presents an acquired preview frame while holding `submitting`: `wgpu::Queue::present`
+    /// submits a transition to `PRESENT` on the queue, so holding the lock prevents it from racing
+    /// `configure`'s `maintain(Wait)` on another preview or resize (`GpuWaitTimeout`).
+    pub(crate) fn present_surface(&self, frame: wgpu::SurfaceTexture) {
+        let _turn = self.submitting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.queue.present(frame);
     }
 
     /// Opens the system's graphics card, headless (no window needed).
@@ -333,22 +748,27 @@ impl Compositor {
         // A graphics card error is logged, never the end of the app: the frame it hit is lost,
         // the engine draws the next (wgpu would otherwise panic on the thread it happened on).
         let gpu_error = std::sync::Arc::new(Mutex::new(None::<String>));
+        let error_count = std::sync::Arc::new(AtomicU64::new(0));
+        let device_lost = std::sync::Arc::new(AtomicBool::new(false));
         {
             let gpu_error = gpu_error.clone();
+            let error_count = error_count.clone();
             device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
-                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::error!(times = n, "the graphics card refused something: {e}");
-                }
-                // Out of memory (or worse) is said where the Studio shows the engine's errors.
-                if let wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } = e {
-                    *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
-                        "The graphics card had a problem ({e}). Stop and start the Studio; if it keeps happening, \
-                         use fewer or smaller sources."
-                    ));
-                }
+                record_gpu_error(&error_count, &gpu_error, &e);
             }));
+        }
+        {
+            let device_lost = device_lost.clone();
+            let gpu_error = gpu_error.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                device_lost.store(true, Ordering::Release);
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    let summary = collapse_whitespace(&message);
+                    tracing::error!(?reason, "the graphics card device was lost: {summary}");
+                    *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("The graphics card stopped ({summary}). Stop and start the Studio."));
+                }
+            });
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("draw"),
@@ -517,15 +937,30 @@ impl Compositor {
             })
         };
         let nv12 = (conv("fs_y", wgpu::TextureFormat::R8Unorm), conv("fs_uv", wgpu::TextureFormat::Rg8Unorm));
-        Ok(Self {
+        let c = Self {
             gpu_error,
             instance,
             adapter,
             preview_pipelines: Mutex::new(HashMap::new()),
             submitting: Mutex::new(()),
+            device_lost,
+            uncaptured_errors: error_count,
+            #[cfg(test)]
+            force_full_shadow: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            small_shadows: std::sync::atomic::AtomicU64::new(0),
             uploads: Mutex::new(HashMap::new()),
+            upload_rev: AtomicU64::new(0),
+            kept: Mutex::new(Vec::new()),
+            preview_rest: std::sync::atomic::AtomicU8::new(0),
             staging: Mutex::new(HashMap::new()),
             rigs: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            surfaces: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            surfaces_on: AtomicBool::new(surfaces_default()),
+            #[cfg(test)]
+            after_submit: Mutex::new(None),
             nv12,
             yuv_in: std::sync::OnceLock::new(),
             planes: Mutex::new(HashMap::new()),
@@ -536,7 +971,7 @@ impl Compositor {
             blank_cube,
             luts: Mutex::new(HashMap::new()),
             effect_pipelines: Mutex::new(HashMap::new()),
-            custom_pipelines: Mutex::new(HashMap::new()),
+            custom_pipelines: Mutex::new(CustomPipelineCache::default()),
             transition_module,
             transition_layout,
             transition_pipeline_layout,
@@ -547,10 +982,33 @@ impl Compositor {
             layout,
             pipeline_layout,
             pipelines: Mutex::new(HashMap::new()),
+            pool: Arc::default(),
             metal_alpha: cfg!(target_os = "macos"),
             bilinear,
             point,
-        })
+        };
+        c.warm_up();
+        Ok(c)
+    }
+
+    /// Builds the pipelines that were made the first time something used them, so that first use
+    /// is no slower than the next: a swipe's built mid-transition cost 85 ms (a late frame and a
+    /// hole in the stream, the first time each of a swipe and a slide was used, 20 Nov). The
+    /// transitions' and the filters' shaders, and the plain picture's.
+    fn warm_up(&self) {
+        let began = std::time::Instant::now();
+        for (entry, linear) in TRANSITION_PIPELINES {
+            let _ = self.transition_pipeline(entry, linear);
+        }
+        for entry in EFFECT_ENTRIES {
+            for linear in [false, true] {
+                let _ = self.effect_pipeline(entry, linear);
+            }
+        }
+        for linear in [false, true] {
+            let _ = self.pipeline(Shader::Default, Blend::Normal, linear);
+        }
+        tracing::debug!(ms = began.elapsed().as_millis() as u64, "the compositor's pipelines are built");
     }
 
     /// Which libobs renderer's alpha blending to match: Metal's (the Mac's default here) or
@@ -560,6 +1018,8 @@ impl Compositor {
         if self.metal_alpha != metal {
             self.metal_alpha = metal;
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.transition_pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.warm_up();
         }
     }
 
@@ -610,6 +1070,7 @@ impl Compositor {
     pub fn render(&self, scene: &Scene) -> Result<Vec<u8>, AvError> {
         check_size(scene.width, scene.height)?;
         self.validate(&scene.items)?;
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let target = self.target(scene.width, scene.height, wgpu::TextureUsages::COPY_SRC);
         self.clear(&mut enc, &target);
@@ -621,6 +1082,7 @@ impl Compositor {
     pub fn render_transition(&self, tr: &Transition) -> Result<Vec<u8>, AvError> {
         let (w, h) = (tr.from.width, tr.from.height);
         check_size(w, h)?;
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let canvas = self.target(w, h, wgpu::TextureUsages::COPY_SRC);
         self.transition_into(&mut enc, &canvas, tr)?;
@@ -634,6 +1096,7 @@ impl Compositor {
         if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             return Err(AvError::BadSize(w, h));
         }
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
@@ -760,6 +1223,13 @@ impl Compositor {
         Ok(())
     }
 
+    /// How many transition pipelines exist. A test's way of seeing that none is built when a
+    /// transition is first used (they are built when the compositor is).
+    #[doc(hidden)]
+    pub fn transition_pipeline_count(&self) -> usize {
+        self.transition_pipelines.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn transition_pipeline(&self, entry: &'static str, linear: bool) -> wgpu::RenderPipeline {
         let mut cache = self.transition_pipelines.lock().unwrap_or_else(|e| e.into_inner());
         cache
@@ -809,7 +1279,47 @@ impl Compositor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | extra,
             view_formats: &[LINEAR],
         });
-        Target { linear: view(&texture, LINEAR), gamma: view(&texture, GAMMA), texture, width, height }
+        Target { linear: view(&texture, LINEAR), gamma: view(&texture, GAMMA), texture, width, height, home: None }
+    }
+
+    /// A filter chain's texture: one kept from an earlier frame when there is one (not cleared:
+    /// the chain clears it before drawing), else a new one that comes back to the pool when dropped.
+    fn pooled_target(&self, width: u32, height: u32) -> Target {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.pool.pool_off.load(Relaxed) {
+            self.pool.created.fetch_add(1, Relaxed);
+            return self.target(width, height, wgpu::TextureUsages::empty());
+        }
+        let got = self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(width, height)).and_then(Vec::pop);
+        match got {
+            Some((texture, linear, gamma)) => {
+                self.pool.reused.fetch_add(1, Relaxed);
+                Target { texture, linear, gamma, width, height, home: Some(self.pool.clone()) }
+            }
+            None => {
+                self.pool.created.fetch_add(1, Relaxed);
+                let mut t = self.target(width, height, wgpu::TextureUsages::empty());
+                t.home = Some(self.pool.clone());
+                t
+            }
+        }
+    }
+
+    /// (textures made new, reused from the pool, filter chains shared between items) since the
+    /// start: what the pool saves, for measuring.
+    #[doc(hidden)]
+    pub fn texture_stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.pool.created.load(Relaxed), self.pool.reused.load(Relaxed), self.pool.shared.load(Relaxed))
+    }
+
+    /// Switches the texture pool and the sharing of identical chains off (`true`), as they were
+    /// before: for measuring.
+    #[doc(hidden)]
+    pub fn set_filter_savings_off(&self, off: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pool.pool_off.store(off, Relaxed);
+        self.pool.share_off.store(off, Relaxed);
     }
 
     pub(crate) fn clear(&self, enc: &mut wgpu::CommandEncoder, t: &Target) {
@@ -861,10 +1371,10 @@ impl Compositor {
         } else {
             // Ferrocast's filters run in gamma space (they aren't sRGB-aware), OBS's own in linear
             // light: the result mixes as the last one ran.
-            let t = self.apply_effects(enc, item)?;
+            let t = self.chain_for(enc, item)?;
             let (w, h) = (t.width, t.height);
             let linear = item.effects.last().is_some_and(Effect::linear);
-            (Src::Tex(Box::new(t)), w, h, linear)
+            (Src::Tex(t), w, h, linear)
         };
         if w == 0 || h == 0 {
             return Ok(());
@@ -907,15 +1417,7 @@ impl Compositor {
 
         // Then drawn with the scale filter and the blend mode (render_item_texture).
         let (sx, sy) = output_scale(p, w, h);
-        let scaled = (sx - 1.0).abs() > EPSILON || (sy - 1.0).abs() > EPSILON;
-        let shader = match item.filter {
-            Filter::Bicubic | Filter::Lanczos | Filter::Area if scaled && (sx < 0.5 || sy < 0.5) => Shader::Lowres,
-            Filter::Bicubic if scaled => Shader::Bicubic,
-            Filter::Lanczos if scaled => Shader::Lanczos,
-            Filter::Area if scaled && sx >= 1.0 && sy >= 1.0 => Shader::AreaUpscale,
-            Filter::Area if scaled => Shader::Area,
-            _ => Shader::Default,
-        };
+        let shader = scale_shader(item.filter, sx, sy);
         let linear = !item.srgb_off;
         self.quad(
             enc,
@@ -979,11 +1481,102 @@ impl Compositor {
         Ok(())
     }
 
+    /// An item's filter chain's result: the one an item with the same uploaded picture and the
+    /// same filters already made this render, else made now.
+    fn chain_for(&self, enc: &mut wgpu::CommandEncoder, item: &Item) -> Result<Arc<Target>, AvError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = match &item.content {
+            Content::Uploaded { id, width, height, premultiplied }
+                if !self.pool.share_off.load(Relaxed) && SCOPES.with(std::cell::Cell::get) > 0 =>
+            {
+                self.chain_revs(*id, &item.effects).map(|revs| ChainKey {
+                    id: *id,
+                    revs,
+                    size: (*width, *height),
+                    premultiplied: *premultiplied,
+                    linear: item.linear,
+                    effects: item.effects.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(k) = &key {
+            let mine = CHAINS.with(|c| c.borrow().iter().find(|(o, _)| o.same(k)).map(|(_, t)| t.clone()));
+            if let Some(t) = mine {
+                self.pool.shared.fetch_add(1, Relaxed);
+                return Ok(t);
+            }
+            let kept = {
+                let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                all.iter_mut().find(|o| o.key.same(k)).map(|o| {
+                    o.used = std::time::Instant::now();
+                    o.target.clone()
+                })
+            };
+            if let Some(t) = kept {
+                self.pool.shared.fetch_add(1, Relaxed);
+                // Held until this render's own submit (the scope's end).
+                CHAINS.with(|c| c.borrow_mut().push((k.clone(), t.clone())));
+                return Ok(t);
+            }
+        }
+        let t = Arc::new(self.apply_effects(enc, item)?);
+        if let Some(k) = key {
+            CHAINS.with(|c| c.borrow_mut().push((k, t.clone())));
+        }
+        Ok(t)
+    }
+
+    /// The numbers of the pictures an item's filters are drawn from now: the source's own, then
+    /// each mask's. None when one isn't there (the drawing says so).
+    fn chain_revs(&self, id: u64, effects: &[Effect]) -> Option<Vec<u64>> {
+        let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        std::iter::once(id)
+            .chain(effects.iter().filter_map(|e| match e {
+                Effect::Cutout { mask, .. } => Some(*mask),
+                Effect::Mask { image, .. } => Some(*image),
+                _ => None,
+            }))
+            .map(|id| ups.get(&id).map(|u| u.rev))
+            .collect()
+    }
+
+    /// Keeps what this thread's render made for the next frames and the other threads. Only
+    /// after its work was submitted (see `KeptChain`).
+    pub(crate) fn keep_chains(&self) {
+        let now = std::time::Instant::now();
+        let mut old = Vec::new();
+        {
+            let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            CHAINS.with(|c| {
+                for (k, t) in c.borrow().iter().filter(|(k, _)| k.lasts()) {
+                    if !all.iter().any(|o| o.key.same(k)) {
+                        all.push(KeptChain { key: k.clone(), target: t.clone(), used: now });
+                    }
+                }
+            });
+            let mut i = 0;
+            while i < all.len() {
+                if now.duration_since(all[i].used) > CHAIN_UNUSED {
+                    old.push(all.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            while all.len() > CHAINS_KEPT {
+                let Some(i) = (0..all.len()).min_by_key(|&i| all[i].used) else { break };
+                old.push(all.swap_remove(i));
+            }
+        }
+        // Let go outside the lock (their textures go back to the pool).
+        drop(old);
+    }
+
     /// Runs an item's filters (libobs's filter chain): its picture drawn raw into a texture, then
     /// each filter into the next, as big as it draws.
     fn apply_effects(&self, enc: &mut wgpu::CommandEncoder, item: &Item) -> Result<Target, AvError> {
         let (w, h) = item.content.size();
-        let mut cur = self.target(w.max(1), h.max(1), wgpu::TextureUsages::empty());
+        let mut cur = self.pooled_target(w.max(1), h.max(1));
         self.clear(enc, &cur);
         // The picture goes in as the first filter reads it: linear for OBS's, raw for ours.
         // Each filter runs in linear light (OBS's v2 kinds always; Ferrocast's own when the item
@@ -1036,7 +1629,7 @@ impl Compositor {
         }
         for e in &item.effects {
             // Freeze only holds the picture (the engine stops taking new ones): nothing to draw.
-            if matches!(e, Effect::Freeze) {
+            if matches!(e, Effect::Freeze | Effect::Delay { .. }) {
                 continue;
             }
             // A shader effect of one's own that can't run is left out (the picture as it was).
@@ -1050,7 +1643,20 @@ impl Compositor {
             let pad = e.pad();
             let (ow, oh) = e.out_size(cur.width, cur.height);
             check_size(ow, oh)?;
-            let next = self.target(ow, oh, wgpu::TextureUsages::empty());
+            let small = match e {
+                Effect::BlurArea { pixelate: false, strength, .. } if blur_halvings(*strength) > 0 => {
+                    Some(self.blurred_small(enc, &cur, *strength, in_linear(e)))
+                }
+                _ => None,
+            };
+            // A wide shadow, as a wide blur, is made at a smaller size (the same look).
+            let small_shadow = match e {
+                Effect::Shadow { blur, .. } if blur_halvings(*blur) > 0 && !self.full_shadow() => {
+                    Some(self.shadow_small(enc, &cur, pad, *blur, in_linear(e)))
+                }
+                _ => None,
+            };
+            let next = self.pooled_target(ow, oh);
             self.clear(enc, &next);
             let lin = in_linear(e);
             // A colour picked (straight sRGB) is mixed as the picture is: in linear light there.
@@ -1063,15 +1669,23 @@ impl Compositor {
             let (entry, p, color) = match e {
                 Effect::Custom { params, elapsed_ms, .. } => {
                     q = *params;
-                    ("fx_fs", [*elapsed_ms as f32 / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4])
+                    ("fx_fs", [shader_time_s(*elapsed_ms), 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4])
                 }
                 Effect::RoundedCorners { radius } => ("fs_rounded", [*radius, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4]),
                 Effect::Border { width, rgba, radius } => {
                     ("fs_border", [*width, *radius, 0.0, 0.0, 0.0, 0.0], picked(rgba))
                 }
+                Effect::Shadow { rgba, x, y, .. } if small_shadow.is_some() => {
+                    second = small_shadow.as_ref().map(|t| t.texture.clone());
+                    ("fs_shadow_over", [0.0, *x, *y, 0.0, 0.0, 0.0], picked(rgba))
+                }
                 Effect::Shadow { rgba, blur, x, y, .. } => ("fs_shadow", [*blur, *x, *y, 0.0, 0.0, 0.0], picked(rgba)),
                 Effect::Shape { shape, feather, stretch } => {
                     ("fs_shape", [*shape as f32, *feather, if *stretch { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], [0.0; 4])
+                }
+                Effect::BlurArea { strength, area, .. } if small.is_some() => {
+                    second = small.as_ref().map(|t| t.texture.clone());
+                    ("fs_blur_over", [0.0, *strength, area[0], area[1], area[2], area[3]], [0.0; 4])
                 }
                 Effect::BlurArea { pixelate, strength, area } => (
                     "fs_blur_area",
@@ -1124,7 +1738,7 @@ impl Compositor {
                 }
                 Effect::Sharpen { sharpness } => ("fs_sharpen", [*sharpness, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4]),
                 // Skipped above, before a target is made.
-                Effect::Freeze => continue,
+                Effect::Freeze | Effect::Delay { .. } => continue,
                 Effect::Crop { left, top, .. } => {
                     ("fs_crop", [*left as f32, *top as f32, 0.0, 0.0, 0.0, 0.0], [0.0; 4])
                 }
@@ -1274,59 +1888,164 @@ impl Compositor {
         Ok(cur)
     }
 
+    /// `from` blurred by `strength` pixels, a half or a quarter of its size (`blur_halvings`): the
+    /// same look as blurring it whole, at a fraction of the samples.
+    fn blurred_small(&self, enc: &mut wgpu::CommandEncoder, from: &Target, strength: f32, lin: bool) -> Target {
+        let n = blur_halvings(strength);
+        let mut cur: Option<Target> = None;
+        for _ in 0..n {
+            let src = cur.as_ref().unwrap_or(from);
+            let next = self.pooled_target(src.width.div_ceil(2), src.height.div_ceil(2));
+            self.clear(enc, &next);
+            self.plain_effect(enc, "fs_half", lin, src, &next, [0.0; 6]);
+            cur = Some(next);
+        }
+        let src = cur.as_ref().unwrap_or(from);
+        let out = self.pooled_target(src.width, src.height);
+        self.clear(enc, &out);
+        let small = strength / f32::from(1u8 << n);
+        self.plain_effect(enc, "fs_blur_area", lin, src, &out, [0.0, small, 0.0, 0.0, 100.0, 100.0]);
+        out
+    }
+
+    /// The shadow's picture for a wide `blur`: `from`'s see-through-ness grown by `pad`, made a
+    /// half or a quarter of its size and blurred there (the radius shrunk with it), in the grown
+    /// picture's uv. `fs_shadow_over` puts it under the crisp picture.
+    fn shadow_small(&self, enc: &mut wgpu::CommandEncoder, from: &Target, pad: u32, blur: f32, lin: bool) -> Target {
+        let n = blur_halvings(blur).max(1);
+        let (pw, ph) = (from.width + 2 * pad, from.height + 2 * pad);
+        let mut cur = self.pooled_target(pw.div_ceil(2), ph.div_ceil(2));
+        self.clear(enc, &cur);
+        self.plain_effect(enc, "fs_shadow_half", lin, from, &cur, [pw as f32, ph as f32, pad as f32, 0.0, 0.0, 0.0]);
+        for _ in 1..n {
+            let next = self.pooled_target(cur.width.div_ceil(2), cur.height.div_ceil(2));
+            self.clear(enc, &next);
+            self.plain_effect(enc, "fs_half", lin, &cur, &next, [0.0; 6]);
+            cur = next;
+        }
+        let out = self.pooled_target(cur.width, cur.height);
+        self.clear(enc, &out);
+        self.plain_effect(
+            enc,
+            "fs_shadow_blur",
+            lin,
+            &cur,
+            &out,
+            [blur / f32::from(1u8 << n), 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        #[cfg(test)]
+        self.small_shadows.fetch_add(1, Ordering::Relaxed);
+        out
+    }
+
+    /// Whether wide shadows are drawn whole, as before they were made small (tests compare).
+    fn full_shadow(&self) -> bool {
+        #[cfg(test)]
+        return self.force_full_shadow.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// One pass of a filter that needs nothing but its picture and six numbers.
+    fn plain_effect(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        entry: &'static str,
+        lin: bool,
+        from: &Target,
+        to: &Target,
+        p: [f32; 6],
+    ) {
+        let mut u = vec![from.width as f32, from.height as f32, to.width as f32, to.height as f32, 0.0];
+        u.extend(p);
+        u.resize(40, 0.0);
+        let ubuf = self.buffer(&floats(&u), wgpu::BufferUsages::UNIFORM);
+        let blank = view(&self.blank, if lin { LINEAR } else { GAMMA });
+        let cube = self.blank_cube.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("effect"),
+            layout: &self.effect_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(if lin { &from.linear } else { &from.gamma }),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&blank) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cube) },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("effect"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: if lin { &to.linear } else { &to.gamma },
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.effect_pipeline(entry, lin));
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
     /// A shader effect's pipeline, made once per code; None when it doesn't pass `shaderfx::check`
     /// or the card refuses it (caught, never a crash), and not tried again.
     fn custom_pipeline(&self, code: &str) -> Option<wgpu::RenderPipeline> {
+        let key = crate::shaderfx::key(code);
         let mut cache = self.custom_pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .entry(crate::shaderfx::key(code))
-            .or_insert_with(|| {
-                if let Err(e) = crate::shaderfx::check(code) {
-                    tracing::warn!(error = %e, "a shader effect was left out");
-                    return None;
+        if let Some(hit) = cache.get(key) {
+            return hit;
+        }
+        let built = if let Err(e) = crate::shaderfx::check(code) {
+            tracing::warn!(error = %e, "a shader effect was left out");
+            None
+        } else {
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shader effect"),
+                source: wgpu::ShaderSource::Wgsl(crate::shaderfx::source(code).into()),
+            });
+            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shader effect"),
+                layout: Some(&self.effect_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("fx_vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fx_fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: GAMMA,
+                        blend: Some(blend_state(Blend::Normal, self.metal_alpha)),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            match pollster::block_on(scope.pop()) {
+                None => Some(pipeline),
+                Some(e) => {
+                    tracing::warn!(error = %e, "the graphics card refused a shader effect: left out");
+                    None
                 }
-                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("shader effect"),
-                    source: wgpu::ShaderSource::Wgsl(crate::shaderfx::source(code).into()),
-                });
-                let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("shader effect"),
-                    layout: Some(&self.effect_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("fx_vs"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some("fx_fs"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: GAMMA,
-                            blend: Some(blend_state(Blend::Normal, self.metal_alpha)),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleStrip,
-                        ..Default::default()
-                    },
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-                match pollster::block_on(scope.pop()) {
-                    None => Some(pipeline),
-                    Some(e) => {
-                        tracing::warn!(error = %e, "the graphics card refused a shader effect: left out");
-                        None
-                    }
-                }
-            })
-            .clone()
+            }
+        };
+        cache.insert(key, built.clone());
+        built
     }
 
     fn effect_pipeline(&self, entry: &'static str, linear: bool) -> wgpu::RenderPipeline {
@@ -1376,7 +2095,9 @@ impl Compositor {
         }
         let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
         match ups.get(&id) {
-            Some((tex, w, h)) if *w == p.width && *h == p.height && tex.format() == GAMMA => {
+            Some(Upload { texture: tex, width: w, height: h, pinned: false, .. })
+                if *w == p.width && *h == p.height && tex.format() == GAMMA =>
+            {
                 let sent = self.write_staged(id, tex, (p.width, p.height), |dst| {
                     dst.copy_from_slice(&p.rgba);
                     true
@@ -1384,12 +2105,17 @@ impl Compositor {
                 if !sent {
                     self.write(tex, p);
                 }
+                self.renew(&mut ups, id);
             }
             _ => {
                 let tex = self.new_picture(p);
-                ups.insert(id, (tex, p.width, p.height));
+                let rev = self.next_rev();
+                ups.insert(id, Upload { texture: tex, width: p.width, height: p.height, pinned: false, rev });
             }
         }
+        drop(ups);
+        // Drop any NV12 Y/UV planes left over if this source id previously used `upload_nv12`.
+        self.planes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         Ok(())
     }
 
@@ -1400,18 +2126,24 @@ impl Compositor {
     pub fn upload_surface(&self, id: u64, s: &crate::screen::Surface) -> Result<(), AvError> {
         let (w, h) = s.size();
         check_size(w, h)?;
+        // Drop any NV12 planes left over if this source id previously uploaded video via NV12.
+        self.planes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         // On a Mac the frame's own memory becomes the texture: no copy at all.
         #[cfg(target_os = "macos")]
         if crate::apple::zerocopy::enabled()
             && let Some(t) = crate::apple::zerocopy::texture(&self.device, s, "screen")
         {
-            self.uploads.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (t, w, h));
+            self.uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, Upload { texture: t, width: w, height: h, pinned: true, rev: self.next_rev() });
             // The copying path's buffers for it aren't needed now.
             self.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Ok(());
         }
         let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(ups.get(&id), Some((t, tw, th)) if (*tw, *th) == (w, h) && t.format() == BGRA) {
+        if !matches!(ups.get(&id), Some(Upload { texture: t, width: tw, height: th, pinned: false, .. }) if (*tw, *th) == (w, h) && t.format() == BGRA)
+        {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("screen"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1422,11 +2154,13 @@ impl Compositor {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[BGRA_SRGB],
             });
-            ups.insert(id, (texture, w, h));
+            let rev = self.next_rev();
+            ups.insert(id, Upload { texture, width: w, height: h, pinned: false, rev });
         }
-        let Some((texture, ..)) = ups.get(&id) else { return Err(AvError::NotUploaded(id)) };
+        let Some(Upload { texture, .. }) = ups.get(&id) else { return Err(AvError::NotUploaded(id)) };
+        let texture = texture.clone();
         let row = w as usize * 4;
-        let staged = self.write_staged(id, texture, (w, h), |dst| {
+        let staged = self.write_staged(id, &texture, (w, h), |dst| {
             s.with_bytes(|src, stride| {
                 if stride == row {
                     dst.copy_from_slice(&src[..row * h as usize]);
@@ -1439,17 +2173,19 @@ impl Compositor {
             .is_some()
         });
         if staged {
+            self.renew(&mut ups, id);
             return Ok(());
         }
         // No buffer free yet (or rows that don't line up): straight from the system's memory.
         let sent = s.with_bytes(|src, stride| {
-            self.queue.write_texture(
+            self.write_texture(
                 texture.as_image_copy(),
                 src,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: Some(h) },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         });
+        self.renew(&mut ups, id);
         sent.ok_or_else(|| AvError::Source("a frame of the screen couldn't be read".into()))
     }
 
@@ -1463,11 +2199,13 @@ impl Compositor {
             return Err(AvError::BadPixels(w, h));
         }
         let (pipeline, layout) = self.yuv_in.get_or_init(|| self.yuv_pipeline());
+        // Drop any RGBA/BGRA staging ring buffers left over if this source id previously used `upload`.
+        self.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         // The picture it becomes: the source's own texture, drawn into here.
         let target = {
             let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
             match ups.get(&id) {
-                Some((t, tw, th))
+                Some(Upload { texture: t, width: tw, height: th, pinned: false, .. })
                     if (*tw, *th) == (w, h)
                         && t.format() == GAMMA
                         && t.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) =>
@@ -1487,7 +2225,8 @@ impl Compositor {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[LINEAR],
                     });
-                    ups.insert(id, (t.clone(), w, h));
+                    let rev = self.next_rev();
+                    ups.insert(id, Upload { texture: t.clone(), width: w, height: h, pinned: false, rev });
                     t
                 }
             }
@@ -1500,7 +2239,7 @@ impl Compositor {
         let Some(pl) = planes.get(&id) else { return Err(AvError::NotUploaded(id)) };
         let (y, uv) = p.data.split_at(w as usize * h as usize);
         let write = |tex: &wgpu::Texture, bytes: &[u8], row: u32, size: (u32, u32)| {
-            self.queue.write_texture(
+            self.write_texture(
                 tex.as_image_copy(),
                 bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.1) },
@@ -1532,6 +2271,8 @@ impl Compositor {
         }
         drop(planes);
         self.submit(std::iter::once(enc.finish()));
+        // Only now: nothing made before from its texture is this picture's.
+        self.renew(&mut self.uploads.lock().unwrap_or_else(|e| e.into_inner()), id);
         Ok(())
     }
 
@@ -1625,7 +2366,7 @@ impl Compositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, &rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+        self.write_buffer(&buf, 0, &rows.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv"),
             layout,
@@ -1645,9 +2386,53 @@ impl Compositor {
         Planes { key, y, uv, _buf: buf, bind }
     }
 
+    /// Copies a zero-copy external surface upload onto a GPU-owned texture and drops the
+    /// external surface reference so finite capture buffer pools (Continuity Camera) aren't
+    /// starved while hidden or frozen. No-op when `id` isn't uploaded or already GPU-owned.
+    pub fn unpin_surface(&self, id: u64) {
+        let (src_tex, w, h) = {
+            let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(u) = ups.get(&id).filter(|u| u.pinned) else { return };
+            (u.texture.clone(), u.width, u.height)
+        };
+        let dst = self.target(w, h, wgpu::TextureUsages::COPY_DST);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("unpin") });
+        self.clear(&mut enc, &dst);
+        self.quad(
+            &mut enc,
+            &dst,
+            &Quad {
+                corners: corners(&Affine::IDENTITY, w as f32, h as f32),
+                view: &view(&src_tex, GAMMA),
+                size: (w, h),
+                shader: Shader::Default,
+                blend: Blend::Normal,
+                linear: false,
+                straight: false,
+                point: true,
+                opacity: 1.0,
+            },
+        );
+        let done_at = self.submit(std::iter::once(enc.finish()));
+        let mut ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        // The same picture, only elsewhere: what was made from it stays good.
+        if let Some(rev) = ups.get(&id).filter(|u| u.pinned && u.width == w && u.height == h).map(|u| u.rev) {
+            ups.insert(id, Upload { texture: dst.texture.clone(), width: w, height: h, pinned: false, rev });
+        }
+        drop(ups);
+        drop(src_tex);
+        // Wait briefly for the copy submission so wgpu drops the external HAL texture and
+        // releases the CVImageBuffer even when no output or preview is polling the GPU.
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(done_at),
+            timeout: Some(std::time::Duration::from_millis(50)),
+        });
+    }
+
     /// Lets an uploaded picture go.
     pub fn forget(&self, id: u64) {
         self.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k.key.id != id);
         self.staging.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.planes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
@@ -1681,7 +2466,7 @@ impl Compositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: if format == GAMMA { &[LINEAR] } else { &[] },
         });
-        self.queue.write_texture(
+        self.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
@@ -1700,9 +2485,20 @@ impl Compositor {
         texture
     }
 
+    fn next_rev(&self) -> u64 {
+        self.upload_rev.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// `id`'s texture holds another picture now.
+    fn renew(&self, ups: &mut HashMap<u64, Upload>, id: u64) {
+        if let Some(u) = ups.get_mut(&id) {
+            u.rev = self.next_rev();
+        }
+    }
+
     fn uploaded(&self, id: u64) -> Result<wgpu::Texture, AvError> {
         let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        ups.get(&id).map(|(t, _, _)| t.clone()).ok_or(AvError::NotUploaded(id))
+        ups.get(&id).map(|u| u.texture.clone()).ok_or(AvError::NotUploaded(id))
     }
 
     /// Draws a scene → NV12 (BT.709, limited range, as libobs gives its encoders).
@@ -1713,6 +2509,7 @@ impl Compositor {
             return Err(AvError::BadSize(w, h));
         }
         self.validate(&scene.items)?;
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
@@ -1724,7 +2521,9 @@ impl Compositor {
     fn rig(&self, w: u32, h: u32) -> Rig {
         {
             let mut rigs = self.rigs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = rigs.iter().position(|r| (r.canvas.width, r.canvas.height) == (w, h)) {
+            // One whose picture a preview still shows isn't drawn over.
+            let free = |r: &Rig| (r.canvas.width, r.canvas.height) == (w, h) && Arc::strong_count(&r.canvas) == 1;
+            if let Some(i) = rigs.iter().position(free) {
                 return rigs.remove(i);
             }
         }
@@ -1757,7 +2556,7 @@ impl Compositor {
             (buf, padded)
         };
         Rig {
-            canvas: self.target(w, h, wgpu::TextureUsages::empty()),
+            canvas: Arc::new(self.target(w, h, wgpu::TextureUsages::empty())),
             y: plane(wgpu::TextureFormat::R8Unorm, w, h),
             uv: plane(wgpu::TextureFormat::Rg8Unorm, w / 2, h / 2),
             ubuf: self.buffer(&floats(&u), wgpu::BufferUsages::UNIFORM),
@@ -1786,7 +2585,16 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
             ],
         });
-        for (tex, pipeline) in [(&rig.y, &self.nv12.0), (&rig.uv, &self.nv12.1)] {
+        #[cfg(target_os = "macos")]
+        let (surface, planes) = match self.surface_frame(w, h) {
+            Some((px, y, uv)) => (Some(px), Some((y, uv))),
+            None => (None, None),
+        };
+        #[cfg(target_os = "macos")]
+        let (tex_y, tex_uv) = planes.as_ref().map_or((&rig.y, &rig.uv), |(y, uv)| (y, uv));
+        #[cfg(not(target_os = "macos"))]
+        let (tex_y, tex_uv) = (&rig.y, &rig.uv);
+        for (tex, pipeline) in [(tex_y, &self.nv12.0), (tex_uv, &self.nv12.1)] {
             let v = tex.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nv12"),
@@ -1805,8 +2613,12 @@ impl Compositor {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
+        #[cfg(target_os = "macos")]
+        let direct = surface.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let direct = false;
         for ((buf, padded), (plane, pw, ph, bpp)) in
-            rig.read.iter().zip([(&rig.y, w, h, 1u32), (&rig.uv, w / 2, h / 2, 2)])
+            rig.read.iter().zip([(&rig.y, w, h, 1u32), (&rig.uv, w / 2, h / 2, 2)]).filter(|_| !direct)
         {
             debug_assert!(*padded >= pw * bpp);
             enc.copy_texture_to_buffer(
@@ -1822,33 +2634,144 @@ impl Compositor {
                 wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
         }
-        let done_at = self.submit([enc.finish()]);
         let state = Arc::new(Readback::default());
-        for (buf, _) in &rig.read {
-            let state = state.clone();
-            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                if r.is_err() {
-                    state.failed.store(true, Ordering::Release);
+        let done_at = self.submit_with([enc.finish()], || {
+            #[cfg(test)]
+            if let Some(hook) = self.after_submit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                (hook.0)(self);
+            }
+            if direct {
+                // No buffers to map: the surface is ready when the card says its work is done.
+                let state = state.clone();
+                self.queue.on_submitted_work_done(move || state.mapped.store(2, Ordering::Release));
+            } else {
+                for (buf, _) in &rig.read {
+                    let state = state.clone();
+                    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                        if r.is_err() {
+                            state.failed.store(true, Ordering::Release);
+                        }
+                        state.mapped.fetch_add(1, Ordering::AcqRel);
+                    });
                 }
-                state.mapped.fetch_add(1, Ordering::AcqRel);
-            });
+            }
+        });
+        PendingNv12 {
+            rig,
+            state,
+            done_at,
+            #[cfg(target_os = "macos")]
+            surface,
         }
-        PendingNv12 { rig, state, done_at }
+    }
+
+    /// Mac: a pooled surface for a `w`x`h` frame and its two planes as render targets, or None
+    /// (switched off, pool at its cap, no Metal: the frame is read back the copying way, and
+    /// counted). Never waits for a free buffer.
+    #[cfg(target_os = "macos")]
+    fn surface_frame(
+        &self,
+        w: u32,
+        h: u32,
+    ) -> Option<(crate::apple::surface::PixelFrame, wgpu::Texture, wgpu::Texture)> {
+        use crate::apple::surface::{Empty, SurfacePool};
+        /// Buffers a size's pool may hold: the frames on the card plus what the encoders keep
+        /// (VideoToolbox's reorder window and queue), shared by every output of the canvas.
+        const MAX_BUFFERS: u32 = 16;
+        /// Sizes kept (main, up to four Twitch qualities, a vertical canvas, a camera): the least
+        /// recently used goes, so a cycle through them all never evicts the one needed next.
+        const SIZES: usize = 8;
+        if !self.surfaces_on.load(Ordering::Relaxed) {
+            return None;
+        }
+        let taken = {
+            let mut pools = self.surfaces.lock().unwrap_or_else(|e| e.into_inner());
+            let at = match pools.iter().position(|p| p.size() == (w, h)) {
+                Some(at) => {
+                    let used = pools.remove(at);
+                    pools.push(used);
+                    pools.len() - 1
+                }
+                None => {
+                    let Some(p) = SurfacePool::new(w, h, MAX_BUFFERS) else {
+                        crate::video::note_fallback_frame();
+                        return None;
+                    };
+                    if pools.len() >= SIZES {
+                        pools.remove(0);
+                    }
+                    crate::video::note_pool_made();
+                    pools.push(p);
+                    pools.len() - 1
+                }
+            };
+            pools[at].take()
+        };
+        match taken {
+            Ok(px) => match px.textures(&self.device) {
+                Some((y, uv)) => {
+                    crate::video::note_zero_copy_frame();
+                    Some((px, y, uv))
+                }
+                None => {
+                    crate::video::note_fallback_frame();
+                    None
+                }
+            },
+            Err(Empty::Full | Empty::Failed) => {
+                crate::video::note_fallback_frame();
+                None
+            }
+        }
     }
 
     /// The NV12 frame `p` read back: at once when [`PendingNv12::ready`], else after waiting for
-    /// the card. Its rig goes back for the next frames.
+    /// the card. Its rig goes back for the next frames. A frame drawn into a pooled surface is
+    /// read out of it (a copy, counted).
     fn nv12_finish(&self, p: PendingNv12) -> Result<Nv12, AvError> {
+        match self.nv12_drawn(p)? {
+            Drawn::Host(f) => Ok(f),
+            #[cfg(target_os = "macos")]
+            Drawn::Surface { px, .. } => {
+                px.to_host().ok_or_else(|| AvError::Readback("the frame couldn't be read".into()))
+            }
+        }
+    }
+
+    /// The frame `p` as the card made it: host planes, or a pooled surface with no copy.
+    fn nv12_drawn(&self, p: PendingNv12) -> Result<Drawn, AvError> {
+        #[cfg(target_os = "macos")]
+        let PendingNv12 { rig, state, done_at, surface } = p;
+        #[cfg(not(target_os = "macos"))]
         let PendingNv12 { rig, state, done_at } = p;
+        let mut waited = false;
         if !(state.failed.load(Ordering::Acquire) || state.mapped.load(Ordering::Acquire) >= 2) {
             self.device
                 .poll(wgpu::PollType::Wait { submission_index: Some(done_at), timeout: None })
                 .map_err(|e| AvError::Readback(e.to_string()))?;
+            waited = true;
         }
-        if state.failed.load(Ordering::Acquire) || state.mapped.load(Ordering::Acquire) < 2 {
+        // A surface frame has no buffers to map: its work being done (the wait above came back) is
+        // all it needs. The completion callback may hang on a later submission (another thread
+        // submitted between ours and the callback's registering), so it is not waited for.
+        #[cfg(target_os = "macos")]
+        let finished_without_callback = waited && surface.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let finished_without_callback = {
+            let _ = waited;
+            false
+        };
+        if state.failed.load(Ordering::Acquire)
+            || (state.mapped.load(Ordering::Acquire) < 2 && !finished_without_callback)
+        {
             // Mapped halfway or not at all: this rig is let go (a new one is made).
             drop(rig);
             return Err(AvError::Readback("the card couldn't hand the frame back".into()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(px) = surface {
+            self.rig_back(rig);
+            return Ok(Drawn::Surface { px, host: std::sync::OnceLock::new() });
         }
         let (w, h) = (rig.canvas.width, rig.canvas.height);
         let mut planes = Vec::with_capacity(2);
@@ -1861,17 +2784,22 @@ impl Compositor {
             }
             drop(data);
             buf.unmap();
+            crate::video::note_readback_bytes(px.len() as u64);
             planes.push(px);
         }
         let uv = planes.pop().unwrap_or_default();
         let y = planes.pop().unwrap_or_default();
+        self.rig_back(rig);
+        Ok(Drawn::Host(Nv12 { width: w, height: h, y, uv }))
+    }
+
+    fn rig_back(&self, rig: Rig) {
         let mut rigs = self.rigs.lock().unwrap_or_else(|e| e.into_inner());
         // The oldest goes when full: sizes no longer drawn mustn't keep the one in use out.
         if rigs.len() >= RIGS {
             rigs.remove(0);
         }
         rigs.push(rig);
-        Ok(Nv12 { width: w, height: h, y, uv })
     }
 
     /// Draws a scene and starts reading it back as NV12, without waiting for the card.
@@ -1882,11 +2810,14 @@ impl Compositor {
             return Err(AvError::BadSize(w, h));
         }
         self.validate(&scene.items)?;
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
         self.draw_items(&mut enc, &rig.canvas, &scene.items, &Affine::IDENTITY)?;
-        Ok(self.nv12_begin(enc, rig))
+        let pending = self.nv12_begin(enc, rig);
+        self.keep_chains();
+        Ok(pending)
     }
 
     /// A transition's frame, the same way.
@@ -1896,16 +2827,85 @@ impl Compositor {
         if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             return Err(AvError::BadSize(w, h));
         }
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let rig = self.rig(w, h);
         self.clear(&mut enc, &rig.canvas);
         self.transition_into(&mut enc, &rig.canvas, tr)?;
+        let pending = self.nv12_begin(enc, rig);
+        self.keep_chains();
+        Ok(pending)
+    }
+
+    /// A frame already drawn, at another size: the same picture as drawing the scene and scaling
+    /// it, without drawing the scene again.
+    pub(crate) fn begin_scaled_nv12(
+        &self,
+        from: &PendingNv12,
+        w: u32,
+        h: u32,
+        filter: Filter,
+    ) -> Result<PendingNv12, AvError> {
+        check_size(w, h)?;
+        if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+            return Err(AvError::BadSize(w, h));
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let rig = self.rig(w, h);
+        self.clear(&mut enc, &rig.canvas);
+        self.scale_into(&mut enc, &rig.canvas, &from.rig.canvas, filter);
         Ok(self.nv12_begin(enc, rig))
+    }
+
+    /// `from` stretched over `to`, as an item of the scene scaled to it is (`draw_item`).
+    fn scale_into(&self, enc: &mut wgpu::CommandEncoder, to: &Target, from: &Target, filter: Filter) {
+        let (w, h) = (from.width, from.height);
+        let p = crate::Placement {
+            bounds: crate::Bounds::Stretch,
+            bounds_width: to.width as f32,
+            bounds_height: to.height as f32,
+            ..Default::default()
+        };
+        let (sx, sy) = output_scale(&p, w, h);
+        self.quad(
+            enc,
+            to,
+            &Quad {
+                corners: corners(&draw_transform(&p, w, h), w as f32, h as f32),
+                view: &from.linear,
+                size: (w, h),
+                shader: scale_shader(filter, sx, sy),
+                blend: Blend::Normal,
+                linear: true,
+                straight: false,
+                point: filter == Filter::Point,
+                opacity: 1.0,
+            },
+        );
     }
 
     /// A frame begun with [`Self::begin_nv12`], read back (waiting for the card if it isn't done).
     pub fn finish_nv12(&self, p: PendingNv12) -> Result<Nv12, AvError> {
         self.nv12_finish(p)
+    }
+
+    /// Mac: draws frames into pooled surfaces (no copy) or reads them back the copying way. Tests
+    /// and A/B runs; FERROCORE_COPY_FRAMES sets the start.
+    #[cfg(target_os = "macos")]
+    pub fn set_zero_copy(&self, on: bool) {
+        self.surfaces_on.store(on, Ordering::Relaxed);
+    }
+
+    /// Lets the card's finished work call back (what makes a begun frame [`PendingNv12::ready`]),
+    /// without waiting.
+    pub fn poll(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// The same, without copying a surface-backed frame to host planes: what the engine hands its
+    /// encoders.
+    pub fn finish_drawn(&self, p: PendingNv12) -> Result<Drawn, AvError> {
+        self.nv12_drawn(p)
     }
 
     /// Sends a picture to its texture through a buffer of ours that stays mapped between frames.
@@ -1959,6 +2959,7 @@ impl Compositor {
         drop(view);
         ready.store(false, Ordering::Release);
         buf.unmap();
+        let _chains = ChainScope::new();
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
@@ -1972,19 +2973,20 @@ impl Compositor {
             texture.as_image_copy(),
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.submit([enc.finish()]);
         let ready = ready.clone();
-        buf.slice(..).map_async(wgpu::MapMode::Write, move |r| {
-            if r.is_ok() {
-                ready.store(true, Ordering::Release);
-            }
+        self.submit_with([enc.finish()], || {
+            buf.slice(..).map_async(wgpu::MapMode::Write, move |r| {
+                if r.is_ok() {
+                    ready.store(true, Ordering::Release);
+                }
+            });
         });
         true
     }
 
     fn write(&self, texture: &wgpu::Texture, p: &Picture) {
         let size = wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 };
-        self.queue.write_texture(
+        self.write_texture(
             texture.as_image_copy(),
             &p.rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width * 4), rows_per_image: Some(p.height) },
@@ -2062,7 +3064,7 @@ impl Compositor {
             usage: usage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&buf, 0, bytes);
+        self.write_buffer(&buf, 0, bytes);
         buf
     }
 
@@ -2112,14 +3114,15 @@ impl Compositor {
             );
             bufs.push((out, row, padded, h));
         }
-        self.submit([enc.finish()]);
         let (tx, rx) = mpsc::channel();
-        for (out, ..) in &bufs {
-            let tx = tx.clone();
-            out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-        }
+        self.submit_with([enc.finish()], || {
+            for (out, ..) in &bufs {
+                let tx = tx.clone();
+                out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+            }
+        });
         drop(tx);
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| AvError::Readback(e.to_string()))?;
         for r in rx {
@@ -2154,7 +3157,7 @@ impl Compositor {
                 Content::Uploaded { id, width, height, .. } => {
                     let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
                     match ups.get(id) {
-                        Some((_, w, h)) if w == width && h == height => {}
+                        Some(Upload { width: w, height: h, .. }) if w == width && h == height => {}
                         _ => return Err(AvError::NotUploaded(*id)),
                     }
                 }
@@ -2210,12 +3213,14 @@ fn color_correction_matrix(
     multiply: u32,
     add: u32,
 ) -> [f32; 16] {
-    // color-correction-filter.c (v2): the setting plus one, round mid-grey (the `(1 - c) / 2`
-    // row). Ours took the keys' contrast curve and no middle: "contrast" only brightened or
-    // darkened everything (owner, 15 Nov).
-    let c = contrast + 1.0;
-    let mid = (1.0 - c) / 2.0;
-    let con: M4 = [[c, 0.0, 0.0, 0.0], [0.0, c, 0.0, 0.0], [0.0, 0.0, c, 0.0], [mid, mid, mid, 1.0]];
+    // OBS's v2 Color Correction: `contrast < 0 ? 1 / (1 - contrast) : contrast + 1` and a plain
+    // multiply of the colour, no pivot (`con_matrix` in color-correction-filter.c's
+    // `color_correction_filter_update_v2`: the diagonal `contrast` and a last row of 0, 0, 0, 1,
+    // lines 263-265; its effect file applies it as `mul(color_matrix, currentPixel)`). An imported
+    // scene has to look as it does in OBS. v1's round-mid-grey contrast is the same multiply with
+    // `(1 - c) / 2` added to the brightness, which the import does.
+    let c = obs_contrast(contrast);
+    let con: M4 = [[c, 0.0, 0.0, 0.0], [0.0, c, 0.0, 0.0], [0.0, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let bright: M4 =
         [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [brightness, brightness, brightness, 1.0]];
     let s = saturation + 1.0;
@@ -2289,8 +3294,8 @@ fn scroll_offset(per_sec_x: f32, per_sec_y: f32, ms: u64, looping: bool) -> (f32
     let one = |v: f32| {
         let o = f64::from(v) * secs;
         if looping {
-            // Past 1 wraps; below 0 it keeps going (the sampler wraps it), as OBS's.
-            if o > 1.0 { o.fract() as f32 } else { o as f32 }
+            // Wrap both directions past ±1 so hours-long negative scroll never loses f32 precision.
+            if o.abs() > 1.0 { o.fract() as f32 } else { o as f32 }
         } else {
             o.min(1.0) as f32
         }
@@ -2309,6 +3314,35 @@ fn mask_mapping(source: (u32, u32), mask: (u32, u32), stretch: bool) -> [f32; 4]
     let fix = if sx / sy < mx / my { sx / mx } else { sy / my };
     let (mx, my) = (mx * fix, my * fix);
     [sx / mx, sy / my, -(sx / 2.0 - mx / 2.0) / mx, -(sy / 2.0 - my / 2.0) / my]
+}
+
+/// Records a GPU error from either `on_uncaptured_error` or a scoped `configure` call into the
+/// compositor's counter, power-of-two error log, and fatal `gpu_error` banner.
+fn record_gpu_error(error_count: &AtomicU64, gpu_error: &Mutex<Option<String>>, e: &wgpu::Error) {
+    // Count per Compositor so a Studio restart logs from error #1 again rather than inheriting an
+    // old power-of-two count from before the restart.
+    let n = error_count.fetch_add(1, Ordering::Relaxed) + 1;
+    let summary = format_wgpu_error(e);
+    if n.is_power_of_two() {
+        tracing::error!(times = n, "the graphics card refused something: {summary}");
+    }
+    // Out of memory (or worse) is said where the Studio shows the engine's errors.
+    if let wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. } = e {
+        *gpu_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+            "The graphics card had a problem ({summary}). Stop and start the Studio; if it keeps happening, use fewer \
+             or smaller sources."
+        ));
+    }
+}
+
+/// Collapses a multi-line `wgpu::Error` onto one log line so callers and log greps see the cause,
+/// not only `"Validation Error"`.
+pub(crate) fn format_wgpu_error(e: &wgpu::Error) -> String {
+    collapse_whitespace(&e.to_string())
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn view(texture: &wgpu::Texture, format: wgpu::TextureFormat) -> wgpu::TextureView {
@@ -2401,6 +3435,11 @@ mod mask_tests {
         assert!((x - 0.5).abs() < 1e-6 && y == 0.0, "{x} {y}");
         assert_eq!(scroll_offset(0.25, 0.0, 6_000, false).0, 1.0, "not looping: it's gone");
         assert!((scroll_offset(-0.25, 0.0, 2_000, true).0 + 0.5).abs() < 1e-6, "backwards keeps going");
+        let (neg_long, _) = scroll_offset(-0.25, 0.0, 10 * 3_600_000 + 2_000, true);
+        assert!(
+            neg_long.abs() < 1.0 && (neg_long + 0.5).abs() < 1e-5,
+            "long negative scroll wraps cleanly: {neg_long}"
+        );
     }
 
     /// A half see-through picture through each of Ferrocast's own filters, set to change
@@ -2468,5 +3507,440 @@ mod mask_tests {
         let [mx, my, ax, ay] = mask_mapping((200, 100), (50, 50), false);
         assert_eq!((mx, my, ay), (2.0, 1.0, 0.0));
         assert!((ax + 0.5).abs() < 1e-6, "{ax}");
+    }
+
+    #[test]
+    fn shader_time_keeps_sub_millisecond_precision_after_hours_and_days() {
+        let eight_h = 8 * 3_600_000u64 + 123_456;
+        let seven_d = 7 * 24 * 3_600_000u64 + 3_599_000;
+        for base in [0u64, eight_h, seven_d] {
+            let t0 = super::shader_time_s(base);
+            let t1 = super::shader_time_s(base + 16);
+            assert!(t0 >= 0.0 && t0 < (super::SHADER_TIME_WRAP_MS as f32 / 1000.0));
+            let dt = t1 - t0;
+            assert!((dt - 0.016).abs() < 0.0005, "base={base}: t0={t0}, t1={t1}, dt={dt}");
+        }
+    }
+
+    #[test]
+    fn custom_pipeline_cache_evicts_at_cap() {
+        let mut cache = super::CustomPipelineCache::default();
+        for k in 0..10_000u64 {
+            cache.insert(k, None);
+            assert!(cache.len() <= super::MAX_CUSTOM_PIPELINES);
+        }
+        assert_eq!(cache.len(), super::MAX_CUSTOM_PIPELINES);
+        // Oldest keys were evicted; newest are retained.
+        assert!(cache.get(0).is_none());
+        assert!(cache.get(9_999).is_some());
+    }
+}
+
+/// One drawing shared by canvases, copies, previews and frames.
+#[cfg(test)]
+mod shared_drawing_tests {
+    use super::*;
+    use crate::Placement;
+
+    /// A filtered source drawn for two canvases, over and over: its filters run once for each
+    /// picture it sends, and a new picture (or another mask) is never drawn with an old result.
+    #[test]
+    fn filters_run_once_a_picture_however_many_canvases_show_it() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (64u32, 32u32);
+        let pic =
+            |v: u8| Picture { width: w, height: h, rgba: [v, v, v, 255].repeat((w * h) as usize), premultiplied: true };
+        let scene = |x: f32| Scene {
+            width: w,
+            height: h,
+            items: vec![Item {
+                content: Content::Uploaded { id: 3, width: w, height: h, premultiplied: true },
+                effects: vec![
+                    Effect::BlurArea { pixelate: false, strength: 4.0, area: [0.0, 0.0, 100.0, 100.0] },
+                    Effect::RoundedCorners { radius: 2.0 },
+                ],
+                placement: Placement { x, ..Default::default() },
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        // The luma in the middle.
+        let draw = |x: f32| {
+            let f = c.begin_nv12(&scene(x)).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        let shared = || c.texture_stats().2;
+        c.upload(3, &pic(40)).unwrap_or_else(|e| panic!("{e}"));
+        let before = shared();
+        let dark = draw(0.0);
+        assert_eq!(shared(), before, "the first is made");
+        for _ in 0..3 {
+            assert_eq!(draw(0.0), dark);
+            assert_eq!(draw(1.0), dark, "another canvas");
+        }
+        assert_eq!(shared(), before + 6, "all the others show it");
+        // Its next picture: made anew, once.
+        c.upload(3, &pic(200)).unwrap_or_else(|e| panic!("{e}"));
+        let bright = draw(0.0);
+        assert!(bright > dark + 60, "never the old picture: {dark} then {bright}");
+        assert_eq!(shared(), before + 6);
+        assert_eq!(draw(1.0), bright);
+        assert_eq!(shared(), before + 7);
+        // Gone and back under the same number, with the same size.
+        c.forget(3);
+        c.upload(3, &pic(40)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(draw(0.0), dark);
+        assert_eq!(shared(), before + 7);
+        // Nothing is kept for a source nobody draws.
+        std::thread::sleep(CHAIN_UNUSED + std::time::Duration::from_millis(50));
+        c.keep_chains();
+        assert!(c.kept.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    /// The same for a video's pictures (and Windows cameras'), which come as NV12.
+    #[test]
+    fn a_kept_filter_follows_a_video() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        let frame = |y: u8| crate::ffsrc::Nv12Picture {
+            width: w,
+            height: h,
+            data: [vec![y; (w * h) as usize], vec![128; (w * h / 2) as usize]].concat(),
+            bt709: true,
+            full_range: false,
+        };
+        let scene = Scene {
+            width: w,
+            height: h,
+            items: vec![Item {
+                content: Content::Uploaded { id: 1, width: w, height: h, premultiplied: true },
+                effects: vec![Effect::RoundedCorners { radius: 2.0 }],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        let luma = || {
+            let f = c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        for y in [60u8, 180, 90, 200] {
+            c.upload_nv12(1, &frame(y)).unwrap_or_else(|e| panic!("{e}"));
+            let got = luma();
+            assert!(got.abs_diff(y) <= 4, "sent {y}, shown {got}");
+        }
+    }
+
+    /// A filter that reads another picture is made again when that picture changes.
+    #[test]
+    fn a_kept_filter_follows_its_mask() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        let pic = |px: [u8; 4]| Picture { width: w, height: h, rgba: px.repeat((w * h) as usize), premultiplied: true };
+        let item = Item {
+            content: Content::Uploaded { id: 1, width: w, height: h, premultiplied: true },
+            effects: vec![Effect::Mask { kind: MaskKind::Alpha, image: 2, rgba: [1.0; 4], stretch: true }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let scene = Scene { width: w, height: h, items: vec![item] };
+        let luma = || {
+            let f = c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            f.y[(h / 2 * w + w / 2) as usize]
+        };
+        c.upload(1, &pic([220, 220, 220, 255])).unwrap_or_else(|e| panic!("{e}"));
+        c.upload(2, &pic([255, 255, 255, 255])).unwrap_or_else(|e| panic!("{e}"));
+        let seen = luma();
+        c.upload(2, &pic([0, 0, 0, 0])).unwrap_or_else(|e| panic!("{e}"));
+        let hidden = luma();
+        assert!(hidden + 60 < seen, "{seen} then {hidden}");
+    }
+
+    /// A moving filter is another result every frame: nothing of it is kept.
+    #[test]
+    fn moving_filters_are_not_kept() {
+        let Ok(c) = Compositor::new() else { return };
+        let pic = Picture { width: 32, height: 32, rgba: vec![90; 32 * 32 * 4], premultiplied: true };
+        c.upload(1, &pic).unwrap_or_else(|e| panic!("{e}"));
+        for t in 0..5u64 {
+            let item = Item {
+                content: Content::Uploaded { id: 1, width: 32, height: 32, premultiplied: true },
+                effects: vec![Effect::Scroll {
+                    speed_x: 10.0,
+                    speed_y: 0.0,
+                    looping: true,
+                    elapsed_ms: t * 16,
+                    width: None,
+                    height: None,
+                }],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            };
+            let scene = Scene { width: 32, height: 32, items: vec![item] };
+            c.begin_nv12(&scene).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(c.kept.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    /// A copy made from the drawn canvas is the picture drawing the scene scaled gives.
+    #[test]
+    fn a_copy_from_the_canvas_is_the_scene_scaled() {
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (128u32, 64u32);
+        let rgba: Vec<u8> =
+            (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w * 4) as u8, (i % 7 * 30) as u8, 255]).collect();
+        let item = |content: Content, placement: Placement, filter: Filter| Item {
+            content,
+            effects: Vec::new(),
+            placement,
+            filter,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let whole = Scene {
+            width: w,
+            height: h,
+            items: vec![item(
+                Content::Picture(Picture { width: w, height: h, rgba, premultiplied: true }),
+                Placement { x: 5.0, y: 3.0, ..Default::default() },
+                Filter::Disable,
+            )],
+        };
+        for (to, filter) in [
+            ((96u32, 48u32), Filter::Bicubic),
+            ((96, 48), Filter::Lanczos),
+            ((96, 48), Filter::Area),
+            ((96, 48), Filter::Disable),
+            ((32, 16), Filter::Bicubic),
+            ((100, 64), Filter::Bicubic),
+        ] {
+            let stretch = Placement {
+                bounds: crate::Bounds::Stretch,
+                bounds_width: to.0 as f32,
+                bounds_height: to.1 as f32,
+                ..Default::default()
+            };
+            let scaled =
+                Scene { width: to.0, height: to.1, items: vec![item(Content::Scene(whole.clone()), stretch, filter)] };
+            let want = c.begin_nv12(&scaled).and_then(|p| c.finish_nv12(p)).unwrap_or_else(|e| panic!("{e}"));
+            let from = c.begin_nv12(&whole).unwrap_or_else(|e| panic!("{e}"));
+            let got = c
+                .begin_scaled_nv12(&from, to.0, to.1, filter)
+                .and_then(|p| c.finish_nv12(p))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let _ = c.finish_nv12(from);
+            let far = want.y.iter().zip(&got.y).chain(want.uv.iter().zip(&got.uv)).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(far.is_some_and(|d| d <= 1), "{filter:?} {to:?}: off by {far:?}");
+        }
+    }
+
+    /// A canvas a preview holds is not drawn over by the next frames.
+    #[test]
+    fn a_canvas_held_by_a_preview_keeps_its_picture() {
+        let Ok(c) = Compositor::new() else { return };
+        let scene = |v: u8| Scene {
+            width: 32,
+            height: 32,
+            items: vec![Item {
+                content: Content::Picture(Picture::solid(32, 32, [v, v, v, 255])),
+                effects: Vec::new(),
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        let first = c.begin_nv12(&scene(200)).unwrap_or_else(|e| panic!("{e}"));
+        let held = first.canvas();
+        let _ = c.finish_nv12(first);
+        for _ in 0..4 {
+            let p = c.begin_nv12(&scene(10)).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!Arc::ptr_eq(&p.canvas().0, &held.0), "still shown");
+            let _ = c.finish_nv12(p);
+        }
+        let look = crate::preview::PreviewLook::default();
+        let px = c.render_preview(32, 32, crate::preview::Shown::Drawn(&held), &look).unwrap_or_else(|e| panic!("{e}"));
+        let mid = px[(16 * 32 + 16) * 4];
+        assert!(mid.abs_diff(200) <= 2, "{mid}");
+        // Let go: used again.
+        drop(held);
+        let rigs = c.rigs.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let p = c.begin_nv12(&scene(10)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.rigs.lock().unwrap_or_else(|e| e.into_inner()).len() + 1, rigs);
+        let _ = c.finish_nv12(p);
+    }
+
+    /// The wide blur is made small: it must look as the whole one did.
+    #[test]
+    fn a_wide_blur_made_small_looks_the_same() {
+        let Ok(c) = Compositor::new() else { return };
+        assert_eq!([4.0, 15.9, 16.0, 31.0, 32.0, 48.0].map(blur_halvings), [0, 0, 1, 1, 2, 2]);
+        let (w, h) = (320u32, 180u32);
+        // Edges and soft colour: a bright box and a ramp.
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let boxed = (80..200).contains(&x) && (40..120).contains(&y);
+                if boxed { [250, 240, 60, 255] } else { [(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255] }
+            })
+            .collect();
+        c.upload(1, &crate::Picture { width: w, height: h, rgba, premultiplied: true })
+            .unwrap_or_else(|e| panic!("{e}"));
+        for lin in [false, true] {
+            for strength in [16.0f32, 32.0, 48.0] {
+                let mut enc = c.device.create_command_encoder(&Default::default());
+                let src = c.target(w, h, wgpu::TextureUsages::empty());
+                c.clear(&mut enc, &src);
+                let up = c.uploaded(1).unwrap_or_else(|e| panic!("{e}"));
+                c.quad(
+                    &mut enc,
+                    &src,
+                    &Quad {
+                        corners: corners(&Affine::IDENTITY, w as f32, h as f32),
+                        view: &view(&up, GAMMA),
+                        size: (w, h),
+                        shader: Shader::Default,
+                        blend: Blend::Normal,
+                        linear: false,
+                        straight: false,
+                        point: true,
+                        opacity: 1.0,
+                    },
+                );
+                let whole = c.target(w, h, wgpu::TextureUsages::COPY_SRC);
+                c.clear(&mut enc, &whole);
+                c.plain_effect(&mut enc, "fs_blur_area", lin, &src, &whole, [0.0, strength, 0.0, 0.0, 100.0, 100.0]);
+                let small = c.blurred_small(&mut enc, &src, strength, lin);
+                let up_again = c.target(w, h, wgpu::TextureUsages::COPY_SRC);
+                c.clear(&mut enc, &up_again);
+                c.plain_effect(&mut enc, "fs_half", lin, &small, &up_again, [0.0; 6]);
+                let a = c.read_back(enc, &whole.texture, w, h).unwrap_or_else(|e| panic!("{e}"));
+                let b = c
+                    .read_back(c.device.create_command_encoder(&Default::default()), &up_again.texture, w, h)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let mean = a.iter().zip(&b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64;
+                let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                assert!(mean < 3.0 && worst < 40, "linear {lin}, {strength}: mean {mean:.2}, worst {worst}");
+            }
+        }
+    }
+
+    /// The wide shadow is made small too: through the whole drawing (the grown picture, the
+    /// offset, both ways of placing it) it must look as the whole one did.
+    #[test]
+    fn a_wide_shadow_made_small_looks_the_same_both_outside_and_inside() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        // A box with soft colour and a see-through corner, on a canvas with room round it.
+        let (w, h) = (64u32, 48u32);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                if x < 12 && y < 12 { [0u8, 0, 0, 0] } else { [(x * 4) as u8, (y * 5) as u8, 90, 255] }
+            })
+            .collect();
+        let pic = Picture { width: w, height: h, rgba, premultiplied: false };
+        for linear in [false, true] {
+            for outside in [false, true] {
+                for (blur, x, y) in [(16.0f32, 0.0f32, 0.0f32), (24.0, 6.0, -4.0), (40.0, 10.0, 8.0), (48.0, 0.0, 12.0)]
+                {
+                    let item = Item {
+                        content: Content::Picture(pic.clone()),
+                        effects: vec![Effect::Shadow { rgba: [0.1, 0.0, 0.3, 0.8], blur, x, y, outside }],
+                        placement: Placement::default(),
+                        filter: Filter::Disable,
+                        blend: Blend::Normal,
+                        srgb_off: false,
+                        linear,
+                        opacity: 1.0,
+                    };
+                    let scene = Scene { width: 320, height: 240, items: vec![item] };
+                    c.force_full_shadow.store(true, Ordering::Relaxed);
+                    let whole = c.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                    let made = c.small_shadows.load(Ordering::Relaxed);
+                    c.force_full_shadow.store(false, Ordering::Relaxed);
+                    let small = c.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                    assert!(c.small_shadows.load(Ordering::Relaxed) > made, "the small path ran (blur {blur})");
+                    let n = whole.len() as f64;
+                    let mean = whole.iter().zip(&small).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / n;
+                    let worst = whole.iter().zip(&small).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                    assert!(
+                        mean < 1.5 && worst < 40,
+                        "linear {linear}, outside {outside}, blur {blur} ({x},{y}): mean {mean:.2}, worst {worst}"
+                    );
+                    // And the shadow is really there: it covers more than the picture does.
+                    let covered = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[3] > 24).count();
+                    assert!(covered(&whole) > (w * h) as usize, "outside {outside}: no shadow drawn");
+                    assert!(covered(&small).abs_diff(covered(&whole)) < (covered(&whole) / 20).max(64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_shadow_checks_output_size_before_shadow_passes() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let item = Item {
+            content: Content::Picture(Picture::solid(16_384, 16, [0, 0, 0, 255])),
+            effects: vec![Effect::Shadow { rgba: [0.0, 0.0, 0.0, 1.0], blur: 40.0, x: 0.0, y: 0.0, outside: false }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let res = c.render(&Scene { width: 32, height: 32, items: vec![item] });
+        assert!(matches!(res, Err(AvError::BadSize(16_464, 96))), "expected BadSize, got {res:?}");
+        assert_eq!(c.small_shadows.load(Ordering::Relaxed), 0, "shadow passes must not run for an out-of-range size");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod surface_tests {
+    use super::TestHook;
+    use super::*;
+
+    /// Other threads submit to the same queue (previews, NDI, uploads): work submitted between a
+    /// frame's submit and its completion callback must not make the frame look unfinished when
+    /// it is waited for (that failed the readback and tore down every output on the canvas).
+    #[test]
+    fn a_surface_frame_waited_for_is_whole_whatever_else_submits() {
+        let Ok(c) = Compositor::new() else { return };
+        c.set_zero_copy(true);
+        *c.after_submit.lock().unwrap_or_else(|e| e.into_inner()) = Some(TestHook(Box::new(|c: &Compositor| {
+            // Submit directly to `queue` to simulate another GPU producer racing without
+            // re-entrantly locking `submitting` inside `submit_with`.
+            for _ in 0..4 {
+                let e = c.device.create_command_encoder(&Default::default());
+                c.queue.submit([e.finish()]);
+            }
+        })));
+        let scene = Scene { width: 640, height: 360, items: vec![] };
+        for _ in 0..20 {
+            let p = c.begin_nv12(&scene).unwrap_or_else(|e| panic!("{e}"));
+            // Waited for at once, as `deliver` does past its in-flight limit or when flushing.
+            let d = c.finish_drawn(p).unwrap_or_else(|e| panic!("{e}"));
+            assert!(matches!(d, Drawn::Surface { .. }));
+        }
     }
 }

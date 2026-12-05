@@ -109,6 +109,87 @@ async fn the_catalogue_keeps_only_valid_built_ins_and_lists_them_first() {
     assert!(matches!(e.design("builtin.nope").await, Err(EngineError::NotFound(_))));
 }
 
+fn with_character(id: &str, graphic: &str) -> Design {
+    use ferrocast_core::design::{MediaKind, MediaSlot};
+    let mut d = alert_fixture();
+    d.id = id.into();
+    d.name = "Character".into();
+    d.built_in = true;
+    d.branded = true;
+    d.origin.kind = OriginKind::BuiltIn;
+    if let DesignContent::Alert(a) = &mut d.content {
+        for looks in a.events.values_mut() {
+            for v in &mut looks.variations {
+                v.look.media = MediaSlot {
+                    kind: MediaKind::Graphic,
+                    media_ref: None,
+                    alt_ref: None,
+                    graphic: Some(graphic.into()),
+                };
+            }
+        }
+    }
+    d
+}
+
+#[tokio::test]
+async fn built_in_characters_load_and_the_streamers_copy_gets_the_event_icon() {
+    use ferrocast_core::design::{GRAPHIC_IDS, MediaKind};
+    let (e, _d) = engine().await;
+    let mut list: Vec<Design> = GRAPHIC_IDS.iter().map(|g| with_character(&format!("builtin.{g}"), g)).collect();
+    list.push(with_character("builtin.bad", "sparky-dances"));
+    e.set_builtin_designs(list).await;
+    assert_eq!(e.builtin_designs().len(), GRAPHIC_IDS.len(), "an unknown character is skipped, the eight load");
+
+    let copy = e.duplicate_design("builtin.sparky-reacts", None).await.unwrap();
+    assert!(!copy.branded && !copy.built_in);
+    let DesignContent::Alert(a) = &copy.content else { unreachable!() };
+    assert!(!a.uses_graphic());
+    assert!(a.events.values().flat_map(|l| &l.variations).all(|v| v.look.media.kind == MediaKind::Emblem));
+
+    // A hand-made design can't bring a character in: a save is refused with the field named,
+    // a create/import strips it.
+    let mut edit = copy.clone();
+    if let DesignContent::Alert(a) = &mut edit.content {
+        for looks in a.events.values_mut() {
+            for v in &mut looks.variations {
+                v.look.media.kind = MediaKind::Graphic;
+                v.look.media.graphic = Some("spark-buddy".into());
+            }
+        }
+    }
+    assert!(
+        matches!(e.update_design(&copy.id, edit.clone()).await, Err(EngineError::Invalid(m)) if m.contains("media.graphic"))
+    );
+    let made = e.create_design(edit).await.unwrap();
+    let DesignContent::Alert(a) = &made.content else { unreachable!() };
+    assert!(!a.uses_graphic());
+}
+
+/// The real catalogue the web build writes (`designs/catalog.json`): every design in it must
+/// load, none skipped by the engine's own checks. Run it by hand after a web design change:
+/// `FERROCAST_CATALOG_FILE=<path> cargo test -p ferrocast-engine --lib real_catalogue -- --ignored`.
+#[tokio::test]
+#[ignore = "needs FERROCAST_CATALOG_FILE, the web build's designs/catalog.json"]
+async fn real_catalogue_loads_whole() {
+    use ferrocast_core::design::GRAPHIC_IDS;
+    let path = std::env::var("FERROCAST_CATALOG_FILE").expect("FERROCAST_CATALOG_FILE");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let list: Vec<Design> = v["designs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| serde_json::from_value(d.clone()).unwrap_or_else(|e| panic!("{}: {e}", d["id"])))
+        .collect();
+    let total = list.len();
+    let (e, _d) = engine().await;
+    e.set_builtin_designs(list).await;
+    assert_eq!(e.builtin_designs().len(), total, "a built-in design was skipped as invalid");
+    for g in GRAPHIC_IDS {
+        assert!(e.builtin_designs().iter().any(|d| d.id == format!("builtin.{g}")), "{g} missing");
+    }
+}
+
 #[tokio::test]
 async fn created_designs_are_always_the_streamers_own() {
     let (e, _d) = with_catalogue().await;
@@ -354,4 +435,91 @@ async fn a_reload_keeps_the_active_design() {
     e.set_active_alert_design(Some("builtin.molten")).await.unwrap();
     e.reload().await.unwrap();
     assert_eq!(e.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.molten"));
+}
+
+#[tokio::test]
+async fn reimporting_a_theme_screen_gives_unique_numbered_overlay_names() {
+    let (e, _d) = with_catalogue().await;
+    let first = e
+        .use_design("builtin.forge", UseRequest { scenes: vec!["in_game".into()], ..Default::default() })
+        .await
+        .unwrap();
+    let second = e
+        .use_design("builtin.forge", UseRequest { scenes: vec!["in_game".into()], ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(first.overlays[0].name, "Be right back (Forge)");
+    assert_eq!(second.overlays[0].name, "Be right back (Forge) 2");
+
+    // Case-insensitive collision with " 3" is skipped, picking " 4" once " 2" is freed.
+    let mut renamed = e.overlay(&second.overlays[0].id).await.unwrap();
+    renamed.name = "be right back (forge) 3".into();
+    e.update_overlay(renamed).await.unwrap();
+    let third = e
+        .use_design("builtin.forge", UseRequest { scenes: vec!["in_game".into()], ..Default::default() })
+        .await
+        .unwrap();
+    let fourth = e
+        .use_design("builtin.forge", UseRequest { scenes: vec!["in_game".into()], ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(third.overlays[0].name, "Be right back (Forge) 2");
+    assert_eq!(fourth.overlays[0].name, "Be right back (Forge) 4");
+
+    // Names near the 60-character limit still leave room for the numbered suffix.
+    let long_base = "X".repeat(60);
+    e.create_overlay(&long_base, Preset::Blank).await.unwrap();
+    let d = e.design("builtin.forge").await.unwrap();
+    let DesignContent::Theme(t) = &d.content else { unreachable!() };
+    let numbered = e.place_scene(&d, &t.scenes[0], &long_base, None).await.unwrap();
+    assert_eq!(numbered.name.chars().count(), 60);
+    assert!(numbered.name.ends_with(" 2"), "got {}", numbered.name);
+}
+
+#[tokio::test]
+async fn update_design_if_holds_config_lock_across_save_and_overlay_refresh() {
+    let (e, _d) = engine().await;
+    let mut scene_design = alert_fixture();
+    scene_design.id = "scene-1".into();
+    scene_design.name = "Initial Scene".into();
+    scene_design.content = DesignContent::Scene(scene_fixture());
+    let created = e.create_design(scene_design).await.unwrap();
+    let used = e.use_design(&created.id, UseRequest::default()).await.unwrap();
+    let overlay_id = used.overlays[0].id.clone();
+
+    let mut edited = created.clone();
+    edited.name = "Updated Scene".into();
+    let DesignContent::Scene(ref mut s) = edited.content else { unreachable!() };
+    s.name = "Updated Scene Canvas".into();
+    s.layers[1].config["text"] = json!("Back soon");
+
+    let guard = e.config_lock().await;
+    let e_bg = e.clone();
+    let id_bg = created.id.clone();
+    let base = created.updated_at;
+    let mut handle = tokio::spawn(async move { e_bg.update_design_if(&id_bg, edited, Some(base)).await });
+
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut handle).await.is_err());
+    assert_eq!(e.design(&created.id).await.unwrap().name, "Initial Scene");
+
+    drop(guard);
+    let saved = handle.await.unwrap().unwrap();
+    assert_eq!(saved.name, "Updated Scene");
+    assert_eq!(e.overlay(&overlay_id).await.unwrap().widgets[1].config["text"], "Back soon");
+}
+
+#[tokio::test]
+async fn a_new_install_plays_alerts_with_sparky_peeks_and_a_choice_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = || std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default());
+    let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+    // The app loads its built-ins after start: the design in use is picked up then.
+    e.set_builtin_designs(vec![with_character("builtin.sparky-peeks", "sparky-peeks")]).await;
+    assert_eq!(e.state_mut().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+    // "The rules' own look" is a choice: it stays after a restart.
+    e.set_active_alert_design(None).await.unwrap();
+    drop(e);
+    let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap(), None);
 }

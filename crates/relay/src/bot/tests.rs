@@ -1433,11 +1433,14 @@ async fn twenty_messages_a_minute_per_channel_and_never_its_own_echo_or_shared_c
     let sub = w.sub_of("i1");
     w.on_duty(&auth, &sub).await;
     // Mods skip cooldowns, so only the cap holds them.
+    let minute = now_ms().div_euclid(60_000);
     for i in 0..25 {
         w.chat(&sub, &format!("m{i}"), ("88", "meera"), moderator(), "!mods hi").await;
     }
     let sent = w.tw.sent().len();
-    let minute_edge = now_ms() % 60_000 > 58_000; // a minute ended mid-test: up to 20 more
+    // The cap counts calendar minutes, so a minute that ended at any point during the
+    // loop (a slow CI runner) lets up to 20 more through.
+    let minute_edge = now_ms().div_euclid(60_000) != minute;
     assert!(sent == 20 || (minute_edge && sent <= 25), "{sent}");
     w.tw.with(|t| t.sent.clear());
     // The cloud's own line coming back (by its message id), a Shared Chat line: nothing.
