@@ -414,6 +414,18 @@ impl FakePaddle {
         });
     }
 
+    /// Changes a transaction after the fact (its origin, its subscription, ...), as Paddle would.
+    pub fn edit_transaction(&self, txn: &str, f: impl FnOnce(&mut Value)) {
+        self.with(|s| f(s.transactions.get_mut(txn).expect("no such fake transaction")));
+    }
+
+    /// Paddle no longer has this transaction (purged): reading it answers 404.
+    pub fn remove_transaction(&self, txn: &str) {
+        self.with(|s| {
+            s.transactions.remove(txn);
+        });
+    }
+
     /// Makes `POST /prices` wait until released (a slow Paddle), to test what happens meanwhile.
     pub fn hold_prices(&self, on: bool) {
         self.with(|s| s.hold_prices = on);
