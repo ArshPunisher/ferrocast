@@ -180,11 +180,13 @@ pub async fn account_revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// End to end: dashboard API → engine → a real relay → fake Razorpay.
+/// End to end: dashboard API → engine → a real relay → fake Razorpay and fake Paddle.
 #[cfg(test)]
 mod tests {
     use ferrocast_engine::{Engine, PlatformApps};
     use ferrocast_relay::billing::BillingConfig;
+    use ferrocast_relay::billing::paddle::PaddleConfig;
+    use ferrocast_testkit::paddle::{self, FakePaddle};
     use ferrocast_testkit::razorpay::{FakeRazorpay, KEY_ID, KEY_SECRET};
     use reqwest::StatusCode;
     use serde_json::{Value, json};
@@ -199,13 +201,20 @@ mod tests {
         token: String,
         http: reqwest::Client,
         rzp: FakeRazorpay,
+        pdl: FakePaddle,
         engine: Engine,
         relay_db: std::sync::Arc<ferrocast_relay::Db>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
 
     async fn world(sales_open: bool, relay_up: bool) -> World {
+        world_with(sales_open, relay_up, false).await
+    }
+
+    /// The same relay with Paddle set up too (US dollars, outside India).
+    async fn world_with(sales_open: bool, relay_up: bool, with_paddle: bool) -> World {
         let rzp = FakeRazorpay::start().await;
+        let pdl = FakePaddle::start().await;
         let billing = BillingConfig {
             key_id: Some(KEY_ID.into()),
             key_secret: Some(KEY_SECRET.into()),
@@ -227,8 +236,22 @@ mod tests {
             kick_id_url: relay.clone(),
             kick_api_url: relay.clone(),
         };
-        let state = ferrocast_relay::AppState::new(cfg, ferrocast_relay::Db::open(&rdir.path().join("r.db")).unwrap())
-            .with_billing(billing);
+        let mut state =
+            ferrocast_relay::AppState::new(cfg, ferrocast_relay::Db::open(&rdir.path().join("r.db")).unwrap())
+                .with_billing(billing);
+        if with_paddle {
+            state = state.with_paddle(PaddleConfig {
+                env: Some("sandbox".into()),
+                api_key: Some(paddle::API_KEY.into()),
+                webhook_secret: Some(paddle::WEBHOOK_SECRET.into()),
+                client_token: Some(paddle::CLIENT_TOKEN.into()),
+                product_id: Some(paddle::PRODUCT_ID.into()),
+                price_monthly: Some(pdl.add_price("month", "USD", 1_300)),
+                price_yearly: Some(pdl.add_price("year", "USD", 12_900)),
+                checkout_url: Some("https://ferrocast.example/checkout/".into()),
+                api_url: Some(pdl.base.clone()),
+            });
+        }
         let relay_db = state.db.clone();
         let rapp = ferrocast_relay::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         if relay_up {
@@ -249,6 +272,7 @@ mod tests {
             token: server.sessions.desktop_token().to_string(),
             http: reqwest::Client::new(),
             rzp,
+            pdl,
             engine,
             relay_db,
             _dirs: (dir, rdir),
@@ -400,6 +424,69 @@ mod tests {
         assert_eq!((v["active"].as_bool(), v["cancel_at_period_end"].as_bool()), (Some(true), Some(true)));
         let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
         assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (409, Some("already_cancelled")));
+    }
+
+    #[tokio::test]
+    async fn buying_pro_in_dollars_through_paddle_end_to_end() {
+        let w = world_with(true, true, true).await;
+        // The relay says which gateway to offer, and both are there.
+        let (_, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(v["recommended_gateway"], "paddle", "no country header: outside India");
+        assert_eq!(v["gateways"]["paddle"]["available"], true);
+        assert_eq!(v["gateways"]["paddle"]["prices"]["monthly"], 1_300);
+        assert_eq!(v["gateways"]["paddle"]["currency"], "USD");
+        assert_eq!(v["gateways"]["razorpay"]["currency"], "INR");
+        assert_eq!(v["prices"]["currency"], "INR", "the top-level prices stay INR for older apps");
+        // Paying in dollars: the link is Ferrocast's own checkout page.
+        let body = json!({ "plan": "monthly", "email": "buyer@example.com", "gateway": "paddle" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(s, 201, "{v}");
+        let url = v["checkout_url"].as_str().unwrap();
+        assert!(url.starts_with("https://ferrocast.example/checkout/?_ptxn=txn_"), "{url}");
+        assert_eq!(
+            (v["gateway"].as_str(), v["currency"].as_str(), v["amount"].as_i64()),
+            (Some("paddle"), Some("USD"), Some(1_300))
+        );
+        let txn = url.split("_ptxn=").nth(1).unwrap().to_string();
+        // Paid at Paddle; Refresh finds it without waiting for the webhook.
+        let sub = w.pdl.pay(&txn, 30);
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(
+            (v["active"].as_bool(), v["status"].as_str(), v["gateway"].as_str()),
+            (Some(true), Some("active"), Some("paddle")),
+            "{v}"
+        );
+        assert_eq!((v["currency"].as_str(), v["subscription_id"].as_str()), (Some("USD"), Some(sub.as_str())));
+        assert!(w.engine.is_pro().await);
+        // Billing: Paddle's customer portal, not the relay's page.
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/manage", None).await;
+        assert_eq!(s, 201, "{v}");
+        assert_eq!(v["gateway"], "paddle");
+        assert!(v["url"].as_str().unwrap().starts_with("https://"), "{v}");
+        assert!(v["urls"].is_object());
+        // Paddle down: cancelling says so (502 paddle_unavailable), nothing changes.
+        w.pdl.fail_under("/subscriptions", Some(500));
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+        w.pdl.fail_under("/subscriptions", None);
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!((v["active"].as_bool(), v["cancel_at_period_end"].as_bool()), (Some(true), Some(true)));
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (409, Some("already_cancelled")), "{v}");
+    }
+
+    #[tokio::test]
+    async fn paddle_checkout_without_paddle_set_up_says_so() {
+        let w = world(true, true).await;
+        let body = json!({ "plan": "monthly", "email": "buyer@example.com", "gateway": "paddle" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(v["error"]["code"], "paddle_unavailable", "{v}");
+        assert!(s == 503 || s == 502 || s == 409, "{s}: {v}");
+        let (_, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(v["gateways"]["paddle"]["available"], false);
+        assert_eq!(v["recommended_gateway"], "razorpay", "Paddle off: everyone is offered Razorpay");
     }
 
     #[tokio::test]

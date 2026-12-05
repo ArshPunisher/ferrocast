@@ -190,7 +190,6 @@ fn code(c: &str) -> &'static str {
         "razorpay_unavailable",
         "paddle_unavailable",
         "invalid_gateway",
-        "gateway_unavailable",
         "billing_unavailable",
         "billing_misconfigured",
         "bad_json",
@@ -584,7 +583,7 @@ impl Engine {
         }
         Ok(json!({ "checkout_url": url, "subscription_id": v["subscription_id"], "plan": v["plan"],
                    "amount": v["amount"], "list_amount": v["list_amount"], "currency": v["currency"],
-                   "gateway": v["gateway"],
+                   "gateway": v["gateway"], "transaction_id": v["transaction_id"],
                    "code_applied": v["code_applied"].as_bool().unwrap_or(false) }))
     }
 
