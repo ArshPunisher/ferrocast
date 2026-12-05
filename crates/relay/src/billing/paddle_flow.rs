@@ -74,7 +74,13 @@ fn dollars(cents: i64) -> String {
 
 /// The Paddle price that charges `amount` (cents) for `plan`: the configured one for the
 /// default price, else one the relay made before, else a new one (free).
-async fn price_for(st: &AppState, pdl: &Paddle, plan: Plan, currency: &str, amount: i64) -> Result<String, ApiError> {
+pub(crate) async fn price_for(
+    st: &AppState,
+    pdl: &Paddle,
+    plan: Plan,
+    currency: &str,
+    amount: i64,
+) -> Result<String, ApiError> {
     if currency == "USD"
         && amount == plan.amount_usd_cents()
         && let Some(id) = st.paddle_cfg.price_id(plan)

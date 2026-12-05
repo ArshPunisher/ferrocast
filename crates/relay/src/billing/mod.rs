@@ -29,7 +29,7 @@ pub mod codes;
 pub mod comp;
 pub(crate) mod gate;
 pub mod paddle;
-mod paddle_flow;
+pub(crate) mod paddle_flow;
 pub mod paddle_store;
 mod pages;
 pub mod pricing;
