@@ -25,9 +25,11 @@ summary says what went live, or that the previous version was put back.
 | `docker-compose.yml` | server | Relay + `cloudflared`; the relay's image comes from `RELAY_IMAGE`/`RELAY_TAG` |
 | `relay-server-deploy.sh` | server (`/opt/ferrocast-relay/deploy.sh`) | Pull, switch, health check, rollback; the only thing the deploy key can run |
 | `deploy-relay.sh` | your Mac | First install, and changing config or secrets (`../secrets/relay.env`). Once GitHub deploys, it keeps the live version and never swaps in a local build |
-| `relay-ci-setup.sh` | your Mac, once | Lets GitHub deploy (below), and installs `razorpay-keys.sh`, `vault-key.sh`, `pro-keys.sh`, `pro-grant.sh`, `bot-check.sh`, `relay-backup.sh` and `control-center-key.sh` |
+| `relay-ci-setup.sh` | your Mac, once | Lets GitHub deploy (below), and installs `razorpay-keys.sh`, `paddle-keys.sh`, `vault-key.sh`, `pro-keys.sh`, `pro-grant.sh`, `bot-check.sh`, `relay-backup.sh` and `control-center-key.sh` |
 | `razorpay-keys.sh` | server (`/opt/ferrocast-relay/razorpay-keys.sh`) | Ferrocast Pro's Razorpay keys, plans, webhook secret, and the `PRO_SALES_OPEN` switch (below) |
 | `tests/razorpay-keys.test.sh` | CI, your Mac | Tests `razorpay-keys.sh` against a fake Razorpay |
+| `paddle-keys.sh` | server (`/opt/ferrocast-relay/paddle-keys.sh`) | Ferrocast Pro's Paddle settings for buyers outside India (below) |
+| `tests/paddle-keys.test.sh` | CI, your Mac | Tests `paddle-keys.sh` against a fake Paddle (`tests/fake_paddle.py`) |
 | `vault-key.sh` | server (`/opt/ferrocast-relay/vault-key.sh`) | Makes the relay's vault key (`RELAY_VAULT_KEY`) once, without ever showing it (below) |
 | `tests/vault-key.test.sh` | CI, your Mac | Tests `vault-key.sh` |
 | `macos-signing.sh` | CI (Release), your Mac | Puts Ferrocast's own signing certificate in a throwaway keychain for one macOS build (`setup`), then removes it (`teardown`); never prints it. Every build signed with it is the same app to macOS, so Camera, Microphone and Screen Recording stay allowed after updates |
@@ -86,6 +88,48 @@ ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/razorpay-keys.sh --sales cl
 ```
 
 `deploy-relay.sh` keeps these settings when it rewrites `relay.env`.
+
+## Ferrocast Pro: Paddle (buyers outside India)
+
+India pays in rupees through Razorpay (above); everyone else pays US$13 a month or US$129 a year
+through Paddle Billing, where Paddle is the merchant of record (it collects and pays the tax and
+sends the invoices). Do this in Paddle's **sandbox** first, then again in live mode.
+
+In Paddle (sandbox-vendors.paddle.com, later vendors.paddle.com), by hand:
+
+1. Catalog: a product "Ferrocast Pro", and two recurring prices on it in US dollars, tax
+   exclusive: US$13.00 every 1 month and US$129.00 every 1 year. Copy the `pro_01…` and the two
+   `pri_01…` ids.
+2. Checkout → Checkout settings → Default payment link: `https://ferrocast.clearcraftlabs.com/checkout/`
+   (the website must already serve that page, and live mode needs the domain approved first).
+3. Developer tools → Authentication: a client-side token (`test_…` in sandbox, `live_…` live) and
+   an API key (`pdl_sdbx_apikey_…` or `pdl_live_apikey_…`) with read and write on prices,
+   customers, transactions and subscriptions, write on customer portal sessions, and read on adjustments.
+4. Developer tools → Notifications → a destination: URL
+   `https://ferrocast-relay.clearcraftlabs.com/billing/paddle/webhook`, events `transaction.completed`,
+   `subscription.created`, `.activated`, `.updated`, `.past_due`, `.paused`, `.resumed`, `.canceled`,
+   `adjustment.created` and `adjustment.updated`. Copy its secret (`pdl_ntfset_…`).
+
+Then deploy a relay that has Paddle, run `deploy/relay-ci-setup.sh` once more (it installs the
+script), and on the server:
+
+```bash
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/paddle-keys.sh'            # asks for the above
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/paddle-keys.sh --status'   # no secrets shown
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/paddle-keys.sh --disable'  # Paddle off again
+```
+
+It asks for the mode, the API key and webhook secret (hidden), the client-side token, the product
+id and the two price ids, checks with Paddle that the key works and that both prices are Pro's
+(active, in US dollars, 1300 and 12900 cents, every 1 month and 1 year, on that product), backs up
+`relay.env` to `state/env-backup-…`, saves the settings, and restarts the relay. Anything wrong
+changes nothing. It never prints a key. The relay keeps Paddle off when the mode and a key or
+token don't match (a sandbox key with `PADDLE_ENV=live`).
+
+`PRO_SALES_OPEN` is the same switch as for Razorpay (`razorpay-keys.sh --sales open`). Test the
+sandbox end to end (buy, webhook, Pro unlocks, cancel, refund) before running it again in live
+mode. `deploy-relay.sh` keeps every `PADDLE_*` setting when it rewrites `relay.env`. Prices and
+sales for both currencies are changed in the Control Center (`docs/ADMIN-API.md`).
 
 ## Ferrocast Pro: the vault key
 
