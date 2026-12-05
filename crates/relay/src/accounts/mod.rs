@@ -428,7 +428,7 @@ pub(crate) fn pro_json(st: &AppState, account: &str) -> Result<(bool, Value), Ap
         return Ok((
             false,
             json!({ "active": false, "source": null, "plan": null, "status": null, "subscription_id": null,
-                    "current_end": null, "access_until": null, "renews": false, "cancel_at_period_end": false }),
+                    "gateway": null, "currency": null, "current_end": null, "access_until": null, "renews": false, "cancel_at_period_end": false }),
         ));
     };
     let a = s.access();
@@ -440,6 +440,9 @@ pub(crate) fn pro_json(st: &AppState, account: &str) -> Result<(bool, Value), Ap
             "active": active,
             "source": if grant { "grant" } else { "subscription" },
             "plan": s.plan, "status": s.status, "subscription_id": s.id,
+            // Which gateway bills it (`razorpay`, `paddle`, or `comp` for a grant) and in what
+            // currency, so the dashboard describes the right receipts. A grant pays nothing.
+            "gateway": s.gateway, "currency": if grant { Value::Null } else { json!(s.currency) },
             "current_end": s.current_end, "access_until": access::access_until(&a),
             "renews": !grant && access::PAID.contains(&s.status.as_str()) && !s.cancel_at_end && s.refunded_at.is_none(),
             "cancel_at_period_end": s.cancel_at_end,

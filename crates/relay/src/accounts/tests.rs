@@ -856,6 +856,60 @@ async fn an_expired_session_is_signed_out() {
 
 // ── Pro on accounts ──────────────────────────────────────────────────────────────────
 
+/// The web dashboard describes the right gateway's receipts and billing from `pro.gateway` and
+/// `pro.currency` on the account answer (docs/API.md). Optional fields: nothing else changes.
+#[tokio::test]
+async fn the_account_answer_names_the_subscriptions_gateway_and_currency() {
+    let w = world().await;
+    // A free account: no subscription, so neither is named.
+    let free = w.app_sign_in(&w.install("f1"), "free@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&free), None).await;
+    assert_eq!(me["plan"], "free");
+    assert!(me["pro"]["gateway"].is_null() && me["pro"]["currency"].is_null(), "{me}");
+
+    // A Razorpay subscription, as every older row is.
+    let _buyer = w.install("old");
+    let h = crate::billing::email_hash(&email_key(), "asha@example.com");
+    w.db.add_pro_sub("sub_Paid0000000001", "monthly", &h, "created", "old").unwrap();
+    w.set_sub("sub_Paid0000000001", "active", Some(now_ms() + 20 * DAY));
+    let tok = w.app_sign_in(&w.install("a1"), "asha@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&tok), None).await;
+    assert_eq!(me["pro"]["gateway"], "razorpay", "{me}");
+    assert_eq!(me["pro"]["currency"], "INR", "{me}");
+
+    // The same subscription on Paddle, in dollars.
+    w.db.c()
+        .execute("UPDATE pro_subs SET gateway = 'paddle', currency = 'USD' WHERE id = 'sub_Paid0000000001'", [])
+        .unwrap();
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&tok), None).await;
+    assert_eq!((me["pro"]["gateway"].as_str(), me["pro"]["currency"].as_str()), (Some("paddle"), Some("USD")), "{me}");
+    // The fields the older dashboard reads are untouched.
+    assert_eq!(me["pro"]["subscription_id"], "sub_Paid0000000001");
+    assert_eq!(me["pro"]["renews"], true);
+}
+
+/// A tester's grant pays nothing: it is a `comp` gateway with no currency.
+#[tokio::test]
+async fn a_grants_gateway_is_comp_with_no_currency() {
+    let w = world().await;
+    let app = w.app_sign_in(&w.install("i1"), "g@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
+    let id = me["account"]["id"].as_str().unwrap().to_string();
+    let (s, v) = w
+        .admin(
+            Method::POST,
+            &format!("/admin/v1/accounts/{id}/grant"),
+            Some(json!({ "days": 7, "note": "tester" })),
+            Some("o@x.co"),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
+    assert_eq!(me["pro"]["source"], "grant");
+    assert_eq!(me["pro"]["gateway"], "comp", "{me}");
+    assert!(me["pro"]["currency"].is_null(), "{me}");
+}
+
 #[tokio::test]
 async fn subscriptions_bought_with_the_email_join_the_account_and_reach_its_pcs() {
     let w = world().await;

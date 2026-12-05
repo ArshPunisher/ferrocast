@@ -493,7 +493,7 @@ type ProView = {
   pro: boolean               // what the relay last said
   status: "none" | "created" | "authenticated" | "active" | "pending" | "halted" | "past_due" | "paused" | "cancelled" | "completed" | "expired"   // past_due: Paddle is retrying the card (3-day grace, then Pro stops)
   plan: "monthly" | "yearly" | null
-  subscription_id: string | null       // sub_…, also in Razorpay's emails (for Restore)
+  subscription_id: string | null       // sub_…, also in the subscription emails (for Restore)
   current_end: number | null           // end of the paid period (ms)
   access_until: number | null          // when Pro stops (period + 3-day grace for a late renewal; no grace once cancelled)
   cancel_at_period_end: boolean; refunded: boolean; installs: number /* of 3 */
@@ -593,11 +593,14 @@ type AccountView =
       account: { id: string; email: string; name: string | null; avatar_url: string | null; created_at: number; providers: ("google" | "email")[] } | null;
       plan: "free" | "pro";
       pro: { active: boolean; source: "subscription" | "grant" | null; plan: "monthly" | "yearly" | "comp" | null; status: string | null;
-             subscription_id: string | null; current_end: number | null; access_until: number | null; renews: boolean; cancel_at_period_end: boolean };
+             subscription_id: string | null;
+             gateway?: "razorpay" | "paddle" | "comp" | null;    // which gateway bills it; "comp" is a grant; null without a subscription
+             currency?: string | null;                           // "INR" or "USD"; null for a grant or without a subscription
+             current_end: number | null; access_until: number | null; renews: boolean; cancel_at_period_end: boolean };
       session: { id: string; kind: "app"; label: string; expires_at: number };
       pcs: number;                                               // the account's signed-in PCs
       error?: AccountProblem }                                  // only with stale: true
-  | { state: "disabled"; error: AccountProblem }                 // the owner disabled the account (hint: write to support)
+  | { state: "disabled"; error: AccountProblem }                 // the owner disabled the account (hint: write to hello@clearcraftlabs.com)
 type AccountProblem = { message: string; hint: string }
 type AccountSession = { id: string; kind: "app" | "web"; label: string; created_at: number; last_used_at: number; expires_at: number; current: boolean }
 ```
