@@ -220,8 +220,8 @@ mod tests {
             key_secret: Some(KEY_SECRET.into()),
             webhook_secret: Some(WEBHOOK_SECRET.into()),
             email_key: Some("email-key-for-e2e-tests-0123456789abcdef".into()),
-            plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-            plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+            plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+            plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
             api_url: rzp.base.clone(),
             sales_open,
         };
@@ -338,11 +338,11 @@ mod tests {
         add_code(&w, "SAVE30", "discount");
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "save30" }))).await;
         assert_eq!(s, 200, "{v}");
-        assert_eq!((v["kind"].as_str(), v["prices"]["monthly"]["amount"].as_i64()), (Some("discount"), Some(13_900)));
+        assert_eq!((v["kind"].as_str(), v["prices"]["monthly"]["amount"].as_i64()), (Some("discount"), Some(27_900)));
         let body = json!({ "plan": "monthly", "email": "a@b.co", "code": "SAVE30" });
         let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
         assert_eq!(s, 201, "{v}");
-        assert_eq!((v["amount"].as_i64(), v["code_applied"].as_bool()), (Some(13_900), Some(true)));
+        assert_eq!((v["amount"].as_i64(), v["code_applied"].as_bool()), (Some(27_900), Some(true)));
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "NOPE1" }))).await;
         assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (404, Some("code_not_found")), "{v}");
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "FRIENDS" }))).await;
@@ -350,7 +350,7 @@ mod tests {
         assert_eq!((v["kind"].as_str(), v["status"]["active"].as_bool()), (Some("grant"), Some(true)));
         let (_, v) = w.call(reqwest::Method::GET, "/pro", None).await;
         assert_eq!(v["active"], true, "the redeemed Pro is remembered");
-        assert_eq!(v["prices"]["monthly"], 19_900);
+        assert_eq!(v["prices"]["monthly"], 39_900);
     }
 
     #[tokio::test]

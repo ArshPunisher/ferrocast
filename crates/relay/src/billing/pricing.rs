@@ -558,12 +558,12 @@ mod tests {
     #[test]
     fn prices_default_until_changed_and_keep_their_history() {
         let (_d, db) = db();
-        assert_eq!(db.list_price(Plan::Monthly).unwrap(), (19_900, None));
-        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 199_900);
+        assert_eq!(db.list_price(Plan::Monthly).unwrap(), (39_900, None));
+        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 399_900);
         let r = db.set_price(Plan::Monthly, 24_900, "o@x.co", 1).unwrap();
         db.set_price(Plan::Monthly, 29_900, "o@x.co", 2).unwrap();
         assert_eq!(db.list_price(Plan::Monthly).unwrap().0, 29_900);
-        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 199_900, "the other plan is untouched");
+        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 399_900, "the other plan is untouched");
         let h = db.price_history().unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!(h.iter().find(|p| p.id == r.id).unwrap().retired_at, Some(2));
@@ -575,15 +575,15 @@ mod tests {
         let now = now_ms();
         db.put_sale(&sale("sale_a", now - 1000, Some(now + 60_000), 30)).unwrap();
         let q = db.quote(Plan::Monthly, now, None).unwrap();
-        assert_eq!((q.list, q.amount, q.sale.as_deref()), (19_900, 13_900, Some("sale_a")));
-        assert_eq!(db.quote(Plan::Yearly, now, None).unwrap().amount, 199_900, "not on sale");
+        assert_eq!((q.list, q.amount, q.sale.as_deref()), (39_900, 27_900, Some("sale_a")));
+        assert_eq!(db.quote(Plan::Yearly, now, None).unwrap().amount, 399_900, "not on sale");
         let worse = db.quote(Plan::Monthly, now, Some(("TEN", 10))).unwrap();
-        assert_eq!((worse.amount, worse.code), (13_900, None), "the sale is cheaper");
+        assert_eq!((worse.amount, worse.code), (27_900, None), "the sale is cheaper");
         let better = db.quote(Plan::Monthly, now, Some(("HALF", 50))).unwrap();
-        assert_eq!((better.amount, better.code.as_deref(), better.sale), (9_900, Some("HALF"), None));
+        assert_eq!((better.amount, better.code.as_deref(), better.sale), (19_900, Some("HALF"), None));
         // Before it starts and after it ends: list price.
-        assert_eq!(db.quote(Plan::Monthly, now - 5000, None).unwrap().amount, 19_900);
-        assert_eq!(db.quote(Plan::Monthly, now + 60_000, None).unwrap().amount, 19_900);
+        assert_eq!(db.quote(Plan::Monthly, now - 5000, None).unwrap().amount, 39_900);
+        assert_eq!(db.quote(Plan::Monthly, now + 60_000, None).unwrap().amount, 39_900);
     }
 
     #[test]
@@ -591,22 +591,22 @@ mod tests {
         let (_d, db) = db();
         let now = now_ms();
         let none = public_prices(&db, now).unwrap();
-        assert_eq!(none["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+        assert_eq!(none["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
         assert_eq!(none["sale"], Value::Null);
         let mut s = sale("sale_b", now - 1, Some(now + 1000), 30);
-        s.prices.insert("pro_yearly".into(), 149_900);
+        s.prices.insert("pro_yearly".into(), 299_900);
         db.put_sale(&s).unwrap();
         let on = public_prices(&db, now).unwrap();
-        assert_eq!(on["prices"], json!({ "currency": "INR", "monthly": 13_900, "yearly": 149_900 }));
-        assert_eq!(on["sale"]["was"], json!({ "monthly": 19_900, "yearly": 199_900 }));
+        assert_eq!(on["prices"], json!({ "currency": "INR", "monthly": 27_900, "yearly": 299_900 }));
+        assert_eq!(on["sale"]["was"], json!({ "monthly": 39_900, "yearly": 399_900 }));
         assert_eq!(on["sale"]["ends_at"], now + 1000);
         assert_eq!(on["sale"]["percent_off"], 30);
-        assert_eq!(on["list_prices"]["monthly"], 19_900);
+        assert_eq!(on["list_prices"]["monthly"], 39_900);
         // A set price above the list price isn't a sale.
         let mut odd = sale("sale_c", now, None, 0);
         odd.discounts.clear();
         odd.prices.insert("pro_monthly".into(), 50_000);
-        assert_eq!(odd.amount(Plan::Monthly, 19_900), None);
+        assert_eq!(odd.amount(Plan::Monthly, 39_900), None);
         assert_eq!(odd.state(now), "live");
         odd.stopped_at = Some(now);
         assert_eq!(odd.state(now), "stopped");

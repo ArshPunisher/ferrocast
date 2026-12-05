@@ -302,7 +302,7 @@ fn usd_prices_default_to_13_and_129_and_never_touch_the_rupee_ones() {
     assert_eq!(db.list_price_in(Plan::Monthly, "EUR").unwrap().0, 0, "a currency Pro isn't sold in has no price");
     db.set_price_in(Plan::Monthly, "USD", 1_500, "o@x.co", 1).unwrap();
     assert_eq!(db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_500);
-    assert_eq!(db.list_price(Plan::Monthly).unwrap().0, 19_900, "the rupee price is untouched");
+    assert_eq!(db.list_price(Plan::Monthly).unwrap().0, 39_900, "the rupee price is untouched");
     assert_eq!(db.price_history().unwrap().len(), 0, "the rupee history lists rupee changes only");
     db.set_price(Plan::Monthly, 24_900, "o@x.co", 2).unwrap();
     assert_eq!(db.list_price_in(Plan::Monthly, "USD").unwrap().0, 1_500, "and the other way round");
@@ -319,13 +319,13 @@ fn a_sale_applies_in_the_currencies_it_names_and_a_code_in_all_of_them() {
     let now = now_ms();
     // A sale from before Paddle (INR only) leaves dollars alone.
     db.put_sale(&sale("sale_inr", &["INR"], 30)).unwrap();
-    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 13_900);
+    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 27_900);
     let usd = db.quote_in(Plan::Monthly, "USD", now, None).unwrap();
     assert_eq!((usd.amount, usd.list, usd.sale, usd.currency.as_str()), (1_300, 1_300, None, "USD"));
     // The same sale for both: 30% off US$13 = US$9.10, rounded down to whole dollars.
     db.put_sale(&sale("sale_inr", &["INR", "USD"], 30)).unwrap();
     assert_eq!(db.quote_in(Plan::Monthly, "USD", now, None).unwrap().amount, 900);
-    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 13_900);
+    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 27_900);
     assert_eq!(db.quote_in(Plan::Yearly, "USD", now, None).unwrap().amount, 12_900, "the yearly plan isn't on sale");
     // A code lower than the sale wins, in dollars too; a worse one doesn't.
     let better = db.quote_in(Plan::Monthly, "USD", now, Some(("HALF", 50))).unwrap();
@@ -339,7 +339,7 @@ fn a_sale_applies_in_the_currencies_it_names_and_a_code_in_all_of_them() {
     db.put_sale(&pricing::SaleRow { stopped_at: Some(now), ..sale("sale_inr", &["INR"], 30) }).unwrap();
     db.put_sale(&s).unwrap();
     assert_eq!(db.quote_in(Plan::Monthly, "USD", now, None).unwrap().amount, 700);
-    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 19_900, "a USD-only sale");
+    assert_eq!(db.quote_in(Plan::Monthly, "INR", now, None).unwrap().amount, 39_900, "a USD-only sale");
     // What the website reads.
     let p = pricing::public_prices_in(&db, now, "USD").unwrap();
     assert_eq!(p["prices"], json!({ "currency": "USD", "monthly": 700, "yearly": 12_900 }));
@@ -347,7 +347,7 @@ fn a_sale_applies_in_the_currencies_it_names_and_a_code_in_all_of_them() {
     assert_eq!(p["sale"]["was"], json!({ "monthly": 1_300 }));
     assert_eq!(p["sale"]["percent_off"], 46);
     let inr = pricing::public_prices(&db, now).unwrap();
-    assert_eq!(inr["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+    assert_eq!(inr["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
     assert_eq!(inr["sale"], Value::Null);
 }
 
@@ -368,8 +368,8 @@ fn rzp_cfg(rzp: &FakeRazorpay, open: bool) -> BillingConfig {
         key_secret: Some(KEY_SECRET.into()),
         webhook_secret: Some(RZP_SECRET.into()),
         email_key: Some(EMAIL_KEY.into()),
-        plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-        plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+        plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+        plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
         api_url: rzp.base.clone(),
         sales_open: open,
     }
@@ -564,13 +564,13 @@ async fn prices_keep_the_rupee_shape_and_add_each_gateways_catalogue() {
     let (s, v, h) = w.get("/v1/pro/prices", None, Some("US")).await;
     assert_eq!(s, 200);
     // Apps from before Paddle read these: rupees, never dollars shown as rupees.
-    assert_eq!(v["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+    assert_eq!(v["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
     assert_eq!(v["list_prices"]["currency"], "INR");
     assert_eq!(v["sale"], Value::Null);
     assert_eq!(v["country"], "US");
     assert_eq!(v["recommended_gateway"], "paddle");
     assert_eq!(v["gateways"]["razorpay"]["available"], true);
-    assert_eq!(v["gateways"]["razorpay"]["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+    assert_eq!(v["gateways"]["razorpay"]["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
     let p = &v["gateways"]["paddle"];
     assert_eq!(
         (p["available"].clone(), p["currency"].clone(), p["env"].clone()),
@@ -755,7 +755,7 @@ async fn a_discount_code_gets_a_price_of_its_own_and_its_use_is_held_until_aband
     // What redeeming shows: rupees as before, plus both currencies.
     let (s, v) = w.post("/v1/pro/redeem", Some(&a), Some(json!({ "code": "save20" }))).await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(v["prices"]["monthly"], json!({ "list": 19_900, "amount": 15_900, "code_applies": true }));
+    assert_eq!(v["prices"]["monthly"], json!({ "list": 39_900, "amount": 31_900, "code_applies": true }));
     assert_eq!(
         v["by_currency"]["USD"]["prices"]["monthly"],
         json!({ "list": 1_300, "amount": 1_000, "code_applies": true })

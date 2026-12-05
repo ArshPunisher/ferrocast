@@ -249,7 +249,7 @@ holds a use for two days, then gives it back).
 
 Four prices: INR (paise, Razorpay) first, then USD (cents, Paddle). `amount` is the list
 price (USD is before tax: Paddle adds the buyer's VAT or sales tax at checkout); `default:
-true` means never changed (the relay's built-in price: ₹199 / ₹1,999 and US$13 / US$129).
+true` means never changed (the relay's built-in price: ₹399 / ₹3,999 and US$13 / US$129).
 `gateway_ready`: the gateway has a plan or price for that amount (otherwise one is made at the
 next checkout). `gateways`: whether Razorpay (`INR`) and Paddle (`USD`) are set up on the relay
 at all (`deploy/paddle-keys.sh`); an off gateway still lets you save its prices. `sale_amount`:
@@ -368,7 +368,7 @@ Body (the Control Center's `SaleBody`):
   (paise), `prices_by_currency` has any currency's (`{"USD": {"pro_yearly": 9900}}`, cents,
   US$1..US$500; a currency the sale doesn't cover is 422 `unsupported_currency`). Hookline's
   `percent_off` + `periods` also work. At least one plan must be on sale (422 `nothing_on_sale`).
-- Percent prices round down to a whole rupee or dollar (₹199 − 30% = ₹139; US$13 − 30% = US$9).
+- Percent prices round down to a whole rupee or dollar (₹399 − 30% = ₹279; US$13 − 30% = US$9).
 - `starts_at` null = now; `ends_at` null = until stopped; `ends_at` must be after `starts_at`
   and in the future. `plans` (if sent) only `["pro"]`.
 - Two sales can't overlap in time: 409 `sale_overlap`.

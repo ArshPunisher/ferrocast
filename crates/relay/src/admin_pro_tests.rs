@@ -53,8 +53,8 @@ async fn start_with(open: bool, with_paddle: bool) -> T {
         key_secret: Some(KEY_SECRET.into()),
         webhook_secret: Some("whsec-test-0123456789abcdef".into()),
         email_key: Some(EMAIL_KEY.into()),
-        plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-        plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+        plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+        plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
         api_url: rzp.base.clone(),
         sales_open: open,
     };
@@ -259,7 +259,7 @@ async fn a_discount_code_makes_a_cheaper_plan_and_the_buyer_keeps_it() {
     let (s, v) = t.app("/v1/pro/redeem", &auth, json!({ "code": "save30" })).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["kind"], "discount");
-    assert_eq!(v["prices"]["monthly"], json!({ "list": 19_900, "amount": 13_900, "code_applies": true }));
+    assert_eq!(v["prices"]["monthly"], json!({ "list": 39_900, "amount": 27_900, "code_applies": true }));
     assert_eq!(v["prices"]["yearly"]["code_applies"], false);
     let (s, v) =
         t.app("/v1/pro/checkout", &auth, json!({ "plan": "yearly", "email": "a@b.co", "code": "SAVE30" })).await;
@@ -269,13 +269,13 @@ async fn a_discount_code_makes_a_cheaper_plan_and_the_buyer_keeps_it() {
     assert_eq!(s, 201, "{v}");
     assert_eq!(
         (v["amount"].as_i64(), v["list_amount"].as_i64(), v["code_applied"].as_bool()),
-        (Some(13_900), Some(19_900), Some(true))
+        (Some(27_900), Some(39_900), Some(true))
     );
     let sub = v["subscription_id"].as_str().unwrap().to_string();
-    assert_eq!(t.plan_amount(&sub), 13_900, "Razorpay bills the discounted plan on every renewal");
+    assert_eq!(t.plan_amount(&sub), 27_900, "Razorpay bills the discounted plan on every renewal");
     assert_eq!(t.rzp.count("POST", "/v1/plans"), 1, "the plan is reused");
     let subs = t.get("/subscriptions?status=created").await;
-    assert_eq!((subs[0]["amount"].as_i64(), subs[0]["code"].as_str()), (Some(13_900), Some("SAVE30")));
+    assert_eq!((subs[0]["amount"].as_i64(), subs[0]["code"].as_str()), (Some(27_900), Some("SAVE30")));
     // A grant code at checkout is pointed to redeem instead.
     t.write("POST", "/codes", json!({ "kind": "grant", "days": 3, "code": "FREEBIE" })).await;
     let (b2, _) = t.install().await;
@@ -290,16 +290,16 @@ async fn a_new_price_is_for_new_buyers_and_sales_lower_it_for_a_while() {
     let (a1, _) = t.install().await;
     let (_, v) = t.app("/v1/pro/checkout", &a1, json!({ "plan": "monthly", "email": "a@b.co" })).await;
     let old_sub = v["subscription_id"].as_str().unwrap().to_string();
-    assert_eq!(t.plan_amount(&old_sub), 19_900);
+    assert_eq!(t.plan_amount(&old_sub), 39_900);
     let (s, v) = t.write("PUT", "/prices/pro/monthly/INR", json!({ "amount": 24_900, "expected_amount": 10 })).await;
     assert_eq!((s, v["error"]["code"].as_str()), (409, Some("price_changed")));
     let (s, v) =
-        t.write("PUT", "/prices/pro/monthly/INR", json!({ "amount": 24_900, "expected_amount": 19_900 })).await;
+        t.write("PUT", "/prices/pro/monthly/INR", json!({ "amount": 24_900, "expected_amount": 39_900 })).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["gateway_ready"], true);
     assert_eq!(t.write("PUT", "/prices/pro/weekly/INR", json!({ "amount": 100 })).await.0, 404);
     assert_eq!(t.write("PUT", "/prices/pro/monthly/INR", json!({ "amount": 1_500_000 })).await.0, 422);
-    assert_eq!(t.plan_amount(&old_sub), 19_900, "the earlier buyer's plan is untouched");
+    assert_eq!(t.plan_amount(&old_sub), 39_900, "the earlier buyer's plan is untouched");
     let (a2, _) = t.install().await;
     let (_, v) = t.app("/v1/pro/checkout", &a2, json!({ "plan": "monthly", "email": "a@b.co" })).await;
     assert_eq!(v["amount"], 24_900);
@@ -364,7 +364,7 @@ async fn a_new_price_is_for_new_buyers_and_sales_lower_it_for_a_while() {
         assert_eq!(t.write("POST", "/sales", bad.clone()).await.0, 422, "{bad}");
     }
     let audit = t.get("/audit?limit=10").await;
-    assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "price.set" && a["detail"]["was"] == 19_900));
+    assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "price.set" && a["detail"]["was"] == 39_900));
 }
 
 #[tokio::test]
@@ -378,7 +378,7 @@ async fn payments_and_refunds_show_for_paid_subscribers() {
         .record_pro_charge(
             "evt_1",
             &sub,
-            Some(("pay_T1", 19_900)),
+            Some(("pay_T1", 39_900)),
             &crate::billing::store::Synced {
                 status: "active".into(),
                 current_end: Some(now_ms() + 86_400_000),
@@ -392,7 +392,7 @@ async fn payments_and_refunds_show_for_paid_subscribers() {
     assert_eq!((p["payments"][0]["refunded"].as_i64(), p["payments"][0]["email"].clone()), (Some(5_000), Value::Null));
     assert_eq!(
         p["totals"][0],
-        json!({ "currency": "INR", "payments": 1, "gross": 19_900, "tax": 0, "refunded": 5_000, "net": 14_900 })
+        json!({ "currency": "INR", "payments": 1, "gross": 39_900, "tax": 0, "refunded": 5_000, "net": 34_900 })
     );
     assert_eq!(t.get("/payments?refunded_only=true").await["payments"].as_array().unwrap().len(), 1);
     let d = t.get(&format!("/users/{sub}")).await;
@@ -468,8 +468,8 @@ async fn pricing_shows_both_currencies_and_a_usd_price_is_made_at_paddle_first()
         )
     };
     assert_eq!(rows.len(), 4);
-    assert_eq!(row(0), ("monthly", "INR", "razorpay", 19_900, true));
-    assert_eq!(row(1), ("yearly", "INR", "razorpay", 199_900, true));
+    assert_eq!(row(0), ("monthly", "INR", "razorpay", 39_900, true));
+    assert_eq!(row(1), ("yearly", "INR", "razorpay", 399_900, true));
     assert_eq!(row(2), ("monthly", "USD", "paddle", 1_300, true), "US$13 a month, the configured Paddle price");
     assert_eq!(row(3), ("yearly", "USD", "paddle", 12_900, true), "US$129 a year");
 
@@ -487,7 +487,7 @@ async fn pricing_shows_both_currencies_and_a_usd_price_is_made_at_paddle_first()
     assert!(t.st.db.paddle_price(Plan::Monthly, "USD", 1_500).unwrap().is_some());
     let p = t.get("/pricing").await;
     assert_eq!((p["prices"][2]["amount"].as_i64(), p["prices"][2]["default"].as_bool()), (Some(1_500), Some(false)));
-    assert_eq!(p["prices"][0]["amount"], 19_900, "INR is untouched");
+    assert_eq!(p["prices"][0]["amount"], 39_900, "INR is untouched");
     assert_eq!(p["history"][0]["currency"], "USD", "history has the real currency");
     assert_eq!(p["history"][0]["amount"], 1_500);
     // The same amount again: nothing changes, nothing is made.
@@ -541,18 +541,18 @@ async fn a_sale_in_both_currencies_makes_razorpay_plans_and_paddle_prices() {
     let (s, v) = t.write("POST", "/sales", sale.clone()).await;
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["currencies"], json!(["INR", "USD"]));
-    assert_eq!(v["amounts"], json!({ "pro_monthly": 13_900 }), "INR as before Paddle");
+    assert_eq!(v["amounts"], json!({ "pro_monthly": 27_900 }), "INR as before Paddle");
     // US$13 less 30% rounds down to US$9; the yearly set price wins over a percent.
     assert_eq!(v["amounts_by_currency"]["USD"], json!({ "pro_monthly": 900, "pro_yearly": 9_900 }));
     assert_eq!(v["prices_by_currency"], json!({ "USD": { "pro_yearly": 9_900 } }));
     assert_eq!(t.paddle().count("POST", "/prices"), made + 2, "both sale prices made at Paddle");
     assert!(t.st.db.paddle_price(Plan::Monthly, "USD", 900).unwrap().is_some());
     assert!(t.st.db.paddle_price(Plan::Yearly, "USD", 9_900).unwrap().is_some());
-    assert!(t.st.db.rzp_plan(Plan::Monthly, 13_900).unwrap().is_some(), "and the INR plan at Razorpay");
+    assert!(t.st.db.rzp_plan(Plan::Monthly, 27_900).unwrap().is_some(), "and the INR plan at Razorpay");
     let p = t.get("/pricing").await;
     assert_eq!(p["sales"][0]["amounts_by_currency"]["USD"]["pro_monthly"], 900);
     let sale_amounts: Vec<Value> = p["prices"].as_array().unwrap().iter().map(|r| r["sale_amount"].clone()).collect();
-    assert_eq!(sale_amounts, vec![json!(13_900), Value::Null, json!(900), json!(9_900)]);
+    assert_eq!(sale_amounts, vec![json!(27_900), Value::Null, json!(900), json!(9_900)]);
     let id = v["id"].as_str().unwrap().to_string();
 
     // Updating without `currencies` keeps them; the sale can be narrowed to one.
@@ -617,7 +617,7 @@ async fn a_discount_code_makes_paddle_prices_too() {
     assert_eq!(t.paddle().count("POST", "/prices"), made + 2);
     assert!(t.st.db.paddle_price(Plan::Monthly, "USD", 900).unwrap().is_some());
     assert!(t.st.db.paddle_price(Plan::Yearly, "USD", 9_000).unwrap().is_some());
-    assert!(t.st.db.rzp_plan(Plan::Monthly, 13_900).unwrap().is_some());
+    assert!(t.st.db.rzp_plan(Plan::Monthly, 27_900).unwrap().is_some());
     // Paddle failing: the code isn't saved.
     t.paddle().fail_under("/prices", Some(500));
     let (s, v) = t.write("POST", "/codes", json!({ "kind": "discount", "percent_off": 25, "code": "SAVE25" })).await;
@@ -649,7 +649,7 @@ fn seed_paddle(t: &T, now: i64) {
         .unwrap();
     }
     for (id, sub, amount, gateway, currency, tax) in [
-        ("pay_rzp", "sub_rzp", 19_900, "razorpay", "INR", 0),
+        ("pay_rzp", "sub_rzp", 39_900, "razorpay", "INR", 0),
         ("txn_01yearly", "sub_01paddleyearly", 15_222, "paddle", "USD", 2_322),
         ("txn_01pastdue", "sub_01paddlepastdue", 1_300, "paddle", "USD", 0),
     ] {
@@ -719,7 +719,7 @@ async fn users_subscriptions_and_payments_say_which_gateway_and_currency() {
     assert_eq!(
         p["totals"],
         json!([
-            { "currency": "INR", "payments": 1, "gross": 19_900, "tax": 0, "refunded": 0, "net": 19_900 },
+            { "currency": "INR", "payments": 1, "gross": 39_900, "tax": 0, "refunded": 0, "net": 39_900 },
             { "currency": "USD", "payments": 2, "gross": 16_522, "tax": 2_322, "refunded": 5_000, "net": 11_522 },
         ]),
         "rupees and dollars are never added together"

@@ -43,8 +43,8 @@ impl Plan {
     /// source of amounts charged; the website's PRO prices must match these.
     pub fn amount_paise(self) -> i64 {
         match self {
-            Plan::Monthly => 19_900, // ₹199
-            Plan::Yearly => 199_900, // ₹1,999
+            Plan::Monthly => 39_900, // ₹399
+            Plan::Yearly => 399_900, // ₹3,999
         }
     }
 

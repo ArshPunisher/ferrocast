@@ -73,8 +73,8 @@ ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/razorpay-keys.sh'
 ```
 
 It asks for the Key ID and the Key Secret (hidden), checks Razorpay accepts them, backs up
-`relay.env` to `state/env-backup-…`, saves the keys, creates the two plans (₹199/month,
-₹1,999/year) once per mode, makes a webhook secret, restarts the relay, and prints what to add
+`relay.env` to `state/env-backup-…`, saves the keys, creates the two plans (₹399/month,
+₹3,999/year) once per mode, makes a webhook secret, restarts the relay, and prints what to add
 in Razorpay → Webhooks: URL `https://ferrocast-relay.clearcraftlabs.com/billing/razorpay/webhook`,
 the secret, and the `subscription.*` and `refund.*` events. Start with test-mode keys
 (`rzp_test_…`); run it again with live keys later (new plans and a new webhook in live mode).

@@ -152,10 +152,10 @@ async fn too_many_requests_get_429_with_retry_after() {
 #[test]
 fn mrr_counts_a_twelfth_of_yearly() {
     assert_eq!(mrr_paise(0, 0), 0);
-    assert_eq!(mrr_paise(1, 0), 19_900);
-    assert_eq!(mrr_paise(0, 1), 16_658); // ₹1,999 / 12 = ₹166.58
-    assert_eq!(mrr_paise(0, 12), 199_900);
-    assert_eq!(mrr_paise(3, 2), 3 * 19_900 + 33_317);
+    assert_eq!(mrr_paise(1, 0), 39_900);
+    assert_eq!(mrr_paise(0, 1), 33_325); // ₹3,999 / 12 = ₹333.25
+    assert_eq!(mrr_paise(0, 12), 399_900);
+    assert_eq!(mrr_paise(3, 2), 3 * 39_900 + 66_650);
     // Paddle's subscribers, in US cents.
     assert_eq!(mrr_cents(0, 0), 0);
     assert_eq!(mrr_cents(1, 0), 1_300);
@@ -227,7 +227,7 @@ fn seed(db: &Db) -> i64 {
         .unwrap();
         if let Some(at) = paid {
             c.execute(
-                "INSERT INTO pro_payments(payment_id, sub_id, amount, at) VALUES (?1, ?2, 19900, ?3)",
+                "INSERT INTO pro_payments(payment_id, sub_id, amount, at) VALUES (?1, ?2, 39900, ?3)",
                 params![format!("pay_{id}"), id, at],
             )
             .unwrap();
@@ -291,7 +291,7 @@ async fn counts_add_up() {
     assert_eq!(pro["yearly"], 1);
     assert_eq!(pro["other"], 0);
     assert_eq!(pro["cancelling"], 1);
-    assert_eq!(pro["mrr_paise"], 19_900 + 16_658);
+    assert_eq!(pro["mrr_paise"], 39_900 + 33_325);
     assert_eq!(pro["new_this_month"], 1, "only the first charge this month counts as new");
     assert_eq!(pro["ended_this_month"], 1);
     assert_eq!(pro["installs"], 2);
@@ -338,8 +338,8 @@ async fn paddle_subscribers_count_in_dollars_beside_the_rupee_ones() {
     let pro = &v["pro"];
     assert_eq!((pro["active"].as_i64(), pro["monthly"].as_i64(), pro["yearly"].as_i64()), (Some(5), Some(2), Some(3)));
     // `mrr_paise` stays rupees only: dollars never inflate it.
-    assert_eq!(pro["mrr_paise"], 19_900 + 16_658);
-    assert_eq!(pro["mrr_by_currency"]["INR"], 19_900 + 16_658);
+    assert_eq!(pro["mrr_paise"], 39_900 + 33_325);
+    assert_eq!(pro["mrr_by_currency"]["INR"], 39_900 + 33_325);
     assert_eq!(pro["mrr_by_currency"]["USD"], mrr_cents(1, 2));
     assert_eq!(pro["mrr_by_currency"]["USD"], 1_300 + 2_150);
     assert_eq!(pro["by_gateway"]["razorpay"], serde_json::json!({ "active": 2, "monthly": 1, "yearly": 1 }));

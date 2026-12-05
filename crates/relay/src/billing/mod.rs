@@ -819,11 +819,18 @@ fn checkout_url_ok(u: &str) -> bool {
     })
 }
 
-/// The Razorpay plan that charges `amount` for `plan`: the configured one for the default
-/// price, else one the relay made before, else a new one (Razorpay's Plans API, free).
+/// The Razorpay plan that charges `amount` for `plan`: the configured one when it really is
+/// that price, else one the relay made before, else a new one (Razorpay's Plans API, free).
+///
+/// The configured plan (`RAZORPAY_PLAN_*`, made by razorpay-keys.sh) may be an older price
+/// than the built-in default (a server set up when Pro cost ₹199 still has ₹199 plans), so
+/// it is only used after Razorpay confirms its amount; an older one is skipped, never
+/// charged. A configured plan that is wrong in another way (currency, period) is still
+/// refused as `billing_misconfigured`.
 pub(crate) async fn plan_for(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64) -> Result<String, ApiError> {
     if amount == plan.amount_paise()
         && let Some(id) = st.billing_cfg.plan_id(plan)
+        && configured_plan_is(st, rzp, plan, amount, id).await?
     {
         return Ok(id.to_string());
     }
@@ -853,6 +860,51 @@ pub(crate) async fn plan_for(st: &AppState, rzp: &Razorpay, plan: Plan, amount: 
     Ok(st.db.rzp_plan(plan, amount).map_err(ApiError::db)?.unwrap_or_else(|| id.to_string()))
 }
 
+fn misconfigured(plan: Plan, id: &str) -> ApiError {
+    tracing::error!(plan = plan.key(), %id, "the configured Razorpay plan doesn't match Pro's price; checkout refused");
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "billing_misconfigured",
+        "Pro checkout is switched off while we fix a setting.",
+    )
+    .hint("Nothing was charged. Try again later.")
+}
+
+/// Whether Razorpay's plan `v` is INR, the right period and one cycle at a time (what the
+/// relay needs of any plan), whatever its amount.
+fn plan_shape_ok(v: &Value, plan: Plan) -> bool {
+    v.pointer("/item/currency").and_then(Value::as_str) == Some("INR")
+        && v["period"].as_str() == Some(plan.period())
+        && v["interval"].as_i64() == Some(1)
+}
+
+/// The configured plan `id` charges exactly `amount`. `Ok(false)`: it is a valid plan for an
+/// older price (so the caller uses another); `Err`: it is wrong in some other way. Checked
+/// once per plan id and remembered (a Razorpay plan never changes).
+async fn configured_plan_is(
+    st: &AppState,
+    rzp: &Razorpay,
+    plan: Plan,
+    amount: i64,
+    id: &str,
+) -> Result<bool, ApiError> {
+    let known = st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).get(id).copied();
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let v = rzp.fetch_plan(id).await.map_err(|e| upstream(&e))?;
+    if !plan_shape_ok(&v, plan) {
+        return Err(misconfigured(plan, id));
+    }
+    let same = v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
+        && amount < access::MANDATE_NO_OTP_LIMIT_PAISE;
+    if !same {
+        tracing::warn!(plan = plan.key(), %id, "the configured Razorpay plan is an older price; the relay makes its own plan for today's price");
+    }
+    st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), same);
+    Ok(same)
+}
+
 /// The Razorpay plan must be the price the relay means to charge: same amount, INR, the
 /// right period, one cycle at a time. Checked once per plan id.
 async fn check_plan(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64, id: &str) -> Result<(), ApiError> {
@@ -860,19 +912,11 @@ async fn check_plan(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64, id: 
         return Ok(());
     }
     let v = rzp.fetch_plan(id).await.map_err(|e| upstream(&e))?;
-    let ok = v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
-        && v.pointer("/item/currency").and_then(Value::as_str) == Some("INR")
-        && v["period"].as_str() == Some(plan.period())
-        && v["interval"].as_i64() == Some(1)
+    let ok = plan_shape_ok(&v, plan)
+        && v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
         && amount < access::MANDATE_NO_OTP_LIMIT_PAISE;
     if !ok {
-        tracing::error!(plan = plan.key(), %id, "the configured Razorpay plan doesn't match Pro's price; checkout refused");
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "billing_misconfigured",
-            "Pro checkout is switched off while we fix a setting.",
-        )
-        .hint("Nothing was charged. Try again later."));
+        return Err(misconfigured(plan, id));
     }
     st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), true);
     Ok(())
