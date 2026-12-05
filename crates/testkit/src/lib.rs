@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod obs;
+pub mod paddle;
 pub mod razorpay;
 pub mod rtmp;
 pub mod streamelements;
