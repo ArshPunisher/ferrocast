@@ -485,20 +485,30 @@ GET `/api/v1/tips` → `TipSettings` (never secrets). PUT with the same fields; 
 Errors: 400 `invalid` (handle 3–30 of `a-z 0-9 - _`, reserved words, links must be https on the provider's own domains, Stripe secrets start `whsec_`, `page_id` must be a `plink_` id), 409 `conflict` (name taken), 429 `rate_limited` (three name changes a day), 422 `unavailable` (no relay in this build or the relay can't be reached).
 
 ### Ferrocast Pro
-Pro is billed through the relay (Razorpay Subscriptions, INR); nothing the free app does needs it (R-05). The engine asks the relay with this install's identity and remembers the last answer: it is reused for 10 minutes, and when the relay can't be reached a status the relay confirmed keeps counting for 7 days (`offline_grace_days`), never past `access_until`. Pro is **not on sale** until the relay's `PRO_SALES_OPEN` is switched on (after version 1).
+Pro is billed through the relay: Razorpay Subscriptions in INR for India, Paddle Billing in USD everywhere else (the relay recommends one by country, and the app may offer the other); nothing the free app does needs it (R-05). The engine asks the relay with this install's identity and remembers the last answer: it is reused for 10 minutes, and when the relay can't be reached a status the relay confirmed keeps counting for 7 days (`offline_grace_days`), never past `access_until`. Pro is **not on sale** until the relay's `PRO_SALES_OPEN` is switched on (after version 1).
 
 ```ts
 type ProView = {
   active: boolean            // Pro right now, offline grace included: use this
   pro: boolean               // what the relay last said
-  status: "none" | "created" | "authenticated" | "active" | "pending" | "halted" | "paused" | "cancelled" | "completed" | "expired"
+  status: "none" | "created" | "authenticated" | "active" | "pending" | "halted" | "past_due" | "paused" | "cancelled" | "completed" | "expired"   // past_due: Paddle is retrying the card (3-day grace, then Pro stops)
   plan: "monthly" | "yearly" | null
   subscription_id: string | null       // sub_…, also in Razorpay's emails (for Restore)
   current_end: number | null           // end of the paid period (ms)
   access_until: number | null          // when Pro stops (period + 3-day grace for a late renewal; no grace once cancelled)
   cancel_at_period_end: boolean; refunded: boolean; installs: number /* of 3 */
   sales_open: boolean
-  prices: { currency: "INR"; monthly: 19900; yearly: 199900 } | null   // paise
+  prices: { currency: "INR"; monthly: 39900; yearly: 399900 } | null   // paise; always INR, so older apps never show "$13" as "₹13". Newer apps read gateways[…].
+  list_prices: { currency: "INR"; monthly: number; yearly: number } | null   // without a sale
+  sale: { name, headline, ends_at, was: { monthly?, yearly? }, … } | null    // the live sale, INR
+  gateway: "razorpay" | "paddle" | "comp" | null   // who bills this subscription; null without one
+  currency: "INR" | "USD" | null                    // what this subscription is billed in
+  country: string | null                            // two letters, from the visitor's request; used only to suggest a gateway, never stored
+  recommended_gateway: "razorpay" | "paddle" | null // offer this one first (India: Razorpay; elsewhere: Paddle)
+  gateways: {                                       // null from an older relay; each is {available, currency, prices, list_prices, sale}
+    razorpay?: { available: boolean; currency: "INR"; prices: { monthly: number; yearly: number } | null; list_prices; sale }
+    paddle?:   { available: boolean; currency: "USD"; env: "sandbox" | "live"; client_token: string; prices: { monthly: 1300; yearly: 12900 } | null /* cents */; list_prices; sale }
+  } | null
   checked_at: number                   // when the relay said this (ms; 0 = never)
   stale: boolean                       // the relay couldn't be reached; this is the remembered answer
   offline_grace_days: 7
@@ -515,9 +525,9 @@ Show a Pro feature's panel only when `features.<name>` is true and `active || sa
 | Method | Path | Body → Response |
 |---|---|---|
 | GET | `/api/v1/pro` | → `ProView` (never an error: no relay answer at all is `status: "none"`, `stale: true`, with a `warning`) |
-| POST | `/api/v1/pro/refresh` | → `ProView`, asking the relay and Razorpay now (e.g. after paying) |
-| POST | `/api/v1/pro/checkout` | `{ plan: "monthly" \| "yearly", email }` → 201 `{ checkout_url, subscription_id, plan, amount, currency }`. Open `checkout_url` (Razorpay's hosted page) in the browser, then POST `/pro/refresh`. |
-| POST | `/api/v1/pro/manage` | → 201 `{ url, expires_at }`: the relay's manage page (status, stop renewing), valid 30 minutes. Open it in the browser. |
+| POST | `/api/v1/pro/refresh` | → `ProView`, asking the relay and the payment gateway now (e.g. after paying) |
+| POST | `/api/v1/pro/checkout` | `{ plan: "monthly" \| "yearly", email, code?, gateway?: "razorpay" \| "paddle" }` → 201 `{ checkout_url, subscription_id, plan, amount, list_amount, currency, gateway, code_applied }`. `gateway` is optional: left out, the relay uses Razorpay (every older app). Any other value is 422 `invalid_gateway`. Open `checkout_url` (Razorpay's hosted page, or Ferrocast's own `/checkout/` page for Paddle) in the browser, then POST `/pro/refresh`. |
+| POST | `/api/v1/pro/manage` | → 201 `{ url, gateway, urls, expires_at }`: Razorpay: the relay's manage page (status, stop renewing), valid 30 minutes. Paddle: the customer portal (`urls` has `overview`, `cancel`, `update_payment_method` when Paddle gave them; `expires_at` is null). Only https links are passed on. Open `url` in the browser. |
 | POST | `/api/v1/pro/cancel` | → `ProView`: stops renewing; Pro lasts until `current_end` |
 | POST | `/api/v1/pro/restore` | `{ subscription_id, email }` → `ProView`: moves Pro onto this install (new PC, reinstall). At most 3 installs share one subscription; the oldest drops off. |
 | GET | `/api/v1/pro/history` | `?from&to&platform` (ms; `twitch` \| `youtube` \| `kick`) → the relay's `{ from, to, streams, truncated, weekly, plan, keep_days, earliest, limited }` (§9.1). Free with a signed-in account (30 days), Pro a year. 400 for a bad `from`/`to`/`platform`, then the relay's errors (403 `account_required` when this PC has neither) |
@@ -527,7 +537,7 @@ Show a Pro feature's panel only when `features.<name>` is true and `active || sa
 | GET, PUT, DELETE | `/api/v1/pro/tips/domain` | The tip page's own address: its status and DNS records (CNAME + TXT proof), add `{ hostname }` (201; 200 for the same one), remove (§9.2) |
 | GET, POST, … | `/api/v1/pro/backups…` | Cloud backups: list, back up now, recovery key, passphrase, restore, delete (§9.3) |
 
-Errors pass the relay's code, message and hint through: 409 `pro_not_on_sale` (hint: launches after version 1), 409 `already_pro`, 409 `already_cancelled`, 409 `not_cancellable`, 404 `no_subscription`, 404 `not_found` (restore: id and email don't match, always the same answer), 422 `invalid_plan` / `invalid_email` / `invalid_subscription`, 429 `rate_limited`, 502 `razorpay_unavailable`, 503 `billing_unavailable` (no keys on the relay yet) / `billing_misconfigured`, 503 `relay_unrecognised` (the relay forgot this install; it re-registers by itself), 502 `relay_unreachable`. Pro feature calls (§9) also pass through 402 `pro_required`, 413 `too_large`, 415 `unsupported_type`, 429 with the relay's `Retry-After`, 503 `vault_unavailable` / `storage_unavailable`. 400 for a body that isn't JSON or misses a field, 415 without `Content-Type: application/json`.
+Errors pass the relay's code, message and hint through: 409 `pro_not_on_sale` (hint: launches after version 1), 409 `already_pro`, 409 `already_cancelled`, 409 `not_cancellable`, 404 `no_subscription`, 404 `not_found` (restore: id and email don't match, always the same answer), 422 `invalid_plan` / `invalid_email` / `invalid_subscription`, 429 `rate_limited`, 502 `razorpay_unavailable` / `paddle_unavailable`, 422 `invalid_gateway`, 503 `billing_unavailable` (no keys on the relay yet) / `billing_misconfigured`, 503 `relay_unrecognised` (the relay forgot this install; it re-registers by itself), 502 `relay_unreachable`. Pro feature calls (§9) also pass through 402 `pro_required`, 413 `too_large`, 415 `unsupported_type`, 429 with the relay's `Retry-After`, 503 `vault_unavailable` / `storage_unavailable`. 400 for a body that isn't JSON or misses a field, 415 without `Content-Type: application/json`.
 
 ### Smart features (Pro, 1.4)
 Smart moderation, smart replies and the written stream recap (`crates/engine/src/smart.rs`; the relay side is §9.10). The dashboard never calls them "AI": they're *smart moderation*, *smart replies* and the *stream recap*. They run only with Pro and `features.smart` (the relay has a free-tier model set up); otherwise nothing leaves the PC and the switches say why.

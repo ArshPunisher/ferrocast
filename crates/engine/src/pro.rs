@@ -54,7 +54,8 @@ pub struct ProQuota {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProStatus {
     pub pro: bool,
-    /// `none`, or Razorpay's subscription status (`active`, `pending`, `halted`, …).
+    /// `none`, or the gateway's subscription status (`active`, `pending`, `halted`,
+    /// `past_due`, `paused`, `cancelled`, …).
     pub status: String,
     pub plan: Option<String>,
     pub subscription_id: Option<String>,
@@ -84,6 +85,25 @@ pub struct ProStatus {
     /// By counter name (`tts_chars`, …); empty without a subscription.
     #[serde(default)]
     pub quotas: std::collections::BTreeMap<String, ProQuota>,
+    /// Who bills this subscription: `razorpay`, `paddle` or `comp`. Absent from an older relay
+    /// and without a subscription.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// The currency this subscription is billed in (`INR`, `USD`).
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// The visitor's country as the relay guessed it (two letters), only for picking a
+    /// gateway; never stored by the relay.
+    #[serde(default)]
+    pub country: Option<String>,
+    /// The gateway to offer first: `razorpay` (India) or `paddle` (everywhere else).
+    #[serde(default)]
+    pub recommended_gateway: Option<String>,
+    /// What each gateway offers: `{razorpay: {available, currency, prices, list_prices, sale},
+    /// paddle: {…, env, client_token}}`. Kept as the relay sent it. The top-level `prices`,
+    /// `list_prices` and `sale` stay in INR, for older readers.
+    #[serde(default)]
+    pub gateways: Option<Value>,
 }
 
 impl ProStatus {
@@ -105,6 +125,11 @@ impl ProStatus {
             checked_at: 0,
             features: ProFeatures::default(),
             quotas: Default::default(),
+            gateway: None,
+            currency: None,
+            country: None,
+            recommended_gateway: None,
+            gateways: None,
         }
     }
 }
@@ -163,6 +188,9 @@ fn code(c: &str) -> &'static str {
         "not_found",
         "rate_limited",
         "razorpay_unavailable",
+        "paddle_unavailable",
+        "invalid_gateway",
+        "gateway_unavailable",
         "billing_unavailable",
         "billing_misconfigured",
         "bad_json",
@@ -530,11 +558,22 @@ impl Engine {
         serde_json::from_slice(&bytes).map(Some).map_err(|_| unreachable("it sent an answer Ferrocast can't read"))
     }
 
-    /// Starts checkout: the link to Razorpay's page, to open in the browser.
-    pub async fn pro_checkout(&self, plan: &str, email: &str, code: Option<&str>) -> Result<Value, EngineError> {
+    /// Starts checkout: the link to the payment page (Razorpay's, or Ferrocast's own checkout
+    /// page for Paddle), to open in the browser. `gateway` is `razorpay` or `paddle`; left out,
+    /// the relay uses Razorpay (what every older app did).
+    pub async fn pro_checkout(
+        &self,
+        plan: &str,
+        email: &str,
+        code: Option<&str>,
+        gateway: Option<&str>,
+    ) -> Result<Value, EngineError> {
         let mut body = json!({ "plan": plan, "email": email });
         if let Some(c) = code.map(str::trim).filter(|c| !c.is_empty()) {
             body["code"] = json!(c);
+        }
+        if let Some(g) = gateway.map(str::trim).filter(|g| !g.is_empty()) {
+            body["gateway"] = json!(g);
         }
         let v = self.pro_call(reqwest::Method::POST, "/v1/pro/checkout", Some(body)).await?;
         // Signed in: the relay attached the subscription to the account (its install link).
@@ -545,6 +584,7 @@ impl Engine {
         }
         Ok(json!({ "checkout_url": url, "subscription_id": v["subscription_id"], "plan": v["plan"],
                    "amount": v["amount"], "list_amount": v["list_amount"], "currency": v["currency"],
+                   "gateway": v["gateway"],
                    "code_applied": v["code_applied"].as_bool().unwrap_or(false) }))
     }
 
@@ -565,10 +605,20 @@ impl Engine {
         Ok(json!({ "kind": "grant", "status": view, "redeemed": redeemed }))
     }
 
-    /// A short-lived link to the relay's manage page (status, stop renewing).
+    /// A link to manage billing: the relay's manage page for Razorpay (short-lived), or Paddle's
+    /// customer portal (`urls` has its overview, cancel and update-card pages when it sent them).
     pub async fn pro_manage_link(&self) -> Result<Value, EngineError> {
         let v = self.pro_call(reqwest::Method::POST, "/v1/pro/manage-link", None).await?;
-        Ok(json!({ "url": v["url"], "expires_at": v["expires_at"] }))
+        let https = |u: &Value| u.as_str().is_some_and(|u| u.starts_with("https://"));
+        let mut urls = serde_json::Map::new();
+        if let Some(o) = v["urls"].as_object() {
+            for (k, u) in o {
+                if https(u) {
+                    urls.insert(k.clone(), u.clone());
+                }
+            }
+        }
+        Ok(json!({ "url": v["url"], "gateway": v["gateway"], "urls": urls, "expires_at": v["expires_at"] }))
     }
 
     /// Stops renewing; Pro lasts until the end of the paid period.
@@ -624,6 +674,34 @@ mod tests {
         assert!(s.pro && !s.sales_open && s.checked_at == 0);
         assert_eq!(s.features, ProFeatures::default(), "no features field: none");
         assert!(s.quotas.is_empty());
+    }
+
+    #[test]
+    fn the_gateway_fields_read_and_an_old_answer_has_none() {
+        let old = json!({ "pro": false, "status": "none", "prices": { "currency": "INR", "monthly": 39900 } });
+        let s: ProStatus = serde_json::from_value(old).unwrap();
+        assert_eq!((s.gateway, s.recommended_gateway, s.gateways), (None, None, None));
+        assert_eq!(s.prices.unwrap()["currency"], "INR", "the top-level prices stay INR");
+        let new = json!({ "pro": true, "status": "past_due", "plan": "yearly", "subscription_id": "sub_01h",
+                          "current_end": 5, "access_until": 6, "gateway": "paddle", "currency": "USD",
+                          "country": "US", "recommended_gateway": "paddle",
+                          "prices": { "currency": "INR", "monthly": 39900, "yearly": 399900 },
+                          "gateways": { "razorpay": { "available": true, "currency": "INR" },
+                                        "paddle": { "available": true, "currency": "USD", "env": "sandbox",
+                                                    "prices": { "monthly": 1300, "yearly": 12900 } } } });
+        let s: ProStatus = serde_json::from_value(new).unwrap();
+        assert_eq!(s.status, "past_due");
+        assert_eq!((s.gateway.as_deref(), s.currency.as_deref()), (Some("paddle"), Some("USD")));
+        assert_eq!(s.recommended_gateway.as_deref(), Some("paddle"));
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["gateways"]["paddle"]["prices"]["yearly"], 12900, "kept as the relay sent it");
+        assert_eq!(out["prices"]["monthly"], 39900);
+    }
+
+    #[test]
+    fn paddle_codes_pass_through() {
+        assert_eq!(code("paddle_unavailable"), "paddle_unavailable");
+        assert_eq!(code("invalid_gateway"), "invalid_gateway");
     }
 
     #[test]

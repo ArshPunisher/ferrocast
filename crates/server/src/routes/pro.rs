@@ -17,7 +17,7 @@ pub async fn status(State(app): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(app.engine.pro_status(false).await).unwrap_or(Value::Null))
 }
 
-/// `POST /pro/refresh`: ask the relay (and Razorpay) now, e.g. after paying.
+/// `POST /pro/refresh`: ask the relay (and the payment gateway) now, e.g. after paying.
 pub async fn refresh(State(app): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(app.engine.pro_status(true).await).unwrap_or(Value::Null))
 }
@@ -31,9 +31,12 @@ pub struct Checkout {
     /// A discount code (optional).
     #[serde(default)]
     code: Option<String>,
+    /// `razorpay` or `paddle` (optional; the relay picks Razorpay when it is left out).
+    #[serde(default)]
+    gateway: Option<String>,
 }
 
-/// `POST /pro/checkout {plan, email}` → 201 `{checkout_url, …}` to open in the browser.
+/// `POST /pro/checkout {plan, email, code?, gateway?}` → 201 `{checkout_url, …}` to open in the browser.
 pub async fn checkout(State(app): State<AppState>, Body(b): Body<Checkout>) -> ApiResult<(StatusCode, Json<Value>)> {
     if !matches!(b.plan.as_str(), "monthly" | "yearly") {
         return Err(ApiError::new(
@@ -52,17 +55,25 @@ pub async fn checkout(State(app): State<AppState>, Body(b): Body<Checkout>) -> A
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_email",
-            "Add the email for Razorpay's receipts.",
+            "Add the email for your receipts.",
+        ));
+    }
+    if b.gateway.as_deref().is_some_and(|g| !matches!(g, "razorpay" | "paddle")) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_gateway",
+            "Pick Razorpay (India, in rupees) or Paddle (everywhere else, in US dollars).",
         ));
     }
     if b.code.as_ref().is_some_and(|c| c.len() > 64) {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_code", "That code is too long."));
     }
-    let v = app.engine.pro_checkout(&b.plan, &b.email, b.code.as_deref()).await?;
+    let v = app.engine.pro_checkout(&b.plan, &b.email, b.code.as_deref(), b.gateway.as_deref()).await?;
     Ok((StatusCode::CREATED, Json(v)))
 }
 
-/// `POST /pro/manage` → 201 `{url, expires_at}`: the relay's manage page, valid 30 minutes.
+/// `POST /pro/manage` → 201 `{url, gateway, urls, expires_at}`: the relay's manage page for
+/// Razorpay (valid 30 minutes), or Paddle's customer portal.
 pub async fn manage(State(app): State<AppState>) -> ApiResult<(StatusCode, Json<Value>)> {
     Ok((StatusCode::CREATED, Json(app.engine.pro_manage_link().await?)))
 }
@@ -389,6 +400,21 @@ mod tests {
         assert_eq!((v["active"].as_bool(), v["cancel_at_period_end"].as_bool()), (Some(true), Some(true)));
         let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
         assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (409, Some("already_cancelled")));
+    }
+
+    #[tokio::test]
+    async fn checkout_takes_an_optional_gateway_and_older_apps_without_one_still_work() {
+        let w = world(true, true).await;
+        let body = json!({ "plan": "monthly", "email": "a@b.co", "gateway": "stripe" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (422, Some("invalid_gateway")), "{v}");
+        assert!(v["error"]["hint"].is_string() || v["error"]["message"].is_string());
+        // Named Razorpay: the same as leaving it out.
+        let body = json!({ "plan": "yearly", "email": "a@b.co", "gateway": "razorpay" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(s, 201, "{v}");
+        assert!(v["checkout_url"].as_str().unwrap().starts_with("https://rzp.io/"));
+        assert_eq!(v["currency"], "INR", "the INR answer old dashboards expect");
     }
 
     #[tokio::test]
