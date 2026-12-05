@@ -1478,4 +1478,6 @@ async fn manage_sub(st: &AppState, token: &str) -> Result<SubRow, Box<Response>>
 }
 
 #[cfg(test)]
+mod paddle_tests;
+#[cfg(test)]
 mod tests;

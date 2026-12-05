@@ -290,4 +290,81 @@ mod tests {
         assert_eq!(version(&c).unwrap(), 0);
         c.execute("CREATE TABLE b (x INTEGER)", params![]).unwrap();
     }
+
+    /// Migration 19 on a database that is really at version 18: Razorpay rows stay Razorpay's,
+    /// test grants become `comp`, prices and sales keep their rupee meaning, nothing is lost.
+    #[test]
+    fn paddle_migration_keeps_razorpay_rows_and_marks_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            // Apply migrations 1..=18 exactly as an older relay did.
+            for m in MIGRATIONS.iter().filter(|m| m.version <= 18) {
+                let tx = c.transaction().unwrap();
+                for sql in m.sql {
+                    tx.execute_batch(sql).unwrap();
+                }
+                tx.pragma_update(None, "user_version", m.version).unwrap();
+                tx.commit().unwrap();
+            }
+            assert_eq!(version(&c).unwrap(), 18);
+            c.execute("INSERT INTO installs(id, secret_hash, created_at, last_seen) VALUES ('i1', 'h', 1, 2)", [])
+                .unwrap();
+            for (id, status) in [("sub_rzp1", "active"), ("comp_abc", "active")] {
+                c.execute(
+                    "INSERT INTO pro_subs(id, plan, email_hash, status, created_at, synced_at) VALUES (?1, 'monthly', 'e', ?2, 1, 1)",
+                    params![id, status],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO pro_payments(payment_id, sub_id, amount, at) VALUES ('pay_1', 'sub_rzp1', 19900, 5)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO pro_prices(id, period, amount, created_by, created_at) VALUES ('p1', 'monthly', 24900, 'o', 3)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO pro_sub_prices(sub_id, period, amount, list_amount, plan_id, at) VALUES ('sub_rzp1', 'monthly', 19900, 19900, 'plan_x', 4)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version(&db.c()).unwrap(), latest());
+        assert!(latest() >= 19);
+        let one =
+            |sql: &str| -> (String, String) { db.c().query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        assert_eq!(
+            one("SELECT gateway, currency FROM pro_subs WHERE id = 'sub_rzp1'"),
+            ("razorpay".into(), "INR".into())
+        );
+        assert_eq!(one("SELECT gateway, currency FROM pro_subs WHERE id = 'comp_abc'"), ("comp".into(), "INR".into()));
+        assert_eq!(
+            one("SELECT gateway, currency FROM pro_payments WHERE payment_id = 'pay_1'"),
+            ("razorpay".into(), "INR".into())
+        );
+        assert_eq!(one("SELECT currency, currency FROM pro_prices WHERE id = 'p1'").0, "INR");
+        assert_eq!(one("SELECT currency, currency FROM pro_sub_prices WHERE sub_id = 'sub_rzp1'").0, "INR");
+        // The old rupee price is still the rupee price; dollars start at the default.
+        assert_eq!(db.list_price(crate::billing::access::Plan::Monthly).unwrap().0, 24_900);
+        assert_eq!(db.list_price_in(crate::billing::access::Plan::Monthly, "USD").unwrap().0, 1_300);
+        assert_eq!(db.pro_sub("sub_rzp1").unwrap().unwrap().status, "active");
+        assert!(db.pro_sub("sub_rzp1").unwrap().unwrap().customer_id.is_none());
+        // A copy of the 18 database was taken first, with no new columns.
+        let made = copies(dir.path());
+        assert_eq!(made.len(), 1, "{made:?}");
+        let copy = Connection::open(dir.path().join(&made[0])).unwrap();
+        assert_eq!(version(&copy).unwrap(), 18);
+        assert!(copy.prepare("SELECT gateway FROM pro_subs").is_err(), "the copy is the old shape");
+        // Opening again is a no-op.
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(copies(dir.path()).len(), 1);
+        assert_eq!(db.pro_sub("comp_abc").unwrap().unwrap().gateway, "comp");
+    }
 }
