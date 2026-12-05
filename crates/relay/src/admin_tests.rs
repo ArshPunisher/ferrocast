@@ -156,6 +156,11 @@ fn mrr_counts_a_twelfth_of_yearly() {
     assert_eq!(mrr_paise(0, 1), 16_658); // ₹1,999 / 12 = ₹166.58
     assert_eq!(mrr_paise(0, 12), 199_900);
     assert_eq!(mrr_paise(3, 2), 3 * 19_900 + 33_317);
+    // Paddle's subscribers, in US cents.
+    assert_eq!(mrr_cents(0, 0), 0);
+    assert_eq!(mrr_cents(1, 0), 1_300);
+    assert_eq!(mrr_cents(0, 1), 1_075); // US$129 / 12 = US$10.75
+    assert_eq!(mrr_cents(0, 12), 12_900);
 }
 
 #[test]
@@ -308,6 +313,40 @@ async fn counts_add_up() {
     std::fs::write(r.dir.path().join(BACKUP_MARKER), "2026-10-20T21:30:12Z\n").unwrap();
     let v = collect(&r.st, now).unwrap();
     assert_eq!(v["backup"]["last_ok_at"], "2026-10-20T21:30:12Z");
+}
+
+#[tokio::test]
+async fn paddle_subscribers_count_in_dollars_beside_the_rupee_ones() {
+    let r = relay(Some(&token())).await;
+    let now = seed(&r.st.db);
+    {
+        let c = r.st.db.c();
+        for (id, plan, end) in [
+            ("sub_01usdmonthly", "monthly", now + 20 * DAY_MS),
+            ("sub_01usdyearly", "yearly", now + 300 * DAY_MS),
+            ("sub_01usdyearly2", "yearly", now + 100 * DAY_MS),
+        ] {
+            c.execute(
+                "INSERT INTO pro_subs(id, plan, email_hash, status, current_end, cancel_at_end, created_at, synced_at, gateway, currency)
+                 VALUES (?1, ?2, 'EMAILHASH', 'active', ?3, 0, ?4, ?4, 'paddle', 'USD')",
+                params![id, plan, end, now - 40 * DAY_MS],
+            )
+            .unwrap();
+        }
+    }
+    let v = collect(&r.st, now).unwrap();
+    let pro = &v["pro"];
+    assert_eq!((pro["active"].as_i64(), pro["monthly"].as_i64(), pro["yearly"].as_i64()), (Some(5), Some(2), Some(3)));
+    // `mrr_paise` stays rupees only: dollars never inflate it.
+    assert_eq!(pro["mrr_paise"], 19_900 + 16_658);
+    assert_eq!(pro["mrr_by_currency"]["INR"], 19_900 + 16_658);
+    assert_eq!(pro["mrr_by_currency"]["USD"], mrr_cents(1, 2));
+    assert_eq!(pro["mrr_by_currency"]["USD"], 1_300 + 2_150);
+    assert_eq!(pro["by_gateway"]["razorpay"], serde_json::json!({ "active": 2, "monthly": 1, "yearly": 1 }));
+    assert_eq!(pro["by_gateway"]["paddle"], serde_json::json!({ "active": 3, "monthly": 1, "yearly": 2 }));
+    assert_eq!(pro["prices_usd"], serde_json::json!({ "monthly": 1_300, "yearly": 12_900 }));
+    assert_eq!(v["billing"]["paddle_env"], Value::Null, "Paddle isn't set up in this relay");
+    assert_eq!(v["billing"]["paddle_ready"], false);
 }
 
 #[tokio::test]
