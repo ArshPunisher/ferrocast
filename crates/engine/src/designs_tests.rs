@@ -109,6 +109,87 @@ async fn the_catalogue_keeps_only_valid_built_ins_and_lists_them_first() {
     assert!(matches!(e.design("builtin.nope").await, Err(EngineError::NotFound(_))));
 }
 
+fn with_character(id: &str, graphic: &str) -> Design {
+    use ferrocast_core::design::{MediaKind, MediaSlot};
+    let mut d = alert_fixture();
+    d.id = id.into();
+    d.name = "Character".into();
+    d.built_in = true;
+    d.branded = true;
+    d.origin.kind = OriginKind::BuiltIn;
+    if let DesignContent::Alert(a) = &mut d.content {
+        for looks in a.events.values_mut() {
+            for v in &mut looks.variations {
+                v.look.media = MediaSlot {
+                    kind: MediaKind::Graphic,
+                    media_ref: None,
+                    alt_ref: None,
+                    graphic: Some(graphic.into()),
+                };
+            }
+        }
+    }
+    d
+}
+
+#[tokio::test]
+async fn built_in_characters_load_and_the_streamers_copy_gets_the_event_icon() {
+    use ferrocast_core::design::{GRAPHIC_IDS, MediaKind};
+    let (e, _d) = engine().await;
+    let mut list: Vec<Design> = GRAPHIC_IDS.iter().map(|g| with_character(&format!("builtin.{g}"), g)).collect();
+    list.push(with_character("builtin.bad", "sparky-dances"));
+    e.set_builtin_designs(list).await;
+    assert_eq!(e.builtin_designs().len(), GRAPHIC_IDS.len(), "an unknown character is skipped, the eight load");
+
+    let copy = e.duplicate_design("builtin.sparky-reacts", None).await.unwrap();
+    assert!(!copy.branded && !copy.built_in);
+    let DesignContent::Alert(a) = &copy.content else { unreachable!() };
+    assert!(!a.uses_graphic());
+    assert!(a.events.values().flat_map(|l| &l.variations).all(|v| v.look.media.kind == MediaKind::Emblem));
+
+    // A hand-made design can't bring a character in: a save is refused with the field named,
+    // a create/import strips it.
+    let mut edit = copy.clone();
+    if let DesignContent::Alert(a) = &mut edit.content {
+        for looks in a.events.values_mut() {
+            for v in &mut looks.variations {
+                v.look.media.kind = MediaKind::Graphic;
+                v.look.media.graphic = Some("spark-buddy".into());
+            }
+        }
+    }
+    assert!(
+        matches!(e.update_design(&copy.id, edit.clone()).await, Err(EngineError::Invalid(m)) if m.contains("media.graphic"))
+    );
+    let made = e.create_design(edit).await.unwrap();
+    let DesignContent::Alert(a) = &made.content else { unreachable!() };
+    assert!(!a.uses_graphic());
+}
+
+/// The real catalogue the web build writes (`designs/catalog.json`): every design in it must
+/// load, none skipped by the engine's own checks. Run it by hand after a web design change:
+/// `FERROCAST_CATALOG_FILE=<path> cargo test -p ferrocast-engine --lib real_catalogue -- --ignored`.
+#[tokio::test]
+#[ignore = "needs FERROCAST_CATALOG_FILE, the web build's designs/catalog.json"]
+async fn real_catalogue_loads_whole() {
+    use ferrocast_core::design::GRAPHIC_IDS;
+    let path = std::env::var("FERROCAST_CATALOG_FILE").expect("FERROCAST_CATALOG_FILE");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let list: Vec<Design> = v["designs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| serde_json::from_value(d.clone()).unwrap_or_else(|e| panic!("{}: {e}", d["id"])))
+        .collect();
+    let total = list.len();
+    let (e, _d) = engine().await;
+    e.set_builtin_designs(list).await;
+    assert_eq!(e.builtin_designs().len(), total, "a built-in design was skipped as invalid");
+    for g in GRAPHIC_IDS {
+        assert!(e.builtin_designs().iter().any(|d| d.id == format!("builtin.{g}")), "{g} missing");
+    }
+}
+
 #[tokio::test]
 async fn created_designs_are_always_the_streamers_own() {
     let (e, _d) = with_catalogue().await;
