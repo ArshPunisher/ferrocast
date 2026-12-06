@@ -26,6 +26,9 @@ pub use cloud_backup::KEY_FILE_NAME as CLOUD_BACKUP_KEY_FILE;
 pub mod automation;
 mod channel_totals;
 mod chat_tts;
+mod demo;
+#[cfg(test)]
+mod demo_tests;
 pub mod designs;
 pub mod diagnostics;
 mod discord;
@@ -885,6 +888,7 @@ fn load_state(store: &Store) -> Result<(State, AlertQueue), StoreError> {
     for key in ["twitch", "youtube", "kick", "facebook", "obs", "relay"] {
         st.connectors.insert(key.into(), ConnectorView::off());
     }
+    demo::apply_from_env(&mut st);
     let queue = repo::rules::load_queue(store)?.unwrap_or_default();
     Ok((st, queue))
 }
