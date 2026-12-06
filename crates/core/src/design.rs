@@ -277,7 +277,20 @@ pub struct DesignVariation {
     /// Higher wins when several variations match.
     #[serde(default)]
     pub priority: i32,
+    /// Among matching looks of the same priority, how often this one is chosen (default 1; 0 is
+    /// never while another has a weight). Optional and only written when changed, so a design
+    /// without it is byte for byte what 4.1 wrote and 4.1 reads one that has it.
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub weight: u32,
     pub look: AlertLook,
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
+fn is_default_weight(w: &u32) -> bool {
+    *w == 1
 }
 
 /// The decoration around the text: each one is a different structure, not a recolour.
@@ -1202,6 +1215,9 @@ fn validate_event_looks(base: &str, looks: &EventLooks) -> Check {
         if n == 0 || n > 40 {
             return Err(format!("{path}.name: give the look a name of 1 to 40 characters."));
         }
+        if v.weight > crate::alert::MAX_WEIGHT {
+            return Err(format!("{path}.weight: use 0 to {}.", crate::alert::MAX_WEIGHT));
+        }
         if let Some(c) = &v.condition {
             check_condition(&format!("{path}.condition"), c, 0)?;
         }
@@ -1575,6 +1591,15 @@ pub const HIGHLIGHT_VARS: [&str; 8] =
 /// The look a design gives `event`: its own look (or the plainer one it falls back to), and
 /// in it the highest-priority matching variation, else the default.
 pub fn pick<'a>(design: &'a Design, event: &Event) -> Option<(EventKey, &'a DesignVariation)> {
+    pick_with(design, event, &mut crate::alert::Rng::from_clock())
+}
+
+/// [`pick`] with the generator that settles a tie by weight (a test can seed it).
+pub fn pick_with<'a>(
+    design: &'a Design,
+    event: &Event,
+    rng: &mut crate::alert::Rng,
+) -> Option<(EventKey, &'a DesignVariation)> {
     let DesignContent::Alert(a) = &design.content else { return None };
     let key = event_key(event)?;
     let plat = a.platform_events.get(&event.platform);
@@ -1583,13 +1608,37 @@ pub fn pick<'a>(design: &'a Design, event: &Event) -> Option<(EventKey, &'a Desi
         .iter()
         .find_map(|k| plat.and_then(|m| m.get(k)))
         .or_else(|| key.fallbacks().iter().find_map(|k| a.events.get(k)))?;
-    let mut best: Option<&DesignVariation> = None;
-    for v in &looks.variations {
-        if v.condition.as_ref().is_some_and(|c| c.matches(event)) && best.is_none_or(|b| v.priority > b.priority) {
-            best = Some(v);
-        }
-    }
+    let matching: Vec<&DesignVariation> =
+        looks.variations.iter().filter(|v| v.condition.as_ref().is_some_and(|c| c.matches(event))).collect();
+    let top = matching.iter().map(|v| v.priority).max();
+    // The first of the highest priority, as before; looks the streamer gave a chance share the
+    // alerts by it (all at the default: the first, so existing designs play as they did).
+    let tied: Vec<&DesignVariation> = matching.into_iter().filter(|v| Some(v.priority) == top).collect();
+    let best = match tied.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        _ if tied.iter().all(|v| v.weight == 1) => Some(tied[0]),
+        _ => Some(pick_by_weight(&tied, rng)),
+    };
     best.or_else(|| looks.variations.iter().find(|v| v.condition.is_none())).map(|v| (key, v))
+}
+
+/// One of `tied` by weight. A zero weight is never chosen while another has weight; when all
+/// are zero they are equally likely (an alert is never dropped over a weight of 0).
+fn pick_by_weight<'a>(tied: &[&'a DesignVariation], rng: &mut crate::alert::Rng) -> &'a DesignVariation {
+    let total: u64 = tied.iter().map(|v| u64::from(v.weight)).sum();
+    if total == 0 {
+        return tied[rng.below(tied.len() as u64) as usize];
+    }
+    let mut roll = rng.below(total);
+    for v in tied {
+        let w = u64::from(v.weight);
+        if roll < w {
+            return v;
+        }
+        roll -= w;
+    }
+    tied[tied.len() - 1]
 }
 
 /// Whether the look lets text-to-speech read this event's message (the TTS policy still
@@ -1751,6 +1800,7 @@ pub(crate) mod tests {
                         name: "Every one".into(),
                         condition: None,
                         priority: 0,
+                        weight: 1,
                         look: look("{name} did a thing"),
                     }],
                 },
@@ -1819,6 +1869,109 @@ pub(crate) mod tests {
         assert_eq!(pick(&d, &live("subscription", Platform::Youtube)).unwrap().1.id, "sub-0");
         assert_eq!(pick(&d, &any_sample("paid_message", Millis(0)).unwrap()).unwrap().1.id, "tip-0");
         assert!(pick(&d, &live("follow", Platform::Twitch)).is_none(), "no look: the rule's own look plays");
+    }
+
+    fn tip_with_weights(weights: &[u32]) -> (Design, Event) {
+        let mut d = alert_design("d");
+        if let DesignContent::Alert(a) = &mut d.content {
+            let tip = a.events.get_mut(&EventKey::Tip).unwrap();
+            let base = tip.variations[0].clone();
+            tip.variations.clear();
+            tip.variations.push(DesignVariation {
+                id: "default".into(),
+                name: "Default".into(),
+                condition: None,
+                ..base.clone()
+            });
+            for (i, w) in weights.iter().enumerate() {
+                tip.variations.push(DesignVariation {
+                    id: format!("w{i}"),
+                    name: format!("Look {i}"),
+                    condition: Some(Condition::HasMessage),
+                    priority: 5,
+                    weight: *w,
+                    ..base.clone()
+                });
+            }
+        }
+        let mut e = any_sample("tip", Millis(0)).unwrap();
+        if let EventKind::Tip { message, .. } = &mut e.kind {
+            *message = Some("hello".into());
+        }
+        (d, e)
+    }
+
+    fn picks(d: &Design, e: &Event, seed: u64, n: u32) -> BTreeMap<String, u32> {
+        let mut rng = crate::alert::Rng::seeded(seed);
+        let mut out = BTreeMap::new();
+        for _ in 0..n {
+            *out.entry(pick_with(d, e, &mut rng).unwrap().1.id.clone()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn a_look_weight_shapes_the_pick_among_equal_priority_looks() {
+        let (d, e) = tip_with_weights(&[1, 3]);
+        let c = picks(&d, &e, 7, 20_000);
+        let (a, b) = (c["w0"] as f64, c["w1"] as f64);
+        assert!((b / a - 3.0).abs() < 0.3, "{c:?}");
+        assert!(!c.contains_key("default"));
+    }
+
+    #[test]
+    fn equal_default_weights_keep_the_first_look_as_before() {
+        let (d, e) = tip_with_weights(&[1, 1]);
+        assert_eq!(picks(&d, &e, 3, 200), BTreeMap::from([("w0".to_string(), 200)]));
+    }
+
+    #[test]
+    fn a_zero_weight_is_never_picked_beside_a_weighted_look_and_all_zero_still_alerts() {
+        let (d, e) = tip_with_weights(&[0, 2, 0]);
+        assert_eq!(picks(&d, &e, 1, 500), BTreeMap::from([("w1".to_string(), 500)]));
+        let (d, e) = tip_with_weights(&[0, 0]);
+        let c = picks(&d, &e, 3, 2_000);
+        assert!(c["w0"] > 800 && c["w1"] > 800, "{c:?}");
+    }
+
+    #[test]
+    fn weight_never_beats_a_higher_priority() {
+        let (mut d, e) = tip_with_weights(&[1, 1]);
+        if let DesignContent::Alert(a) = &mut d.content {
+            let v = &mut a.events.get_mut(&EventKey::Tip).unwrap().variations[2];
+            v.priority = 9;
+            v.weight = 0;
+        }
+        assert_eq!(picks(&d, &e, 5, 100), BTreeMap::from([("w1".to_string(), 100)]));
+    }
+
+    #[test]
+    fn the_default_weight_is_never_written_and_old_files_still_load() {
+        let (d, _) = tip_with_weights(&[1, 4]);
+        let value = serde_json::to_value(&d).unwrap();
+        let looks = value["content"]["events"]["tip"]["variations"].as_array().unwrap();
+        // default look and the weight-1 look carry no key; the weight-4 look does.
+        assert!(looks[0].get("weight").is_none());
+        assert!(looks[1].get("weight").is_none());
+        assert_eq!(looks[2]["weight"], 4);
+        let back: Design = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, d);
+        // A 4.1 file has no weight field at all.
+        let mut old = value;
+        old["content"]["events"]["tip"]["variations"][2].as_object_mut().unwrap().remove("weight");
+        let loaded: Design = serde_json::from_value(old).unwrap();
+        let DesignContent::Alert(a) = &loaded.content else { panic!() };
+        assert!(a.events[&EventKey::Tip].variations.iter().all(|v| v.weight == 1));
+    }
+
+    #[test]
+    fn a_weight_above_the_limit_is_refused() {
+        let (mut d, _) = tip_with_weights(&[1, 1]);
+        d.validate().unwrap();
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[1].weight = crate::alert::MAX_WEIGHT + 1;
+        }
+        assert!(d.validate().unwrap_err().to_string().contains("weight"));
     }
 
     #[test]
@@ -2781,6 +2934,7 @@ pub(crate) mod tests {
                 name: "First".into(),
                 condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
                 priority: 10,
+                weight: 1,
                 look: base.clone(),
             });
             tip.variations.push(DesignVariation {
@@ -2788,6 +2942,7 @@ pub(crate) mod tests {
                 name: "Second".into(),
                 condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
                 priority: 10,
+                weight: 1,
                 look: base,
             });
         }
@@ -2833,6 +2988,7 @@ pub(crate) mod tests {
             name: "Any platform, 1+ months".into(),
             condition: Some(Condition::MonthsAtLeast { months: 1 }),
             priority: 5,
+            weight: 1,
             look: base.clone(),
         });
         sub.variations.push(DesignVariation {
@@ -2840,6 +2996,7 @@ pub(crate) mod tests {
             name: "Kick subs".into(),
             condition: Some(Condition::PlatformIs { platform: Platform::Kick }),
             priority: 105,
+            weight: 1,
             look: base.clone(),
         });
         d.validate().unwrap();
@@ -2894,6 +3051,7 @@ pub(crate) mod tests {
                         name: "Jewels".into(),
                         condition: None,
                         priority: 0,
+                        weight: 1,
                         look: look("{name} sent {value}"),
                     }],
                 },
@@ -2919,6 +3077,7 @@ pub(crate) mod tests {
                             name: "YT Member".into(),
                             condition: None,
                             priority: 0,
+                            weight: 1,
                             look: l,
                         }],
                     },
@@ -3233,6 +3392,7 @@ pub(crate) mod tests {
                         name: "J".into(),
                         condition: None,
                         priority: 0,
+                        weight: 1,
                         look: look("{name}"),
                     }],
                 },
