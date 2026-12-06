@@ -136,9 +136,44 @@ pub fn clear_source() {
     *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// A release build has only this: the pinned key, https.
+/// Debug builds only: `FERROCAST_STORE_URL=http://127.0.0.1:PORT/store-catalog.json` reads the
+/// catalog from a local copy of the store repository (`python3 -m http.server PORT` inside it),
+/// so a change can be looked at before it is pushed. Only this machine (127.0.0.1, with a port) is
+/// accepted, and the catalog must still carry a signature that verifies with the pinned key, so
+/// nothing the real store would refuse gets in. The function is not in a release build.
+#[cfg(any(test, all(debug_assertions, not(feature = "test-catalog"))))]
+fn debug_source(value: Option<&str>) -> Option<Source> {
+    let url = reqwest::Url::parse(value?.trim()).ok()?;
+    let ok = url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.path().ends_with("/store-catalog.json");
+    ok.then(|| Source { url: url.to_string(), key: STORE_CATALOG_KEY.into(), local: true })
+}
+
+/// True while the catalog comes from `FERROCAST_STORE_URL`: such a look at an unpushed catalog must
+/// not move the rollback floor, or the real (older) catalog would be refused afterwards.
+#[cfg(not(any(test, feature = "test-catalog")))]
+fn is_debug_override(src: &Source) -> bool {
+    cfg!(debug_assertions) && src.local && src.key == STORE_CATALOG_KEY
+}
+#[cfg(any(test, feature = "test-catalog"))]
+fn is_debug_override(_src: &Source) -> bool {
+    false
+}
+
+/// A release build has only this: the pinned key, https. A debug build may also be pointed at a
+/// local copy (`debug_source`).
 #[cfg(not(any(test, feature = "test-catalog")))]
 fn current_source() -> Source {
+    #[cfg(debug_assertions)]
+    if let Some(s) = debug_source(std::env::var("FERROCAST_STORE_URL").ok().as_deref()) {
+        tracing::warn!(url = %s.url, "FERROCAST_STORE_URL: reading the Community Store catalog from a local copy (debug build)");
+        return s;
+    }
     Source { url: STORE_CATALOG_URL.into(), key: STORE_CATALOG_KEY.into(), local: false }
 }
 
@@ -1179,7 +1214,8 @@ impl Engine {
         #[cfg(test)]
         test_pause_in_publish().await;
         let signed = SignedAt { timestamp: signed_at };
-        if signed.timestamp < floor.signed_at || verified.generated_at < floor.generated_at {
+        let preview_only = is_debug_override(src);
+        if !preview_only && (signed.timestamp < floor.signed_at || verified.generated_at < floor.generated_at) {
             tracing::warn!(
                 signed = signed.timestamp,
                 floor = floor.signed_at,
@@ -1196,7 +1232,7 @@ impl Engine {
             signed_at: signed.timestamp.max(floor.signed_at),
             generated_at: verified.generated_at.max(floor.generated_at),
         };
-        if next.signed_at != floor.signed_at || next.generated_at != floor.generated_at {
+        if !preview_only && (next.signed_at != floor.signed_at || next.generated_at != floor.generated_at) {
             self.db(move |s| repo::settings::set(s, FLOOR_KEY, &next)).await?;
         }
         let fetched_at = now().0;
@@ -2144,6 +2180,32 @@ mod tests {
     use axum::response::Response;
     use axum::routing::get;
     use std::sync::{Arc, Mutex as StdMutex};
+
+    // ------------------------------------------------------------------ debug-only local source
+
+    #[test]
+    fn a_debug_build_reads_only_a_local_copy_with_the_pinned_key() {
+        let ok = debug_source(Some("http://127.0.0.1:8765/store-catalog.json")).unwrap();
+        assert_eq!(ok.url, "http://127.0.0.1:8765/store-catalog.json");
+        assert_eq!(ok.key, STORE_CATALOG_KEY, "the signature must still verify with the real key");
+        assert!(ok.local);
+        for bad in [
+            None,
+            Some(""),
+            Some("not a url"),
+            Some("https://127.0.0.1:8765/store-catalog.json"),
+            Some("http://127.0.0.1/store-catalog.json"),
+            Some("http://localhost:8765/store-catalog.json"),
+            Some("http://192.168.1.5:8765/store-catalog.json"),
+            Some("http://evil.example:8765/store-catalog.json"),
+            Some("http://user:pw@127.0.0.1:8765/store-catalog.json"),
+            Some("http://127.0.0.1:8765/other.json"),
+            Some("http://127.0.0.1:8765/store-catalog.json?x=1"),
+            Some("file:///tmp/store-catalog.json"),
+        ] {
+            assert!(debug_source(bad).is_none(), "{bad:?} must be refused");
+        }
+    }
 
     const TEST_KEY: &str = include_str!("../testdata/store_catalog/test-key.pub");
     const CATALOG_V1: &[u8] = include_bytes!("../testdata/store_catalog/catalog.json");
