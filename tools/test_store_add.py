@@ -406,6 +406,61 @@ class StoreAddWorkflowTest(unittest.TestCase):
         cat2 = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
         self.assertFalse(cat2["items"][0]["sandboxed"])
 
+    def _add_pack(self, pack_id: str, title: str, previews: list[str]) -> None:
+        pack = self.src / f"{pack_id}.ferrodesign"
+        pack.write_bytes(_make_ferrodesign_bytes(design_id=pack_id))
+        argv = [
+            "add", str(pack), "--repo", str(self.repo), "--no-sign", "--id", pack_id, "--title", title,
+            "--summary", f"{title} pack", "--version", "1.0.0",
+        ]
+        if previews:
+            argv.append("--preview")
+        for n, name in enumerate(previews):
+            img = self.src / pack_id / name
+            img.parent.mkdir(exist_ok=True)
+            img.write_bytes(PNG_BYTES + bytes(n))  # distinct bytes: identical pictures are one file
+            argv.append(str(img))
+        rc, _, err, _ = self._run_cli(argv, stub_sign=False)
+        self.assertEqual(rc, 0, err)
+
+    def test_curate_features_packs_first_and_drops_named_previews_with_their_files(self) -> None:
+        self._add_pack("alpha-pack", "Alpha Pack", ["landscape-start.png", "landscape-in_game.png"])
+        self._add_pack("zed-pack", "Zed Pack", ["landscape-start.png"])
+        before = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertEqual([i["id"] for i in before["items"]], ["alpha-pack", "zed-pack"])
+
+        rc, out, err, _ = self._run_cli(
+            ["curate", "--repo", str(self.repo), "--no-sign", "--feature", "zed-pack",
+             "--drop-asset", "alpha-pack:landscape-in_game.png"],
+            stub_sign=False,
+        )
+        self.assertEqual(rc, 0, err)
+        cat = json.loads((self.repo / "store-catalog.json").read_text("utf-8"))
+        self.assertEqual([i["id"] for i in cat["items"]], ["zed-pack", "alpha-pack"], "featured first")
+        self.assertTrue(cat["items"][0]["featured"] and not cat["items"][1]["featured"])
+        alpha = next(i for i in cat["items"] if i["id"] == "alpha-pack")
+        self.assertEqual([a["name"] for a in alpha["assets"]], ["landscape-start.png"])
+        self.assertFalse((self.repo / "assets/alpha-pack-landscape-in_game.png").exists())
+        self.assertTrue((self.repo / "assets/alpha-pack-landscape-start.png").is_file())
+        self.assertGreater(cat["generated_at"], before["generated_at"])
+        self.assertIn("landscape-in_game.png", out)
+
+    def test_curate_refuses_unknown_ids_and_assets_and_changes_nothing(self) -> None:
+        self._add_pack("alpha-pack", "Alpha Pack", ["landscape-start.png"])
+        raw = (self.repo / "store-catalog.json").read_bytes()
+        for argv in (
+            ["--feature", "nope"],
+            ["--drop-asset", "alpha-pack:missing.png"],
+            ["--drop-asset", "alpha-pack"],
+            [],
+        ):
+            rc, _, err, _ = self._run_cli(
+                ["curate", "--repo", str(self.repo), "--no-sign", *argv], stub_sign=False
+            )
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("store-add:", err)
+            self.assertEqual((self.repo / "store-catalog.json").read_bytes(), raw, argv)
+
     def test_update_and_remove_cleanup_files(self) -> None:
         p1 = self.src / "pack-v1.ferrodesign"
         p1.write_bytes(_make_ferrodesign_bytes(design_id="pack-v1"))

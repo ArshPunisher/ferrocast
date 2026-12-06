@@ -4,6 +4,7 @@
 Modelled on `tools/catalog-add.py`, for the `ferrocast-store` repository:
   python3 tools/store-add.py add <pack.{ferrodesign,ferroalert}> --id ... --title ...
   python3 tools/store-add.py remove <id>
+  python3 tools/store-add.py curate [--feature ID]... [--drop-asset ID:NAME]...
   python3 tools/store-add.py list
 
 Every run validates the full catalog (and referenced packages/assets on disk) using
@@ -2129,6 +2130,81 @@ def cmd_remove(args: argparse.Namespace) -> None:
     _print_git_next_steps(store_dir, f"store: remove {args.id}", result)
 
 
+def cmd_curate(args: argparse.Namespace) -> None:
+    """Features packs (they sort first) and drops named preview pictures, in one signed change.
+
+    `--feature ID` marks a pack featured: featured packs list first, then the rest by title.
+    `--drop-asset ID:NAME` removes one asset from a pack and deletes its file. Nothing else in the
+    catalog or the packages changes. Every name is checked before anything is written.
+    """
+    store_dir = args.repo
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    features: list[str] = list(args.feature or [])
+    drops: list[str] = list(args.drop_asset or [])
+    if not features and not drops:
+        raise ValidationError("curate needs --feature ID and/or --drop-asset ID:NAME")
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    by_id = {it.get("id"): it for it in cat["items"]}
+    for item_id in features:
+        if item_id not in by_id:
+            raise ValidationError(f'--feature "{item_id}": no such pack in {CATALOG_FILENAME}')
+    drop_names: dict[str, set[str]] = {}
+    for spec in drops:
+        item_id, sep, name = spec.partition(":")
+        if not sep or not item_id or not name:
+            raise ValidationError(f'--drop-asset "{spec}": write it as ID:NAME (for example pack-id:landscape-in_game.webp)')
+        item = by_id.get(item_id)
+        if item is None:
+            raise ValidationError(f'--drop-asset "{spec}": no such pack "{item_id}"')
+        if not any(a.get("name") == name for a in item.get("assets", [])):
+            raise ValidationError(f'--drop-asset "{spec}": pack "{item_id}" has no asset named "{name}"')
+        drop_names.setdefault(item_id, set()).add(name)
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+    dropped_items: list[dict[str, Any]] = []
+    next_items: list[dict[str, Any]] = []
+    for it in cat["items"]:
+        nxt = dict(it)
+        if it.get("id") in features:
+            nxt["featured"] = True
+        gone = drop_names.get(str(it.get("id")), set())
+        if gone:
+            nxt["assets"] = [a for a in it.get("assets", []) if a.get("name") not in gone]
+            dropped_items.append({"assets": [a for a in it.get("assets", []) if a.get("name") in gone]})
+        next_items.append(nxt)
+    next_items.sort(key=lambda it: (not bool(it.get("featured", False)), str(it.get("title", "")).lower()))
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_cat["items"] = next_items
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        {},
+        _referenced_local_paths(dropped_items),
+        _referenced_local_paths(next_items),
+    )
+    for item_id in features:
+        print(f"featured {item_id}")
+    for spec in drops:
+        print(f"dropped {spec}")
+    print(f"deleted {len(result.deleted)} file(s): {', '.join(result.deleted) or 'none'}")
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, "store: curate previews and order", result)
+
+
 def cmd_sign(args: argparse.Namespace) -> None:
     """Signs the catalog as it is on disk (after an `add` or `remove` with --no-sign)."""
     store_dir = args.repo
@@ -2224,6 +2300,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_rm, use_suppress=True)
     p_rm.add_argument("id", help="Pack id to remove")
 
+    p_cu = sub.add_parser("curate", help="Feature packs (list them first) and drop named preview pictures")
+    _add_common_flags(p_cu, use_suppress=True)
+    p_cu.add_argument("--feature", action="append", metavar="ID", help="Mark this pack featured (repeatable)")
+    p_cu.add_argument(
+        "--drop-asset", action="append", metavar="ID:NAME", help="Remove one asset and delete its file (repeatable)"
+    )
+
     p_sg = sub.add_parser("sign", help="Sign store-catalog.json as it is (after add or remove with --no-sign)")
     _add_common_flags(p_sg, use_suppress=True)
 
@@ -2243,6 +2326,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             with _store_lock(args.repo):
                 cmd_remove(args)
+        elif args.command == "curate":
+            with _store_lock(args.repo):
+                cmd_curate(args)
         elif args.command == "sign":
             with _store_lock(args.repo):
                 cmd_sign(args)
