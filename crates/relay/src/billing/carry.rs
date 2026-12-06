@@ -292,10 +292,17 @@ pub(crate) async fn carry_over(st: &AppState, new: &str) -> Carried {
             Ok((true, left)) => {
                 tracing::info!(from = %old.id, to = %new, ?left, "Pro data carried over to a new subscription");
                 out.left.extend(left);
+                // What the old id held in memory (chat lines, live state) is not the new one's.
+                st.bot.forget_mem(&old.id, None);
                 out.from.push(old.id);
             }
             Err(e) => tracing::warn!(error = %e, from = %old.id, "couldn't carry Pro data over"),
         }
+    }
+    if !out.from.is_empty() {
+        // The sync that made Pro active woke the cloud bot's watcher before the bot's channels
+        // were moved here; wake it again so their chat is subscribed now, not at the hourly sweep.
+        st.db.pro_changed();
     }
     out
 }

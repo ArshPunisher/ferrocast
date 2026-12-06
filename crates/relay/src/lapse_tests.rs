@@ -137,6 +137,8 @@ async fn world() -> World {
             Some(&SECRET),
             100,
         );
+    // As in main.rs: the cloud bot comes back the moment Pro does.
+    tokio::spawn(crate::bot::watch_pro(st.clone()));
     let app = router(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(l, app).await });
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
@@ -903,6 +905,31 @@ async fn lapse_then_a_new_subscription_within_30_days_carries_everything_over() 
     assert!(w.dc.with(|d| d.joined.contains(GUILD)), "the Discord bot stays");
     assert!(w.dc.roles_of(VIEWER).contains(ROLE_SUB));
     w.exports_open(&p).await;
+}
+
+/// A buyer who lapsed and pays again must not wait for the hourly sweep: the bot (moved to the
+/// new subscription with its settings, sign-ins and on-switch) listens to chat again at once.
+#[tokio::test]
+async fn lapse_repurchase_puts_the_bot_back_at_once_not_at_the_hourly_sweep() {
+    let w = world().await;
+    let (auth, install, sub) = w.buy(None).await;
+    w.set_up_everything(&auth, &install, &sub).await;
+    w.razorpay_says(&sub, "subscription.cancelled", "cancelled", Some(-1)).await;
+    w.hourly().await;
+    assert!(w.st.db.bot_channel(&sub, "twitch").unwrap().unwrap().subscriptions.is_empty(), "no chat after Pro");
+
+    let (auth2, _, sub2) = w.buy(Some(auth.clone())).await;
+    let mut back = false;
+    for _ in 0..150 {
+        if w.st.db.bot_channel(&sub2, "twitch").unwrap().is_some_and(|c| !c.subscriptions.is_empty()) {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(back, "subscribed again on the new subscription without the sweep");
+    let v = w.ok(M::GET, "/v1/pro/bot", &auth2, None, 200).await;
+    assert_eq!((v["enabled"].as_bool(), v["version"].as_i64()), (Some(true), Some(1)), "settings and switch kept: {v}");
 }
 
 /// More than 30 days after the old subscription stopped, a new one takes nothing over (even

@@ -616,7 +616,7 @@ impl Runtime {
         f(m.entry(sub.to_string()).or_default())
     }
 
-    fn forget_mem(&self, sub: &str, platform: Option<Platform>) {
+    pub(crate) fn forget_mem(&self, sub: &str, platform: Option<Platform>) {
         let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
         match platform {
             None => {
