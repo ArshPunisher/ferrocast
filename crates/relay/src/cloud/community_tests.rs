@@ -216,6 +216,7 @@ async fn giveaways_take_keyword_entries_once_and_draw_without_repeats() {
 async fn the_cloud_bot_posts_the_giveaway_in_chat() {
     let w = world().await;
     let u = w.cloud_user("asha@example.com").await;
+    w.give_pro(&u);
     w.connect_twitch_for(&u, "c1").await;
     let (s, _) = w.web(&u, Method::PUT, "/c/api/v1/pro/bot/enabled", Some(json!({ "enabled": true }))).await;
     assert_eq!(s, 200);
@@ -234,4 +235,19 @@ async fn the_cloud_bot_posts_the_giveaway_in_chat() {
     // Long text is split for chat.
     let parts = crate::bot::split_chat(&"word ".repeat(150), 500);
     assert!(parts.len() == 2 && parts.iter().all(|p| p.chars().count() <= 500), "{parts:?}");
+}
+
+// The bot is the one that speaks: a free account's giveaway still runs on the overlay and in the
+// dashboard, but nothing is said in chat for it.
+#[tokio::test]
+async fn a_free_accounts_giveaway_runs_without_the_bot_speaking() {
+    let w = world().await;
+    let u = w.cloud_user("free@example.com").await;
+    w.connect_twitch_for(&u, "c1").await;
+    w.db.bot_set_enabled(&u.account.id, true, crate::now_ms()).unwrap();
+    crate::bot::tests::cloud_takes_over_all(&w.state, &u.account.id);
+    let (s, v) = w.web(&u, Method::POST, "/c/api/v1/giveaways", Some(json!({ "prize": "A mouse" }))).await;
+    assert_eq!(s, 201, "{v}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.tw.with(|t| t.sent.is_empty()), "the bot is Pro only");
 }

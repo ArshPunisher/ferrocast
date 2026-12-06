@@ -255,8 +255,19 @@ For a cloud account:
 - Commands, counters, timers and auto-replies are edited in the web dashboard (the Bot page in
   cloud mode) and stored as the bot's config (`bot_config`, the same `CloudBotConfig` shape,
   validated by the same code). The 20 messages a minute, 500 commands, 50 timers limits stay.
-- "Pro" for the bot's gates means "cloud mode on and not sleeping" for an account key
-  (`cloud::bot_allowed`), so the bot's code paths stay one.
+- **The cloud bot is Pro only** (owner, 6 Dec). "Pro" for the bot's gates means "cloud mode on,
+  not sleeping, and the account has Pro" for an account key (`cloud::bot_allowed`: a paid
+  subscription with its late-renewal grace, or a grant; the same `access::is_pro` as every Pro
+  feature), so the bot's code paths stay one. Without Pro: `GET /c/api/v1/pro/bot` still
+  answers (200, `pro: false`, `enabled: false`) so the page can show what Pro adds, and every
+  other bot route (`PUT …/pro/bot/enabled`, `GET/PUT …/bot/config`, commands, timers) answers
+  402 `pro_required` ("The cloud bot is part of Pro.", hint: see Plans on the Account page).
+  A running bot stops answering and posting timers at its next message or tick when Pro ends
+  (the delivery itself is still accepted), and Twitch's chat subscriptions are removed by the
+  hourly sweep. Nothing is deleted: the saved settings and the switch come back with Pro. Only
+  the bot is Pro: channels, alerts, overlays, tips, goals, polls and giveaways stay free (a free
+  account's poll or giveaway runs on the overlay and the dashboard, the bot just doesn't
+  announce it in chat). The PC's own free bot is not part of the relay at all.
 - Lease: if the streamer's desktop app is signed in to the same account with its bot on, it
   sends `bot_seen` (as Pro PCs do) and the cloud stands by, so the two never answer twice.
 - The config's `bot_on` (the desktop's own switch) is always on for an account: the Bot page's

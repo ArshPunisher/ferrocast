@@ -84,7 +84,7 @@ pub(crate) fn not_set_up() -> ApiError {
 
 pub(crate) fn pro_needed() -> ApiError {
     ApiError::new(StatusCode::PAYMENT_REQUIRED, "pro_required", "YouTube from the cloud is part of Ferrocast Pro.")
-        .hint("See Plans on the Account page. Twitch and Kick work in the cloud for free, and YouTube keeps working in the app.")
+        .hint("See Plans on the Account page. YouTube keeps working in the app on your PC.")
 }
 
 /// The account's Pro subscription, if it grants Pro now.

@@ -2,6 +2,9 @@
 //! with its commands and timers edited in the web dashboard through the engine's own paths
 //! (`/c/api/v1/commands`, `/c/api/v1/timers`), so the Bot screen works unchanged. They're kept
 //! as the bot's config (`bot_config`, the same `CloudBotConfig`, checked by the same code).
+//!
+//! The cloud bot is Pro only: every route but the Bot page's view answers 402 `pro_required`
+//! without Pro. The view still answers (with `pro: false`), so the page can show what Pro adds.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -45,12 +48,14 @@ async fn enabled(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let b: EnabledIn = typed(body(&headers, &b)?)?;
     Ok(json(crate::bot::account_set_enabled(&st, &a.account.id, b.enabled).await?))
 }
 
 async fn get_config(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let (version, config) = crate::bot::account_config(&st, &a.account.id)?;
     Ok(json(json!({ "version": version, "config": config })))
 }
@@ -68,6 +73,7 @@ async fn put_config(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let b: ConfigIn = typed(body(&headers, &b)?)?;
     if b.version < 0 {
         return Err(invalid("version: a whole number from 0."));
@@ -109,6 +115,7 @@ fn fresh_id() -> String {
 
 async fn list_commands(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     Ok(json(json!(crate::bot::account_config(&st, &a.account.id)?.1.commands)))
 }
 
@@ -119,6 +126,7 @@ async fn create_command(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let mut v = body(&headers, &b)?;
     if v.get("id").is_none() {
         v["id"] = json!("");
@@ -146,6 +154,7 @@ async fn put_command(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let mut v = body(&headers, &b)?;
     v["id"] = json!(id);
     let c: Command = typed(v)?;
@@ -166,6 +175,7 @@ async fn delete_command(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     edit(&st, &a.account.id, |cfg| {
         let before = cfg.commands.len();
         cfg.commands.retain(|x| x.id != id);
@@ -177,6 +187,7 @@ async fn delete_command(
 /// `POST /c/api/v1/commands/starter` → `{ added, skipped }` (names already used are skipped).
 async fn starter(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let (added, skipped) = edit(&st, &a.account.id, |cfg| {
         let mut added = Vec::new();
         let mut skipped = Vec::new();
@@ -198,6 +209,7 @@ async fn starter(State(st): State<AppState>, method: Method, headers: HeaderMap)
 
 async fn list_timers(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     Ok(json(json!(crate::bot::account_config(&st, &a.account.id)?.1.timers)))
 }
 
@@ -215,6 +227,7 @@ async fn create_timer(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let mut v = body(&headers, &b)?;
     if v.get("id").is_none() {
         v["id"] = json!("");
@@ -242,6 +255,7 @@ async fn put_timer(
     b: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     let mut v = body(&headers, &b)?;
     v["id"] = json!(id);
     let t: Timer = typed(v)?;
@@ -261,6 +275,7 @@ async fn delete_timer(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
+    super::require_bot_pro(&st.db, &a.account.id)?;
     edit(&st, &a.account.id, |cfg| {
         let before = cfg.timers.len();
         cfg.timers.retain(|x| x.id != id);
