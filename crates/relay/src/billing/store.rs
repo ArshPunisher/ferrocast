@@ -210,7 +210,10 @@ impl Db {
         let mut c = self.c();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         link(&tx, install, sub, now_ms())?;
-        tx.commit()
+        tx.commit()?;
+        drop(c);
+        self.pro_changed();
+        Ok(())
     }
 
     pub fn pro_installs(&self, sub: &str) -> rusqlite::Result<i64> {
@@ -231,6 +234,8 @@ impl Db {
         }
         write_sync(&tx, id, s, now)?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok(Applied::Done)
     }
 
@@ -257,6 +262,8 @@ impl Db {
         }
         write_sync(&tx, id, s, now)?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok(Applied::Done)
     }
 

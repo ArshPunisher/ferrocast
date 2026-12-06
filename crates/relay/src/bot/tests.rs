@@ -514,6 +514,8 @@ async fn world_with(twitch: bool, kick: bool, with_vault: bool) -> World {
     );
     let state = state_for(dir.path(), &base, &kick_base, with_vault).with_bot(rt);
     let db = state.db.clone();
+    // As in main.rs: a bot put out by a lapse comes back the moment Pro does.
+    tokio::spawn(super::watch_pro(state.clone()));
     let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(l, app).await });
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
@@ -1985,6 +1987,63 @@ async fn thirty_days_after_pro_ends_everything_goes_and_sign_ins_are_revoked() {
     assert!(w.db.bot_config(&sub).unwrap().is_none());
     assert!(w.db.bot_token(&sub, "twitch", "channel").unwrap().is_none());
     assert!(w.tw.with(|t| t.revoked.len()) >= 2);
+}
+
+// A buyer who pays must not wait for the hourly sweep: the sweep took the chat subscriptions
+// away while Pro was out, and they are made again as the payment (or a grant, a restore) lands.
+#[tokio::test]
+async fn a_lapsed_bot_is_subscribed_again_the_moment_pro_is_back_not_at_the_sweep() {
+    let w = world().await;
+    let auth = w.pro("i1", "sub_1");
+    let sub = w.sub_of("i1");
+    w.connect_twitch(&auth).await;
+    w.push(&auth, 0, config()).await;
+    w.enable(&auth, true).await;
+    w.set_sub("sub_1", "cancelled", Some(now_ms() - 10 * DAY));
+    sweep(&w.state).await;
+    assert!(w.db.bot_channel(&sub, "twitch").unwrap().unwrap().subscriptions.is_empty(), "no chat after Pro");
+    let made = w.tw.with(|t| t.subscribed.len());
+    // The buyer pays: no sweep runs from here on.
+    w.set_sub("sub_1", "active", Some(now_ms() + 30 * DAY));
+    let mut back = false;
+    for _ in 0..100 {
+        if !w.db.bot_channel(&sub, "twitch").unwrap().unwrap().subscriptions.is_empty() {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(back, "subscribed again without waiting for the sweep");
+    assert!(w.tw.with(|t| t.subscribed.len()) > made, "Twitch was asked for new subscriptions");
+}
+
+// Every way Pro can start wakes the bot's watcher: a payment, a restore, an account linking its
+// subscription, a grant.
+#[tokio::test]
+async fn every_way_pro_starts_wakes_the_bots_watcher() {
+    // A bare database: no watcher is running to take the wake-ups.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(&dir.path().join("relay.db")).unwrap());
+
+    let woke = |db: Arc<Db>| async move {
+        tokio::time::timeout(Duration::from_millis(500), db.wait_pro_changed()).await.is_ok()
+    };
+    // Nothing yet: it waits.
+    assert!(!woke(db.clone()).await);
+    db.add_install("i1", &crate::hash("secret")).unwrap();
+    db.add_pro_sub("sub_1", "monthly", "e", "created", "i1").unwrap();
+    db.sync_pro_sub(None, "sub_1", &Synced { status: "active".into(), current_end: None, cancel_at_end: None })
+        .unwrap();
+    assert!(woke(db.clone()).await, "a payment settling");
+    db.add_install("i2", &crate::hash("secret")).unwrap();
+    db.link_pro_install("i2", "sub_1").unwrap();
+    assert!(woke(db.clone()).await, "a restore");
+    db.add_install("i3", &crate::hash("secret")).unwrap();
+    db.comp_grant("i3", 7).unwrap();
+    assert!(woke(db.clone()).await, "a grant");
+    let (a, _) = db.account_sign_in("a@example.com", None, now_ms()).unwrap();
+    db.account_attach_sub(&a.id, "sub_1", "checkout", now_ms()).unwrap();
+    assert!(woke(db.clone()).await, "an account linking its subscription");
 }
 
 #[tokio::test]

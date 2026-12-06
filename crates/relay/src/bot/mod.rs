@@ -1924,6 +1924,50 @@ async fn resubscribe_all(st: &AppState) {
     }
 }
 
+/// Puts a cloud bot's Twitch chat back the moment Pro starts again (a payment settled, a
+/// restore, a grant, an account linking its subscription: [`Db::pro_changed`]), so a buyer
+/// doesn't wait for the hourly [`sweep`], which stays as the backup. Runs as its own task:
+/// nothing holds a lock while it talks to Twitch, and a failure is logged, never dropped.
+pub async fn watch_pro(st: AppState) {
+    loop {
+        st.db.wait_pro_changed().await;
+        resubscribe_on_pro(&st).await;
+    }
+}
+
+/// One pass of [`watch_pro`]: every ready Twitch channel whose bot is on but has no chat
+/// subscriptions (the sweep took them while Pro was out, or Twitch was unreachable) gets them.
+pub(crate) async fn resubscribe_on_pro(st: &AppState) {
+    let channels = match st.db.bot_all_channels() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't list cloud bot channels after Pro started");
+            return;
+        }
+    };
+    for ch in channels {
+        // A cloud mode account's chat comes through cloud mode's own subscriptions, which a
+        // lapse never removes: its bot answers again as soon as Pro does (nothing to redo).
+        if ch.platform != "twitch" || !ch.ready() || crate::cloud::is_account_key(&ch.sub_id) {
+            continue;
+        }
+        if !(ch.subscriptions.is_empty() || ch.error_code() == Some("twitch_unavailable")) {
+            continue;
+        }
+        let sub = ch.sub_id.clone();
+        if !matches!(db(st, move |db| sub_is_on(db, &sub)).await, Ok(true)) {
+            continue;
+        }
+        match twitch::subscribe_channel(st, &ch).await {
+            Ok(()) => {
+                tracing::info!("a cloud bot's Twitch chat was subscribed again as Pro started");
+                twitch::reconcile_live(st, &ch).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "couldn't subscribe a cloud bot's Twitch chat as Pro started"),
+        }
+    }
+}
+
 /// The hourly sweep (and once at start): the conduit pointed here, Twitch sign-ins checked,
 /// channels Twitch couldn't be reached for subscribed again, live status read, Twitch
 /// subscriptions of switched-off or lapsed subscriptions deleted, subscriptions 30 days past

@@ -351,6 +351,8 @@ async fn main() {
     };
     // After the bind: the first sweep may point Twitch's shard here, and Twitch checks the
     // callback at once, so the relay must already take connections.
+    // A buyer who just paid gets the bot's chat back at once, not at the next hourly sweep.
+    tokio::spawn(ferrocast_relay::bot::watch_pro(bot_sweep.clone()));
     tokio::spawn(async move {
         loop {
             ferrocast_relay::bot::sweep(&bot_sweep).await;

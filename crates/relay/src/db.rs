@@ -55,6 +55,10 @@ pub const UNUSED_INSTALL_MS: i64 = 7 * 86_400_000;
 #[derive(Debug)]
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Pro may have just become active for somebody (a payment settled, a grant, a restore, an
+    /// account linking its subscription). The cloud bot listens ([`crate::bot::watch_pro`]) and
+    /// puts a bot that was switched off by a lapse back on at once, not at the hourly sweep.
+    pro_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +76,18 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         crate::migrate::run(&mut conn, path)?;
-        Ok(Db { conn: Mutex::new(conn) })
+        Ok(Db { conn: Mutex::new(conn), pro_changed: std::sync::Arc::default() })
+    }
+
+    /// Tells the cloud bot's watcher that Pro may have become active (never blocks; at most one
+    /// wake-up waits).
+    pub(crate) fn pro_changed(&self) {
+        self.pro_changed.notify_one();
+    }
+
+    /// Resolves when [`Db::pro_changed`] was called since the last time it resolved.
+    pub(crate) async fn wait_pro_changed(&self) {
+        self.pro_changed.notified().await;
     }
 
     pub(crate) fn c(&self) -> std::sync::MutexGuard<'_, Connection> {

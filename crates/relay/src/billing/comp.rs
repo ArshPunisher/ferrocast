@@ -204,6 +204,8 @@ impl Db {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let g = grant_length_in(&tx, install, length, now_ms(), by)?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok(g)
     }
 
