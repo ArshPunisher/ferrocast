@@ -175,8 +175,36 @@ async fn a_clip_is_sent_to_the_mock_youtube_and_its_link_comes_back() {
     assert!(clips.path().join("a.mp4").is_file(), "the clip stays where it is");
 }
 
+// 12:00 on 6 Dec 2026 in Pacific time (20:00 UTC): the quota is hours from coming back.
+const NOON_PACIFIC_MS: i64 = 1_796_587_200_000;
+// 23:55 on 5 Dec 2026 in Pacific time (07:55 UTC): the quota is back in five minutes.
+const FIVE_TO_MIDNIGHT_PACIFIC_MS: i64 = 1_796_543_700_000;
+
+/// Holds the quota clock at one moment for the length of a test. The clock is one per process, so
+/// the tests that pin it take turns (under `cargo test` they share a process; nextest does not).
+struct PinnedQuotaClock(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+impl PinnedQuotaClock {
+    async fn at(ms: i64) -> Self {
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = TURN.lock().await;
+        ferrocast_youtube::pin_quota_clock_for_test(Some(ms));
+        Self(guard)
+    }
+}
+
+impl Drop for PinnedQuotaClock {
+    fn drop(&mut self) {
+        ferrocast_youtube::pin_quota_clock_for_test(None);
+    }
+}
+
 #[tokio::test]
 async fn trouble_with_youtube_reads_in_plain_words_with_a_next_step() {
+    // The daily-limit wording depends on how far off midnight Pacific is, so the test fixes the
+    // clock: it used to fail in the quarter hour before midnight Pacific (07:45 to 08:00 UTC in
+    // winter), when the limit is back within minutes and reads as "slow down".
+    let _clock = PinnedQuotaClock::at(NOON_PACIFIC_MS).await;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let (_d, e) = mock(seen.clone()).await;
     let clips = tempfile::tempdir().unwrap();
@@ -364,4 +392,21 @@ fn a_clip_changed_in_place_is_not_read_on_for_the_upload() {
     drop(f);
     let e = src.read_at(0, 16).unwrap_err();
     assert!(e.to_string().contains("changed"), "{e}");
+}
+
+#[tokio::test]
+async fn a_daily_limit_that_ends_within_minutes_reads_as_a_short_wait() {
+    let _clock = PinnedQuotaClock::at(FIVE_TO_MIDNIGHT_PACIFIC_MS).await;
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (_d, e) = mock(seen.clone()).await;
+    let clips = tempfile::tempdir().unwrap();
+    e.set_clips_folder_for_test(Some(clips.path().to_path_buf()));
+    std::fs::write(clips.path().join("a.mp4"), vec![9u8; 100]).unwrap();
+    seen.lock().unwrap().open_status = 404;
+    let job = e.upload_clip("a.mp4", req()).await.unwrap();
+    let done = finished(&e, &job.id).await;
+    let err = done.error.unwrap();
+    assert!(err.message.contains("slow down"), "{}", err.message);
+    // Five minutes and the few seconds of spread: the hint says about how long.
+    assert!(err.hint.contains("seconds"), "{}", err.hint);
 }

@@ -111,7 +111,7 @@ impl From<YoutubeError> for ConnectorError {
             YoutubeError::Network(message) => ConnectorError::Network { platform, message },
             YoutubeError::SignInNeeded | YoutubeError::SignIn(_) => ConnectorError::SignInNeeded(platform),
             YoutubeError::QuotaExceeded => {
-                ConnectorError::RateLimited { platform, retry_after: quota_resets_in(now_ms(), quota_jitter_s()) }
+                ConnectorError::RateLimited { platform, retry_after: quota_resets_in(quota_now_ms(), quota_jitter_s()) }
             }
             YoutubeError::RateLimited(retry_after) => ConnectorError::RateLimited { platform, retry_after },
             YoutubeError::Refused(message) | YoutubeError::Protocol(message) => {
@@ -190,6 +190,24 @@ pub(crate) fn quota_resets_in(now_ms: i64, jitter_s: u64) -> Duration {
         off = pacific_offset_h(next);
     }
     Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(0)) + Duration::from_secs(jitter_s)
+}
+
+/// The moment the quota-reset maths takes as "now": the clock, unless a test pinned it.
+static QUOTA_CLOCK_PIN_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Test hook: fixes (or, with `None`, releases) the clock that decides how long a spent daily
+/// limit lasts. That wait depends on how far off midnight Pacific is, so a test of the wording
+/// cannot use the real clock: it would fail in the quarter hour before midnight Pacific.
+#[doc(hidden)]
+pub fn pin_quota_clock_for_test(ms: Option<i64>) {
+    QUOTA_CLOCK_PIN_MS.store(ms.unwrap_or(i64::MIN), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn quota_now_ms() -> i64 {
+    match QUOTA_CLOCK_PIN_MS.load(std::sync::atomic::Ordering::SeqCst) {
+        i64::MIN => now_ms(),
+        pinned => pinned,
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {

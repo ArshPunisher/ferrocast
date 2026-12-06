@@ -180,7 +180,7 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 async fn quota_pause(api: &Api, sink: &EventSink, waits: Waits) {
     emit(sink, EventKind::Connector(ConnectorStatus::Disconnected { reason: YoutubeError::QuotaExceeded.to_string() }))
         .await;
-    let wait = waits.quota.unwrap_or_else(|| crate::quota_resets_in(now_ms(), crate::quota_jitter_s()));
+    let wait = waits.quota.unwrap_or_else(|| crate::quota_resets_in(crate::quota_now_ms(), crate::quota_jitter_s()));
     api.note_quota_exceeded(wait);
     tokio::time::sleep(wait).await;
     api.clear_quota_pause();
