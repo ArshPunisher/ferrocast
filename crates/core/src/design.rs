@@ -22,8 +22,9 @@ use crate::template::{Template, TextPart, event_vars, with_plurals};
 /// Format 2 adds 4.0-only features (`platform_events`, `EventKey::Jewels`, `Condition::TierIs`).
 pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
-/// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`.
-pub const MAX_SCHEMA: u32 = 3;
+/// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
+/// lets a streamer's own alert keep one of the app's characters.
+pub const MAX_SCHEMA: u32 = 4;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -321,7 +322,7 @@ pub enum MediaKind {
     Image,
     Video,
     /// One of the app's own drawn, animated characters (`MediaSlot::graphic`). The overlay
-    /// draws it as SVG; there is no file. Only in built-in designs.
+    /// draws it as SVG; there is no file. Built-ins use it, and so does a streamer's copy of one.
     Graphic,
 }
 
@@ -980,11 +981,6 @@ impl Design {
         match &self.content {
             DesignContent::Alert(a) => {
                 a.validate().map_err(invalid)?;
-                if !self.built_in && a.uses_graphic() {
-                    return Err(invalid(
-                        "look.media.graphic: Ferrocast's own characters are only in built-in designs; pick the event art or your own file.",
-                    ));
-                }
                 Ok(())
             }
             DesignContent::Theme(t) => t.validate().map_err(invalid),
@@ -1019,6 +1015,13 @@ impl Design {
         }
     }
 
+    /// True if a streamer's own alert draws one of the app's characters (`MediaKind::Graphic`):
+    /// 4.1.x and older can't read that media kind, so they say "made by a newer Ferrocast". A
+    /// built-in never leaves the app's own catalogue, so it stays at its old number.
+    pub fn uses_v4_features(&self) -> bool {
+        !self.built_in && matches!(&self.content, DesignContent::Alert(a) if a.uses_graphic())
+    }
+
     /// True if this design uses any 4.1-only field and therefore requires schema 3, so a 4.0.x
     /// engine says "made by a newer Ferrocast" instead of refusing the entrance or silently
     /// dropping the loop: the quick text entrances or any `text_loop` on an alert look, and the
@@ -1037,10 +1040,12 @@ impl Design {
         }
     }
 
-    /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used, or
-    /// `3` when 4.1-only fields are used.
+    /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
+    /// `3` when 4.1-only fields are used, or `4` when a streamer's alert draws a character.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v3_features() {
+        if self.uses_v4_features() {
+            4
+        } else if self.uses_v3_features() {
             3
         } else if self.uses_v2_features() {
             2
@@ -1060,21 +1065,11 @@ impl Design {
         self.created_at = now;
         self.updated_at = now;
         self.schema = self.required_schema();
+        // The characters stay (6 Dec: Duplicate & customise on Sparky keeps Sparky, editable);
+        // only the small Ferrocast mark layers go.
         self.strip_brand_layers();
-        self.strip_graphics();
+        self.schema = self.required_schema();
         self
-    }
-
-    /// Swaps the app's own characters (`MediaKind::Graphic`) for the event icon. The character
-    /// is Ferrocast's branding, so like the mark it never reaches the streamer's own copy.
-    pub fn strip_graphics(&mut self) {
-        if let DesignContent::Alert(a) = &mut self.content {
-            for look in a.all_looks_mut() {
-                if look.media.kind == MediaKind::Graphic {
-                    look.media = MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None, graphic: None };
-                }
-            }
-        }
     }
 
     /// Removes the Spark mark layers a built-in theme or scene carries.
@@ -1216,13 +1211,6 @@ fn validate_event_looks(base: &str, looks: &EventLooks) -> Check {
 }
 
 impl AlertContent {
-    fn all_looks_mut(&mut self) -> impl Iterator<Item = &mut AlertLook> {
-        self.events
-            .values_mut()
-            .chain(self.platform_events.values_mut().flat_map(|m| m.values_mut()))
-            .flat_map(|e| e.variations.iter_mut().map(|v| &mut v.look))
-    }
-
     /// True when any look draws one of the app's own characters (`MediaKind::Graphic`).
     pub fn uses_graphic(&self) -> bool {
         self.events
@@ -1932,6 +1920,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_character_alert_keeps_the_character_and_its_look() {
+        let mut d = with_tip_look(|l| {
+            l.media = graphic_slot("sparky-peeks");
+            l.anim.in_ms = 777;
+        });
+        d.id = "builtin.sparky-peeks".into();
+        d.built_in = true;
+        d.branded = true;
+        let mine = d.into_user("01abc".into(), Origin { kind: OriginKind::Duplicate, from: None, source: None }, 7);
+        assert!(!mine.built_in && !mine.branded);
+        let DesignContent::Alert(a) = &mine.content else { unreachable!() };
+        assert!(a.uses_graphic(), "the character stays");
+        let look = &a.events[&EventKey::Tip].variations[0].look;
+        assert_eq!(look.media.graphic.as_deref(), Some("sparky-peeks"));
+        assert_eq!(look.anim.in_ms, 777, "the motion stays");
+        assert_eq!(mine.schema, 4, "a copy with a character is the new file format");
+        mine.validate().unwrap();
+        // A plain alert's copy stays schema 1.
+        let plain = alert_design("builtin.molten").into_user(
+            "01abd".into(),
+            Origin { kind: OriginKind::Duplicate, from: None, source: None },
+            7,
+        );
+        assert_eq!(plain.schema, 1);
+    }
+
+    #[test]
     fn duplicating_always_strips_branding() {
         let mut d = alert_design("builtin.molten");
         d.built_in = true;
@@ -2286,7 +2301,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_built_in_may_draw_one_of_the_apps_characters_and_nobody_else() {
+    fn the_apps_characters_are_valid_in_built_ins_and_in_a_streamers_own_design() {
         for id in GRAPHIC_IDS {
             let mut d = with_tip_look(|l| l.media = graphic_slot(id));
             d.built_in = true;
@@ -2302,10 +2317,17 @@ pub(crate) mod tests {
             let back: Design = serde_json::from_value(j).unwrap();
             assert_eq!(back, d);
         }
-        // The streamer's own design (a save, an import, a pack) is refused with a clear message.
-        let mine = with_tip_look(|l| l.media = graphic_slot("spark-buddy"));
-        let m = err(&mine);
-        assert!(m.starts_with("look.media.graphic:") && m.contains("built-in"), "{m}");
+        // The streamer's own design may keep one too (6 Dec: Duplicate & customise on Sparky keeps
+        // Sparky), but it is a new file format: 4.1.x and older say "made by a newer Ferrocast".
+        let mut mine = with_tip_look(|l| l.media = graphic_slot("spark-buddy"));
+        assert_eq!(mine.validate(), Ok(()));
+        assert_eq!(mine.required_schema(), 4);
+        mine.schema = 4;
+        let back: Design = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
+        assert_eq!(back, mine);
+        // An unknown character is still refused in a streamer's design.
+        let bad = with_tip_look(|l| l.media = graphic_slot("sparky-dances"));
+        assert!(err(&bad).contains("isn't one of Ferrocast's characters"));
         // Old files (no `graphic` key) load, and an event icon doesn't write the key.
         let plain = alert_design("old");
         let j = serde_json::to_value(&plain).unwrap();
@@ -2352,12 +2374,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn duplicating_swaps_the_character_for_the_event_icon() {
+    fn duplicating_keeps_every_character_the_platform_and_conditional_looks_included() {
         let mut d = with_tip_look(|l| l.media = graphic_slot("sparky-reacts"));
         d.built_in = true;
         d.branded = true;
         if let DesignContent::Alert(a) = &mut d.content {
-            // Every look goes, the platform ones and the conditional ones included.
             let extra = a.events[&EventKey::Tip].variations[0].clone();
             a.platform_events
                 .insert(Platform::Twitch, BTreeMap::from([(EventKey::Tip, EventLooks { variations: vec![extra] })]));
@@ -2369,17 +2390,18 @@ pub(crate) mod tests {
         );
         assert_eq!(mine.validate(), Ok(()));
         let DesignContent::Alert(a) = &mine.content else { panic!("alert") };
-        assert!(!a.uses_graphic());
+        assert!(a.uses_graphic());
         let all = a.events.values().chain(a.platform_events.values().flat_map(|m| m.values()));
         let mut seen = 0;
         for e in all {
             for v in &e.variations {
-                assert_ne!(v.look.media.kind, MediaKind::Graphic);
-                assert_eq!(v.look.media.graphic, None);
-                seen += 1;
+                if v.look.media.kind == MediaKind::Graphic {
+                    assert_eq!(v.look.media.graphic.as_deref(), Some("sparky-reacts"));
+                    seen += 1;
+                }
             }
         }
-        assert!(seen >= 2, "the platform look was checked too");
+        assert!(seen >= 2, "the platform look keeps it too");
     }
 
     #[test]
@@ -3106,7 +3128,7 @@ pub(crate) mod tests {
         let mut d = alert_design("d");
         d.schema = MAX_SCHEMA + 1;
         assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
-        assert_eq!(MAX_SCHEMA, 3);
+        assert_eq!(MAX_SCHEMA, 4);
     }
 
     #[test]

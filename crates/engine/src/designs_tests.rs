@@ -133,37 +133,55 @@ fn with_character(id: &str, graphic: &str) -> Design {
 }
 
 #[tokio::test]
-async fn built_in_characters_load_and_the_streamers_copy_gets_the_event_icon() {
-    use ferrocast_core::design::{GRAPHIC_IDS, MediaKind};
+async fn built_in_characters_load_and_the_streamers_copy_keeps_the_character() {
+    use ferrocast_core::design::GRAPHIC_IDS;
     let (e, _d) = engine().await;
     let mut list: Vec<Design> = GRAPHIC_IDS.iter().map(|g| with_character(&format!("builtin.{g}"), g)).collect();
     list.push(with_character("builtin.bad", "sparky-dances"));
     e.set_builtin_designs(list).await;
     assert_eq!(e.builtin_designs().len(), GRAPHIC_IDS.len(), "an unknown character is skipped, the eight load");
 
+    // Duplicate & customise on Sparky keeps Sparky (owner, 6 Dec), as a new file format.
     let copy = e.duplicate_design("builtin.sparky-reacts", None).await.unwrap();
     assert!(!copy.branded && !copy.built_in);
+    assert_eq!(copy.schema, 4);
     let DesignContent::Alert(a) = &copy.content else { unreachable!() };
-    assert!(!a.uses_graphic());
-    assert!(a.events.values().flat_map(|l| &l.variations).all(|v| v.look.media.kind == MediaKind::Emblem));
+    assert!(a.uses_graphic());
+    assert!(
+        a.events.values().flat_map(|l| &l.variations).all(|v| v.look.media.graphic.as_deref() == Some("sparky-reacts"))
+    );
 
-    // A hand-made design can't bring a character in: a save is refused with the field named,
-    // a create/import strips it.
+    // The copy is editable and saves: another character, or none.
     let mut edit = copy.clone();
     if let DesignContent::Alert(a) = &mut edit.content {
         for looks in a.events.values_mut() {
             for v in &mut looks.variations {
-                v.look.media.kind = MediaKind::Graphic;
                 v.look.media.graphic = Some("spark-buddy".into());
+                v.look.anim.in_ms = 555;
+            }
+        }
+    }
+    let saved = e.update_design(&copy.id, edit.clone()).await.unwrap();
+    let DesignContent::Alert(a) = &saved.content else { unreachable!() };
+    assert!(
+        a.events
+            .values()
+            .flat_map(|l| &l.variations)
+            .all(|v| v.look.media.graphic.as_deref() == Some("spark-buddy") && v.look.anim.in_ms == 555)
+    );
+
+    // A made-up character id is still refused with the field named.
+    let mut bad = copy.clone();
+    if let DesignContent::Alert(a) = &mut bad.content {
+        for looks in a.events.values_mut() {
+            for v in &mut looks.variations {
+                v.look.media.graphic = Some("sparky-dances".into());
             }
         }
     }
     assert!(
-        matches!(e.update_design(&copy.id, edit.clone()).await, Err(EngineError::Invalid(m)) if m.contains("media.graphic"))
+        matches!(e.update_design(&copy.id, bad).await, Err(EngineError::Invalid(m)) if m.contains("media.graphic"))
     );
-    let made = e.create_design(edit).await.unwrap();
-    let DesignContent::Alert(a) = &made.content else { unreachable!() };
-    assert!(!a.uses_graphic());
 }
 
 /// The real catalogue the web build writes (`designs/catalog.json`): every design in it must

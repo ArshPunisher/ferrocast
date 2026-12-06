@@ -539,6 +539,38 @@ mod tests {
     }
 
     #[test]
+    fn a_streamers_copy_with_a_character_shares_and_imports_with_the_character() {
+        use ferrocast_core::design::{MediaKind, MediaSlot};
+        let (dir, s) = store();
+        let mut d = fixture();
+        d.id = new_id();
+        if let DesignContent::Alert(a) = &mut d.content {
+            for looks in a.events.values_mut() {
+                for v in &mut looks.variations {
+                    v.look.media = MediaSlot {
+                        kind: MediaKind::Graphic,
+                        media_ref: None,
+                        alt_ref: None,
+                        graphic: Some("sparky-peeks".into()),
+                    };
+                }
+            }
+        }
+        d.schema = d.required_schema();
+        assert_eq!(d.schema, 4, "a streamer's character alert is the new format");
+        let d = repo::designs::insert(&s, &d).unwrap();
+        assert_eq!(d.schema, 4);
+        let out = dir.path().join("c.ferrodesign");
+        export(&s, &d, None, &out, "0.1.0").unwrap();
+        let (_d2, s2) = store();
+        let report = import(&s2, &out).unwrap();
+        let DesignContent::Alert(a) = &report.designs[0].content else { unreachable!() };
+        assert!(a.uses_graphic(), "the character came across");
+        assert_eq!(report.designs[0].schema, 4);
+        assert!(!report.designs[0].built_in && !report.designs[0].branded);
+    }
+
+    #[test]
     fn round_trip_adds_a_new_unbranded_design_with_its_media() {
         let (dir, s) = store();
         let d = with_picture(&s);
