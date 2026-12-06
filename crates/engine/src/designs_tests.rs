@@ -541,3 +541,58 @@ async fn a_new_install_plays_alerts_with_sparky_peeks_and_a_choice_is_kept() {
     let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
     assert_eq!(e.active_alert_design().await.unwrap(), None);
 }
+
+/// 6 Dec: the generic icon-tile built-in alert designs were removed. A config written by an older
+/// app can still name one of them (the design in use, or the alert design of a theme the streamer
+/// copied): it plays Sparky peeks instead, and nothing is rewritten.
+#[tokio::test]
+async fn an_alert_design_that_was_removed_plays_sparky_peeks() {
+    let (e, _d) = engine().await;
+    e.set_builtin_designs(vec![
+        with_character("builtin.sparky-peeks", "sparky-peeks"),
+        with_character("builtin.sparky-cheers", "sparky-cheers"),
+    ])
+    .await;
+    // Old config: the stored choice is a removed built-in.
+    e.db(|s| repo::designs::set_active_alert(s, Some("builtin.molten-plate"))).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+    e.refresh_active_design().await;
+    assert_eq!(e.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+    // The stored value is left alone: an app that still ships the design reads it as it was.
+    let raw = e.db(repo::designs::active_alert).await.unwrap();
+    assert_eq!(raw.as_deref(), Some("builtin.molten-plate"));
+
+    // A design that is still there is never mapped.
+    e.db(|s| repo::designs::set_active_alert(s, Some("builtin.sparky-cheers"))).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-cheers"));
+    // The streamer's own designs and "the rules' own look" (none) are never mapped either.
+    e.db(|s| repo::designs::set_active_alert(s, None)).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_built_in_choice_is_kept_until_the_catalogue_has_loaded() {
+    // The app loads its built-ins after start: before that every built-in id is "unknown" and
+    // must not be mapped to the default.
+    let (e, _d) = engine().await;
+    e.db(|s| repo::designs::set_active_alert(s, Some("builtin.sparky-cheers"))).await.unwrap();
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-cheers"));
+}
+
+#[tokio::test]
+async fn using_a_theme_whose_alert_design_was_removed_picks_sparky_peeks() {
+    let (e, _d) = with_catalogue().await;
+    let mut list = catalogue();
+    list.push(with_character("builtin.sparky-peeks", "sparky-peeks"));
+    list.push(with_character("builtin.sparky-cheers", "sparky-cheers"));
+    e.set_builtin_designs(list).await;
+    e.set_active_alert_design(Some("builtin.sparky-cheers")).await.unwrap();
+    // A copy the streamer made earlier still names a design that is gone.
+    let mut copy = e.duplicate_design("builtin.forge", None).await.unwrap();
+    if let DesignContent::Theme(t) = &mut copy.content {
+        t.alert_design = Some("builtin.molten-plate".into());
+    }
+    let saved = e.update_design(&copy.id.clone(), copy).await.unwrap();
+    let used = e.use_design(&saved.id, UseRequest::default()).await.unwrap();
+    assert_eq!(used.alert_design.as_deref(), Some("builtin.sparky-peeks"));
+}

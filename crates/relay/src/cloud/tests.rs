@@ -654,6 +654,35 @@ async fn a_new_cloud_account_starts_with_sparky_peeks_and_nobody_else_changes() 
     assert!(doc.json.unwrap().contains("builtin.sparky-peeks"));
 }
 
+/// 6 Dec: the generic icon-tile built-in alert designs were removed. An account that chose one
+/// (an older app, or before the removal) plays and shows Sparky peeks; the saved value is kept.
+#[tokio::test]
+async fn a_cloud_account_that_chose_a_removed_alert_design_plays_sparky_peeks() {
+    let w = world().await;
+    let u = w.cloud_user("removed@example.com").await;
+    let mut s = docs::settings(&w.state, &u.account.id).unwrap();
+    s.active_alert_design = Some("builtin.molten-plate".into());
+    docs::save_settings(&w.state, &u.account.id, &s).unwrap();
+
+    let (_, v) = w.web(&u, Method::GET, "/c/api/v1/designs/active-alert", None).await;
+    assert_eq!(v["design_id"], "builtin.sparky-peeks");
+    assert_eq!(
+        docs::settings(&w.state, &u.account.id).unwrap().active_alert_design.as_deref(),
+        Some("builtin.molten-plate"),
+        "the saved value is not rewritten"
+    );
+
+    // A built-in that is still shipped, and the account's own choice of none, are left alone.
+    s.active_alert_design = Some("builtin.molten".into());
+    docs::save_settings(&w.state, &u.account.id, &s).unwrap();
+    let (_, v) = w.web(&u, Method::GET, "/c/api/v1/designs/active-alert", None).await;
+    assert_eq!(v["design_id"], "builtin.molten");
+    s.active_alert_design = None;
+    docs::save_settings(&w.state, &u.account.id, &s).unwrap();
+    let (_, v) = w.web(&u, Method::GET, "/c/api/v1/designs/active-alert", None).await;
+    assert_eq!(v["design_id"], Value::Null);
+}
+
 #[tokio::test]
 async fn enabling_again_never_reseeds_and_a_deleted_overlays_url_never_comes_back() {
     let w = world().await;

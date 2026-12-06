@@ -57,7 +57,8 @@ pub fn sample(kind: &str, platform: Platform, at: Millis) -> Option<Event> {
         ("tip", _) => EventKind::Tip {
             actor: Actor::named(Platform::Tips, "Asha"),
             money: Money::new(50_000, "INR"),
-            message: Some("Keep it up!".into()),
+            // No made-up second line: a test alert shows what the design makes of the event alone.
+            message: None,
             provider: TipProvider::Razorpay,
             payment_ref: "test".into(),
             status: PaymentStatus::Captured,

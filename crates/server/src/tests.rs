@@ -960,7 +960,9 @@ async fn a_dashboard_that_reconnects_catches_up_on_missed_events() {
 async fn held_tts_shows_who_and_what_even_for_test_events() {
     let r = start().await;
     r.put("/api/v1/tts", json!({ "enabled": true, "min_amount": 0, "hold_for_approval": true })).await;
-    r.post("/api/v1/test", json!({ "kind": "tip" })).await;
+    // A test tip has no message now (the alert shows no second line), so it has nothing to read; a
+    // test platform gift still carries one.
+    r.post("/api/v1/test", json!({ "kind": "platform_gift" })).await;
     let mut pending = Value::Null;
     for _ in 0..100 {
         pending = r.get("/api/v1/tts/pending").await.json().await.unwrap();

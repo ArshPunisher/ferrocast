@@ -309,8 +309,16 @@ impl Engine {
         })
     }
 
+    /// The alert design in use. A saved built-in that the catalogue no longer has (an older app's
+    /// choice) reads as Sparky peeks; the saved value itself is left as it is.
     pub async fn active_alert_design(&self) -> Result<Option<String>, EngineError> {
-        self.db(repo::designs::active_alert).await
+        let saved = self.db(repo::designs::active_alert).await?;
+        Ok(saved.map(|id| self.live_alert_id(&id)))
+    }
+
+    fn live_alert_id(&self, id: &str) -> String {
+        let all = self.builtin_designs();
+        ferrocast_core::design::live_alert_id(id, !all.is_empty(), |i| all.iter().any(|d| d.id == i))
     }
 
     /// Picks the alert design every alert plays with (`None`: the rules' own look).
@@ -392,11 +400,11 @@ impl Engine {
                     let name = short(&format!("{} ({})", scene.name, design.name), 60);
                     changed.push(self.place_scene(&design, scene, &name, req.overlay_id.as_deref()).await?);
                 }
+                let theme_alert = t.alert_design.as_deref().map(|a| self.live_alert_id(a));
                 if req.alert_style.unwrap_or(true)
-                    && let Some(a) = &t.alert_design
-                    && self.design(a).await.is_ok_and(|d| d.kind() == DesignKind::Alert)
+                    && let Some(a) = theme_alert
+                    && self.design(&a).await.is_ok_and(|d| d.kind() == DesignKind::Alert)
                 {
-                    let a = a.clone();
                     drop(_one_at_a_time);
                     alert_design = self.set_active_alert_design(Some(&a)).await?;
                 }

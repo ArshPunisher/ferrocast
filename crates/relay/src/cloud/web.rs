@@ -448,7 +448,8 @@ async fn use_design(
 
 async fn active_alert(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
-    Ok(json(json!({ "design_id": docs::settings(&st, &a.account.id)?.active_alert_design })))
+    let saved = docs::settings(&st, &a.account.id)?.active_alert_design;
+    Ok(json(json!({ "design_id": docs::live_active_alert(&st, saved) })))
 }
 
 #[derive(Deserialize)]
