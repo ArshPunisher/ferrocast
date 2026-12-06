@@ -1163,7 +1163,10 @@ mod tests {
 
     #[test]
     fn empty_needle_never_matches() {
-        let tip = any_sample("tip", Millis(0)).unwrap();
+        let mut tip = any_sample("tip", Millis(0)).unwrap();
+        if let EventKind::Tip { message, .. } = &mut tip.kind {
+            *message = Some("Keep it up!".into());
+        }
         assert!(!Condition::MessageContains { text: String::new() }.matches(&tip));
         assert!(Condition::MessageContains { text: "KEEP".into() }.matches(&tip));
     }
@@ -1228,7 +1231,10 @@ mod tests {
 
     #[test]
     fn render_clamps_and_reads_tts_only_with_text() {
-        let e = any_sample("tip", Millis(0)).unwrap();
+        let mut e = any_sample("tip", Millis(0)).unwrap();
+        if let EventKind::Tip { message, .. } = &mut e.kind {
+            *message = Some("Keep it up!".into());
+        }
         let mut v = Variation::new("v", "{name}");
         v.duration_ms = 999_999;
         v.volume = 250;
