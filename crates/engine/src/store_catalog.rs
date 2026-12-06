@@ -2342,6 +2342,27 @@ mod tests {
         assert!(crate::plugin_catalog::verify(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).is_err());
     }
 
+    /// The real catalog of the `ferrocast-store` repository opens with the key baked into the app
+    /// (the path an install takes). Not run by default, since the store repository is a separate
+    /// clone: `FERROCAST_STORE_DIR=/path/to/ferrocast-store cargo test -p ferrocast-engine
+    /// real_store_catalog -- --ignored`. Run it after every re-sign.
+    #[test]
+    #[ignore = "needs the ferrocast-store clone: set FERROCAST_STORE_DIR"]
+    fn real_store_catalog_opens_with_the_baked_key() {
+        let dir = std::env::var("FERROCAST_STORE_DIR").expect("set FERROCAST_STORE_DIR to the ferrocast-store clone");
+        let dir = std::path::Path::new(&dir);
+        let list = std::fs::read(dir.join("store-catalog.json")).expect("store-catalog.json");
+        let sig = std::fs::read_to_string(dir.join("store-catalog.json.sig")).expect("store-catalog.json.sig");
+        let signed = verify_store(&list, &sig, STORE_CATALOG_KEY).expect("the signature must open with the baked key");
+        assert_eq!(signed.file, STORE_CATALOG_FILE);
+        assert!(signed.timestamp > 0, "the signature carries a time");
+        // A changed byte must not verify.
+        let mut tampered = list.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
+        assert!(verify_store(&tampered, &sig, STORE_CATALOG_KEY).is_err());
+    }
+
     /// An older catalog than the last accepted one is a replay and is refused.
     #[test]
     fn an_item_needs_a_newer_app_only_when_this_one_is_older() {
