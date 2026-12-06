@@ -319,7 +319,8 @@ pub fn cli(db: &Db, args: &[String]) -> Result<String, String> {
             let g = db.comp_grant(install, days)?;
             let verb = if g.extended { "extended" } else { "granted" };
             Ok(format!(
-                "Test Pro {verb} on {install} until {} ({}). In the app, press Check again in Settings › Pro.",
+                "Test Pro {verb} on {install} until {} ({}). In the app, press Check again in Settings › Pro. \
+                 The cloud bot resumes within the hour (at once if granted from the Control Center).",
                 date(g.until),
                 g.sub_id
             ))
@@ -409,6 +410,16 @@ mod tests {
         let (_d, db) = db_with(&["-dash1"]);
         assert!(cli(&db, &args(&["-dash1", "7"])).unwrap().contains("granted"));
         assert!(cli(&db, &args(&["--revoke", "-dash1"])).unwrap().contains("ended now"));
+    }
+
+    #[test]
+    fn a_grant_from_the_command_line_says_when_the_cloud_bot_resumes() {
+        let (_d, db) = db_with(&["i1"]);
+        let said = cli(&db, &args(&["i1", "7"])).unwrap();
+        assert!(
+            said.contains("The cloud bot resumes within the hour (at once if granted from the Control Center)."),
+            "{said}"
+        );
     }
 
     #[test]
