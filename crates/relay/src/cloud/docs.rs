@@ -415,7 +415,7 @@ pub(crate) fn delete_design(st: &AppState, account: &str, id: &str) -> Result<()
         return Err(built_in_refusal("deleted"));
     }
     design(st, account, id)?;
-    if settings(st, account)?.active_alert_design.as_deref() == Some(id) {
+    if live_active_alert(st, settings(st, account)?.active_alert_design).as_deref() == Some(id) {
         return Err(super::e(axum::http::StatusCode::CONFLICT, "in_use", "Your alerts play with this design.")
             .hint("Pick another alert design in the gallery first, then delete this one."));
     }
@@ -467,9 +467,17 @@ pub(crate) fn set_active_alert_design(
     Ok(s.active_alert_design)
 }
 
+/// The alert design id the account plays with: the saved choice, except that a built-in the
+/// catalogue no longer has plays as Sparky peeks (the icon-tile designs were removed on 6 Dec
+/// 2026). The saved value is not rewritten.
+pub(crate) fn live_active_alert(st: &AppState, saved: Option<String>) -> Option<String> {
+    let all = st.cloud.builtins();
+    saved.map(|id| ferrocast_core::design::live_alert_id(&id, !all.is_empty(), |i| all.iter().any(|d| d.id == i)))
+}
+
 /// The alert design alerts play with now, if it still exists.
 pub(crate) fn active_alert_design(st: &AppState, account: &str) -> Option<Design> {
-    let id = settings(st, account).ok()?.active_alert_design?;
+    let id = live_active_alert(st, settings(st, account).ok()?.active_alert_design)?;
     design(st, account, &id).ok().filter(|d| d.kind() == DesignKind::Alert)
 }
 
@@ -493,7 +501,7 @@ pub(crate) fn use_design(
 ) -> Result<(Option<String>, Vec<Overlay>), ApiError> {
     let d = design(st, account, id)?;
     let mut changed = Vec::new();
-    let mut alert_design = settings(st, account)?.active_alert_design;
+    let mut alert_design = live_active_alert(st, settings(st, account)?.active_alert_design);
     match &d.content {
         DesignContent::Alert(_) => {
             alert_design = set_active_alert_design(st, account, Some(&d.id))?;
@@ -515,8 +523,9 @@ pub(crate) fn use_design(
                 let name = short(&format!("{} ({})", scene.name, d.name), 60);
                 changed.push(place_scene(st, account, &d, scene, &name, req.overlay_id.as_deref())?);
             }
+            let theme_alert = live_active_alert(st, t.alert_design.clone());
             if req.alert_style.unwrap_or(true)
-                && let Some(a) = &t.alert_design
+                && let Some(a) = &theme_alert
                 && design(st, account, a).is_ok_and(|x| x.kind() == DesignKind::Alert)
             {
                 alert_design = set_active_alert_design(st, account, Some(a))?;

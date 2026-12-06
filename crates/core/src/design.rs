@@ -328,6 +328,19 @@ pub enum MediaKind {
 /// The alert design a new install (a new database, a new cloud account) starts with.
 pub const DEFAULT_ALERT: &str = "builtin.sparky-peeks";
 
+/// The alert design a saved choice plays with now. A built-in the catalogue no longer has (the
+/// generic icon-tile designs were removed on 6 Dec 2026) plays as [`DEFAULT_ALERT`]; any other id,
+/// and the choice of no design, is itself. `catalogue_loaded` is false while the app has not read
+/// its built-ins yet (every built-in is then unknown, and none is replaced). The saved value is
+/// never rewritten, so an older app that still ships the design reads it as it was.
+pub fn live_alert_id(id: &str, catalogue_loaded: bool, in_catalogue: impl FnOnce(&str) -> bool) -> String {
+    if catalogue_loaded && id.starts_with("builtin.") && !in_catalogue(id) {
+        DEFAULT_ALERT.to_string()
+    } else {
+        id.to_string()
+    }
+}
+
 /// The characters a built-in alert design may name in `media.graphic` (drawn by the overlay).
 pub const GRAPHIC_IDS: [&str; 8] = [
     "spark-buddy",
@@ -1671,6 +1684,17 @@ pub(crate) mod tests {
     use crate::money::{Money, PlatformValue};
     use crate::sample::{any_sample, sample};
     use serde_json::json;
+
+    #[test]
+    fn a_removed_built_in_alert_plays_as_the_default_and_nothing_else_changes() {
+        let has = |i: &str| i == "builtin.sparky-cheers";
+        assert_eq!(live_alert_id("builtin.molten-plate", true, has), DEFAULT_ALERT);
+        assert_eq!(live_alert_id("builtin.sparky-cheers", true, has), "builtin.sparky-cheers");
+        // Before the app has read its built-ins nothing is known: nothing is replaced.
+        assert_eq!(live_alert_id("builtin.sparky-cheers", false, |_| false), "builtin.sparky-cheers");
+        // The streamer's own designs are never mapped.
+        assert_eq!(live_alert_id("01hzownid", true, |_| false), "01hzownid");
+    }
 
     #[test]
     fn every_built_in_sound_id_reads_and_writes_back() {
