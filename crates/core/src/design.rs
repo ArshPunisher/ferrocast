@@ -2803,6 +2803,71 @@ pub(crate) mod tests {
         assert_eq!(pick(&d, &e).unwrap().1.id, "first");
     }
 
+    /// A look limited to one platform (the editor's "Only on") is a `platform_is` condition, alone or
+    /// with another: the highest-priority matching look plays, so the platform look beats the default
+    /// and the looks for every platform, and the others fall back to the default.
+    #[test]
+    fn a_platform_look_is_picked_first_and_other_platforms_fall_back_to_the_default() {
+        let mut d = alert_design("d-only-on");
+        let kick_sub = {
+            let mut e = live("subscription", Platform::Kick);
+            if let EventKind::Subscription { months, .. } = &mut e.kind {
+                *months = 1;
+            }
+            e
+        };
+        let twitch_sub = {
+            let mut e = live("subscription", Platform::Twitch);
+            if let EventKind::Subscription { months, .. } = &mut e.kind {
+                *months = 1;
+            }
+            e
+        };
+        let DesignContent::Alert(a) = &mut d.content else { panic!("alert design") };
+        let sub = a.events.get_mut(&EventKey::Sub).expect("the sample design has a sub look");
+        let base = sub.variations[0].look.clone();
+        let default_id = sub.variations[0].id.clone();
+        // A look for every platform that plays for sub months, and one just for Kick: priority 100 + n.
+        sub.variations.push(DesignVariation {
+            id: "months".into(),
+            name: "Any platform, 1+ months".into(),
+            condition: Some(Condition::MonthsAtLeast { months: 1 }),
+            priority: 5,
+            look: base.clone(),
+        });
+        sub.variations.push(DesignVariation {
+            id: "kick".into(),
+            name: "Kick subs".into(),
+            condition: Some(Condition::PlatformIs { platform: Platform::Kick }),
+            priority: 105,
+            look: base.clone(),
+        });
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick", "the Kick look wins on Kick");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, "months", "Twitch keeps the look for every platform");
+        // With no look for every platform that matches, Twitch falls back to the default.
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        a.events.get_mut(&EventKey::Sub).unwrap().variations.retain(|v| v.id != "months");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, default_id);
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick");
+
+        // Together with another condition ("all of"), it plays only when both hold.
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        let v = a.events.get_mut(&EventKey::Sub).unwrap().variations.iter_mut().find(|v| v.id == "kick").unwrap();
+        v.condition = Some(Condition::All {
+            of: vec![Condition::MonthsAtLeast { months: 1 }, Condition::PlatformIs { platform: Platform::Kick }],
+        });
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, default_id, "right months, wrong platform");
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        let v = a.events.get_mut(&EventKey::Sub).unwrap().variations.iter_mut().find(|v| v.id == "kick").unwrap();
+        v.condition = Some(Condition::All {
+            of: vec![Condition::MonthsAtLeast { months: 2 }, Condition::PlatformIs { platform: Platform::Kick }],
+        });
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, default_id, "right platform, too few months");
+    }
+
     #[test]
     fn youtube_jewels_maps_to_jewels_and_falls_back_to_bits() {
         let mut e = live("platform_gift", Platform::Youtube);
