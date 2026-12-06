@@ -43,6 +43,8 @@ jobs:
         run: cargo deny check
       - name: shellcheck
         run: shellcheck tools/*.sh packaging/*.sh deploy/*.sh deploy/tests/*.sh
+      - name: Store tool tests (store-add.py)
+        run: python3 -m unittest tools.test_store_add
       - name: Release and deploy script tests
         run: |
           packaging/tests.sh
