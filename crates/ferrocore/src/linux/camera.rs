@@ -40,6 +40,11 @@ pub fn cameras() -> Vec<Device> {
     cameras_in(Path::new("/sys/class/video4linux"))
 }
 
+/// Returns `true` when V4L2 device `id` is currently connected.
+pub fn is_connected(id: &str) -> bool {
+    cameras().into_iter().any(|d| d.id == id)
+}
+
 /// PulseAudio's sources from `pactl list short sources` (index, name, driver…), without the
 /// speakers' monitors (that's what the computer plays, not a microphone).
 pub fn parse_sources(text: &str) -> Vec<Device> {
@@ -56,6 +61,11 @@ pub fn microphones() -> Vec<Device> {
     parse_sources(&super::output_of("pactl", &["list", "short", "sources"]))
 }
 
+/// Monotonic counter bumped when connected devices change (no background monitor on Linux).
+pub fn hotplug_epoch() -> u64 {
+    0
+}
+
 /// A running camera or microphone; dropping it stops.
 #[derive(Debug)]
 pub struct Capture {
@@ -64,6 +74,11 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// What this capture wants said on the dashboard (nothing here).
+    pub fn take_notice(&self) -> Option<crate::notices::Notice> {
+        None
+    }
+
     /// A camera by its device (`/dev/videoN`).
     pub fn camera(spec: &crate::engine::CameraSpec) -> Result<Self, AvError> {
         let id = spec.id.as_str();
@@ -100,9 +115,18 @@ impl Capture {
         self.sound.as_ref().map(LiveSound::take_sound).unwrap_or_default()
     }
 
-    /// Pictures received so far.
+    /// The same, for the sound pump to take from its own thread.
+    pub fn sound_drain(&self) -> Option<crate::sound_pump::SoundDrain> {
+        self.sound.as_ref().map(LiveSound::sound_drain)
+    }
+
+    /// Pictures (a camera) or sound pieces (a microphone) received so far.
     pub fn received(&self) -> u64 {
-        self.live.as_ref().map_or(0, Live::frames)
+        match (&self.live, &self.sound) {
+            (Some(l), _) => l.frames(),
+            (None, Some(s)) => s.received(),
+            (None, None) => 0,
+        }
     }
 
     /// A camera sends all the time (a microphone here has no count to watch).
@@ -117,6 +141,11 @@ impl Capture {
             (None, Some(s)) => s.ended(),
             (None, None) => None,
         }
+    }
+
+    /// V4L2/PulseAudio has no separate suspended-interruption state.
+    pub fn interrupted(&self) -> bool {
+        false
     }
 }
 
@@ -162,5 +191,18 @@ mod tests {
     fn only_video_devices_are_cameras() {
         assert!(Capture::camera(&"-f lavfi".into()).is_err());
         assert!(Capture::camera(&"/etc/passwd".into()).is_err());
+    }
+
+    #[test]
+    fn microphone_capture_counts_received_sound_pieces() {
+        let silent = Capture { live: None, sound: Some(LiveSound::from_pcm_stream_for_test(&[])) };
+        assert_eq!(silent.received(), 0);
+        assert!(!silent.steady());
+
+        let stream = vec![0u8; crate::ffsrc::PIECE * 2 * 4 * 2];
+        let mic = Capture { live: None, sound: Some(LiveSound::from_pcm_stream_for_test(&stream)) };
+        assert_eq!(mic.received(), 2);
+        assert!(!mic.steady());
+        assert_eq!(mic.take_sound().len(), 2);
     }
 }

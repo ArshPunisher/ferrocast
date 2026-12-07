@@ -377,18 +377,26 @@ async fn get_design(
     Ok(json(json!(docs::design(&st, &a.account.id, &id)?)))
 }
 
+#[derive(Deserialize)]
+struct UpdateQuery {
+    /// The design's `updated_at` as the editor loaded it; left out, the save always lands.
+    #[serde(default)]
+    base_updated_at: Option<i64>,
+}
+
 async fn put_design(
     State(st): State<AppState>,
     method: Method,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<UpdateQuery>,
     b: Bytes,
 ) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
     let mut v = body(&headers, &b)?;
     v["id"] = json!(id);
     let d: Design = typed(v)?;
-    Ok(json(json!(docs::update_design(&st, &a.account.id, &id, d)?)))
+    Ok(json(json!(docs::update_design(&st, &a.account.id, &id, d, q.base_updated_at)?)))
 }
 
 async fn delete_design(
@@ -440,7 +448,8 @@ async fn use_design(
 
 async fn active_alert(State(st): State<AppState>, method: Method, headers: HeaderMap) -> Result<Response, ApiError> {
     let a = web_account(&st, &headers, &method, true)?;
-    Ok(json(json!({ "design_id": docs::settings(&st, &a.account.id)?.active_alert_design })))
+    let saved = docs::settings(&st, &a.account.id)?.active_alert_design;
+    Ok(json(json!({ "design_id": docs::live_active_alert(&st, saved) })))
 }
 
 #[derive(Deserialize)]

@@ -102,6 +102,19 @@ fn emails_are_checked_plainly_and_hashed_case_blind() {
 }
 
 #[test]
+fn a_rate_limit_window_does_not_reset_on_a_clock_boundary() {
+    // "One per 10 s": two tries 2 ms apart that straddle a multiple of 10 s are still
+    // inside one window, so the second is refused.
+    let rt = Runtime::default();
+    assert!(rt.allow_at("refresh", "k", 1, 10_000, 19_999));
+    assert!(!rt.allow_at("refresh", "k", 1, 10_000, 20_001), "a fixed bucket let this through");
+    // The window starts at the first try and ends a full window later.
+    assert!(!rt.allow_at("refresh", "k", 1, 10_000, 29_998));
+    assert!(rt.allow_at("refresh", "k", 1, 10_000, 29_999), "a full window after the first try");
+    assert!(!rt.allow_at("refresh", "k", 1, 10_000, 30_000));
+}
+
+#[test]
 fn rate_limits_count_per_key_and_kind() {
     let rt = Runtime::default();
     for _ in 0..3 {

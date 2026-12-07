@@ -144,7 +144,8 @@ async fn main() {
         .with_tts(tts, tts_cap)
         .with_smart(smart, smart_cap)
         .with_smart_backup(smart_backup, smart_backup_cap)
-        .with_admin(admin);
+        .with_admin(admin)
+        .with_facebook(ferrocast_relay::facebook::Config::from_env());
     let remote_cfg = ferrocast_relay::remote::RemoteConfig::from_env();
     match (&remote_cfg.origin, remote_cfg.dashboard_dir.is_some()) {
         (Some(o), true) => tracing::info!(origin = %o, "the dashboard from anywhere is on"),
@@ -329,6 +330,14 @@ async fn main() {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
+    let crash = state.clone();
+    tokio::spawn(async move {
+        // Crash reports: bundles after 90 days, everything after a year.
+        loop {
+            ferrocast_relay::crash::sweep(&crash).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
     let bot_timers = state.clone();
     // The cloud bot: timers while it's on duty, and the hourly sign-in check and lapse sweep.
     tokio::spawn(ferrocast_relay::bot::run(bot_timers));
@@ -342,6 +351,8 @@ async fn main() {
     };
     // After the bind: the first sweep may point Twitch's shard here, and Twitch checks the
     // callback at once, so the relay must already take connections.
+    // A buyer who just paid gets the bot's chat back at once, not at the next hourly sweep.
+    tokio::spawn(ferrocast_relay::bot::watch_pro(bot_sweep.clone()));
     tokio::spawn(async move {
         loop {
             ferrocast_relay::bot::sweep(&bot_sweep).await;

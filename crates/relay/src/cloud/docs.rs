@@ -124,6 +124,16 @@ pub(crate) fn seed(st: &AppState, account: &str) -> Result<(), ApiError> {
     if count(st, account, OVERLAY)? == 0 {
         create_overlay(st, account, "Starter", Preset::Starter)?;
     }
+    // Only a brand-new account: one that already has settings (a choice, even "none") keeps them.
+    // This runs when cloud mode is first turned on, so the read default below stays `None` for
+    // every account that turned it on before.
+    if live_doc(st, account, SETTINGS, MAIN)?.is_none() {
+        let s = Settings {
+            active_alert_design: Some(ferrocast_core::design::DEFAULT_ALERT.to_string()),
+            ..Settings::default()
+        };
+        save_settings(st, account, &s)?;
+    }
     Ok(())
 }
 
@@ -342,16 +352,30 @@ pub(crate) fn create_design(st: &AppState, account: &str, d: Design) -> Result<D
         OriginKind::BuiltIn | OriginKind::Import => OriginKind::Scratch,
     };
     let from = d.origin.from.as_deref().map(|f| short(f, 120));
-    let mine = d.into_user(new_id(), Origin { kind, from }, now_ms());
+    let mine = d.into_user(new_id(), Origin { kind, from, source: None }, now_ms());
     store_design(st, account, &mine)?;
     Ok(mine)
 }
 
-pub(crate) fn update_design(st: &AppState, account: &str, id: &str, mut d: Design) -> Result<Design, ApiError> {
+/// Saves an edit. With `base_updated_at` (the `updated_at` the editor loaded) a design that has
+/// changed since is refused (409 `design_changed`, nothing written); without it the save always
+/// lands. The write is a compare-and-swap on the stored document's version, so a save that
+/// slips in between the check and the write is caught too.
+pub(crate) fn update_design(
+    st: &AppState,
+    account: &str,
+    id: &str,
+    mut d: Design,
+    base_updated_at: Option<i64>,
+) -> Result<Design, ApiError> {
     if id.starts_with(BUILTIN_PREFIX) {
         return Err(built_in_refusal("changed"));
     }
-    let current = design(st, account, id)?;
+    let doc = live_doc(st, account, DESIGN, id)?;
+    let current: Design = doc.as_ref().and_then(read).ok_or_else(|| not_found("design"))?;
+    if base_updated_at.is_some_and(|base| base != current.updated_at) {
+        return Err(design_changed());
+    }
     d.id = id.to_string();
     d.pro = false;
     if d.built_in || d.branded {
@@ -365,9 +389,25 @@ pub(crate) fn update_design(st: &AppState, account: &str, id: &str, mut d: Desig
         )));
     }
     d.created_at = current.created_at;
-    d.updated_at = now_ms();
-    store_design(st, account, &d)?;
+    d.updated_at = now_ms().max(current.updated_at + 1);
+    d.schema = d.required_schema();
+    d.validate().map_err(|e| invalid(e.to_string()))?;
+    let base = base_updated_at.and(doc.map(|x| x.version));
+    match st.db.cloud_write(account, DESIGN, &d.id, Some(&encode(&d)?), base, now_ms()).map_err(ApiError::db)? {
+        Write::Saved(_) => super::docs_changed(st, account),
+        Write::Conflict(_) => return Err(design_changed()),
+    }
     Ok(d)
+}
+
+/// A save based on an out-of-date copy of a design (409 `design_changed`).
+fn design_changed() -> ApiError {
+    super::e(
+        axum::http::StatusCode::CONFLICT,
+        "design_changed",
+        "This design changed in another screen. Reload to get the latest.",
+    )
+    .hint("Your edits here are not saved. Reload, then make them again.")
 }
 
 pub(crate) fn delete_design(st: &AppState, account: &str, id: &str) -> Result<(), ApiError> {
@@ -375,7 +415,7 @@ pub(crate) fn delete_design(st: &AppState, account: &str, id: &str) -> Result<()
         return Err(built_in_refusal("deleted"));
     }
     design(st, account, id)?;
-    if settings(st, account)?.active_alert_design.as_deref() == Some(id) {
+    if live_active_alert(st, settings(st, account)?.active_alert_design).as_deref() == Some(id) {
         return Err(super::e(axum::http::StatusCode::CONFLICT, "in_use", "Your alerts play with this design.")
             .hint("Pick another alert design in the gallery first, then delete this one."));
     }
@@ -400,7 +440,7 @@ pub(crate) fn duplicate_design(st: &AppState, account: &str, id: &str, name: Opt
             Err(_) => None,
         };
     }
-    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)) };
+    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: None };
     let mine = copy.into_user(new_id(), origin, now_ms());
     store_design(st, account, &mine)?;
     Ok(mine)
@@ -427,9 +467,17 @@ pub(crate) fn set_active_alert_design(
     Ok(s.active_alert_design)
 }
 
+/// The alert design id the account plays with: the saved choice, except that a built-in the
+/// catalogue no longer has plays as Sparky peeks (the icon-tile designs were removed on 6 Dec
+/// 2026). The saved value is not rewritten.
+pub(crate) fn live_active_alert(st: &AppState, saved: Option<String>) -> Option<String> {
+    let all = st.cloud.builtins();
+    saved.map(|id| ferrocast_core::design::live_alert_id(&id, !all.is_empty(), |i| all.iter().any(|d| d.id == i)))
+}
+
 /// The alert design alerts play with now, if it still exists.
 pub(crate) fn active_alert_design(st: &AppState, account: &str) -> Option<Design> {
-    let id = settings(st, account).ok()?.active_alert_design?;
+    let id = live_active_alert(st, settings(st, account).ok()?.active_alert_design)?;
     design(st, account, &id).ok().filter(|d| d.kind() == DesignKind::Alert)
 }
 
@@ -453,7 +501,7 @@ pub(crate) fn use_design(
 ) -> Result<(Option<String>, Vec<Overlay>), ApiError> {
     let d = design(st, account, id)?;
     let mut changed = Vec::new();
-    let mut alert_design = settings(st, account)?.active_alert_design;
+    let mut alert_design = live_active_alert(st, settings(st, account)?.active_alert_design);
     match &d.content {
         DesignContent::Alert(_) => {
             alert_design = set_active_alert_design(st, account, Some(&d.id))?;
@@ -475,8 +523,9 @@ pub(crate) fn use_design(
                 let name = short(&format!("{} ({})", scene.name, d.name), 60);
                 changed.push(place_scene(st, account, &d, scene, &name, req.overlay_id.as_deref())?);
             }
+            let theme_alert = live_active_alert(st, t.alert_design.clone());
             if req.alert_style.unwrap_or(true)
-                && let Some(a) = &t.alert_design
+                && let Some(a) = &theme_alert
                 && design(st, account, a).is_ok_and(|x| x.kind() == DesignKind::Alert)
             {
                 alert_design = set_active_alert_design(st, account, Some(a))?;
@@ -525,6 +574,10 @@ fn widget_key(k: WidgetKind) -> &'static str {
         WidgetKind::Viewers => "viewers",
         WidgetKind::Poll => "poll",
         WidgetKind::Giveaway => "giveaway",
+        WidgetKind::EndCredits => "end_credits",
+        WidgetKind::EmoteWall => "emote_wall",
+        WidgetKind::ChatHighlight => "chat_highlight",
+        WidgetKind::Counter => "counter",
         WidgetKind::Layer => "layer",
     }
 }

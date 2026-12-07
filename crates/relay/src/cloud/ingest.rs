@@ -93,7 +93,7 @@ pub(crate) fn cached(st: &AppState, bus: &Bus) -> Option<Arc<Cached>> {
     if let Some(c) = bus.state().cache.clone() {
         return Some(c);
     }
-    if !super::bot_allowed(&st.db, &bus.account) {
+    if !super::account_awake(&st.db, &bus.account) {
         return None;
     }
     let rules = docs::rules(st, &bus.account).ok()?;
@@ -376,7 +376,7 @@ pub(crate) fn kick(st: &AppState, broadcaster: &str, ty: &str, message_id: &str,
 /// (Pro, §11): published while the account has cloud mode on and awake. Reading it cost the
 /// subscription's YouTube units already; publishing costs none.
 pub(crate) fn youtube(st: &AppState, account: &str, e: &Event) {
-    if e.platform != Platform::Youtube || !super::bot_allowed(&st.db, account) {
+    if e.platform != Platform::Youtube || !super::account_awake(&st.db, account) {
         return;
     }
     publish(st, account, e.clone());

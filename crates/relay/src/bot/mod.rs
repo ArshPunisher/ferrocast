@@ -616,7 +616,7 @@ impl Runtime {
         f(m.entry(sub.to_string()).or_default())
     }
 
-    fn forget_mem(&self, sub: &str, platform: Option<Platform>) {
+    pub(crate) fn forget_mem(&self, sub: &str, platform: Option<Platform>) {
         let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
         match platform {
             None => {
@@ -809,6 +809,12 @@ pub(crate) fn pro_for_install(st: &AppState, install: &str) -> rusqlite::Result<
         .map(|s| ProCtx { install: install.to_string(), sub_id: s.id }))
 }
 
+/// For a cloud account key: whether it has Pro. Any other key (a subscription) is always true
+/// here: its own Pro is checked where it needs to be.
+fn sub_is_pro_if_account(db: &Db, sub: &str) -> bool {
+    !crate::cloud::is_account_key(sub) || crate::cloud::account_has_pro(db, sub)
+}
+
 fn sub_is_pro(db: &Db, sub: &str) -> bool {
     // A cloud mode account (docs/CLOUD.md §6): "Pro" means cloud mode on and awake.
     if crate::cloud::is_account_key(sub) {
@@ -986,7 +992,8 @@ fn cloud_since(st: &AppState, sub: &str, platform: Platform) -> Option<i64> {
 fn view(st: &AppState, sub: &str, install: &str) -> Result<Value, ApiError> {
     let row = st.db.bot_config(sub).map_err(ApiError::db)?;
     let channels = st.db.bot_channels(sub).map_err(ApiError::db)?;
-    let enabled = row.as_ref().is_some_and(|r| r.enabled);
+    // A cloud account's saved switch only counts while the account has Pro (the saved value stays).
+    let enabled = row.as_ref().is_some_and(|r| r.enabled) && sub_is_pro_if_account(&st.db, sub);
     let now = Instant::now();
     let mut seen: Option<i64> = None;
     let mut cloud_since: Option<i64> = None;
@@ -1917,6 +1924,50 @@ async fn resubscribe_all(st: &AppState) {
     }
 }
 
+/// Puts a cloud bot's Twitch chat back the moment Pro starts again (a payment settled, a
+/// restore, a grant, an account linking its subscription: [`Db::pro_changed`]), so a buyer
+/// doesn't wait for the hourly [`sweep`], which stays as the backup. Runs as its own task:
+/// nothing holds a lock while it talks to Twitch, and a failure is logged, never dropped.
+pub async fn watch_pro(st: AppState) {
+    loop {
+        st.db.wait_pro_changed().await;
+        resubscribe_on_pro(&st).await;
+    }
+}
+
+/// One pass of [`watch_pro`]: every ready Twitch channel whose bot is on but has no chat
+/// subscriptions (the sweep took them while Pro was out, or Twitch was unreachable) gets them.
+pub(crate) async fn resubscribe_on_pro(st: &AppState) {
+    let channels = match st.db.bot_all_channels() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't list cloud bot channels after Pro started");
+            return;
+        }
+    };
+    for ch in channels {
+        // A cloud mode account's chat comes through cloud mode's own subscriptions, which a
+        // lapse never removes: its bot answers again as soon as Pro does (nothing to redo).
+        if ch.platform != "twitch" || !ch.ready() || crate::cloud::is_account_key(&ch.sub_id) {
+            continue;
+        }
+        if !(ch.subscriptions.is_empty() || ch.error_code() == Some("twitch_unavailable")) {
+            continue;
+        }
+        let sub = ch.sub_id.clone();
+        if !matches!(db(st, move |db| sub_is_on(db, &sub)).await, Ok(true)) {
+            continue;
+        }
+        match twitch::subscribe_channel(st, &ch).await {
+            Ok(()) => {
+                tracing::info!("a cloud bot's Twitch chat was subscribed again as Pro started");
+                twitch::reconcile_live(st, &ch).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "couldn't subscribe a cloud bot's Twitch chat as Pro started"),
+        }
+    }
+}
+
 /// The hourly sweep (and once at start): the conduit pointed here, Twitch sign-ins checked,
 /// channels Twitch couldn't be reached for subscribed again, live status read, Twitch
 /// subscriptions of switched-off or lapsed subscriptions deleted, subscriptions 30 days past
@@ -1998,12 +2049,16 @@ pub async fn sweep(st: &AppState) {
 /// so no PC code.
 pub(crate) fn account_view(st: &AppState, account: &str) -> Result<Value, ApiError> {
     let mut v = view(st, account, "")?;
+    // Without Pro the page shows a locked state and `enabled` is false (the saved switch and
+    // settings stay for when Pro is back).
+    let pro = crate::cloud::account_has_pro(&st.db, account);
     // YouTube (Pro) is bound to the account's subscription: whether its bot follows this page.
     let yt = youtube::web::view_json(st, account)?;
     let follows = youtube_follows_account(st, account).is_some();
     let own = st.db.bot_channels(account).map_err(ApiError::db)?.iter().any(store::Channel::ready);
     if let Some(o) = v.as_object_mut() {
         o.remove("pc_code");
+        o.insert("pro".into(), json!(pro));
         if follows && !own {
             // Only YouTube: the one switch is YouTube's bot.
             o.insert("enabled".into(), yt["bot_on"].clone());
@@ -2020,6 +2075,7 @@ pub(crate) fn account_view(st: &AppState, account: &str) -> Result<Value, ApiErr
 /// account whose YouTube bot follows the Bot page ([`youtube_follows_account`]), its YouTube
 /// bot switches with it.
 pub(crate) async fn account_set_enabled(st: &AppState, account: &str, enabled: bool) -> Result<Value, ApiError> {
+    crate::cloud::require_bot_pro(&st.db, account)?;
     let ctx = ProCtx { install: String::new(), sub_id: account.to_string() };
     let yt = youtube_follows_account(st, account);
     // With only YouTube connected, the account key has no channel: the switch is YouTube's.
@@ -2100,6 +2156,7 @@ fn mirror_to_youtube(st: &AppState, account: &str, cfg: &BotConfig) {
 
 /// A cloud mode account's bot settings and their version (none saved yet: version 0).
 pub(crate) fn account_config(st: &AppState, account: &str) -> Result<(i64, BotConfig), ApiError> {
+    crate::cloud::require_bot_pro(&st.db, account)?;
     let row = st.db.bot_config(account).map_err(ApiError::db)?;
     Ok(match row {
         Some(r) => (r.version, serde_json::from_str(&r.json).unwrap_or_default()),
@@ -2115,6 +2172,7 @@ pub(crate) fn account_save_config(
     base: i64,
     mut cfg: BotConfig,
 ) -> Result<i64, ApiError> {
+    crate::cloud::require_bot_pro(&st.db, account)?;
     // There's no desktop switch for a cloud account: the bot's own on/off is the one switch.
     cfg.bot_on = true;
     cfg.validate().map_err(|e| match e {

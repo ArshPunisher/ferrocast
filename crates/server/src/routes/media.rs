@@ -80,6 +80,7 @@ pub async fn remove(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
     let used_by: Vec<String> = used_by
         .into_iter()
         .chain(app.engine.designs_using_media(&id).await?.into_iter().map(|d| format!("the design {d}")))
+        .chain(app.engine.overlays_using_media(&id).await?.into_iter().map(|o| format!("the overlay {o}")))
         .collect();
     if !used_by.is_empty() {
         return Err(ApiError::new(
@@ -87,7 +88,7 @@ pub async fn remove(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
             "in_use",
             format!("This file is used by: {}.", used_by.join(", ")),
         )
-        .hint("Change those alerts or designs to another file first."));
+        .hint("Change those alerts, designs or overlay layers to another file first."));
     }
     app.engine.db(move |s| media::delete(s, &id)).await?;
     Ok(StatusCode::NO_CONTENT)

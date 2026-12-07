@@ -115,10 +115,7 @@ impl CloudConfig {
     /// `secret`: any secret bytes (the decoded vault key); `None` keeps cloud mode off.
     pub fn new(overlay_origin: Option<&str>, overlays_dir: Option<PathBuf>, secret: Option<&[u8]>) -> CloudConfig {
         CloudConfig {
-            overlay_origin: overlay_origin
-                .and_then(|u| url::Url::parse(u).ok())
-                .map(|u| u.origin().ascii_serialization())
-                .filter(|o| o != "null"),
+            overlay_origin: overlay_origin.and_then(crate::config_origin),
             overlays_dir,
             key: secret.filter(|s| s.len() >= 16).map(|s| derive(s, "ferrocast cloud overlay v1")),
             max_active: DEFAULT_MAX_ACTIVE,
@@ -434,10 +431,38 @@ pub(crate) fn is_account_key(key: &str) -> bool {
     key.starts_with("ac_")
 }
 
-/// The cloud bot may run for an account key: cloud mode on, awake, account not disabled.
-pub(crate) fn bot_allowed(db: &crate::Db, account: &str) -> bool {
+/// The account has Pro now: a paid subscription (with its late-renewal grace) or a grant, by
+/// the same rule as every other Pro feature ([`crate::billing::access::is_pro`]).
+pub(crate) fn account_has_pro(db: &crate::Db, account: &str) -> bool {
+    let now = crate::now_ms();
+    matches!(db.account_sub(account, now), Ok(Some(s)) if crate::billing::access::is_pro(&s.access(), now))
+}
+
+/// Cloud mode is on for the account, awake, and the account isn't disabled: it takes events
+/// (alerts, overlays, chat) whatever its plan.
+pub(crate) fn account_awake(db: &crate::Db, account: &str) -> bool {
     let on = matches!(db.cloud_account(account), Ok(Some(c)) if c.sleeping_at.is_none());
     on && matches!(db.account(account), Ok(Some(a)) if a.disabled_at.is_none())
+}
+
+/// The cloud bot may run for an account key: [`account_awake`] and **Pro** (the cloud bot is a
+/// Pro feature). Everything that answers in chat, ticks a timer or subscribes to chat asks
+/// this, so a bot stops at its next message or tick when Pro ends and starts again when Pro is
+/// back; its settings are never touched.
+pub(crate) fn bot_allowed(db: &crate::Db, account: &str) -> bool {
+    account_awake(db, account) && account_has_pro(db, account)
+}
+
+/// 402 `pro_required` for the cloud bot's settings and switch: the account is fine, it just
+/// doesn't have Pro (never had it, or it ended). Its saved settings are kept for when it does.
+pub(crate) fn bot_pro_required() -> ApiError {
+    ApiError::new(StatusCode::PAYMENT_REQUIRED, "pro_required", "The cloud bot is part of Pro.")
+        .hint("See Plans on the Account page. Your bot settings are kept and come back with Pro.")
+}
+
+/// The cloud bot's gate for a request about an account: Pro, or 402.
+pub(crate) fn require_bot_pro(db: &crate::Db, account: &str) -> Result<(), ApiError> {
+    if account_has_pro(db, account) { Ok(()) } else { Err(bot_pro_required()) }
 }
 
 // ── Open overlay pages (filled by the bus) ───────────────────────────────────────────

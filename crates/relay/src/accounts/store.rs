@@ -306,10 +306,14 @@ impl Db {
         source: &str,
         now: i64,
     ) -> rusqlite::Result<bool> {
-        Ok(self.c().execute(
+        let added = self.c().execute(
             "INSERT OR IGNORE INTO account_subs(sub_id, account_id, source, linked_at) VALUES (?1, ?2, ?3, ?4)",
             params![sub, account_id, source, now],
-        )? > 0)
+        )? > 0;
+        if added {
+            self.pro_changed();
+        }
+        Ok(added)
     }
 
     pub(crate) fn account_subs(&self, account_id: &str) -> rusqlite::Result<Vec<SubRow>> {

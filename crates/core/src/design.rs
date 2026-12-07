@@ -18,9 +18,13 @@ use crate::money::ValueUnit;
 use crate::overlay::{Overlay, Widget, WidgetKind};
 use crate::template::{Template, TextPart, event_vars, with_plurals};
 
-/// The design format this build reads and writes. A newer one is refused with "update
-/// Ferrocast", never half-read.
+/// The legacy/compatible design format written by 1.x–3.x engines.
+/// Format 2 adds 4.0-only features (`platform_events`, `EventKey::Jewels`, `Condition::TierIs`).
 pub const SCHEMA: u32 = 1;
+/// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
+/// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
+/// lets a streamer's own alert keep one of the app's characters.
+pub const MAX_SCHEMA: u32 = 4;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -93,6 +97,10 @@ pub struct Origin {
     /// What it was made from: the template's name, the file's name.
     #[serde(default)]
     pub from: Option<String>,
+    /// An imported design's id inside its file: stays the same across versions of a Store
+    /// package, so an update finds the design it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// One design. `kind` and `content` travel side by side (`{ "kind": "alert", "content": … }`).
@@ -155,13 +163,15 @@ pub enum EventKey {
     Member,
     Bits,
     Kicks,
+    Jewels,
     Tip,
     Superchat,
     Raid,
     Redeem,
 }
 
-pub const EVENT_KEYS: [EventKey; 11] = [
+/// The 11 event keys supported by Ferrocast 1.x–3.x (`SCHEMA = 1`).
+pub const BASE_EVENT_KEYS: [EventKey; 11] = [
     EventKey::Follow,
     EventKey::Sub,
     EventKey::Resub,
@@ -169,6 +179,21 @@ pub const EVENT_KEYS: [EventKey; 11] = [
     EventKey::Member,
     EventKey::Bits,
     EventKey::Kicks,
+    EventKey::Tip,
+    EventKey::Superchat,
+    EventKey::Raid,
+    EventKey::Redeem,
+];
+
+pub const EVENT_KEYS: [EventKey; 12] = [
+    EventKey::Follow,
+    EventKey::Sub,
+    EventKey::Resub,
+    EventKey::Gift,
+    EventKey::Member,
+    EventKey::Bits,
+    EventKey::Kicks,
+    EventKey::Jewels,
     EventKey::Tip,
     EventKey::Superchat,
     EventKey::Raid,
@@ -185,6 +210,7 @@ impl EventKey {
             EventKey::Member => "member",
             EventKey::Bits => "bits",
             EventKey::Kicks => "kicks",
+            EventKey::Jewels => "jewels",
             EventKey::Tip => "tip",
             EventKey::Superchat => "superchat",
             EventKey::Raid => "raid",
@@ -199,6 +225,7 @@ impl EventKey {
             EventKey::Member => &[EventKey::Member, EventKey::Sub],
             EventKey::Gift => &[EventKey::Gift, EventKey::Sub],
             EventKey::Kicks => &[EventKey::Kicks, EventKey::Bits],
+            EventKey::Jewels => &[EventKey::Jewels, EventKey::Bits],
             EventKey::Superchat => &[EventKey::Superchat, EventKey::Tip],
             EventKey::Follow => &[EventKey::Follow],
             EventKey::Sub => &[EventKey::Sub],
@@ -219,6 +246,7 @@ pub fn event_key(event: &Event) -> Option<EventKey> {
         EventKind::Subscription { .. } => EventKey::Sub,
         EventKind::GiftBatch { .. } => EventKey::Gift,
         EventKind::PlatformGift { value, .. } if matches!(value.unit, ValueUnit::Kicks) => EventKey::Kicks,
+        EventKind::PlatformGift { value, .. } if matches!(value.unit, ValueUnit::Jewels) => EventKey::Jewels,
         EventKind::PlatformGift { .. } => EventKey::Bits,
         EventKind::PaidMessage { .. } => EventKey::Superchat,
         EventKind::Tip { .. } => EventKey::Tip,
@@ -231,6 +259,8 @@ pub fn event_key(event: &Event) -> Option<EventKey> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertContent {
     pub events: BTreeMap<EventKey, EventLooks>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_events: BTreeMap<Platform, BTreeMap<EventKey, EventLooks>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,7 +277,20 @@ pub struct DesignVariation {
     /// Higher wins when several variations match.
     #[serde(default)]
     pub priority: i32,
+    /// Among matching looks of the same priority, how often this one is chosen (default 1; 0 is
+    /// never while another has a weight). Optional and only written when changed, so a design
+    /// without it is byte for byte what 4.1 wrote and 4.1 reads one that has it.
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub weight: u32,
     pub look: AlertLook,
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
+fn is_default_weight(w: &u32) -> bool {
+    *w == 1
 }
 
 /// The decoration around the text: each one is a different structure, not a recolour.
@@ -291,7 +334,38 @@ pub enum MediaKind {
     Emblem,
     Image,
     Video,
+    /// One of the app's own drawn, animated characters (`MediaSlot::graphic`). The overlay
+    /// draws it as SVG; there is no file. Built-ins use it, and so does a streamer's copy of one.
+    Graphic,
 }
+
+/// The alert design a new install (a new database, a new cloud account) starts with.
+pub const DEFAULT_ALERT: &str = "builtin.sparky-peeks";
+
+/// The alert design a saved choice plays with now. A built-in the catalogue no longer has (the
+/// generic icon-tile designs were removed on 6 Dec 2026) plays as [`DEFAULT_ALERT`]; any other id,
+/// and the choice of no design, is itself. `catalogue_loaded` is false while the app has not read
+/// its built-ins yet (every built-in is then unknown, and none is replaced). The saved value is
+/// never rewritten, so an older app that still ships the design reads it as it was.
+pub fn live_alert_id(id: &str, catalogue_loaded: bool, in_catalogue: impl FnOnce(&str) -> bool) -> String {
+    if catalogue_loaded && id.starts_with("builtin.") && !in_catalogue(id) {
+        DEFAULT_ALERT.to_string()
+    } else {
+        id.to_string()
+    }
+}
+
+/// The characters a built-in alert design may name in `media.graphic` (drawn by the overlay).
+pub const GRAPHIC_IDS: [&str; 8] = [
+    "spark-buddy",
+    "spark-burst",
+    "spark-glow",
+    "spark-snap",
+    "sparky-cheers",
+    "sparky-reacts",
+    "sparky-peeks",
+    "sparky-presents",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSlot {
@@ -299,6 +373,15 @@ pub struct MediaSlot {
     /// A media id from the library, or `asset:<path>` for a file bundled with the app.
     #[serde(rename = "ref", default)]
     pub media_ref: Option<String>,
+    /// For a video: the Mac copy (an HEVC MP4 with alpha) that Safari and the Mac app's
+    /// webview play, because they drop the see-through part of a WebM. Same shape as a video
+    /// layer's `alt_media`. Older apps ignore it (they play the WebM, as before).
+    #[serde(rename = "alt_ref", default, skip_serializing_if = "Option::is_none")]
+    pub alt_ref: Option<String>,
+    /// For `MediaKind::Graphic`: which of the app's own drawn characters to show (one of
+    /// `GRAPHIC_IDS`). Built-in designs only; the streamer's copy swaps it for the event icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -433,6 +516,108 @@ pub enum TextAnim {
     Rgb,
     Stretch,
     Spin,
+    /// 4.0: each letter is revealed by a sharp angled mask. 3.8.x doesn't know it.
+    Slice,
+    /// 4.0: a colour gradient flows through the letters without stopping.
+    Flow,
+    /// 4.0: the words form out of liquid (an SVG ripple that settles into readable text).
+    Liquid,
+    /// 4.1: each letter rises a little and fades in, one after another.
+    FadeUp,
+    /// 4.1: each letter shrinks down from big into place.
+    ZoomIn,
+    /// 4.1: each letter flips up to face you.
+    FlipIn,
+    /// 4.1: letters slide in from the left and fade in.
+    SlideIn,
+    /// 4.1: whole words lift into place, one after another.
+    WordRise,
+}
+
+impl TextAnim {
+    /// The headline motions 3.8.x can't read (its alert looks refuse them).
+    pub fn is_new_in_4_0(self) -> bool {
+        matches!(self, TextAnim::Slice | TextAnim::Flow | TextAnim::Liquid)
+    }
+
+    /// The entrances 4.0.x can't read (its alert looks and scene layers refuse them).
+    pub fn is_new_in_4_1(self) -> bool {
+        matches!(self, TextAnim::FadeUp | TextAnim::ZoomIn | TextAnim::FlipIn | TextAnim::SlideIn | TextAnim::WordRise)
+    }
+}
+
+/// All `TextAnim` variant names in wire snake_case order.
+pub const TEXT_ANIM_NAMES: [&str; 23] = [
+    "none",
+    "wave",
+    "wiggle",
+    "bounce",
+    "pop",
+    "type",
+    "glow",
+    "cascade",
+    "pop_wave",
+    "decode",
+    "shine",
+    "neon",
+    "rgb",
+    "stretch",
+    "spin",
+    "slice",
+    "flow",
+    "liquid",
+    "fade_up",
+    "zoom_in",
+    "flip_in",
+    "slide_in",
+    "word_rise",
+];
+
+/// 4.1: what the letters do while the headline shows, after it has arrived. Transform and opacity
+/// only. Absent on the wire means `None`; any other value makes the design schema 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextLoop {
+    #[default]
+    None,
+    Wave,
+    Wiggle,
+    Bounce,
+    Jello,
+    Rubberband,
+    Swing,
+    Tada,
+    Heartbeat,
+    Pulse,
+    Wobble,
+    Shake,
+    Float,
+    Halo,
+}
+
+/// All `TextLoop` variant names in wire snake_case order (also what a layer's or a label's
+/// `text_loop` accepts).
+pub const TEXT_LOOP_NAMES: [&str; 14] = [
+    "none",
+    "wave",
+    "wiggle",
+    "bounce",
+    "jello",
+    "rubberband",
+    "swing",
+    "tada",
+    "heartbeat",
+    "pulse",
+    "wobble",
+    "shake",
+    "float",
+    "halo",
+];
+
+impl TextLoop {
+    pub fn is_none(&self) -> bool {
+        *self == TextLoop::None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,6 +627,9 @@ pub struct Anim {
     #[serde(rename = "out")]
     pub exit: AnimOut,
     pub text: TextAnim,
+    /// 4.1: the letters' loop while the headline shows (absent = none).
+    #[serde(default, skip_serializing_if = "TextLoop::is_none")]
+    pub text_loop: TextLoop,
     pub in_ms: u32,
     pub out_ms: u32,
     /// The text appears this long after the alert starts coming in.
@@ -789,11 +977,11 @@ fn template(path: &str, src: &str, max: usize) -> Check {
 impl Design {
     /// Checks everything the editor and importers must refuse. Messages name the field.
     pub fn validate(&self) -> Result<(), DesignError> {
-        if self.schema > SCHEMA {
+        if self.schema > MAX_SCHEMA {
             return Err(DesignError::TooNew(self.schema));
         }
         if self.schema == 0 {
-            return Err(invalid("schema: must be 1."));
+            return Err(invalid("schema: must be 1 or 2."));
         }
         if !is_slug(&self.id, 80) {
             return Err(invalid("id: use letters, digits, dots, dashes or underscores (up to 80)."));
@@ -817,7 +1005,10 @@ impl Design {
             return Err(invalid("content: the Ferrocast mark layer is only in built-in designs; remove it."));
         }
         match &self.content {
-            DesignContent::Alert(a) => a.validate().map_err(invalid),
+            DesignContent::Alert(a) => {
+                a.validate().map_err(invalid)?;
+                Ok(())
+            }
             DesignContent::Theme(t) => t.validate().map_err(invalid),
             DesignContent::Scene(s) => s.validate("content").map_err(invalid),
             DesignContent::Widget(w) => w.validate().map_err(invalid),
@@ -826,6 +1017,67 @@ impl Design {
 
     pub fn kind(&self) -> DesignKind {
         self.content.kind()
+    }
+
+    /// True if this design uses any 4.0-only field and therefore requires schema 2, so a 3.x
+    /// engine says "made by a newer Ferrocast" instead of failing on it later:
+    /// `platform_events`, `EventKey::Jewels`, `Condition::TierIs`, the `slice`, `flow` and `liquid` headline motions on
+    /// an alert, and on a scene layer the `roll` countdown look or the `drift` loop (3.8.x
+    /// validation refuses both). A layer's `slice` text motion stays schema 1: 3.8.x ignores it.
+    pub fn uses_v2_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => {
+                if !a.platform_events.is_empty() || a.events.contains_key(&EventKey::Jewels) {
+                    return true;
+                }
+                a.events
+                    .values()
+                    .flat_map(|looks| &looks.variations)
+                    .any(|v| v.look.anim.text.is_new_in_4_0() || v.condition.as_ref().is_some_and(condition_uses_v2))
+            }
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v2(&s.layers)),
+            DesignContent::Scene(s) => layers_use_v2(&s.layers),
+            DesignContent::Widget(_) => false,
+        }
+    }
+
+    /// True if a streamer's own alert draws one of the app's characters (`MediaKind::Graphic`):
+    /// 4.1.x and older can't read that media kind, so they say "made by a newer Ferrocast". A
+    /// built-in never leaves the app's own catalogue, so it stays at its old number.
+    pub fn uses_v4_features(&self) -> bool {
+        !self.built_in && matches!(&self.content, DesignContent::Alert(a) if a.uses_graphic())
+    }
+
+    /// True if this design uses any 4.1-only field and therefore requires schema 3, so a 4.0.x
+    /// engine says "made by a newer Ferrocast" instead of refusing the entrance or silently
+    /// dropping the loop: the quick text entrances or any `text_loop` on an alert look, and the
+    /// quick entrances on a scene layer's text (4.0.x validation refuses them there).
+    pub fn uses_v3_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => a
+                .events
+                .values()
+                .chain(a.platform_events.values().flat_map(|m| m.values()))
+                .flat_map(|looks| &looks.variations)
+                .any(|v| v.look.anim.text.is_new_in_4_1() || !v.look.anim.text_loop.is_none()),
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v3(&s.layers)),
+            DesignContent::Scene(s) => layers_use_v3(&s.layers),
+            DesignContent::Widget(w) => w.widget == WidgetKind::Label && config_uses_new_text_anim(&w.config),
+        }
+    }
+
+    /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
+    /// `3` when 4.1-only fields are used, or `4` when a streamer's alert draws a character.
+    pub fn required_schema(&self) -> u32 {
+        if self.uses_v4_features() {
+            4
+        } else if self.uses_v3_features() {
+            3
+        } else if self.uses_v2_features() {
+            2
+        } else {
+            SCHEMA
+        }
     }
 
     /// The streamer's own copy: never built-in, never branded, never Pro, a fresh id. Every
@@ -838,8 +1090,11 @@ impl Design {
         self.origin = origin;
         self.created_at = now;
         self.updated_at = now;
-        self.schema = SCHEMA;
+        self.schema = self.required_schema();
+        // The characters stay (6 Dec: Duplicate & customise on Sparky keeps Sparky, editable);
+        // only the small Ferrocast mark layers go.
         self.strip_brand_layers();
+        self.schema = self.required_schema();
         self
     }
 
@@ -868,6 +1123,7 @@ impl Design {
 
     /// Every media id from the library this design uses (not bundled `asset:` files).
     pub fn media_ids(&self) -> Vec<String> {
+        const LAYER_MEDIA_KEYS: [&str; 5] = ["media", "alt_media", "poster", "on_show_media", "loop_media"];
         let mut out = Vec::new();
         let mut push = |r: Option<&str>| {
             if let Some(r) = r
@@ -877,23 +1133,34 @@ impl Design {
                 out.push(r.to_string());
             }
         };
+        let mut push_layer = |l: &Widget| {
+            for key in LAYER_MEDIA_KEYS {
+                push(l.config.get(key).and_then(serde_json::Value::as_str));
+            }
+        };
         match &self.content {
             DesignContent::Alert(a) => {
-                for v in a.events.values().flat_map(|e| &e.variations) {
+                for v in a
+                    .events
+                    .values()
+                    .chain(a.platform_events.values().flat_map(|m| m.values()))
+                    .flat_map(|e| &e.variations)
+                {
                     push(v.look.media.media_ref.as_deref());
+                    push(v.look.media.alt_ref.as_deref());
                     push(v.look.sound.media_ref.as_deref());
                 }
             }
             DesignContent::Theme(t) => {
                 for s in &t.scenes {
                     for l in &s.layers {
-                        push(l.config.get("media").and_then(serde_json::Value::as_str));
+                        push_layer(l);
                     }
                 }
             }
             DesignContent::Scene(s) => {
                 for l in &s.layers {
-                    push(l.config.get("media").and_then(serde_json::Value::as_str));
+                    push_layer(l);
                 }
             }
             DesignContent::Widget(_) => {}
@@ -904,21 +1171,32 @@ impl Design {
     /// Replaces media ids (after an import copied the files under new ids). Ids not in
     /// `map` are left alone.
     pub fn remap_media(&mut self, map: &BTreeMap<String, String>) {
+        const LAYER_MEDIA_KEYS: [&str; 5] = ["media", "alt_media", "poster", "on_show_media", "loop_media"];
         let swap = |r: &mut Option<String>| {
             if let Some(new) = r.as_ref().and_then(|old| map.get(old)) {
                 *r = Some(new.clone());
             }
         };
         let swap_layer = |l: &mut Widget| {
-            let new = l.config.get("media").and_then(serde_json::Value::as_str).and_then(|old| map.get(old)).cloned();
-            if let (Some(new), Some(obj)) = (new, l.config.as_object_mut()) {
-                obj.insert("media".into(), serde_json::Value::String(new));
+            let Some(obj) = l.config.as_object_mut() else { return };
+            for key in LAYER_MEDIA_KEYS {
+                if let Some(new) =
+                    obj.get(key).and_then(serde_json::Value::as_str).and_then(|old| map.get(old)).cloned()
+                {
+                    obj.insert(key.into(), serde_json::Value::String(new));
+                }
             }
         };
         match &mut self.content {
             DesignContent::Alert(a) => {
-                for v in a.events.values_mut().flat_map(|e| &mut e.variations) {
+                for v in a
+                    .events
+                    .values_mut()
+                    .chain(a.platform_events.values_mut().flat_map(|m| m.values_mut()))
+                    .flat_map(|e| &mut e.variations)
+                {
                     swap(&mut v.look.media.media_ref);
+                    swap(&mut v.look.media.alt_ref);
                     swap(&mut v.look.sound.media_ref);
                 }
             }
@@ -929,40 +1207,105 @@ impl Design {
     }
 }
 
+fn validate_event_looks(base: &str, looks: &EventLooks) -> Check {
+    if looks.variations.is_empty() || looks.variations.len() > MAX_VARIATIONS {
+        return Err(format!("{base}: needs 1 to {MAX_VARIATIONS} looks."));
+    }
+    let defaults = looks.variations.iter().filter(|v| v.condition.is_none()).count();
+    if defaults != 1 {
+        return Err(format!("{base}: needs exactly one default look (a look without a condition)."));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (i, v) in looks.variations.iter().enumerate() {
+        let path = format!("{base}.variations[{i}]");
+        if !is_slug(&v.id, 64) {
+            return Err(format!("{path}.id: use letters, digits, dots, dashes or underscores."));
+        }
+        if !ids.insert(v.id.as_str()) {
+            return Err(format!("{path}.id: two looks share the id \"{}\".", v.id));
+        }
+        let n = v.name.trim().chars().count();
+        if n == 0 || n > 40 {
+            return Err(format!("{path}.name: give the look a name of 1 to 40 characters."));
+        }
+        if v.weight > crate::alert::MAX_WEIGHT {
+            return Err(format!("{path}.weight: use 0 to {}.", crate::alert::MAX_WEIGHT));
+        }
+        if let Some(c) = &v.condition {
+            check_condition(&format!("{path}.condition"), c, 0)?;
+        }
+        v.look.validate(&format!("{path}.look"))?;
+    }
+    Ok(())
+}
+
 impl AlertContent {
+    /// True when any look draws one of the app's own characters (`MediaKind::Graphic`).
+    pub fn uses_graphic(&self) -> bool {
+        self.events
+            .values()
+            .chain(self.platform_events.values().flat_map(|m| m.values()))
+            .flat_map(|e| &e.variations)
+            .any(|v| v.look.media.kind == MediaKind::Graphic)
+    }
+
     fn validate(&self) -> Check {
-        if self.events.is_empty() {
+        if self.events.is_empty() && self.platform_events.values().all(BTreeMap::is_empty) {
             return Err("content.events: add a look for at least one event.".into());
         }
         for (key, looks) in &self.events {
             let base = format!("content.events.{}", key.key());
-            if looks.variations.is_empty() || looks.variations.len() > MAX_VARIATIONS {
-                return Err(format!("{base}: needs 1 to {MAX_VARIATIONS} looks."));
+            validate_event_looks(&base, looks)?;
+        }
+        for (platform, map) in &self.platform_events {
+            if matches!(platform, Platform::Facebook | Platform::Ferrocast) {
+                return Err(format!(
+                    "content.platform_events.{}: that platform doesn't have stream alerts.",
+                    platform.key()
+                ));
             }
-            let defaults = looks.variations.iter().filter(|v| v.condition.is_none()).count();
-            if defaults != 1 {
-                return Err(format!("{base}: needs exactly one default look (a look without a condition)."));
-            }
-            let mut ids = std::collections::HashSet::new();
-            for (i, v) in looks.variations.iter().enumerate() {
-                let path = format!("{base}.variations[{i}]");
-                if !is_slug(&v.id, 64) {
-                    return Err(format!("{path}.id: use letters, digits, dots, dashes or underscores."));
-                }
-                if !ids.insert(v.id.as_str()) {
-                    return Err(format!("{path}.id: two looks share the id \"{}\".", v.id));
-                }
-                let n = v.name.trim().chars().count();
-                if n == 0 || n > 40 {
-                    return Err(format!("{path}.name: give the look a name of 1 to 40 characters."));
-                }
-                if let Some(c) = &v.condition {
-                    check_condition(&format!("{path}.condition"), c, 0)?;
-                }
-                v.look.validate(&format!("{path}.look"))?;
+            for (key, looks) in map {
+                let base = format!("content.platform_events.{}.{}", platform.key(), key.key());
+                validate_event_looks(&base, looks)?;
             }
         }
         Ok(())
+    }
+}
+
+/// True when a scene layer uses a 4.0-only value 3.8.x validation refuses.
+fn layers_use_v2(layers: &[Widget]) -> bool {
+    layers.iter().filter(|w| w.kind == WidgetKind::Layer).any(|w| {
+        w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
+            || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
+    })
+}
+
+/// True when a widget config names a 4.1-only text entrance or a `text_loop`.
+fn config_uses_new_text_anim(config: &serde_json::Value) -> bool {
+    let anim = config.get("text_anim").and_then(|v| v.as_str());
+    let looped = config.get("text_loop").and_then(|v| v.as_str());
+    anim.is_some_and(|a| ["fade_up", "zoom_in", "flip_in", "slide_in", "word_rise"].contains(&a))
+        || looped.is_some_and(|l| l != "none")
+}
+
+/// True when a scene's layers use a 4.1-only entrance that 4.0.x validation refuses: a text
+/// layer's `text_anim`, or a live label's (4.0.x checks both lists).
+fn layers_use_v3(layers: &[Widget]) -> bool {
+    layers.iter().any(|w| match w.kind {
+        WidgetKind::Layer => {
+            w.config.get("type").and_then(|v| v.as_str()) == Some("text") && config_uses_new_text_anim(&w.config)
+        }
+        WidgetKind::Label => config_uses_new_text_anim(&w.config),
+        _ => false,
+    })
+}
+
+fn condition_uses_v2(c: &Condition) -> bool {
+    match c {
+        Condition::TierIs { .. } => true,
+        Condition::All { of } | Condition::Any { of } => of.iter().any(condition_uses_v2),
+        _ => false,
     }
 }
 
@@ -981,7 +1324,9 @@ fn check_condition(path: &str, c: &Condition, depth: usize) -> Check {
                 return Err(format!("{path}.currency: use a 3-letter currency code like INR."));
             }
         }
-        Condition::TierAtLeast { tier } => within(&format!("{path}.tier"), *tier, 1, 3, "")?,
+        Condition::TierAtLeast { tier } | Condition::TierIs { tier } => {
+            within(&format!("{path}.tier"), *tier, 1, 3, "")?
+        }
         Condition::MonthsAtLeast { months } => within(&format!("{path}.months"), *months, 0, 1200, " months")?,
         Condition::MessageContains { text } => {
             if text.chars().count() > 100 {
@@ -1018,6 +1363,30 @@ impl AlertLook {
                     media_ref(&format!("{path}.media.ref"), r)?;
                 }
             }
+            MediaKind::Graphic => {
+                if let Some(r) = &self.media.media_ref {
+                    media_ref(&format!("{path}.media.ref"), r)?;
+                }
+                match self.media.graphic.as_deref() {
+                    Some(g) if GRAPHIC_IDS.contains(&g) => {}
+                    Some(g) => {
+                        return Err(format!(
+                            "{path}.media.graphic: \"{}\" isn't one of Ferrocast's characters.",
+                            g.chars().take(40).collect::<String>()
+                        ));
+                    }
+                    None => return Err(format!("{path}.media.graphic: pick the character to show.")),
+                }
+            }
+        }
+        if self.media.kind != MediaKind::Graphic && self.media.graphic.is_some() {
+            return Err(format!("{path}.media.graphic: only the Character picture takes one."));
+        }
+        if let Some(r) = &self.media.alt_ref {
+            if self.media.kind != MediaKind::Video {
+                return Err(format!("{path}.media.alt_ref: a Mac copy is only for a video."));
+            }
+            media_ref(&format!("{path}.media.alt_ref"), r)?;
         }
         let o = &self.offsets;
         for (name, v) in [("text_x", o.text_x), ("text_y", o.text_y), ("media_x", o.media_x), ("media_y", o.media_y)] {
@@ -1130,7 +1499,9 @@ impl WidgetContent {
         if serde_json::to_string(&self.config).map(|s| s.len()).unwrap_or(usize::MAX) > 16 * 1024 {
             return Err("content.config: the settings are too big.".into());
         }
-        layer::validate_widget_style(&self.style).map_err(|e| e.replacen("config.style", "content.style", 1))
+        layer::validate_widget_style(&self.style).map_err(|e| e.replacen("config.style", "content.style", 1))?;
+        crate::overlay::validate_widget_config(self.widget, &self.config)
+            .map_err(|e| e.replacen("config.", "content.config.", 1))
     }
 
     /// The widget config with the style folded in, as an overlay stores it.
@@ -1233,16 +1604,54 @@ pub const HIGHLIGHT_VARS: [&str; 8] =
 /// The look a design gives `event`: its own look (or the plainer one it falls back to), and
 /// in it the highest-priority matching variation, else the default.
 pub fn pick<'a>(design: &'a Design, event: &Event) -> Option<(EventKey, &'a DesignVariation)> {
+    pick_with(design, event, &mut crate::alert::Rng::from_clock())
+}
+
+/// [`pick`] with the generator that settles a tie by weight (a test can seed it).
+pub fn pick_with<'a>(
+    design: &'a Design,
+    event: &Event,
+    rng: &mut crate::alert::Rng,
+) -> Option<(EventKey, &'a DesignVariation)> {
     let DesignContent::Alert(a) = &design.content else { return None };
     let key = event_key(event)?;
-    let looks = key.fallbacks().iter().find_map(|k| a.events.get(k))?;
-    let mut best: Option<&DesignVariation> = None;
-    for v in &looks.variations {
-        if v.condition.as_ref().is_some_and(|c| c.matches(event)) && best.is_none_or(|b| v.priority >= b.priority) {
-            best = Some(v);
-        }
-    }
+    let plat = a.platform_events.get(&event.platform);
+    let looks = key
+        .fallbacks()
+        .iter()
+        .find_map(|k| plat.and_then(|m| m.get(k)))
+        .or_else(|| key.fallbacks().iter().find_map(|k| a.events.get(k)))?;
+    let matching: Vec<&DesignVariation> =
+        looks.variations.iter().filter(|v| v.condition.as_ref().is_some_and(|c| c.matches(event))).collect();
+    let top = matching.iter().map(|v| v.priority).max();
+    // The first of the highest priority, as before; looks the streamer gave a chance share the
+    // alerts by it (all at the default: the first, so existing designs play as they did).
+    let tied: Vec<&DesignVariation> = matching.into_iter().filter(|v| Some(v.priority) == top).collect();
+    let best = match tied.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        _ if tied.iter().all(|v| v.weight == 1) => Some(tied[0]),
+        _ => Some(pick_by_weight(&tied, rng)),
+    };
     best.or_else(|| looks.variations.iter().find(|v| v.condition.is_none())).map(|v| (key, v))
+}
+
+/// One of `tied` by weight. A zero weight is never chosen while another has weight; when all
+/// are zero they are equally likely (an alert is never dropped over a weight of 0).
+fn pick_by_weight<'a>(tied: &[&'a DesignVariation], rng: &mut crate::alert::Rng) -> &'a DesignVariation {
+    let total: u64 = tied.iter().map(|v| u64::from(v.weight)).sum();
+    if total == 0 {
+        return tied[rng.below(tied.len() as u64) as usize];
+    }
+    let mut roll = rng.below(total);
+    for v in tied {
+        let w = u64::from(v.weight);
+        if roll < w {
+            return v;
+        }
+        roll -= w;
+    }
+    tied[tied.len() - 1]
 }
 
 /// Whether the look lets text-to-speech read this event's message (the TTS policy still
@@ -1265,6 +1674,11 @@ fn paid_amount(event: &Event) -> Option<f64> {
 /// Fills `alert` (already rendered from the rule) with the design's look: text from the
 /// look's templates, its media, sound, length and CSS.
 pub fn render_onto(alert: &mut RenderedAlert, design: &Design, key: EventKey, v: &DesignVariation, event: &Event) {
+    // A rule's custom HTML/CSS look is the streamer's explicit choice for this alert: the
+    // overlay would draw the design over it, so the design stays off (as the editor preview shows).
+    if alert.custom.is_some() {
+        return;
+    }
     let vars = event_vars(event);
     let parts = |src: &str| {
         Template::parse(&with_plurals(src))
@@ -1280,7 +1694,7 @@ pub fn render_onto(alert: &mut RenderedAlert, design: &Design, key: EventKey, v:
     let user_media = |r: &Option<String>| r.clone().filter(|r| !r.starts_with("asset:"));
     alert.image = match look.media.kind {
         MediaKind::Image | MediaKind::Video => user_media(&look.media.media_ref),
-        MediaKind::None | MediaKind::Emblem => None,
+        MediaKind::None | MediaKind::Emblem | MediaKind::Graphic => None,
     };
     alert.sound = user_media(&look.sound.media_ref);
     alert.volume = look.sound.volume.min(100);
@@ -1307,6 +1721,17 @@ pub(crate) mod tests {
     use crate::money::{Money, PlatformValue};
     use crate::sample::{any_sample, sample};
     use serde_json::json;
+
+    #[test]
+    fn a_removed_built_in_alert_plays_as_the_default_and_nothing_else_changes() {
+        let has = |i: &str| i == "builtin.sparky-cheers";
+        assert_eq!(live_alert_id("builtin.molten-plate", true, has), DEFAULT_ALERT);
+        assert_eq!(live_alert_id("builtin.sparky-cheers", true, has), "builtin.sparky-cheers");
+        // Before the app has read its built-ins nothing is known: nothing is replaced.
+        assert_eq!(live_alert_id("builtin.sparky-cheers", false, |_| false), "builtin.sparky-cheers");
+        // The streamer's own designs are never mapped.
+        assert_eq!(live_alert_id("01hzownid", true, |_| false), "01hzownid");
+    }
 
     #[test]
     fn every_built_in_sound_id_reads_and_writes_back() {
@@ -1346,7 +1771,7 @@ pub(crate) mod tests {
         AlertLook {
             frame: Frame::Plate,
             layout: Layout::Above,
-            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None },
+            media: MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: None, graphic: None },
             media_size: 150,
             offsets: Offsets::default(),
             title: title.into(),
@@ -1374,6 +1799,7 @@ pub(crate) mod tests {
                 enter: AnimIn::Magnet,
                 exit: AnimOut::Sink,
                 text: TextAnim::Wave,
+                text_loop: TextLoop::None,
                 in_ms: 650,
                 out_ms: 450,
                 text_delay_ms: 300,
@@ -1389,7 +1815,7 @@ pub(crate) mod tests {
 
     pub(crate) fn alert_design(id: &str) -> Design {
         let mut events = BTreeMap::new();
-        for key in EVENT_KEYS {
+        for key in BASE_EVENT_KEYS {
             events.insert(
                 key,
                 EventLooks {
@@ -1398,6 +1824,7 @@ pub(crate) mod tests {
                         name: "Every one".into(),
                         condition: None,
                         priority: 0,
+                        weight: 1,
                         look: look("{name} did a thing"),
                     }],
                 },
@@ -1412,8 +1839,8 @@ pub(crate) mod tests {
             pro: false,
             built_in: false,
             branded: false,
-            origin: Origin { kind: OriginKind::Scratch, from: None },
-            content: DesignContent::Alert(AlertContent { events }),
+            origin: Origin { kind: OriginKind::Scratch, from: None, source: None },
+            content: DesignContent::Alert(AlertContent { events, platform_events: BTreeMap::new() }),
             created_at: 0,
             updated_at: 0,
         }
@@ -1468,6 +1895,109 @@ pub(crate) mod tests {
         assert!(pick(&d, &live("follow", Platform::Twitch)).is_none(), "no look: the rule's own look plays");
     }
 
+    fn tip_with_weights(weights: &[u32]) -> (Design, Event) {
+        let mut d = alert_design("d");
+        if let DesignContent::Alert(a) = &mut d.content {
+            let tip = a.events.get_mut(&EventKey::Tip).unwrap();
+            let base = tip.variations[0].clone();
+            tip.variations.clear();
+            tip.variations.push(DesignVariation {
+                id: "default".into(),
+                name: "Default".into(),
+                condition: None,
+                ..base.clone()
+            });
+            for (i, w) in weights.iter().enumerate() {
+                tip.variations.push(DesignVariation {
+                    id: format!("w{i}"),
+                    name: format!("Look {i}"),
+                    condition: Some(Condition::HasMessage),
+                    priority: 5,
+                    weight: *w,
+                    ..base.clone()
+                });
+            }
+        }
+        let mut e = any_sample("tip", Millis(0)).unwrap();
+        if let EventKind::Tip { message, .. } = &mut e.kind {
+            *message = Some("hello".into());
+        }
+        (d, e)
+    }
+
+    fn picks(d: &Design, e: &Event, seed: u64, n: u32) -> BTreeMap<String, u32> {
+        let mut rng = crate::alert::Rng::seeded(seed);
+        let mut out = BTreeMap::new();
+        for _ in 0..n {
+            *out.entry(pick_with(d, e, &mut rng).unwrap().1.id.clone()).or_insert(0) += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn a_look_weight_shapes_the_pick_among_equal_priority_looks() {
+        let (d, e) = tip_with_weights(&[1, 3]);
+        let c = picks(&d, &e, 7, 20_000);
+        let (a, b) = (c["w0"] as f64, c["w1"] as f64);
+        assert!((b / a - 3.0).abs() < 0.3, "{c:?}");
+        assert!(!c.contains_key("default"));
+    }
+
+    #[test]
+    fn equal_default_weights_keep_the_first_look_as_before() {
+        let (d, e) = tip_with_weights(&[1, 1]);
+        assert_eq!(picks(&d, &e, 3, 200), BTreeMap::from([("w0".to_string(), 200)]));
+    }
+
+    #[test]
+    fn a_zero_weight_is_never_picked_beside_a_weighted_look_and_all_zero_still_alerts() {
+        let (d, e) = tip_with_weights(&[0, 2, 0]);
+        assert_eq!(picks(&d, &e, 1, 500), BTreeMap::from([("w1".to_string(), 500)]));
+        let (d, e) = tip_with_weights(&[0, 0]);
+        let c = picks(&d, &e, 3, 2_000);
+        assert!(c["w0"] > 800 && c["w1"] > 800, "{c:?}");
+    }
+
+    #[test]
+    fn weight_never_beats_a_higher_priority() {
+        let (mut d, e) = tip_with_weights(&[1, 1]);
+        if let DesignContent::Alert(a) = &mut d.content {
+            let v = &mut a.events.get_mut(&EventKey::Tip).unwrap().variations[2];
+            v.priority = 9;
+            v.weight = 0;
+        }
+        assert_eq!(picks(&d, &e, 5, 100), BTreeMap::from([("w1".to_string(), 100)]));
+    }
+
+    #[test]
+    fn the_default_weight_is_never_written_and_old_files_still_load() {
+        let (d, _) = tip_with_weights(&[1, 4]);
+        let value = serde_json::to_value(&d).unwrap();
+        let looks = value["content"]["events"]["tip"]["variations"].as_array().unwrap();
+        // default look and the weight-1 look carry no key; the weight-4 look does.
+        assert!(looks[0].get("weight").is_none());
+        assert!(looks[1].get("weight").is_none());
+        assert_eq!(looks[2]["weight"], 4);
+        let back: Design = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, d);
+        // A 4.1 file has no weight field at all.
+        let mut old = value;
+        old["content"]["events"]["tip"]["variations"][2].as_object_mut().unwrap().remove("weight");
+        let loaded: Design = serde_json::from_value(old).unwrap();
+        let DesignContent::Alert(a) = &loaded.content else { panic!() };
+        assert!(a.events[&EventKey::Tip].variations.iter().all(|v| v.weight == 1));
+    }
+
+    #[test]
+    fn a_weight_above_the_limit_is_refused() {
+        let (mut d, _) = tip_with_weights(&[1, 1]);
+        d.validate().unwrap();
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[1].weight = crate::alert::MAX_WEIGHT + 1;
+        }
+        assert!(d.validate().unwrap_err().to_string().contains("weight"));
+    }
+
     #[test]
     fn variations_pick_like_rules_do() {
         let mut d = alert_design("d");
@@ -1513,7 +2043,12 @@ pub(crate) mod tests {
         if let DesignContent::Alert(c) = &mut d.content {
             let l = &mut c.events.get_mut(&EventKey::Tip).unwrap().variations[0].look;
             l.title = "{name} tipped {amount}!".into();
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("asset:alerts/coin.png".into()) };
+            l.media = MediaSlot {
+                kind: MediaKind::Image,
+                media_ref: Some("asset:alerts/coin.png".into()),
+                alt_ref: None,
+                graphic: None,
+            };
             l.sound = Sound { media_ref: Some("01hzsound".into()), builtin: BuiltinSound::Coin, volume: 55 };
             l.duration_ms = 999_999;
         }
@@ -1562,12 +2097,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_character_alert_keeps_the_character_and_its_look() {
+        let mut d = with_tip_look(|l| {
+            l.media = graphic_slot("sparky-peeks");
+            l.anim.in_ms = 777;
+        });
+        d.id = "builtin.sparky-peeks".into();
+        d.built_in = true;
+        d.branded = true;
+        let mine = d.into_user("01abc".into(), Origin { kind: OriginKind::Duplicate, from: None, source: None }, 7);
+        assert!(!mine.built_in && !mine.branded);
+        let DesignContent::Alert(a) = &mine.content else { unreachable!() };
+        assert!(a.uses_graphic(), "the character stays");
+        let look = &a.events[&EventKey::Tip].variations[0].look;
+        assert_eq!(look.media.graphic.as_deref(), Some("sparky-peeks"));
+        assert_eq!(look.anim.in_ms, 777, "the motion stays");
+        assert_eq!(mine.schema, 4, "a copy with a character is the new file format");
+        mine.validate().unwrap();
+        // A plain alert's copy stays schema 1.
+        let plain = alert_design("builtin.molten").into_user(
+            "01abd".into(),
+            Origin { kind: OriginKind::Duplicate, from: None, source: None },
+            7,
+        );
+        assert_eq!(plain.schema, 1);
+    }
+
+    #[test]
     fn duplicating_always_strips_branding() {
         let mut d = alert_design("builtin.molten");
         d.built_in = true;
         d.branded = true;
         d.pro = true;
-        let mine = d.into_user("01abc".into(), Origin { kind: OriginKind::Duplicate, from: Some("Molten".into()) }, 7);
+        let mine = d.into_user(
+            "01abc".into(),
+            Origin { kind: OriginKind::Duplicate, from: Some("Molten".into()), source: None },
+            7,
+        );
         assert!(!mine.built_in && !mine.branded && !mine.pro);
         assert_eq!(mine.created_at, 7);
         mine.validate().unwrap();
@@ -1596,9 +2162,21 @@ pub(crate) mod tests {
         type Edit = Box<dyn Fn(&mut AlertLook)>;
         let cases: Vec<(Edit, &str)> = vec![
             (Box::new(|l| l.media_size = 9_000), "look.media_size"),
-            (Box::new(|l| l.media = MediaSlot { kind: MediaKind::Image, media_ref: None }), "look.media.ref"),
             (
-                Box::new(|l| l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("https://x".into()) }),
+                Box::new(|l| {
+                    l.media = MediaSlot { kind: MediaKind::Image, media_ref: None, alt_ref: None, graphic: None }
+                }),
+                "look.media.ref",
+            ),
+            (
+                Box::new(|l| {
+                    l.media = MediaSlot {
+                        kind: MediaKind::Video,
+                        media_ref: Some("https://x".into()),
+                        alt_ref: None,
+                        graphic: None,
+                    }
+                }),
                 "look.media.ref",
             ),
             (Box::new(|l| l.offsets.text_x = 401), "look.offsets.text_x"),
@@ -1647,8 +2225,8 @@ pub(crate) mod tests {
         d.description = "x".repeat(201);
         assert!(err(&d).starts_with("description:"));
         let mut d = alert_design("d");
-        d.schema = 2;
-        assert_eq!(d.validate(), Err(DesignError::TooNew(2)));
+        d.schema = MAX_SCHEMA + 1;
+        assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
         let mut d = alert_design("d");
         if let DesignContent::Alert(a) = &mut d.content {
             a.events.clear();
@@ -1733,7 +2311,7 @@ pub(crate) mod tests {
             pro: false,
             built_in: true,
             branded: true,
-            origin: Origin { kind: OriginKind::BuiltIn, from: None },
+            origin: Origin { kind: OriginKind::BuiltIn, from: None, source: None },
             content: DesignContent::Theme(ThemeContent {
                 scenes: SCENE_KEYS.iter().map(|k| scene(k, "Starting soon")).collect(),
                 alert_design: Some("builtin.molten".into()),
@@ -1747,7 +2325,8 @@ pub(crate) mod tests {
     fn a_copy_of_a_built_in_theme_loses_its_mark_layers() {
         let t = theme();
         assert!(t.has_brand_layer());
-        let mine = t.clone().into_user("mine".into(), Origin { kind: OriginKind::Duplicate, from: None }, 0);
+        let mine =
+            t.clone().into_user("mine".into(), Origin { kind: OriginKind::Duplicate, from: None, source: None }, 0);
         assert!(!mine.has_brand_layer());
         mine.validate().unwrap();
         let mut sneaky = t;
@@ -1818,9 +2397,213 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_alert_video_can_name_a_mac_copy_with_the_same_checks() {
+        // A see-through alert video comes as a WebM plus a Mac copy (HEVC with alpha), like a
+        // video layer's `alt_media`: the look keeps both, remaps both and checks both.
+        let mut d = with_tip_look(|l| {
+            l.media = MediaSlot {
+                kind: MediaKind::Video,
+                media_ref: Some("webm1".into()),
+                alt_ref: Some("mp41".into()),
+                graphic: None,
+            };
+        });
+        assert_eq!(d.validate(), Ok(()));
+        assert_eq!(d.media_ids(), vec!["webm1".to_string(), "mp41".to_string()]);
+        d.remap_media(&BTreeMap::from([
+            ("webm1".to_string(), "webm2".to_string()),
+            ("mp41".to_string(), "mp42".to_string()),
+        ]));
+        assert_eq!(d.media_ids(), vec!["webm2".to_string(), "mp42".to_string()]);
+        // It survives a save and load, and a bundled `asset:` copy is not a library id.
+        let back: Design = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
+        let bundled = with_tip_look(|l| {
+            l.media = MediaSlot {
+                kind: MediaKind::Video,
+                media_ref: Some("asset:alerts/a.webm".into()),
+                alt_ref: Some("asset:alerts/a.mp4".into()),
+                graphic: None,
+            };
+        });
+        assert_eq!(bundled.validate(), Ok(()));
+        assert!(bundled.media_ids().is_empty());
+    }
+
+    #[test]
+    fn a_look_without_a_mac_copy_saves_exactly_as_before() {
+        let d = with_tip_look(|l| {
+            l.media = MediaSlot { kind: MediaKind::Video, media_ref: Some("v1".into()), alt_ref: None, graphic: None };
+        });
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("alt_ref"), "older apps must see the same file: {json}");
+        // A file written before the field existed still loads.
+        let back: Design = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn the_mac_copy_of_an_alert_is_only_for_a_video_and_must_be_a_library_file() {
+        type Edit = Box<dyn Fn(&mut AlertLook)>;
+        let cases: Vec<Edit> = vec![
+            Box::new(|l| {
+                l.media = MediaSlot {
+                    kind: MediaKind::Video,
+                    media_ref: Some("v1".into()),
+                    alt_ref: Some("../x".into()),
+                    graphic: None,
+                }
+            }),
+            Box::new(|l| {
+                l.media = MediaSlot {
+                    kind: MediaKind::Image,
+                    media_ref: Some("i1".into()),
+                    alt_ref: Some("m1".into()),
+                    graphic: None,
+                }
+            }),
+            Box::new(|l| {
+                l.media =
+                    MediaSlot { kind: MediaKind::Emblem, media_ref: None, alt_ref: Some("m1".into()), graphic: None }
+            }),
+        ];
+        for f in cases {
+            let m = err(&with_tip_look(f));
+            assert!(m.contains("look.media.alt_ref"), "{m}");
+        }
+    }
+
+    fn graphic_slot(id: &str) -> MediaSlot {
+        MediaSlot { kind: MediaKind::Graphic, media_ref: None, alt_ref: None, graphic: Some(id.into()) }
+    }
+
+    #[test]
+    fn the_apps_characters_are_valid_in_built_ins_and_in_a_streamers_own_design() {
+        for id in GRAPHIC_IDS {
+            let mut d = with_tip_look(|l| l.media = graphic_slot(id));
+            d.built_in = true;
+            d.branded = true;
+            assert_eq!(d.validate(), Ok(()), "{id}");
+            assert!(d.media_ids().is_empty(), "a character is not a library file");
+            assert_eq!(d.required_schema(), 1, "it never leaves the built-in catalogue, so no new format");
+            // The file shape: `graphic` is there for a character, absent for everything else.
+            let j = serde_json::to_value(&d).unwrap();
+            let media = &j["content"]["events"]["tip"]["variations"][0]["look"]["media"];
+            assert_eq!(media["kind"], "graphic");
+            assert_eq!(media["graphic"], id);
+            let back: Design = serde_json::from_value(j).unwrap();
+            assert_eq!(back, d);
+        }
+        // The streamer's own design may keep one too (6 Dec: Duplicate & customise on Sparky keeps
+        // Sparky), but it is a new file format: 4.1.x and older say "made by a newer Ferrocast".
+        let mut mine = with_tip_look(|l| l.media = graphic_slot("spark-buddy"));
+        assert_eq!(mine.validate(), Ok(()));
+        assert_eq!(mine.required_schema(), 4);
+        mine.schema = 4;
+        let back: Design = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
+        assert_eq!(back, mine);
+        // An unknown character is still refused in a streamer's design.
+        let bad = with_tip_look(|l| l.media = graphic_slot("sparky-dances"));
+        assert!(err(&bad).contains("isn't one of Ferrocast's characters"));
+        // Old files (no `graphic` key) load, and an event icon doesn't write the key.
+        let plain = alert_design("old");
+        let j = serde_json::to_value(&plain).unwrap();
+        let media = &j["content"]["events"]["tip"]["variations"][0]["look"]["media"];
+        assert!(media.get("graphic").is_none());
+        assert_eq!(serde_json::from_value::<Design>(j).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_character_needs_a_known_id_and_nothing_else_takes_one() {
+        let cases: Vec<(MediaSlot, &str)> = vec![
+            (
+                MediaSlot { kind: MediaKind::Graphic, media_ref: None, alt_ref: None, graphic: None },
+                "pick the character",
+            ),
+            (graphic_slot("sparky-dances"), "isn't one of Ferrocast's characters"),
+            (graphic_slot("../x"), "isn't one of Ferrocast's characters"),
+            (
+                MediaSlot {
+                    kind: MediaKind::Emblem,
+                    media_ref: None,
+                    alt_ref: None,
+                    graphic: Some("spark-buddy".into()),
+                },
+                "only the Character picture takes one",
+            ),
+            (
+                MediaSlot {
+                    kind: MediaKind::Image,
+                    media_ref: Some("i1".into()),
+                    alt_ref: None,
+                    graphic: Some("spark-buddy".into()),
+                },
+                "only the Character picture takes one",
+            ),
+        ];
+        for (slot, want) in cases {
+            let mut d = with_tip_look(|l| l.media = slot.clone());
+            d.built_in = true;
+            d.branded = true;
+            let m = err(&d);
+            assert!(m.starts_with("content.events.tip.variations[0].look.media.graphic:") && m.contains(want), "{m}");
+        }
+    }
+
+    #[test]
+    fn duplicating_keeps_every_character_the_platform_and_conditional_looks_included() {
+        let mut d = with_tip_look(|l| l.media = graphic_slot("sparky-reacts"));
+        d.built_in = true;
+        d.branded = true;
+        if let DesignContent::Alert(a) = &mut d.content {
+            let extra = a.events[&EventKey::Tip].variations[0].clone();
+            a.platform_events
+                .insert(Platform::Twitch, BTreeMap::from([(EventKey::Tip, EventLooks { variations: vec![extra] })]));
+        }
+        let mine = d.into_user(
+            "01abc".into(),
+            Origin { kind: OriginKind::Duplicate, from: Some("Sparky reacts".into()), source: None },
+            7,
+        );
+        assert_eq!(mine.validate(), Ok(()));
+        let DesignContent::Alert(a) = &mine.content else { panic!("alert") };
+        assert!(a.uses_graphic());
+        let all = a.events.values().chain(a.platform_events.values().flat_map(|m| m.values()));
+        let mut seen = 0;
+        for e in all {
+            for v in &e.variations {
+                if v.look.media.kind == MediaKind::Graphic {
+                    assert_eq!(v.look.media.graphic.as_deref(), Some("sparky-reacts"));
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= 2, "the platform look keeps it too");
+    }
+
+    #[test]
+    fn a_character_alert_carries_no_media_id() {
+        let e = live("tip", Platform::Twitch);
+        let mut d = alert_design("builtin.x");
+        d.built_in = true;
+        d.branded = true;
+        if let DesignContent::Alert(c) = &mut d.content {
+            c.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.media = graphic_slot("spark-snap");
+        }
+        let rules = crate::alert::default_rules();
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a1", rule, var, &e);
+        let (key, v) = pick(&d, &e).unwrap();
+        render_onto(&mut a, &d, key, v, &e);
+        assert_eq!(a.image, None);
+        assert_eq!(a.design.as_ref().unwrap().look.media.graphic.as_deref(), Some("spark-snap"));
+    }
+
+    #[test]
     fn media_ids_and_remapping_skip_bundled_files() {
         let mut d = with_tip_look(|l| {
-            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()) };
+            l.media =
+                MediaSlot { kind: MediaKind::Image, media_ref: Some("old1".into()), alt_ref: None, graphic: None };
             l.sound.media_ref = Some("asset:sounds/coin.mp3".into());
         });
         assert_eq!(d.media_ids(), vec!["old1".to_string()]);
@@ -1838,6 +2621,81 @@ pub(crate) mod tests {
         assert_eq!(t.media_ids(), vec!["pic1".to_string()]);
         t.remap_media(&BTreeMap::from([("pic1".to_string(), "pic2".to_string())]));
         assert_eq!(t.media_ids(), vec!["pic2".to_string()]);
+
+        let mut video_theme = theme();
+        if let DesignContent::Theme(c) = &mut video_theme.content {
+            c.scenes[0].layers.push(Widget::new(
+                "vid",
+                WidgetKind::Layer,
+                (0, 0, 640, 360),
+                json!({
+                    "type": "video",
+                    "media": "vidwebm1",
+                    "alt_media": "vidmp41",
+                    "poster": "poster1",
+                }),
+            ));
+            c.scenes[0].layers.push(Widget::new(
+                "vid-bundled",
+                WidgetKind::Layer,
+                (0, 0, 320, 180),
+                json!({
+                    "type": "video",
+                    "media": "asset:themes/bg.webm",
+                    "alt_media": "asset:themes/bg.mp4",
+                    "poster": "asset:themes/bg.webp",
+                }),
+            ));
+            c.scenes[0].layers.push(Widget::new(
+                "snd",
+                WidgetKind::Layer,
+                (0, 0, 8, 8),
+                json!({
+                    "type": "sound",
+                    "on_show_media": "sfx1",
+                    "loop_media": "asset:sounds/rain.ogg",
+                }),
+            ));
+        }
+        assert_eq!(
+            video_theme.media_ids(),
+            vec!["vidwebm1".to_string(), "vidmp41".to_string(), "poster1".to_string(), "sfx1".to_string()]
+        );
+        video_theme.remap_media(&BTreeMap::from([
+            ("vidwebm1".to_string(), "vidwebm2".to_string()),
+            ("vidmp41".to_string(), "vidmp42".to_string()),
+            ("poster1".to_string(), "poster2".to_string()),
+            ("sfx1".to_string(), "sfx2".to_string()),
+        ]));
+        assert_eq!(
+            video_theme.media_ids(),
+            vec!["vidwebm2".to_string(), "vidmp42".to_string(), "poster2".to_string(), "sfx2".to_string()]
+        );
+
+        let mut scene_design = Design {
+            content: DesignContent::Scene(Scene {
+                key: "in_game".into(),
+                name: "In game".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new(
+                    "vid",
+                    WidgetKind::Layer,
+                    (0, 0, 640, 360),
+                    json!({
+                        "type": "video",
+                        "media": "swebm",
+                        "alt_media": "smp4",
+                        "poster": "sposter",
+                    }),
+                )],
+            }),
+            ..alert_design("scene-test")
+        };
+        assert_eq!(scene_design.media_ids(), vec!["swebm".to_string(), "smp4".to_string(), "sposter".to_string()]);
+        scene_design.remap_media(&BTreeMap::from([("swebm".to_string(), "swebm2".to_string())]));
+        assert_eq!(scene_design.media_ids(), vec!["swebm2".to_string(), "smp4".to_string(), "sposter".to_string()]);
     }
 
     #[test]
@@ -1850,6 +2708,7 @@ pub(crate) mod tests {
             kinds: vec!["follow".into()],
             platforms: vec![],
             variations: vec![Variation::new("v", "{name} followed!")],
+            interrupt: false,
         };
         let a = render("a", &rule, &rule.variations[0], &e);
         assert!(a.design.is_none());
@@ -1961,6 +2820,14 @@ pub(crate) mod tests {
             let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
             assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
         }
+        for id in TEXT_ANIM_NAMES {
+            let a: TextAnim = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
+        }
+        for id in TEXT_LOOP_NAMES {
+            let a: TextLoop = serde_json::from_value(json!(id)).unwrap();
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(id));
+        }
         for bad in ["Slam", "slam ", "", "flip-shine"] {
             assert!(serde_json::from_value::<AnimIn>(json!(bad)).is_err(), "{bad:?}");
         }
@@ -2060,5 +2927,507 @@ pub(crate) mod tests {
         j.as_object_mut().unwrap().remove("intensity");
         let back: AlertDesignView = serde_json::from_value(j).unwrap();
         assert!((back.intensity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_custom_look_is_not_overridden_by_the_active_design() {
+        let d = alert_design("d");
+        let e = live("tip", Platform::Twitch);
+        let (key, v) = pick(&d, &e).unwrap();
+        let mut rules = crate::alert::default_rules();
+        let rule = rules.iter_mut().find(|r| r.kinds.iter().any(|k| k == "tip")).unwrap();
+        rule.variations[0].custom_enabled = true;
+        rule.variations[0].html = "<p>{name}</p>".into();
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a1", rule, var, &e);
+        assert!(a.custom.is_some());
+        render_onto(&mut a, &d, key, v, &e);
+        assert!(a.design.is_none(), "the overlay prefers a design, so a custom look must keep it off");
+        assert!(a.custom.is_some());
+    }
+
+    #[test]
+    fn pick_tie_picks_first_match_and_descending_drag_order_wins() {
+        let mut d = alert_design("tie");
+        let e = live("tip", Platform::Twitch);
+        if let DesignContent::Alert(a) = &mut d.content {
+            let tip = a.events.get_mut(&EventKey::Tip).unwrap();
+            let base = tip.variations[0].look.clone();
+            tip.variations.push(DesignVariation {
+                id: "first".into(),
+                name: "First".into(),
+                condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
+                priority: 10,
+                weight: 1,
+                look: base.clone(),
+            });
+            tip.variations.push(DesignVariation {
+                id: "second".into(),
+                name: "Second".into(),
+                condition: Some(Condition::AmountAtLeast { value: 100.0, currency: None }),
+                priority: 10,
+                weight: 1,
+                look: base,
+            });
+        }
+        // Regression test: previously `>=` caused "second" (last match) to win.
+        assert_eq!(pick(&d, &e).unwrap().1.id, "first");
+
+        // Descending priority (n - idx) * 10 also guarantees drag order picks top match.
+        if let DesignContent::Alert(a) = &mut d.content {
+            let vars = &mut a.events.get_mut(&EventKey::Tip).unwrap().variations;
+            vars[1].priority = 20;
+            vars[2].priority = 10;
+        }
+        assert_eq!(pick(&d, &e).unwrap().1.id, "first");
+    }
+
+    /// A look limited to one platform (the editor's "Only on") is a `platform_is` condition, alone or
+    /// with another: the highest-priority matching look plays, so the platform look beats the default
+    /// and the looks for every platform, and the others fall back to the default.
+    #[test]
+    fn a_platform_look_is_picked_first_and_other_platforms_fall_back_to_the_default() {
+        let mut d = alert_design("d-only-on");
+        let kick_sub = {
+            let mut e = live("subscription", Platform::Kick);
+            if let EventKind::Subscription { months, .. } = &mut e.kind {
+                *months = 1;
+            }
+            e
+        };
+        let twitch_sub = {
+            let mut e = live("subscription", Platform::Twitch);
+            if let EventKind::Subscription { months, .. } = &mut e.kind {
+                *months = 1;
+            }
+            e
+        };
+        let DesignContent::Alert(a) = &mut d.content else { panic!("alert design") };
+        let sub = a.events.get_mut(&EventKey::Sub).expect("the sample design has a sub look");
+        let base = sub.variations[0].look.clone();
+        let default_id = sub.variations[0].id.clone();
+        // A look for every platform that plays for sub months, and one just for Kick: priority 100 + n.
+        sub.variations.push(DesignVariation {
+            id: "months".into(),
+            name: "Any platform, 1+ months".into(),
+            condition: Some(Condition::MonthsAtLeast { months: 1 }),
+            priority: 5,
+            weight: 1,
+            look: base.clone(),
+        });
+        sub.variations.push(DesignVariation {
+            id: "kick".into(),
+            name: "Kick subs".into(),
+            condition: Some(Condition::PlatformIs { platform: Platform::Kick }),
+            priority: 105,
+            weight: 1,
+            look: base.clone(),
+        });
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick", "the Kick look wins on Kick");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, "months", "Twitch keeps the look for every platform");
+        // With no look for every platform that matches, Twitch falls back to the default.
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        a.events.get_mut(&EventKey::Sub).unwrap().variations.retain(|v| v.id != "months");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, default_id);
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick");
+
+        // Together with another condition ("all of"), it plays only when both hold.
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        let v = a.events.get_mut(&EventKey::Sub).unwrap().variations.iter_mut().find(|v| v.id == "kick").unwrap();
+        v.condition = Some(Condition::All {
+            of: vec![Condition::MonthsAtLeast { months: 1 }, Condition::PlatformIs { platform: Platform::Kick }],
+        });
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, "kick");
+        assert_eq!(pick(&d, &twitch_sub).unwrap().1.id, default_id, "right months, wrong platform");
+        let DesignContent::Alert(a) = &mut d.content else { unreachable!() };
+        let v = a.events.get_mut(&EventKey::Sub).unwrap().variations.iter_mut().find(|v| v.id == "kick").unwrap();
+        v.condition = Some(Condition::All {
+            of: vec![Condition::MonthsAtLeast { months: 2 }, Condition::PlatformIs { platform: Platform::Kick }],
+        });
+        assert_eq!(pick(&d, &kick_sub).unwrap().1.id, default_id, "right platform, too few months");
+    }
+
+    #[test]
+    fn youtube_jewels_maps_to_jewels_and_falls_back_to_bits() {
+        let mut e = live("platform_gift", Platform::Youtube);
+        if let EventKind::PlatformGift { value, .. } = &mut e.kind {
+            assert_eq!(value.unit, ValueUnit::Jewels);
+        } else {
+            panic!("expected platform_gift");
+        }
+        assert_eq!(event_key(&e), Some(EventKey::Jewels));
+
+        // Design without explicit Jewels still falls back to global Bits look.
+        let mut d = alert_design("d-fallback");
+        let picked = pick(&d, &e).unwrap();
+        assert_eq!(picked.0, EventKey::Jewels);
+        assert_eq!(picked.1.id, "bits-0");
+
+        // When global Jewels look exists, it beats Bits fallback.
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.insert(
+                EventKey::Jewels,
+                EventLooks {
+                    variations: vec![DesignVariation {
+                        id: "jewels-0".into(),
+                        name: "Jewels".into(),
+                        condition: None,
+                        priority: 0,
+                        weight: 1,
+                        look: look("{name} sent {value}"),
+                    }],
+                },
+            );
+        }
+        assert_eq!(pick(&d, &e).unwrap().1.id, "jewels-0");
+    }
+
+    #[test]
+    fn platform_events_take_precedence_and_track_media() {
+        let mut d = alert_design("d-plat");
+        let mid = "m12345".to_string();
+        if let DesignContent::Alert(a) = &mut d.content {
+            let mut l = look("{name} on YouTube");
+            l.media = MediaSlot { kind: MediaKind::Image, media_ref: Some(mid.clone()), alt_ref: None, graphic: None };
+            a.platform_events.insert(
+                Platform::Youtube,
+                BTreeMap::from([(
+                    EventKey::Member,
+                    EventLooks {
+                        variations: vec![DesignVariation {
+                            id: "yt-member".into(),
+                            name: "YT Member".into(),
+                            condition: None,
+                            priority: 0,
+                            weight: 1,
+                            look: l,
+                        }],
+                    },
+                )]),
+            );
+        }
+        d.validate().unwrap();
+        assert_eq!(pick(&d, &live("subscription", Platform::Youtube)).unwrap().1.id, "yt-member");
+        assert_eq!(pick(&d, &live("subscription", Platform::Twitch)).unwrap().1.id, "resub-0");
+        assert!(d.media_ids().contains(&mid));
+        d.remap_media(&BTreeMap::from([(mid, "m_new".to_string())]));
+        assert_eq!(d.media_ids(), vec!["m_new".to_string()]);
+    }
+
+    #[test]
+    fn empty_platform_events_only_is_rejected_while_nonempty_platform_only_is_valid() {
+        let mut d = alert_design("empty-plat-only");
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.events.clear();
+            a.platform_events.insert(Platform::Youtube, BTreeMap::new());
+        }
+        assert!(err(&d).starts_with("content.events:"));
+
+        if let DesignContent::Alert(a) = &mut d.content {
+            a.platform_events.insert(Platform::Kick, BTreeMap::new());
+        }
+        assert!(err(&d).starts_with("content.events:"));
+
+        let mut valid_plat_only = alert_design("nonempty-plat-only");
+        if let DesignContent::Alert(a) = &mut valid_plat_only.content {
+            let member = a.events.remove(&EventKey::Member).unwrap();
+            a.events.clear();
+            a.platform_events.insert(Platform::Youtube, BTreeMap::from([(EventKey::Member, member)]));
+        }
+        valid_plat_only.validate().unwrap();
+        assert_eq!(pick(&valid_plat_only, &live("subscription", Platform::Youtube)).unwrap().0, EventKey::Member);
+        assert!(pick(&valid_plat_only, &live("subscription", Platform::Twitch)).is_none());
+    }
+
+    /// 3.8.x refuses `roll` and `drift` on a layer and `slice` on an alert, so a design that uses
+    /// them is schema 2 (a 3.x engine then says "made by a newer Ferrocast"). `slice` as a scene
+    /// layer's `text_anim` is ignored by 3.8.x, so that stays schema 1.
+    #[test]
+    fn layer_motion_that_3_8_refuses_needs_schema_2() {
+        fn theme_with(config: serde_json::Value) -> Design {
+            let mut d = alert_design("t");
+            let layer = Widget::new("l", WidgetKind::Layer, (0, 0, 100, 100), config);
+            d.content = DesignContent::Theme(ThemeContent {
+                scenes: vec![Scene {
+                    key: "in_game".into(),
+                    name: "Game".into(),
+                    width: 1920,
+                    height: 1080,
+                    background: None,
+                    layers: vec![layer],
+                }],
+                alert_design: None,
+            });
+            d
+        }
+        let plain = theme_with(json!({ "type": "text", "text": "Hi", "text_anim": "cascade" }));
+        assert_eq!(plain.required_schema(), 1);
+        let slice = theme_with(json!({ "type": "text", "text": "Hi", "text_anim": "slice", "split": "letters" }));
+        assert_eq!(slice.required_schema(), 1);
+        let roll = theme_with(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "roll" }));
+        assert_eq!(roll.required_schema(), 2);
+        let flip = theme_with(json!({ "type": "text", "text": "{time}", "countdown": 60, "countdown_look": "flip" }));
+        assert_eq!(flip.required_schema(), 1);
+        let drift = theme_with(
+            json!({ "type": "image", "media": "abc", "anim": { "in": "none", "delay_ms": 0, "loop": "drift" } }),
+        );
+        assert_eq!(drift.required_schema(), 2);
+        let float = theme_with(
+            json!({ "type": "image", "media": "abc", "anim": { "in": "none", "delay_ms": 0, "loop": "float" } }),
+        );
+        assert_eq!(float.required_schema(), 1);
+        let user = drift.into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 2);
+
+        // A scene design is checked the same way.
+        let mut scene = alert_design("s");
+        scene.content = DesignContent::Scene(Scene {
+            key: "brb".into(),
+            name: "BRB".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![Widget::new(
+                "l",
+                WidgetKind::Layer,
+                (0, 0, 10, 10),
+                json!({ "type": "text", "countdown_look": "roll" }),
+            )],
+        });
+        assert_eq!(scene.required_schema(), 2);
+
+        // On an alert, `slice` is the headline motion 3.8.x can't read.
+        let mut a = alert_design("a");
+        assert_eq!(a.required_schema(), 1);
+        if let DesignContent::Alert(c) = &mut a.content {
+            for looks in c.events.values_mut() {
+                for v in &mut looks.variations {
+                    v.look.anim.text = TextAnim::Slice;
+                }
+            }
+        }
+        assert_eq!(a.required_schema(), 2);
+        assert_eq!(serde_json::to_value(TextAnim::Slice).unwrap(), json!("slice"));
+        fn set_text(d: &mut Design, t: TextAnim) {
+            if let DesignContent::Alert(c) = &mut d.content {
+                for looks in c.events.values_mut() {
+                    for v in &mut looks.variations {
+                        v.look.anim.text = t;
+                    }
+                }
+            }
+        }
+        for t in [TextAnim::Flow, TextAnim::Liquid] {
+            assert!(t.is_new_in_4_0());
+            set_text(&mut a, TextAnim::Cascade);
+            assert_eq!(a.required_schema(), 1);
+            set_text(&mut a, t);
+            assert_eq!(a.required_schema(), 2);
+        }
+        assert!(!TextAnim::Cascade.is_new_in_4_0());
+    }
+
+    fn set_look_text(d: &mut Design, text: TextAnim, text_loop: TextLoop) {
+        if let DesignContent::Alert(c) = &mut d.content {
+            for looks in c.events.values_mut() {
+                for v in &mut looks.variations {
+                    v.look.anim.text = text;
+                    v.look.anim.text_loop = text_loop;
+                }
+            }
+        }
+    }
+
+    /// 4.0.x refuses the 4.1 entrances (on an alert and on a scene layer) and would drop a loop
+    /// without a word, so any of them makes the design schema 3, and only them.
+    #[test]
+    fn text_entrances_and_loops_new_in_4_1_need_schema_3() {
+        let mut a = alert_design("a");
+        assert_eq!(a.required_schema(), 1);
+        for t in [TextAnim::FadeUp, TextAnim::ZoomIn, TextAnim::FlipIn, TextAnim::SlideIn, TextAnim::WordRise] {
+            assert!(t.is_new_in_4_1() && !t.is_new_in_4_0());
+            set_look_text(&mut a, TextAnim::Cascade, TextLoop::None);
+            assert_eq!(a.required_schema(), 1);
+            set_look_text(&mut a, t, TextLoop::None);
+            assert_eq!(a.required_schema(), 3, "{t:?}");
+        }
+        for l in [
+            TextLoop::Wave,
+            TextLoop::Wiggle,
+            TextLoop::Bounce,
+            TextLoop::Jello,
+            TextLoop::Rubberband,
+            TextLoop::Swing,
+            TextLoop::Tada,
+            TextLoop::Heartbeat,
+            TextLoop::Pulse,
+            TextLoop::Wobble,
+            TextLoop::Shake,
+            TextLoop::Float,
+            TextLoop::Halo,
+        ] {
+            set_look_text(&mut a, TextAnim::None, l);
+            assert_eq!(a.required_schema(), 3, "{l:?}");
+        }
+        // 4.0's slice stays schema 2; the loop wins when both are used.
+        set_look_text(&mut a, TextAnim::Slice, TextLoop::None);
+        assert_eq!(a.required_schema(), 2);
+        set_look_text(&mut a, TextAnim::Slice, TextLoop::Jello);
+        assert_eq!(a.required_schema(), 3);
+        let user = a.clone().into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 3);
+        user.validate().unwrap();
+
+        // A scene layer's text with a quick entrance is schema 3; older ids keep their schema.
+        let layer = |cfg: serde_json::Value| {
+            let mut d = alert_design("t");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", WidgetKind::Layer, (0, 0, 10, 10), cfg)],
+            });
+            d
+        };
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "fade_up" })).required_schema(), 3);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "word_rise" })).required_schema(), 3);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "cascade" })).required_schema(), 1);
+        assert_eq!(layer(json!({ "type": "text", "text": "Hi", "text_anim": "slice" })).required_schema(), 1);
+        layer(json!({ "type": "text", "text": "Hi", "text_anim": "zoom_in" })).validate().unwrap();
+
+        // A live label in a scene carries its own `text_anim`; 4.0.x refuses a new id there too.
+        let label = |cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", WidgetKind::Label, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "slide_in" })).required_schema(), 3);
+        assert_eq!(label(json!({ "source": "latest_follower", "text_anim": "wave" })).required_schema(), 1);
+        // A loop on a text layer or a live label is 4.1-only as well (4.0.x would drop it).
+        let looped = |kind: WidgetKind, cfg: serde_json::Value| {
+            let mut d = alert_design("scene");
+            d.content = DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("l", kind, (0, 0, 200, 60), cfg)],
+            });
+            d
+        };
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "jello" })).required_schema(),
+            3
+        );
+        assert_eq!(
+            looped(WidgetKind::Layer, json!({ "type": "text", "text": "Hi", "text_loop": "none" })).required_schema(),
+            1
+        );
+        assert_eq!(
+            looped(WidgetKind::Label, json!({ "source": "latest_follower", "text_loop": "halo" })).required_schema(),
+            3
+        );
+        // And a styled widget design of a label.
+        let mut w = alert_design("w");
+        w.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Label,
+            w: 300,
+            h: 60,
+            config: json!({ "source": "latest_follower", "text_anim": "word_rise" }),
+            style: json!({}),
+        });
+        assert_eq!(w.required_schema(), 3);
+    }
+
+    /// A design saved with a loop reads back the same; without one the wire has no `text_loop`
+    /// at all (so a 4.1 engine writes byte-for-byte what 4.0 wrote), and an unknown name is refused.
+    #[test]
+    fn text_loop_round_trips_and_is_absent_when_none() {
+        let mut a = alert_design("a");
+        let plain = serde_json::to_value(&a).unwrap().to_string();
+        assert!(!plain.contains("text_loop"), "a plain design carries no loop");
+        set_look_text(&mut a, TextAnim::FadeUp, TextLoop::Halo);
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json.to_string().contains("\"text_loop\":\"halo\""));
+        let back: Design = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+        let mut bad = serde_json::to_value(&a).unwrap().to_string();
+        bad = bad.replace("\"text_loop\":\"halo\"", "\"text_loop\":\"explode\"");
+        assert!(serde_json::from_str::<Design>(&bad).is_err());
+        // The names a 4.0 look carries still parse, with no loop.
+        let v: Anim = serde_json::from_value(json!({
+            "in": "fade", "out": "fade", "text": "wave", "in_ms": 400, "out_ms": 300, "text_delay_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(v.text_loop, TextLoop::None);
+        // A format newer than this build's is refused, never half-read.
+        let mut d = alert_design("d");
+        d.schema = MAX_SCHEMA + 1;
+        assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
+        assert_eq!(MAX_SCHEMA, 4);
+    }
+
+    #[test]
+    fn tier_is_and_schema_bump_work_without_breaking_v1() {
+        let v1 = alert_design("v1");
+        assert_eq!(v1.required_schema(), SCHEMA);
+        let u1 = v1.clone().into_user("u1".into(), Origin { kind: OriginKind::Duplicate, from: None, source: None }, 1);
+        assert_eq!(u1.schema, 1);
+
+        // TierIs bumps schema to 2 and validates 1..=3.
+        let mut d_tier = alert_design("tier");
+        if let DesignContent::Alert(a) = &mut d_tier.content {
+            let sub = a.events.get_mut(&EventKey::Sub).unwrap();
+            let mut t2 = sub.variations[0].clone();
+            t2.id = "t2-only".into();
+            t2.condition = Some(Condition::All { of: vec![Condition::TierIs { tier: 2 }] });
+            sub.variations.push(t2);
+        }
+        assert_eq!(d_tier.required_schema(), 2);
+        let u_tier =
+            d_tier.clone().into_user("u2".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(u_tier.schema, 2);
+
+        if let DesignContent::Alert(a) = &mut d_tier.content {
+            a.events.get_mut(&EventKey::Sub).unwrap().variations[1].condition = Some(Condition::TierIs { tier: 4 });
+        }
+        assert!(d_tier.validate().is_err());
+
+        // Jewels and platform_events also require schema 2.
+        let mut d_jewels = alert_design("jewels");
+        if let DesignContent::Alert(a) = &mut d_jewels.content {
+            a.events.insert(
+                EventKey::Jewels,
+                EventLooks {
+                    variations: vec![DesignVariation {
+                        id: "j0".into(),
+                        name: "J".into(),
+                        condition: None,
+                        priority: 0,
+                        weight: 1,
+                        look: look("{name}"),
+                    }],
+                },
+            );
+        }
+        assert_eq!(d_jewels.required_schema(), 2);
+
+        let mut d_plat = alert_design("plat");
+        if let DesignContent::Alert(a) = &mut d_plat.content {
+            a.platform_events.insert(Platform::Kick, BTreeMap::new());
+        }
+        assert_eq!(d_plat.required_schema(), 2);
     }
 }

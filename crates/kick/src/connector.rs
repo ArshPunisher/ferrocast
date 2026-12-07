@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use ferrocast_connector::{Connector, ConnectorError, Result};
 use ferrocast_core::event::Platform;
 use ferrocast_core::moderation::{Capabilities, ModeChange};
+use ferrocast_core::poll::{DEFAULT_LIMITS, PlatformPollCapability, PollCapabilityMode};
+use ferrocast_core::totals::{TotalMetric, TotalReading};
 
 use crate::api::KickApi;
 
@@ -60,5 +62,31 @@ impl Connector for KickConnector {
 
     async fn set_mode(&self, _change: ModeChange) -> Result<()> {
         Err(ConnectorError::NotSupported { platform: Platform::Kick, what: "change chat modes yet" })
+    }
+
+    async fn viewer_count(&self) -> Result<Option<u64>> {
+        Ok(self.api.stream_viewers(&self.broadcaster_id).await?)
+    }
+
+    async fn channel_total(&self, metric: TotalMetric) -> Result<TotalReading> {
+        match metric {
+            TotalMetric::PaidSubs => Ok(match self.api.subscriber_total().await? {
+                Some(value) => TotalReading::Count { value, rounded: false },
+                None => TotalReading::Unavailable { reason: "not_available" },
+            }),
+            // Kick's public API has no follower total.
+            TotalMetric::Followers => {
+                Err(ConnectorError::NotSupported { platform: Platform::Kick, what: "give out a follower total" })
+            }
+        }
+    }
+
+    async fn poll_capability(&self) -> Option<PlatformPollCapability> {
+        Some(PlatformPollCapability {
+            platform: Platform::Kick,
+            mode: PollCapabilityMode::ChatFallback,
+            reason: Some("platform_unsupported".into()),
+            limits: DEFAULT_LIMITS,
+        })
     }
 }

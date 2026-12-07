@@ -204,6 +204,8 @@ impl Db {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let g = grant_length_in(&tx, install, length, now_ms(), by)?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok(g)
     }
 
@@ -316,8 +318,15 @@ pub fn cli(db: &Db, args: &[String]) -> Result<String, String> {
             let days: i64 = days.parse().map_err(|_| format!("'{days}' isn't a number of days.\n{USAGE}"))?;
             let g = db.comp_grant(install, days)?;
             let verb = if g.extended { "extended" } else { "granted" };
+            // Extending keeps the same subscription, so its cloud bot comes back; a new grant is a
+            // new subscription id, and a bot kept under an older subscription stays with that one.
+            let bot = if g.extended {
+                "The cloud bot resumes within the hour (at once if granted from the Control Center)."
+            } else {
+                "This is a new subscription: set the cloud bot up again in the app (a bot kept under an older subscription stays with it)."
+            };
             Ok(format!(
-                "Test Pro {verb} on {install} until {} ({}). In the app, press Check again in Settings › Pro.",
+                "Test Pro {verb} on {install} until {} ({}). In the app, press Check again in Settings › Pro. {bot}",
                 date(g.until),
                 g.sub_id
             ))
@@ -407,6 +416,19 @@ mod tests {
         let (_d, db) = db_with(&["-dash1"]);
         assert!(cli(&db, &args(&["-dash1", "7"])).unwrap().contains("granted"));
         assert!(cli(&db, &args(&["--revoke", "-dash1"])).unwrap().contains("ended now"));
+    }
+
+    #[test]
+    fn a_grant_from_the_command_line_says_what_happens_to_the_cloud_bot() {
+        let (_d, db) = db_with(&["i1"]);
+        let fresh = cli(&db, &args(&["i1", "7"])).unwrap();
+        assert!(fresh.contains("set the cloud bot up again in the app"), "{fresh}");
+        assert!(!fresh.contains("resumes within the hour"), "{fresh}");
+        let again = cli(&db, &args(&["i1", "7"])).unwrap();
+        assert!(
+            again.contains("The cloud bot resumes within the hour (at once if granted from the Control Center)."),
+            "{again}"
+        );
     }
 
     #[test]

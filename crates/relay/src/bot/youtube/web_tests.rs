@@ -159,7 +159,7 @@ async fn signed_out_or_free_gets_a_clear_answer() {
     assert_eq!((v["available"].as_bool(), v["pro"].as_bool()), (Some(true), Some(false)));
     let (s, v) = w.web(Some(&free), Method::POST, "/r/v1/pro/youtube/connect", None, true).await;
     assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")), "{v}");
-    assert!(v["error"]["hint"].as_str().unwrap().contains("free"));
+    assert!(v["error"]["hint"].as_str().unwrap().contains("keeps working in the app"));
     let pro = w.user("pro@example.com", true);
     let (s, v) = w.web(Some(&pro), Method::POST, "/r/v1/pro/youtube/connect", None, false).await;
     assert_eq!((s, v["error"]["code"].as_str()), (403, Some("csrf")), "no CSRF token: {v}");
