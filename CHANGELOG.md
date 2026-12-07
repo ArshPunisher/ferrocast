@@ -5,6 +5,30 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.1.2
+
+A new alert editor, and the Sparky character alerts.
+
+- **A new alert editor**: your events on the left, a big preview in the middle, and the settings in
+  tabs on the right (Look, Text, Style, Sound, When, Advanced). Drag the columns to the width you
+  like; Ferrocast remembers it. On a phone the platform and the event are two dropdowns.
+- **Preview at stream size**: Zoomed (the default), Fit or Real size. Live keeps the alert on
+  screen so you can adjust it; Play once plays the whole run, exit included. Picking a different
+  character plays the alert again from the start.
+- **Character alerts**: built-in alerts can show Sparky or Spark and keep them in the copy you
+  make. New installs start with Sparky peeks, and an alert design that is gone opens as Sparky
+  peeks. The text is centred on the visible character in the side layouts.
+- **Chance**: give a look a chance, so one alert can pick between its looks now and then.
+- **Test voice**: a button in Read aloud plays the voice with your own text.
+- **Looks for one platform**: a look can play only on Twitch, YouTube or Kick. Older per-platform
+  looks can be moved into the list with one button (an event that is full keeps its older looks).
+- **Custom rules** keep to what a rule can save, and custom code saved for one platform no
+  longer changes the others. Unsaved custom code stays when you switch tab or event.
+- **Easier with a keyboard and a screen reader**: the platform picker says which platform is
+  picked, focus stays where you are after Move up or down and after opening a search result, and
+  a design card shows where the focus is.
+- **Store**: cards show what a pack really looks like.
+
 ## 4.1.1
 
 Community Store cards now show what a pack really looks like.
