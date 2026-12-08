@@ -191,6 +191,13 @@ fn one_of(obj: &Map<String, Value>, path: &str, key: &str, allowed: &[&str]) -> 
     }
 }
 
+fn opt_font(obj: &Map<String, Value>, path: &str, key: &str) -> Check {
+    match opt_str(obj, path, key)? {
+        None => Ok(()),
+        Some(s) => font_family(&format!("{path}.{key}"), s),
+    }
+}
+
 fn opt_color(obj: &Map<String, Value>, path: &str, key: &str) -> Check {
     match opt_str(obj, path, key)? {
         None => Ok(()),
@@ -239,6 +246,11 @@ pub const SOUND_LOOPS: [&str; 4] = ["rain", "wind", "pad", "hum"];
 /// How a text layer's countdown looks.
 pub const COUNTDOWN_LOOKS: [&str; 7] = ["digital", "thin", "ring", "bar", "flip", "roll", "words"];
 pub const SHADOWS: [&str; 4] = ["none", "soft", "hard", "glow"];
+/// Drop-shadow presets a widget style (`config.style.shadow`) accepts.
+pub const WIDGET_SHADOWS: [&str; 3] = ["none", "soft", "strong"];
+/// Entrance and exit presets a widget style (`config.style.enter` / `exit`) accepts.
+pub const WIDGET_ANIMS: [&str; 8] =
+    ["none", "fade", "slide_up", "slide_down", "slide_left", "slide_right", "pop", "zoom"];
 const LOOPS: [&str; 5] = ["none", "float", "pulse", "shimmer", "drift"];
 
 /// Checks a `layer` widget's config.
@@ -380,16 +392,44 @@ pub fn validate_widget_style(style: &Value) -> Check {
     {
         return Err("config.style.variant: use a short name in lowercase letters.".into());
     }
-    if let Some(f) = opt_str(obj, path, "font")? {
-        font_family("config.style.font", f)?;
+    for f in ["font", "title_font", "value_font"] {
+        opt_font(obj, path, f)?;
     }
-    for c in ["text", "accent", "background", "track", "muted"] {
+    for c in [
+        "text",
+        "accent",
+        "background",
+        "track",
+        "muted",
+        "border",
+        "shadow_color",
+        "outline",
+        "title_color",
+        "value_color",
+    ] {
         opt_color(obj, path, c)?;
     }
-    num_in(obj, path, "radius", 0.0, 64.0)?;
-    num_in(obj, path, "font_size", 8.0, 120.0)?;
+    for (k, lo, hi) in [
+        ("radius", 0.0, 64.0),
+        ("font_size", 8.0, 120.0),
+        ("bar_height", 2.0, 40.0),
+        ("border_width", 0.0, 8.0),
+        ("outline_width", 0.0, 4.0),
+        ("title_size", 8.0, 120.0),
+        ("value_size", 8.0, 120.0),
+        ("anim_ms", 100.0, 2000.0),
+    ] {
+        num_in(obj, path, k, lo, hi)?;
+    }
     opt_bool(obj, path, "uppercase")?;
-    one_of(obj, path, "brand", &crate::design::BRAND_SPOT_NAMES)?;
+    for (k, allowed) in [
+        ("brand", crate::design::BRAND_SPOT_NAMES.as_slice()),
+        ("shadow", WIDGET_SHADOWS.as_slice()),
+        ("enter", WIDGET_ANIMS.as_slice()),
+        ("exit", WIDGET_ANIMS.as_slice()),
+    ] {
+        one_of(obj, path, k, allowed)?;
+    }
     Ok(())
 }
 
@@ -594,11 +634,139 @@ mod tests {
         validate_widget_style(&json!({ "variant": "segments", "font": "Hanken Grotesk", "text": "#fff",
             "accent": "#ffa424", "track": "#16191e", "radius": 12, "font_size": 22, "brand": "corner" }))
         .unwrap();
+        validate_widget_style(&json!({})).unwrap();
+        validate_widget_style(&json!({ "future_style_key": "future_value", "bar_height": 16 })).unwrap();
         assert!(
             validate_widget_style(&json!({ "variant": "Big Bar" })).unwrap_err().starts_with("config.style.variant")
         );
         assert!(validate_widget_style(&json!({ "accent": "url(x)" })).is_err());
         assert!(validate_widget_style(&json!({ "brand": "everywhere" })).is_err());
         assert!(validate_widget_style(&json!("bar")).is_err());
+    }
+
+    #[test]
+    fn widget_style_accepts_extended_fields_at_bounds_and_rejects_bad_values() {
+        let mut all_valid = serde_json::Map::new();
+        all_valid.insert("bar_height".into(), json!(12));
+        all_valid.insert("border_width".into(), json!(2.5));
+        all_valid.insert("border".into(), json!("#ffa42480"));
+        all_valid.insert("shadow".into(), json!("soft"));
+        all_valid.insert("shadow_color".into(), json!("#00000080"));
+        all_valid.insert("outline_width".into(), json!(1.5));
+        all_valid.insert("outline".into(), json!("#112233"));
+        all_valid.insert("title_font".into(), json!("Bricolage Grotesque"));
+        all_valid.insert("title_color".into(), json!("#eef0f4"));
+        all_valid.insert("title_size".into(), json!(28));
+        all_valid.insert("value_font".into(), json!("JetBrains-Mono"));
+        all_valid.insert("value_color".into(), json!("transparent"));
+        all_valid.insert("value_size".into(), json!(42));
+        all_valid.insert("enter".into(), json!("slide_up"));
+        all_valid.insert("exit".into(), json!("fade"));
+        all_valid.insert("anim_ms".into(), json!(450));
+        validate_widget_style(&Value::Object(all_valid)).unwrap();
+
+        let assert_ok = |key: &str, val: Value| {
+            let mut m = serde_json::Map::new();
+            m.insert(key.into(), val.clone());
+            validate_widget_style(&Value::Object(m)).unwrap_or_else(|e| panic!("{key}={val}: {e}"));
+        };
+        let assert_err = |key: &str, val: Value| {
+            let mut m = serde_json::Map::new();
+            m.insert(key.into(), val.clone());
+            let err = match validate_widget_style(&Value::Object(m)) {
+                Ok(()) => panic!("expected {key}={val} to fail"),
+                Err(e) => e,
+            };
+            assert!(err.starts_with(&format!("config.style.{key}:")), "{key}={val} -> {err}");
+            assert!(err.ends_with('.'), "{key}={val} -> {err}");
+        };
+
+        // Bounded numbers: accept min, decimal, max; allow null; reject out-of-bounds and wrong types.
+        for (key, lo, mid, hi, below, above) in [
+            ("bar_height", 2.0, 14.5, 40.0, 1.99, 40.01),
+            ("border_width", 0.0, 3.5, 8.0, -0.01, 8.01),
+            ("outline_width", 0.0, 1.5, 4.0, -0.01, 4.01),
+            ("title_size", 8.0, 24.5, 120.0, 7.99, 120.01),
+            ("value_size", 8.0, 36.5, 120.0, 7.99, 120.01),
+            ("anim_ms", 100.0, 350.0, 2000.0, 99.9, 2000.1),
+        ] {
+            assert_ok(key, Value::Null);
+            assert_ok(key, json!(lo));
+            assert_ok(key, json!(mid));
+            assert_ok(key, json!(hi));
+            assert_err(key, json!(below));
+            assert_err(key, json!(above));
+            assert_err(key, json!("10"));
+            assert_err(key, json!(true));
+        }
+
+        // Enums: shadow, enter, exit.
+        assert_ok("shadow", Value::Null);
+        for s in WIDGET_SHADOWS {
+            assert_ok("shadow", json!(s));
+        }
+        for bad in ["hard", "glow", "Soft", "big", ""] {
+            assert_err("shadow", json!(bad));
+        }
+        assert_err("shadow", json!(123));
+
+        for key in ["enter", "exit"] {
+            assert_ok(key, Value::Null);
+            for anim in WIDGET_ANIMS {
+                assert_ok(key, json!(anim));
+            }
+            for bad in ["rise", "drop", "bounce", "sink", "Fade", "explode", ""] {
+                assert_err(key, json!(bad));
+            }
+            assert_err(key, json!(false));
+        }
+
+        // Colours (including CSS breakout strings).
+        for key in ["border", "shadow_color", "outline", "title_color", "value_color"] {
+            assert_ok(key, Value::Null);
+            for ok in ["#fff", "#1234", "#ffa424", "#ffa42480", "transparent"] {
+                assert_ok(key, json!(ok));
+            }
+            for bad in [
+                "",
+                "red",
+                "#ff",
+                "#ggg",
+                "rgb(0,0,0)",
+                "url(x)",
+                "#fff;}body{background:url(https://evil.test)",
+                "#ffa424 !important",
+                "#fff;color:red",
+                "javascript:alert(1)",
+            ] {
+                assert_err(key, json!(bad));
+            }
+            assert_err(key, json!(42));
+        }
+
+        // Fonts (including CSS breakout strings).
+        for key in ["font", "title_font", "value_font"] {
+            assert_ok(key, Value::Null);
+            for ok in ["Bricolage Grotesque", "Press Start 2P", "Noto Sans Devanagari", "JetBrains-Mono"] {
+                assert_ok(key, json!(ok));
+            }
+            for bad in [
+                "",
+                " Lead",
+                "Trail ",
+                "two  spaces",
+                "A;B",
+                "x'y",
+                "a\"b",
+                "Comic}body{color:red",
+                "Inter;background:url(https://evil.test)",
+                "Inter</style><script>alert(1)</script>",
+                "Inter\n}",
+            ] {
+                assert_err(key, json!(bad));
+            }
+            assert_err(key, json!("F".repeat(61)));
+            assert_err(key, json!(99));
+        }
     }
 }

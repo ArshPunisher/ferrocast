@@ -172,7 +172,7 @@ Widget `config` per kind:
   - `fx` (a motion background): `{ preset: "hex" | "nightdrive" | "wasteland" | "circuit" | "tunnel" | "dunes" | "forge" | "arena" | "coderain" | "orbit" | "sonar", color?, color2?, background? (the preset's own when unset), speed? 0.25…3, density? 0.5…2, reactive? }`. `reactive` moves it with the music OBS hears (`music` frames, §6)
   - `music` (the wave player or the heartbeat line, with the song): `{ look?: "wave" | "pulse", color?, color2?, text_color?, background? (a panel behind it, hidden with it), font?: FontFamily, title_size? 8…160, show_title? (default true), only_playing? (default true: shown only while music plays) }`
   - `sound` (heard, not seen): `{ on_show?: Stinger, on_show_media?: MediaRef, loop?: "rain" | "wind" | "pad" | "hum", loop_media?: MediaRef, last_ticks?, at_zero?: Stinger, volume? 0…1, duck? }`, `Stinger` = `"whoosh" | "riser" | "impact" | "tick" | "chime" | "glitch"`. `on_show` plays when the screen comes on air, `loop` while it is, `last_ticks` ticks each of a timer's last ten seconds on that screen, `at_zero` plays when it ends, `duck` plays quieter while music plays. The sounds are files in the overlay bundle; a browser source Ferrocast makes sends its audio through OBS (below)
-- Any live widget may carry a style from a widget design: `config.style = { variant?, font?, text?, accent?, background?, track?, muted?, radius? 0…64, font_size? 8…120, uppercase?, brand?: BrandSpot }`, with `config.design_id` and `config.branded`.
+- Any live widget may carry a style from a widget design: `config.style = { variant?, font?, text?, accent?, background?, track?, muted?, radius? 0…64, font_size? 8…120, uppercase?, brand?: BrandSpot, bar_height? 2…40, border_width? 0…8, border?, shadow?: "none" | "soft" | "strong", shadow_color?, outline_width? 0…4, outline?, title_font?: FontFamily, title_color?, title_size? 8…120, value_font?: FontFamily, value_color?, value_size? 8…120, enter?: WidgetAnim, exit?: WidgetAnim, anim_ms? 100…2000 }`, `WidgetAnim = "none" | "fade" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "pop" | "zoom"`, with `config.design_id` and `config.branded` (unknown keys in `config.style` are ignored).
 
 Colours are `#rgb`, `#rrggbb`, `#rrggbbaa` or `transparent`. `MediaRef` is a media library id or `asset:<path>` (a file bundled with the app, lowercase `a-z 0-9 / _ . -`). `FontFamily` is letters, digits, spaces and hyphens (1–60). Every check fails with 400 naming the field (`layer 'title': config.color: "red;}" isn't a colour; use #rrggbb.`).
 
@@ -288,6 +288,14 @@ type Motion = { idle: "none" | "breathe" | "float" | "shimmer" | "glow" | "jelly
 type ThemeContent = { scenes: Scene[] /* 1–8, keys unique */; alert_design: string | null /* the alert design that goes with it */ }
 type Scene = { key: "in_game" | "just_chatting" | "starting_soon" | "getting_ready" | "brb" | "paused" | "offline" | "ending" | `custom_${number}`; name: string /* 1–40 */;
                width: number; height: number; background: string | null; layers: Widget[] /* checked exactly like an overlay's widgets */ }
+type WidgetAnim = "none" | "fade" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "pop" | "zoom"
+type WidgetStyle = { variant?: string; font?: FontFamily; text?: Color; accent?: Color; background?: Color; track?: Color; muted?: Color;
+                     radius?: number /* 0–64 */; font_size?: number /* 8–120 */; uppercase?: boolean; brand?: BrandSpot;
+                     bar_height?: number /* 2–40 */; border_width?: number /* 0–8 */; border?: Color;
+                     shadow?: "none" | "soft" | "strong"; shadow_color?: Color; outline_width?: number /* 0–4 */; outline?: Color;
+                     title_font?: FontFamily; title_color?: Color; title_size?: number /* 8–120 */;
+                     value_font?: FontFamily; value_color?: Color; value_size?: number /* 8–120 */;
+                     enter?: WidgetAnim; exit?: WidgetAnim; anim_ms?: number /* 100–2000 */ }
 type WidgetContent = { widget: WidgetKind /* not "layer" */; w: 40–1920; h: 20–1080; config: object /* starting settings, no style */; style: WidgetStyle }
 
 type AlertDesignView = { design_id: string; variation_id: string; event_key: EventKey; branded: boolean; look: AlertLook;
