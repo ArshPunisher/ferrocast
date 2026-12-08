@@ -579,10 +579,10 @@ pub fn preset_widgets_for(preset: Preset, width: i32, height: i32) -> Vec<Widget
 /// layer that covers the whole source canvas is a background and still fills it; a turned one
 /// is fitted by its turned outline, so it doesn't spill out of the box). Text sizes
 /// (`font_size`, a text layer's `size`, a music layer's `title_size`, a widget style's
-/// `font_size`, the emote wall's `size`) scale by the smaller of the two axis factors, kept
-/// inside the range each allows; a size the config doesn't set stays unset. Everything else in
-/// `config` stays as it is. An empty `from` canvas, or the same canvas, returns the widgets
-/// unchanged.
+/// `font_size`, `title_size` and `value_size`, the emote wall's `size`) scale by the smaller of
+/// the two axis factors, kept inside the range each allows; a size the config doesn't set stays
+/// unset. Everything else in `config` stays as it is. An empty `from` canvas, or the same canvas,
+/// returns the widgets unchanged.
 pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Vec<Widget> {
     if from.0 <= 0 || from.1 <= 0 || to.0 <= 0 || to.1 <= 0 || from == to {
         return widgets.to_vec();
@@ -672,7 +672,9 @@ fn scale_text_sizes(w: &mut Widget, factor: f64) {
         scale_number(config, key, factor, lo, hi);
     }
     if let Some(style) = config.get_mut("style").and_then(Value::as_object_mut) {
-        scale_number(style, "font_size", factor, 8.0, 120.0);
+        for key in ["font_size", "title_size", "value_size"] {
+            scale_number(style, key, factor, 8.0, 120.0);
+        }
     }
 }
 
@@ -1211,6 +1213,74 @@ mod tests {
         let none = Widget::new("n", WidgetKind::Chat, (0, 0, 100, 100), json!({ "theme": "molten" }));
         assert_eq!(scale_widgets(std::slice::from_ref(&none), (1920, 1080), (1080, 1920))[0].config, none.config);
         assert_eq!(scale_widgets(&all, (1920, 1080), (1920, 1080)), all.to_vec());
+    }
+
+    #[test]
+    fn widget_style_title_and_value_sizes_scale_within_bounds() {
+        let widget = Widget::new(
+            "g",
+            WidgetKind::Goal,
+            (0, 0, 640, 120),
+            json!({
+                "style": {
+                    "font_size": 22,
+                    "title_size": 28,
+                    "value_size": 40,
+                    "bar_height": 16,
+                    "border_width": 2,
+                    "outline_width": 1,
+                    "radius": 12,
+                    "anim_ms": 300
+                }
+            }),
+        );
+        // 1920x1080 -> 1080x1920: factor = min(0.5625, 1.7778) = 0.5625.
+        let tall = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (1080, 1920));
+        assert_eq!(tall[0].config["style"]["font_size"], json!(12));
+        assert_eq!(tall[0].config["style"]["title_size"], json!(16));
+        assert_eq!(tall[0].config["style"]["value_size"], json!(23));
+        // Non-text pixel and timing fields keep the existing rule: left untouched.
+        assert_eq!(tall[0].config["style"]["bar_height"], json!(16));
+        assert_eq!(tall[0].config["style"]["border_width"], json!(2));
+        assert_eq!(tall[0].config["style"]["outline_width"], json!(1));
+        assert_eq!(tall[0].config["style"]["radius"], json!(12));
+        assert_eq!(tall[0].config["style"]["anim_ms"], json!(300));
+
+        // Clamped to 8..120 at small and large canvases, and stays valid.
+        let tiny = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (320, 180));
+        assert_eq!(tiny[0].config["style"]["title_size"], json!(8));
+        assert_eq!(tiny[0].config["style"]["value_size"], json!(8));
+
+        let huge = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (7680, 4320));
+        assert_eq!(huge[0].config["style"]["title_size"], json!(112));
+        assert_eq!(huge[0].config["style"]["value_size"], json!(120));
+
+        let floats = Widget::new(
+            "f",
+            WidgetKind::Counter,
+            (0, 0, 400, 100),
+            json!({ "style": { "title_size": 24.5, "value_size": 36.5 } }),
+        );
+        let half = scale_widgets(std::slice::from_ref(&floats), (1920, 1080), (960, 540));
+        assert_eq!(half[0].config["style"]["title_size"], json!(12.3));
+        assert_eq!(half[0].config["style"]["value_size"], json!(18.3));
+
+        for (w, h) in [(320, 180), (1080, 1920), (2560, 1440), (7680, 4320)] {
+            let mut o = overlay(vec![]);
+            (o.width, o.height) = (w, h);
+            o.widgets = scale_widgets(&[widget.clone(), floats.clone()], (1920, 1080), (w, h));
+            assert_eq!(o.validate(), Ok(()), "{w}x{h}");
+        }
+
+        // Unset, null, and already-out-of-range sizes stay untouched.
+        let edge = Widget::new(
+            "e",
+            WidgetKind::Goal,
+            (0, 0, 400, 100),
+            json!({ "style": { "title_size": 4, "value_size": null } }),
+        );
+        let scaled_edge = scale_widgets(std::slice::from_ref(&edge), (1920, 1080), (960, 540));
+        assert_eq!(scaled_edge[0].config, edge.config);
     }
 
     #[test]
