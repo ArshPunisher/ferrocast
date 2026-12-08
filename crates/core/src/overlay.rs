@@ -547,14 +547,15 @@ pub fn preset_widgets(preset: Preset) -> Vec<Widget> {
         WidgetKind::Chat,
         (40, 560, 520, 480),
         json!({ "platforms": [], "max_messages": 30, "fade_after_s": null, "show_badges": true,
-                "show_platform": true, "hide_commands": true, "hide_bots": true, "font_size": 20, "theme": "molten" }),
+                "show_platform": true, "hide_commands": true, "hide_bots": true, "font_size": 20,
+                "theme": "daylight", "style": { "variant": "clean_glass" } }),
     );
     let events = Widget::new(
         "events",
         WidgetKind::Events,
         (1500, 40, 380, 320),
         json!({ "kinds": ["follow", "subscription", "gift_batch", "platform_gift", "paid_message", "tip", "raid"],
-                "max_items": 6, "theme": "molten" }),
+                "max_items": 6, "theme": "daylight", "style": { "variant": "clean_glass" } }),
     );
     match preset {
         Preset::Starter => vec![alerts, chat, events],
@@ -1304,6 +1305,30 @@ mod tests {
         }
         assert!(overlay(preset_widgets(Preset::Starter)).wants_chat());
         assert!(!overlay(preset_widgets(Preset::AlertsOnly)).wants_chat());
+
+        let starter = preset_widgets(Preset::Starter);
+        assert_eq!(starter[0].kind, WidgetKind::Alerts);
+        assert_eq!(starter[0].config["theme"], "molten");
+        assert!(starter[0].config.get("style").is_none());
+        for w in &starter[1..] {
+            assert!(matches!(w.kind, WidgetKind::Chat | WidgetKind::Events));
+            assert_eq!(w.config["theme"], "daylight");
+            assert_eq!(w.config["style"], json!({ "variant": "clean_glass" }));
+        }
+
+        let alerts_only = preset_widgets(Preset::AlertsOnly);
+        assert_eq!(alerts_only.len(), 1);
+        assert_eq!(alerts_only[0].kind, WidgetKind::Alerts);
+        assert_eq!(alerts_only[0].config["theme"], "molten");
+
+        let chat_only = preset_widgets(Preset::ChatOnly);
+        assert_eq!(chat_only.len(), 1);
+        assert_eq!(chat_only[0].kind, WidgetKind::Chat);
+        assert_eq!(chat_only[0].config["theme"], "daylight");
+        assert_eq!(chat_only[0].config["style"], json!({ "variant": "clean_glass" }));
+        assert_eq!(chat_only[0].config["font_size"], 20);
+
+        assert!(preset_widgets(Preset::Blank).is_empty());
     }
 
     #[test]
