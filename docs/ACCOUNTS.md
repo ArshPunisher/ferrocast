@@ -158,7 +158,9 @@ Paths are the same on both hosts (`/v1/account…`); cookies are only read on th
   "plan": "free" | "pro",
   "pro": { "active": true, "source": "subscription" | "grant" | null,
            "plan": "monthly" | "yearly" | "comp" | null, "status": "active" | null,
-           "subscription_id": "sub_…" | null, "current_end": ms | null, "access_until": ms | null,
+           "subscription_id": "sub_…" | null,
+           "gateway": "razorpay" | "paddle" | "comp" | null, "currency": "INR" | "USD" | null,  // optional: older clients ignore them; "comp" (a grant) has no currency
+           "current_end": ms | null, "access_until": ms | null,
            "renews": true, "cancel_at_period_end": false },
   "session": { "id": "se_…", "kind": "app" | "web", "label": "…", "expires_at": ms },
   "pcs": 1,

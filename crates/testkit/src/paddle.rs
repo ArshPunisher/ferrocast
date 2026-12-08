@@ -35,6 +35,19 @@ pub struct FakeState {
     pub fail_all: Option<u16>,
     /// Only requests whose path starts with this fail (with `fail_all`), e.g. `/subscriptions`.
     pub fail_prefix: Option<String>,
+    /// Creating a price waits (after being recorded) while this is set: a slow Paddle.
+    pub hold_prices: bool,
+    /// Cancelling a transaction is refused (409) while set: a payment is being accepted.
+    pub refuse_txn_cancel: bool,
+    /// Cancelling a transaction answers this status instead (429 rate limit, 403 key), while set.
+    pub txn_cancel_status: Option<u16>,
+    /// Reading this one transaction answers 500 (every other one works).
+    pub fail_read_txn: Option<String>,
+    /// Cancelling a subscription is refused (409) while set: Paddle has changes pending on it.
+    pub refuse_sub_cancel: bool,
+    /// Fields merged into the price of the next transactions made (Paddle's price changed
+    /// between the relay's check and its transaction).
+    pub tamper_price: Option<Value>,
     next: u32,
 }
 
@@ -77,8 +90,9 @@ impl FakePaddle {
             .route("/prices", post(create_price))
             .route("/prices/{id}", get(fetch_price))
             .route("/customers", get(list_customers).post(create_customer))
+            .route("/customers/{id}", axum::routing::patch(patch_customer))
             .route("/customers/{id}/portal-sessions", post(portal_session))
-            .route("/transactions", post(create_transaction))
+            .route("/transactions", post(create_transaction).get(list_transactions))
             .route("/transactions/{id}", get(fetch_transaction).patch(patch_transaction))
             .route("/subscriptions/{id}", get(fetch_subscription))
             .route("/subscriptions/{id}/cancel", post(cancel_subscription))
@@ -114,6 +128,11 @@ impl FakePaddle {
             s.prices.insert(id.clone(), e);
             id
         })
+    }
+
+    /// Changes a price after the fact, as an operator does in Paddle's dashboard.
+    pub fn edit_price(&self, id: &str, f: impl FnOnce(&mut Value)) {
+        self.with(|s| f(s.prices.get_mut(id).expect("no such fake price")));
     }
 
     /// What Paddle does when the buyer pays a transaction: it completes, and a subscription
@@ -153,6 +172,78 @@ impl FakePaddle {
             s.subscriptions.insert(sub_id.clone(), sub);
             sub_id
         })
+    }
+
+    /// A subscription the buyer made without the relay: Paddle.js opened with the public client
+    /// token, any price, any `custom_data` of the buyer's choosing, paid. Returns its id.
+    pub fn forge_subscription(&self, price: &str, custom: Value, days: i64) -> String {
+        self.with(|s| {
+            s.next += 1;
+            let sub_id = format!("sub_01fake{:018}", s.next);
+            let price = s.prices.get(price).expect("no such fake price").clone();
+            let now = now_s();
+            let sub = json!({
+                "id": sub_id, "status": "active", "customer_id": "ctm_01forgedbuyer00000000000",
+                "currency_code": price["unit_price"]["currency_code"], "custom_data": custom,
+                "collection_mode": "automatic", "created_at": rfc3339(now), "started_at": rfc3339(now),
+                "first_billed_at": rfc3339(now), "next_billed_at": rfc3339(now + days * 86_400),
+                "paused_at": null, "canceled_at": null,
+                "items": [{ "status": "active", "quantity": 1, "price": price }],
+                "billing_cycle": price["billing_cycle"],
+                "current_billing_period": { "starts_at": rfc3339(now), "ends_at": rfc3339(now + days * 86_400) },
+                "scheduled_change": null,
+                "management_urls": { "update_payment_method": "https://sandbox-customer-portal.paddle.com/update",
+                                     "cancel": "https://sandbox-customer-portal.paddle.com/cancel" },
+            });
+            s.subscriptions.insert(sub_id.clone(), sub);
+            // Paddle.js made a transaction of its own for it: origin `web`, never `api`.
+            s.next += 1;
+            let txn = format!("txn_01fake{:018}", s.next);
+            let t = json!({
+                "id": txn, "status": "completed", "customer_id": "ctm_01forgedbuyer00000000000",
+                "custom_data": custom, "currency_code": price["unit_price"]["currency_code"], "origin": "web",
+                "subscription_id": sub_id, "items": [{ "price": price, "quantity": 1 }],
+                "created_at": rfc3339(now),
+            });
+            s.transactions.insert(txn, t);
+            sub_id
+        })
+    }
+
+    /// A subscription Paddle never billed (`first_billed_at` null), e.g. a first charge that failed.
+    pub fn unbill(&self, sub: &str) {
+        self.with(|s| {
+            s.subscriptions.get_mut(sub).expect("no such fake subscription")["first_billed_at"] = Value::Null;
+        });
+    }
+
+    /// A customer Paddle already has (a buyer of another purchase), returning its id.
+    pub fn add_customer(&self, email: &str) -> String {
+        self.with(|s| {
+            s.next += 1;
+            let id = format!("ctm_01fake{:018}", s.next);
+            let e = json!({ "id": id, "status": "active", "email": email, "name": null, "locale": "en",
+                            "created_at": rfc3339(now_s()) });
+            s.customers.insert(id.clone(), e);
+            id
+        })
+    }
+
+    /// Archives the customer with this email (Paddle then hides it from the default list).
+    pub fn archive_customer(&self, email: &str) -> String {
+        self.with(|s| {
+            let c = s
+                .customers
+                .values_mut()
+                .find(|c| c["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
+                .expect("no such fake customer");
+            c["status"] = json!("archived");
+            c["id"].as_str().unwrap_or("").to_string()
+        })
+    }
+
+    pub fn customer(&self, id: &str) -> Option<Value> {
+        self.with(|s| s.customers.get(id).cloned())
     }
 
     /// A renewal: a new completed transaction of the subscription, and a new paid period.
@@ -304,6 +395,57 @@ impl FakePaddle {
         });
     }
 
+    /// Every transaction made from now on carries these fields on its item's price (merged), as
+    /// if the price had been edited just before Paddle made the transaction.
+    pub fn tamper_transactions(&self, price_fields: Option<Value>) {
+        self.with(|s| s.tamper_price = price_fields);
+    }
+
+    /// Paddle refuses to cancel any transaction (a payment is in flight) while `on`.
+    pub fn refuse_transaction_cancels(&self, on: bool) {
+        self.with(|s| s.refuse_txn_cancel = on);
+    }
+
+    /// Cancelling a transaction answers `status` (429, 403, 401, 408 ...) instead of working,
+    /// while `Some`: Paddle's API failing, not Paddle refusing to cancel.
+    pub fn fail_transaction_cancels(&self, status: Option<u16>) {
+        self.with(|s| s.txn_cancel_status = status);
+    }
+
+    /// Reading this transaction (`GET /transactions/{id}`) answers 500 while `Some`; others work.
+    pub fn fail_reading_transaction(&self, txn: Option<&str>) {
+        self.with(|s| s.fail_read_txn = txn.map(str::to_string));
+    }
+
+    /// Paddle refuses to cancel any subscription (changes pending) while `on`.
+    pub fn refuse_subscription_cancels(&self, on: bool) {
+        self.with(|s| s.refuse_sub_cancel = on);
+    }
+
+    /// Sets a transaction's status as Paddle would have moved it (`ready`, `canceled`, `paid`, ...).
+    pub fn set_transaction_status(&self, txn: &str, status: &str) {
+        self.with(|s| {
+            s.transactions.get_mut(txn).expect("no such fake transaction")["status"] = json!(status);
+        });
+    }
+
+    /// Changes a transaction after the fact (its origin, its subscription, ...), as Paddle would.
+    pub fn edit_transaction(&self, txn: &str, f: impl FnOnce(&mut Value)) {
+        self.with(|s| f(s.transactions.get_mut(txn).expect("no such fake transaction")));
+    }
+
+    /// Paddle no longer has this transaction (purged): reading it answers 404.
+    pub fn remove_transaction(&self, txn: &str) {
+        self.with(|s| {
+            s.transactions.remove(txn);
+        });
+    }
+
+    /// Makes `POST /prices` wait until released (a slow Paddle), to test what happens meanwhile.
+    pub fn hold_prices(&self, on: bool) {
+        self.with(|s| s.hold_prices = on);
+    }
+
     pub fn requests(&self) -> Vec<(String, String)> {
         self.with(|s| s.requests.clone())
     }
@@ -353,6 +495,39 @@ fn gate(st: &St, headers: &HeaderMap, method: &str, path: String) -> Option<Resp
     None
 }
 
+/// Paddle's list answers: ordered by `order_by` (default `id[DESC]`), at most `max` to a page
+/// (a larger `per_page` is clamped, as Paddle does), and a cursor (`after`, the last id of the
+/// page before) with `meta.pagination.next` and `has_more`.
+fn page(mut items: Vec<Value>, q: &HashMap<String, String>, default_per_page: usize, max: usize) -> Response {
+    let desc = q.get("order_by").is_none_or(|o| !o.ends_with("[ASC]"));
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    if desc {
+        items.reverse();
+    }
+    if let Some(after) = q.get("after") {
+        items.retain(|i| {
+            let id = i["id"].as_str().unwrap_or("");
+            if desc { id < after.as_str() } else { id > after.as_str() }
+        });
+    }
+    let per_page = q.get("per_page").and_then(|n| n.parse().ok()).unwrap_or(default_per_page).clamp(1, max);
+    let more = items.len() > per_page;
+    items.truncate(per_page);
+    let next = match (more, items.last()) {
+        (true, Some(last)) => {
+            let mut qs: Vec<String> =
+                q.iter().filter(|(k, _)| k.as_str() != "after").map(|(k, v)| format!("{k}={v}")).collect();
+            qs.sort();
+            qs.push(format!("after={}", last["id"].as_str().unwrap_or("")));
+            json!(format!("https://sandbox-api.paddle.com/list?{}", qs.join("&")))
+        }
+        _ => Value::Null,
+    };
+    axum::Json(json!({ "data": items, "meta": { "request_id": "fake",
+        "pagination": { "per_page": per_page, "next": next, "has_more": more, "estimated_total": 0 } } }))
+    .into_response()
+}
+
 fn data(v: Value) -> Response {
     axum::Json(json!({ "data": v, "meta": { "request_id": "fake" } })).into_response()
 }
@@ -371,6 +546,9 @@ async fn create_price(st: St, headers: HeaderMap, axum::Json(b): axum::Json<Valu
     let product = b["product_id"].as_str().unwrap_or("");
     if amount < 1 || currency.is_empty() || !matches!(interval, "month" | "year") || !product.starts_with("pro_") {
         return error(StatusCode::BAD_REQUEST, "invalid_field", "The product, amount or billing cycle is invalid.");
+    }
+    while st.lock().unwrap().hold_prices {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let mut s = st.lock().unwrap();
     s.next += 1;
@@ -398,13 +576,33 @@ async fn list_customers(st: St, headers: HeaderMap, Query(q): Query<HashMap<Stri
     }
     let s = st.lock().unwrap();
     let want = q.get("email").map(|e| e.to_lowercase());
+    // Like Paddle: only active customers unless the status filter names more.
+    let statuses = q.get("status").cloned().unwrap_or_else(|| "active".into());
     let items: Vec<Value> = s
         .customers
         .values()
+        .filter(|c| statuses.split(',').any(|st| c["status"].as_str() == Some(st.trim())))
         .filter(|c| want.as_ref().is_none_or(|w| c["email"].as_str().map(str::to_lowercase).as_ref() == Some(w)))
         .cloned()
         .collect();
     data(json!(items))
+}
+
+async fn patch_customer(
+    st: St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Json(b): axum::Json<Value>,
+) -> Response {
+    if let Some(r) = gate(&st, &headers, "PATCH", format!("/customers/{id}")) {
+        return r;
+    }
+    let mut s = st.lock().unwrap();
+    let Some(c) = s.customers.get_mut(&id) else { return not_found("Customer") };
+    if let Some(status) = b["status"].as_str() {
+        c["status"] = json!(status);
+    }
+    data(c.clone())
 }
 
 async fn create_customer(st: St, headers: HeaderMap, axum::Json(b): axum::Json<Value>) -> Response {
@@ -443,8 +641,17 @@ async fn create_transaction(st: St, headers: HeaderMap, axum::Json(b): axum::Jso
     if !customer.is_empty() && !s.customers.contains_key(&customer) {
         return error(StatusCode::BAD_REQUEST, "invalid_field", "The customer doesn't exist.");
     }
+    if s.customers.get(&customer).is_some_and(|c| c["status"] == "archived") {
+        return error(StatusCode::BAD_REQUEST, "invalid_field", "The customer is archived.");
+    }
     s.next += 1;
     let id = format!("txn_01fake{:018}", s.next);
+    let mut price = price;
+    if let Some(Value::Object(m)) = s.tamper_price.clone() {
+        for (k, v) in m {
+            price[k] = v;
+        }
+    }
     let currency = price["unit_price"]["currency_code"].clone();
     let e = json!({
         "id": id, "status": "ready", "customer_id": customer, "address_id": null, "business_id": null,
@@ -458,11 +665,31 @@ async fn create_transaction(st: St, headers: HeaderMap, axum::Json(b): axum::Jso
     (StatusCode::CREATED, axum::Json(json!({ "data": e, "meta": { "request_id": "fake" } }))).into_response()
 }
 
+async fn list_transactions(st: St, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if let Some(r) = gate(&st, &headers, "GET", "/transactions".into()) {
+        return r;
+    }
+    let s = st.lock().unwrap();
+    let any_of = |key: &str, v: &Value| q.get(key).is_none_or(|w| w.split(',').any(|x| v.as_str() == Some(x.trim())));
+    let items: Vec<Value> = s
+        .transactions
+        .values()
+        .filter(|t| any_of("subscription_id", &t["subscription_id"]) && any_of("origin", &t["origin"]))
+        .cloned()
+        .collect();
+    // Transactions: 30 a page, at most.
+    page(items, &q, 30, 30)
+}
+
 async fn fetch_transaction(st: St, headers: HeaderMap, Path(id): Path<String>) -> Response {
     if let Some(r) = gate(&st, &headers, "GET", format!("/transactions/{id}")) {
         return r;
     }
-    match st.lock().unwrap().transactions.get(&id) {
+    let s = st.lock().unwrap();
+    if s.fail_read_txn.as_deref() == Some(id.as_str()) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "The fake fails this one read.");
+    }
+    match s.transactions.get(&id) {
         Some(t) => data(t.clone()),
         None => not_found("Transaction"),
     }
@@ -478,10 +705,37 @@ async fn patch_transaction(
         return r;
     }
     let mut s = st.lock().unwrap();
+    let refuse = s.refuse_txn_cancel;
+    let fail = s.txn_cancel_status;
     let Some(t) = s.transactions.get_mut(&id) else { return not_found("Transaction") };
     if b["status"] == "canceled" {
-        if t["status"] == "completed" {
-            return error(StatusCode::CONFLICT, "transaction_immutable", "A completed transaction can't be canceled.");
+        if let Some(code) = fail {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+            // The codes Paddle documents for each: a missing permission is not a rate limit.
+            let (name, detail) = match code {
+                401 => ("authentication_failed", "Authentication header included, but token was invalid."),
+                403 => ("forbidden", "You aren't permitted to perform this action."),
+                408 => ("request_timeout", "The request took too long."),
+                _ => ("too_many_requests", "Too many requests were made."),
+            };
+            return error(status, name, detail);
+        }
+        if refuse {
+            return error(StatusCode::CONFLICT, "transaction_locked", "A payment is being processed.");
+        }
+        // Paddle cancels only `draft`, `ready`, `billed`, and `past_due` ones, and not a `past_due`
+        // one that is collected automatically (a card is retried, not cancelled); a payment being
+        // made (`paid`) or made (`completed`) can't be cancelled either.
+        let status = t["status"].as_str().unwrap_or("");
+        let automatic = t["collection_mode"].as_str().unwrap_or("automatic") == "automatic";
+        if !matches!(status, "draft" | "ready" | "billed" | "past_due" | "canceled")
+            || (status == "past_due" && automatic)
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "transaction_immutable",
+                "A transaction in this state can't be canceled.",
+            );
         }
         t["status"] = json!("canceled");
     }
@@ -508,9 +762,22 @@ async fn cancel_subscription(
         return r;
     }
     let mut s = st.lock().unwrap();
+    let refuse = s.refuse_sub_cancel;
     let Some(e) = s.subscriptions.get_mut(&id) else { return not_found("Subscription") };
+    if refuse {
+        return error(StatusCode::CONFLICT, "subscription_locked_pending_changes", "Subscription has changes pending.");
+    }
     if e["status"] == "canceled" {
         return error(StatusCode::CONFLICT, "subscription_locked_pending_changes", "Subscription is already canceled.");
+    }
+    // Paddle won't schedule a cancellation on a subscription whose payment is failing: it
+    // must be cancelled at once (assumed from Paddle's rules for past-due subscriptions).
+    if e["status"] == "past_due" && b["effective_from"] != "immediately" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "subscription_update_when_past_due",
+            "Subscription is past due: cancel it immediately.",
+        );
     }
     if b["effective_from"] == "immediately" {
         e["status"] = json!("canceled");
@@ -561,5 +828,6 @@ async fn list_adjustments(st: St, headers: HeaderMap, Query(q): Query<HashMap<St
         .filter(|a| want.is_none_or(|w| a["transaction_id"].as_str() == Some(w.as_str())))
         .cloned()
         .collect();
-    data(json!(items))
+    // Adjustments: 50 a page, at most.
+    page(items, &q, 50, 50)
 }

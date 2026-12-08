@@ -1495,7 +1495,7 @@ async fn load_200_subscriptions() {
     }
     let secs: u64 = std::env::var("LOAD_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
     let rzp = ferrocast_testkit::razorpay::FakeRazorpay::start().await;
-    let (pm, py) = (rzp.add_plan("monthly", 19_900), rzp.add_plan("yearly", 199_900));
+    let (pm, py) = (rzp.add_plan("monthly", 39_900), rzp.add_plan("yearly", 399_900));
     let key = Arc::new(rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap());
     let kick_url = fake_kick(&key).await;
     let dir = tempfile::tempdir().unwrap();

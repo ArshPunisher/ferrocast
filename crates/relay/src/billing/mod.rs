@@ -29,7 +29,7 @@ pub mod codes;
 pub mod comp;
 pub(crate) mod gate;
 pub mod paddle;
-mod paddle_flow;
+pub(crate) mod paddle_flow;
 pub mod paddle_store;
 mod pages;
 pub mod pricing;
@@ -313,6 +313,19 @@ async fn refresh(st: &AppState, id: &str) -> Result<Option<SubRow>, ApiError> {
     st.db.pro_sub(id).map_err(ApiError::db)
 }
 
+/// Asks Razorpay about a checkout that was let go: a payment (or any state past `created`) is
+/// stored like any sync, so Pro follows; still unpaid, it stays released.
+async fn recheck_released(st: &AppState, id: &str) -> Result<(), ApiError> {
+    let v = client(st)?.fetch_subscription(id).await.map_err(|e| upstream(&e))?;
+    let s = synced(&v, None)?;
+    if s.status == "created" {
+        return Ok(());
+    }
+    st.db.sync_pro_sub(None, id, &s).map_err(ApiError::db)?;
+    carry::after_sync(st, id).await;
+    Ok(())
+}
+
 /// Which Pro features work on this server: built and configured (the dashboard shows a Pro
 /// panel only for these). Each feature module answers for itself.
 pub(crate) fn features(st: &AppState) -> Value {
@@ -355,6 +368,11 @@ fn quotas(st: &AppState, sub: &str) -> Value {
     Value::Object(m)
 }
 
+/// The status the app is told: a released checkout (let go unpaid) is `cancelled` to it.
+pub(crate) fn public_status(status: &str) -> &str {
+    if status == "released" { "cancelled" } else { status }
+}
+
 /// What the app and the manage page show.
 fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
     let now = now_ms();
@@ -374,7 +392,7 @@ fn view(st: &AppState, sub: Option<&SubRow>) -> Value {
     let a = s.access();
     json!({
         "pro": access::is_pro(&a, now),
-        "status": s.status,
+        "status": public_status(&s.status),
         "plan": s.plan,
         "subscription_id": s.id,
         "gateway": s.gateway,
@@ -483,15 +501,12 @@ pub async fn status(
     if q.refresh.as_deref().is_some_and(|r| r == "1" || r == "true") {
         let open = sub.as_ref().is_some_and(|s| access::OPEN.contains(&s.status.as_str()) && s.refunded_at.is_none());
         // A Paddle payment made a moment ago may not have reached the webhook yet.
-        let waiting = paddle_flow::available(&st)
-            && !st
-                .db
-                .open_paddle_checkouts(&paddle_flow::owners_of_install(&st, &install))
-                .map_err(ApiError::db)?
-                .is_empty();
+        let owners = paddle_flow::owners_of_install(&st, &install)?;
+        let waiting =
+            paddle_flow::api_available(&st) && !st.db.open_paddle_checkouts(&owners).map_err(ApiError::db)?.is_empty();
         if (open || waiting) && st.billing.allow("refresh", &install, 1, 10_000) {
             if waiting {
-                match paddle_flow::clear_pending(&st, &paddle_flow::owners_of_install(&st, &install), false).await {
+                match paddle_flow::clear_pending(&st, &owners, false).await {
                     Ok(_) => sub = st.db.pro_sub_for_install(&install).map_err(ApiError::db)?,
                     Err(e) => {
                         tracing::debug!(?e, "status refresh of a Paddle checkout failed");
@@ -581,7 +596,14 @@ fn owner_subs(st: &AppState, owner: &Owner) -> Result<Vec<SubRow>, ApiError> {
             subs.extend(st.db.own_pro_sub(i).map_err(ApiError::db)?);
             st.db.account_for_install(i, now).map_err(ApiError::db)?
         }
-        Owner::Account { id, .. } => Some(id.clone()),
+        Owner::Account { id, .. } => {
+            // The PCs signed in to the account are the same person: their own subscriptions
+            // (an unpaid or paid checkout started on the desktop) count too.
+            for (pc, _, _) in st.db.account_pcs(id, now).map_err(ApiError::db)? {
+                subs.extend(st.db.own_pro_sub(&pc).map_err(ApiError::db)?);
+            }
+            Some(id.clone())
+        }
     };
     if let Some(a) = acct {
         subs.extend(st.db.account_subs(&a).map_err(ApiError::db)?);
@@ -600,28 +622,29 @@ fn already_pro(message: &'static str, hint: &'static str) -> ApiError {
 /// cancels an earlier unpaid checkout on either gateway first, so that two payable links never
 /// exist side by side.
 async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
-    for s in owner_subs(st, owner)? {
-        let a = s.access();
-        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
-            return Err(already_pro(
-                "This install already has a Ferrocast Pro subscription.",
-                "Manage it from Settings › Pro.",
-            ));
-        }
-        if access::is_pro(&a, now_ms()) {
-            return Err(already_pro(
-                "Your Pro is paid until the end of this period.",
-                "You can subscribe again once it ends.",
-            ));
-        }
-    }
+    check_blocking(st, owner)?;
     // An unpaid earlier Razorpay checkout must not stay payable (and invisible) once a new one
     // replaces it: cancel it at Razorpay first.
     for s in owner_subs(st, owner)? {
         if s.status == "created" && s.gateway == store::GATEWAY_RAZORPAY && !comp::is_comp(&s.id) {
             let Ok(rzp) = client(st) else {
+                // Removing the credentials doesn't close the checkout at Razorpay: it may still be
+                // paid, and the relay can't hear of it. Refuse until it can be asked, but not for
+                // good: one nobody could check for a long time is let go here. Reversible by
+                // Razorpay's own event for the payment (the daily re-check polls only open ones).
+                if s.synced_at < now_ms() - paddle_flow::CHECKOUT_STALE_MS {
+                    tracing::warn!(subscription = %s.id, "Razorpay isn't set up and an old unpaid checkout can't be asked; letting it go");
+                    // Only if still unpaid: a webhook may have activated it a moment ago.
+                    st.db.release_unpaid_rzp_sub(&s.id).map_err(ApiError::db)?;
+                    continue;
+                }
                 tracing::warn!(subscription = %s.id, "an unpaid Razorpay checkout can't be checked: Razorpay isn't set up");
-                continue;
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "billing_unavailable",
+                    "An earlier rupee payment link is still open and can't be checked right now.",
+                )
+                .hint("Try again later. Nothing new was started, and please don't pay the earlier link until then."));
             };
             // Ask Razorpay first: it may have been paid a moment ago (then it's this
             // install's subscription, never cancelled here).
@@ -648,14 +671,36 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
     }
     // The same for an unpaid Paddle checkout.
     let owners = match owner {
-        Owner::Install(i) => paddle_flow::owners_of_install(st, i),
-        Owner::Account { id, .. } => vec![("account".to_string(), id.clone())],
+        Owner::Install(i) => paddle_flow::owners_of_install(st, i)?,
+        Owner::Account { id, .. } => paddle_flow::owners_of_account(st, id)?,
     };
     if paddle_flow::clear_pending(st, &owners, true).await? == paddle_flow::Paid::Yes {
         return Err(already_pro(
             "Your earlier checkout just went through, so this install has Pro.",
             "Press Check again in Settings › Pro.",
         ));
+    }
+    // A webhook may have settled a checkout while the steps above waited on a gateway: that
+    // checkout is no longer waiting, so only the subscriptions can say so.
+    check_blocking(st, owner)
+}
+
+/// 409 `already_pro` when one of the person's subscriptions is in force or paid for.
+fn check_blocking(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
+    for s in owner_subs(st, owner)? {
+        let a = s.access();
+        if access::BLOCKING.contains(&s.status.as_str()) && s.refunded_at.is_none() {
+            return Err(already_pro(
+                "This install already has a Ferrocast Pro subscription.",
+                "Manage it from Settings › Pro.",
+            ));
+        }
+        if access::is_pro(&a, now_ms()) {
+            return Err(already_pro(
+                "Your Pro is paid until the end of this period.",
+                "You can subscribe again once it ends.",
+            ));
+        }
     }
     Ok(())
 }
@@ -819,11 +864,18 @@ fn checkout_url_ok(u: &str) -> bool {
     })
 }
 
-/// The Razorpay plan that charges `amount` for `plan`: the configured one for the default
-/// price, else one the relay made before, else a new one (Razorpay's Plans API, free).
+/// The Razorpay plan that charges `amount` for `plan`: the configured one when it really is
+/// that price, else one the relay made before, else a new one (Razorpay's Plans API, free).
+///
+/// The configured plan (`RAZORPAY_PLAN_*`, made by razorpay-keys.sh) may be an older price
+/// than the built-in default (a server set up when Pro cost ₹199 still has ₹199 plans), so
+/// it is only used after Razorpay confirms its amount; an older one is skipped, never
+/// charged. A configured plan that is wrong in another way (currency, period) is still
+/// refused as `billing_misconfigured`.
 pub(crate) async fn plan_for(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64) -> Result<String, ApiError> {
     if amount == plan.amount_paise()
         && let Some(id) = st.billing_cfg.plan_id(plan)
+        && configured_plan_is(st, rzp, plan, amount, id).await?
     {
         return Ok(id.to_string());
     }
@@ -853,6 +905,51 @@ pub(crate) async fn plan_for(st: &AppState, rzp: &Razorpay, plan: Plan, amount: 
     Ok(st.db.rzp_plan(plan, amount).map_err(ApiError::db)?.unwrap_or_else(|| id.to_string()))
 }
 
+fn misconfigured(plan: Plan, id: &str) -> ApiError {
+    tracing::error!(plan = plan.key(), %id, "the configured Razorpay plan doesn't match Pro's price; checkout refused");
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "billing_misconfigured",
+        "Pro checkout is switched off while we fix a setting.",
+    )
+    .hint("Nothing was charged. Try again later.")
+}
+
+/// Whether Razorpay's plan `v` is INR, the right period and one cycle at a time (what the
+/// relay needs of any plan), whatever its amount.
+fn plan_shape_ok(v: &Value, plan: Plan) -> bool {
+    v.pointer("/item/currency").and_then(Value::as_str) == Some("INR")
+        && v["period"].as_str() == Some(plan.period())
+        && v["interval"].as_i64() == Some(1)
+}
+
+/// The configured plan `id` charges exactly `amount`. `Ok(false)`: it is a valid plan for an
+/// older price (so the caller uses another); `Err`: it is wrong in some other way. Checked
+/// once per plan id and remembered (a Razorpay plan never changes).
+async fn configured_plan_is(
+    st: &AppState,
+    rzp: &Razorpay,
+    plan: Plan,
+    amount: i64,
+    id: &str,
+) -> Result<bool, ApiError> {
+    let known = st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).get(id).copied();
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let v = rzp.fetch_plan(id).await.map_err(|e| upstream(&e))?;
+    if !plan_shape_ok(&v, plan) {
+        return Err(misconfigured(plan, id));
+    }
+    let same = v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
+        && amount < access::MANDATE_NO_OTP_LIMIT_PAISE;
+    if !same {
+        tracing::warn!(plan = plan.key(), %id, "the configured Razorpay plan is an older price; the relay makes its own plan for today's price");
+    }
+    st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), same);
+    Ok(same)
+}
+
 /// The Razorpay plan must be the price the relay means to charge: same amount, INR, the
 /// right period, one cycle at a time. Checked once per plan id.
 async fn check_plan(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64, id: &str) -> Result<(), ApiError> {
@@ -860,19 +957,11 @@ async fn check_plan(st: &AppState, rzp: &Razorpay, plan: Plan, amount: i64, id: 
         return Ok(());
     }
     let v = rzp.fetch_plan(id).await.map_err(|e| upstream(&e))?;
-    let ok = v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
-        && v.pointer("/item/currency").and_then(Value::as_str) == Some("INR")
-        && v["period"].as_str() == Some(plan.period())
-        && v["interval"].as_i64() == Some(1)
+    let ok = plan_shape_ok(&v, plan)
+        && v.pointer("/item/amount").and_then(Value::as_i64) == Some(amount)
         && amount < access::MANDATE_NO_OTP_LIMIT_PAISE;
     if !ok {
-        tracing::error!(plan = plan.key(), %id, "the configured Razorpay plan doesn't match Pro's price; checkout refused");
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "billing_misconfigured",
-            "Pro checkout is switched off while we fix a setting.",
-        )
-        .hint("Nothing was charged. Try again later."));
+        return Err(misconfigured(plan, id));
     }
     st.billing.plans_ok.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), true);
     Ok(())
@@ -920,7 +1009,12 @@ pub async fn cancel(State(st): State<AppState>, headers: HeaderMap) -> Result<Re
 
 /// A link to manage one subscription: Razorpay's own manage page (valid 30 minutes), or
 /// Paddle's customer portal. `key` is what the rate limit counts under.
-pub(crate) async fn manage_link_for(st: &AppState, s: &SubRow, key: &str) -> Result<Response, ApiError> {
+pub(crate) async fn manage_link_for(
+    st: &AppState,
+    s: &SubRow,
+    key: &str,
+    account: Option<&str>,
+) -> Result<Response, ApiError> {
     if comp::is_comp(&s.id) {
         return Err(comp_refused("manage at Razorpay"));
     }
@@ -928,7 +1022,13 @@ pub(crate) async fn manage_link_for(st: &AppState, s: &SubRow, key: &str) -> Res
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many manage links. Wait a while."));
     }
     if s.is_paddle() {
-        return paddle_flow::portal(st, s).await;
+        let verified = match (account, email_key(st)) {
+            (Some(a), Ok(k)) => st.db.account_emails(a).map_err(ApiError::db)?.iter().any(|e| {
+                bool::from(email_hash(k, e).as_bytes().ct_eq(s.email_hash.as_bytes())) && !s.email_hash.is_empty()
+            }),
+            _ => false,
+        };
+        return paddle_flow::portal(st, s, verified).await;
     }
     let token = crate::random(32);
     let expires = now_ms() + MANAGE_LINK_MS;
@@ -951,13 +1051,14 @@ fn no_sub_to_manage() -> ApiError {
 pub async fn manage_link(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let install = authed(&st, &headers)?;
     let Some(s) = st.db.pro_sub_for_install(&install).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
-    manage_link_for(&st, &s, &install).await
+    let account = st.db.account_for_install(&install, now_ms()).map_err(ApiError::db)?;
+    manage_link_for(&st, &s, &install, account.as_deref()).await
 }
 
 /// The signed-in web account's manage link (`POST /r/v1/pro/manage-link`).
 pub(crate) async fn manage_link_account(st: &AppState, account: &str) -> Result<Response, ApiError> {
     let Some(s) = st.db.account_sub(account, now_ms()).map_err(ApiError::db)? else { return Err(no_sub_to_manage()) };
-    manage_link_for(st, &s, &format!("acct:{account}")).await
+    manage_link_for(st, &s, &format!("acct:{account}"), Some(account)).await
 }
 
 /// The signed-in web account stops renewing (`POST /r/v1/pro/cancel`); the answer is the new status.
@@ -983,7 +1084,7 @@ pub async fn restore(
     let email = b["email"].as_str().unwrap_or("").trim().to_string();
     if !razorpay::is_id(&id, "sub_") {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_subscription", "That isn't a subscription id.")
-            .hint("It starts with sub_ and is in Razorpay's emails about your Pro subscription."));
+            .hint("It starts with sub_ and is in the email about your Pro subscription."));
     }
     if !valid_email(&email) {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email", "That email address doesn't look right."));
@@ -1010,6 +1111,8 @@ pub async fn restore(
         // know the id, Paddle.
         None => {
             let mut found = None;
+            // Razorpay being down must not hide a Paddle subscription: remember it, ask Paddle.
+            let mut razorpay_down = None;
             if client(&st).is_ok() {
                 match client(&st)?.fetch_subscription(&id).await {
                     Ok(v) => {
@@ -1028,13 +1131,20 @@ pub async fn restore(
                         found = st.db.pro_sub(&id).map_err(ApiError::db)?;
                     }
                     Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {}
+                    Err(e) if paddle_flow::api_available(&st) => razorpay_down = Some(upstream(&e)),
                     Err(e) => return Err(upstream(&e)),
                 }
-            } else if !paddle_flow::available(&st) {
+            } else if !paddle_flow::api_available(&st) {
                 client(&st)?;
             }
-            if found.is_none() && paddle_flow::available(&st) {
+            if found.is_none() && paddle_flow::api_available(&st) {
                 found = paddle_flow::restore(&st, &install, &id, &hash).await?;
+            }
+            // Not found anywhere, but Razorpay couldn't be asked: "try again", not "no such Pro".
+            if found.is_none()
+                && let Some(e) = razorpay_down
+            {
+                return Err(e);
             }
             found.ok_or_else(not_found)?
         }
@@ -1051,7 +1161,7 @@ pub async fn restore(
 
 /// Whether the subscription's own gateway can be asked about it.
 fn gateway_ready(st: &AppState, s: &SubRow) -> bool {
-    if s.is_paddle() { paddle_flow::available(st) } else { client(st).is_ok() }
+    if s.is_paddle() { paddle_flow::api_available(st) } else { client(st).is_ok() }
 }
 
 /// A discount code for checkout: (code, percent off), or why it can't be used.
@@ -1388,7 +1498,7 @@ async fn check_refunds(st: &AppState, payment: &str, event: Option<&str>) -> Res
 /// subscriptions checked.
 pub async fn reconcile(st: &AppState) -> usize {
     let rzp = client(st).is_ok();
-    let pdl = paddle_flow::available(st);
+    let pdl = paddle_flow::api_available(st);
     if !rzp && !pdl {
         return 0;
     }
@@ -1404,6 +1514,12 @@ pub async fn reconcile(st: &AppState) -> usize {
         for id in &razorpay_subs {
             if let Err(e) = refresh(st, id).await {
                 tracing::warn!(subscription = %id, ?e, "daily re-check failed");
+            }
+        }
+        // Checkouts let go while Razorpay couldn't be asked: a payment made on one is still found.
+        for id in st.db.released_rzp_subs_since(now_ms() - paddle_flow::PAYMENT_RECHECK_MS).unwrap_or_default() {
+            if let Err(e) = recheck_released(st, &id).await {
+                tracing::warn!(subscription = %id, ?e, "daily re-check of a released checkout failed");
             }
         }
         for payment in st.db.recent_pro_payments(now_ms() - REFUND_RECHECK_MS).unwrap_or_default() {

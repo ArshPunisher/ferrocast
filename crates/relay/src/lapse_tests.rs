@@ -90,8 +90,8 @@ async fn world() -> World {
         key_secret: Some(KEY_SECRET.into()),
         webhook_secret: Some(WEBHOOK_SECRET.into()),
         email_key: Some(EMAIL_KEY.into()),
-        plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-        plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+        plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+        plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
         api_url: rzp.base.clone(),
         sales_open: true,
     };

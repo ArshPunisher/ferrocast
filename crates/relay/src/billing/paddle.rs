@@ -86,8 +86,9 @@ impl PaddleConfig {
         }
     }
 
-    /// Why Paddle stays off, if it does (for the start-up log; never a secret).
-    pub fn problem(&self) -> Option<&'static str> {
+    /// Why Paddle can't be asked anything, if so: the settings the API client needs. A bad
+    /// checkout page address is not among them (see [`PaddleConfig::problem`]).
+    pub fn api_problem(&self) -> Option<&'static str> {
         let Some(mode) = self.mode() else {
             return Some(if self.env.is_some() {
                 "PADDLE_ENV must be sandbox or live"
@@ -115,9 +116,28 @@ impl PaddleConfig {
         None
     }
 
-    /// Whether Paddle can take checkouts.
+    /// Why Paddle takes no new checkouts, if so (for the start-up log; never a secret): any
+    /// [`PaddleConfig::api_problem`], or a payment page that can't be linked to, which would only
+    /// be found out after a buyer's transaction was made.
+    pub fn problem(&self) -> Option<&'static str> {
+        if let Some(p) = self.api_problem() {
+            return Some(p);
+        }
+        if self.checkout_url.is_some() && self.checkout_link("txn_check").is_none() {
+            return Some("PADDLE_CHECKOUT_URL must be an https address (http only for a local sandbox page)");
+        }
+        None
+    }
+
+    /// Whether Paddle can take new checkouts.
     pub fn ready(&self) -> bool {
         self.problem().is_none()
+    }
+
+    /// Whether the relay can ask Paddle about subscriptions it already has (cancel, refresh,
+    /// restore, the daily check): a bad checkout page address doesn't stop those.
+    pub fn api_ready(&self) -> bool {
+        self.api_problem().is_none()
     }
 
     pub fn api_base(&self) -> String {
@@ -140,18 +160,28 @@ impl PaddleConfig {
         let base = self.checkout_url.as_deref().unwrap_or(DEFAULT_CHECKOUT_URL);
         let mut u = url::Url::parse(base).ok()?;
         u.query_pairs_mut().append_pair("_ptxn", txn);
-        checkout_url_ok(u.as_str(), self.checkout_url.as_deref()).then(|| u.to_string())
+        checkout_url_ok(u.as_str(), self.checkout_url.as_deref(), self.mode() != Some("live")).then(|| u.to_string())
     }
 }
 
-/// The payment page must be on the site's own host (or the one the settings name, in tests).
-pub fn checkout_url_ok(u: &str, override_base: Option<&str>) -> bool {
+/// The payment page must be on the site's own host (or the one the settings name, in tests and
+/// staging), over https and without credentials in the address. `local_http`: a plain-http page
+/// on this machine (`localhost`, `127.0.0.1`, `::1`) is fine too, for a sandbox or tests; never
+/// for live money.
+pub fn checkout_url_ok(u: &str, override_base: Option<&str>, local_http: bool) -> bool {
     let Ok(u) = url::Url::parse(u) else { return false };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
     let host = u.host_str().unwrap_or("");
     if host == "ferrocast.clearcraftlabs.com" {
         return u.scheme() == "https";
     }
-    override_base.and_then(|b| url::Url::parse(b).ok()).is_some_and(|b| b.host_str() == Some(host) && !host.is_empty())
+    let same_host = override_base
+        .and_then(|b| url::Url::parse(b).ok())
+        .is_some_and(|b| b.host_str() == Some(host) && !host.is_empty());
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    same_host && (u.scheme() == "https" || (local_http && u.scheme() == "http" && local))
 }
 
 /// Paddle's own pages (the customer portal) live on paddle.com hosts.
@@ -169,11 +199,13 @@ pub fn paddle_url_ok(u: &str) -> bool {
 /// [`SIGNATURE_WINDOW_S`] of `now_s`. An empty secret, a missing or doubled `ts`, or no `h1`
 /// never matches.
 pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64) -> bool {
+    use subtle::ConstantTimeEq;
     if secret.is_empty() {
         return false;
     }
     let mut ts: Option<&str> = None;
     let mut sigs: Vec<Vec<u8>> = Vec::new();
+    let mut h1_parts = 0usize;
     for part in header.split(';') {
         let Some((k, v)) = part.trim().split_once('=') else { return false };
         match k.trim() {
@@ -183,6 +215,12 @@ pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64)
                 }
             }
             "h1" => {
+                // Anybody can send this header: a rotation needs two or three digests, never
+                // hundreds.
+                h1_parts += 1;
+                if h1_parts > MAX_H1 {
+                    return false;
+                }
                 if let Some(b) = hex(v.trim()) {
                     sigs.push(b);
                 }
@@ -191,21 +229,26 @@ pub fn webhook_signature_ok(secret: &str, body: &[u8], header: &str, now_s: i64)
         }
     }
     let Some(ts_s) = ts.and_then(|t| t.parse::<i64>().ok()) else { return false };
-    if sigs.is_empty() || (now_s - ts_s).abs() > SIGNATURE_WINDOW_S {
+    // `abs_diff` can't overflow, whatever `ts` the sender claims.
+    if sigs.is_empty() || now_s.abs_diff(ts_s) > SIGNATURE_WINDOW_S.unsigned_abs() {
         return false;
     }
     let Some(ts_txt) = ts else { return false };
+    // The body is hashed once; every `h1` is compared against it in constant time.
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+    mac.update(ts_txt.as_bytes());
+    mac.update(b":");
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
     let mut ok = false;
     for sig in &sigs {
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
-        mac.update(ts_txt.as_bytes());
-        mac.update(b":");
-        mac.update(body);
-        // `verify_slice` compares in constant time; every `h1` is tried either way.
-        ok |= mac.verify_slice(sig).is_ok();
+        ok |= bool::from(expected.as_slice().ct_eq(sig));
     }
     ok
 }
+
+/// The most `h1` digests a signature header may carry.
+const MAX_H1: usize = 8;
 
 fn hex(s: &str) -> Option<Vec<u8>> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -278,6 +321,17 @@ impl Paddle {
         query: &[(&str, &str)],
         body: Option<Value>,
     ) -> Result<Value, PaddleError> {
+        Ok(self.call_envelope(method, path, query, body).await?["data"].clone())
+    }
+
+    /// The whole answer (`data` and `meta`), for lists that are paged.
+    async fn call_envelope(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, PaddleError> {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -301,7 +355,32 @@ impl Paddle {
         if v.get("data").is_none() {
             return Err(PaddleError::BadAnswer);
         }
-        Ok(v["data"].clone())
+        Ok(v)
+    }
+
+    /// Every item of a paged list: follows `meta.pagination.next` (a URL carrying the cursor).
+    /// Stops after [`MAX_PAGES`], which no honest transaction comes near.
+    async fn list_all(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>, PaddleError> {
+        let mut out = Vec::new();
+        let mut after = String::new();
+        for _ in 0..MAX_PAGES {
+            let mut q: Vec<(&str, &str)> = query.to_vec();
+            if !after.is_empty() {
+                q.push(("after", after.as_str()));
+            }
+            let v = self.call_envelope(reqwest::Method::GET, path, &q, None).await?;
+            out.extend(v["data"].as_array().cloned().unwrap_or_default());
+            let page = &v["meta"]["pagination"];
+            let next = page["next"]
+                .as_str()
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "after").map(|(_, v)| v.into_owned()));
+            match (page["has_more"].as_bool(), next) {
+                (Some(true), Some(n)) if n != after => after = n,
+                _ => return Ok(out),
+            }
+        }
+        Err(PaddleError::BadAnswer)
     }
 
     pub async fn fetch_price(&self, id: &str) -> Result<Value, PaddleError> {
@@ -313,29 +392,38 @@ impl Paddle {
         self.call(reqwest::Method::POST, "/prices", &[], Some(body)).await
     }
 
-    /// The buyer's customer record (Paddle keeps one per email), made if there isn't one.
+    /// The buyer's customer record (Paddle keeps one per email), made if there isn't one. An
+    /// archived record is made active again: Paddle won't sell to an archived customer, and
+    /// won't make a second one with the same address.
     pub async fn find_or_create_customer(&self, email: &str) -> Result<String, PaddleError> {
-        let found = |v: &Value| {
-            v.as_array()
+        let lookup = || async {
+            let list = self
+                .call(reqwest::Method::GET, "/customers", &[("email", email), ("status", "active,archived")], None)
+                .await?;
+            let Some(c) = list
+                .as_array()
                 .into_iter()
                 .flatten()
                 .find(|c| c["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
-                .and_then(|c| c["id"].as_str())
-                .filter(|id| is_id(id, "ctm_"))
-                .map(String::from)
+            else {
+                return Ok(None);
+            };
+            let Some(id) = c["id"].as_str().filter(|id| is_id(id, "ctm_")).map(String::from) else {
+                return Err(PaddleError::BadAnswer);
+            };
+            if c["status"].as_str() == Some("archived") {
+                let path = format!("/customers/{id}");
+                self.call(reqwest::Method::PATCH, &path, &[], Some(json!({ "status": "active" }))).await?;
+            }
+            Ok(Some(id))
         };
-        let list =
-            self.call(reqwest::Method::GET, "/customers", &[("email", email), ("status", "active")], None).await?;
-        if let Some(id) = found(&list) {
+        if let Some(id) = lookup().await? {
             return Ok(id);
         }
         match self.call(reqwest::Method::POST, "/customers", &[], Some(json!({ "email": email }))).await {
             Ok(v) => v["id"].as_str().filter(|id| is_id(id, "ctm_")).map(String::from).ok_or(PaddleError::BadAnswer),
-            // The address exists already (a race, or an archived record): read it again.
-            Err(PaddleError::Refused(409, _)) => {
-                let list = self.call(reqwest::Method::GET, "/customers", &[("email", email)], None).await?;
-                found(&list).ok_or(PaddleError::BadAnswer)
-            }
+            // The address exists already (a race): read it again.
+            Err(PaddleError::Refused(409, _)) => lookup().await?.ok_or(PaddleError::BadAnswer),
             Err(e) => Err(e),
         }
     }
@@ -346,6 +434,15 @@ impl Paddle {
 
     pub async fn fetch_transaction(&self, id: &str) -> Result<Value, PaddleError> {
         self.call(reqwest::Method::GET, &format!("/transactions/{}", path_id(id, "txn_")?), &[], None).await
+    }
+
+    /// The transactions of one subscription, oldest first: the first is the one that made it.
+    /// Paddle returns at most 30 a page (a larger `per_page` is clamped to it), the oldest first.
+    pub async fn subscription_transactions(&self, sub: &str) -> Result<Vec<Value>, PaddleError> {
+        let sub = path_id(sub, "sub_")?;
+        let q = [("subscription_id", sub), ("order_by", "id[ASC]"), ("per_page", "30")];
+        let v = self.call(reqwest::Method::GET, "/transactions", &q, None).await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
     }
 
     /// Cancels a transaction nobody paid (best effort: Paddle only allows it in some states).
@@ -374,12 +471,14 @@ impl Paddle {
     /// Every adjustment (refund, credit, chargeback) on a transaction.
     pub async fn transaction_adjustments(&self, txn: &str) -> Result<Vec<Value>, PaddleError> {
         let txn = path_id(txn, "txn_")?;
-        let v = self
-            .call(reqwest::Method::GET, "/adjustments", &[("transaction_id", txn), ("per_page", "200")], None)
-            .await?;
-        Ok(v.as_array().cloned().unwrap_or_default())
+        // 50 is Paddle's page size for adjustments; the rest comes with the cursor. Missing a refund
+        // would make a full refund look partial and leave the subscription renewing.
+        self.list_all("/adjustments", &[("transaction_id", txn), ("per_page", "50")]).await
     }
 }
+
+/// Pages of a list that are read before giving up (50 adjustments each).
+const MAX_PAGES: usize = 40;
 
 /// Ids go into URL paths: only Paddle's own id characters and the expected prefix.
 fn path_id<'a>(id: &'a str, prefix: &str) -> Result<&'a str, PaddleError> {
@@ -444,10 +543,13 @@ pub fn sub_view(v: &Value) -> Option<SubView> {
     let ending = matches!(sched, Some("cancel" | "pause"));
     let period_end = time_ms(&v.pointer("/current_billing_period/ends_at").cloned().unwrap_or(Value::Null));
     let period_start = time_ms(&v.pointer("/current_billing_period/starts_at").cloned().unwrap_or(Value::Null));
+    // Paddle sets `first_billed_at` once it has charged the subscription. Without it nothing was
+    // ever paid, so a failing payment gets no grace.
+    let billed = time_ms(&v["first_billed_at"]).is_some();
     let canceled_at = time_ms(&v["canceled_at"]);
     let (stored, current_end, cancel_at_end, fallback_end) = match status {
         "active" | "trialing" => ("active", period_end, Some(ending), None),
-        "past_due" => ("past_due", None, Some(ending), period_start),
+        "past_due" => ("past_due", None, Some(ending), period_start.filter(|_| billed)),
         "paused" => ("paused", None, Some(false), None),
         "canceled" => {
             let end = match (period_end, canceled_at) {
@@ -505,6 +607,21 @@ pub fn fully_refunded(adjustments: &[Value], paid: i64) -> bool {
         .filter_map(|a| minor(&a.pointer("/totals/total").cloned().unwrap_or(Value::Null)))
         .sum();
     (paid > 0 && total >= paid) || adjustments.iter().filter(counts).any(|a| a["type"].as_str() == Some("full"))
+}
+
+/// Does this Paddle price charge exactly `amount` in `currency`, with nothing that changes it for
+/// some buyers (a country override of the unit price) or delays it (a trial)? What the relay
+/// quoted is what Paddle charges only then.
+pub fn charges_exactly(price: &Value, amount: i64, currency: &str) -> bool {
+    let no_overrides = match &price["unit_price_overrides"] {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    minor(&price["unit_price"]["amount"]) == Some(amount)
+        && price["unit_price"]["currency_code"].as_str() == Some(currency)
+        && no_overrides
+        && price["trial_period"].is_null()
 }
 
 /// The interval Paddle bills a price at, as Pro's plan.

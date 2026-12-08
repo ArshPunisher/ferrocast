@@ -10,7 +10,7 @@
 #
 # Keys: asks for the Key ID and the Key Secret (hidden), checks Razorpay accepts them,
 # backs up relay.env, saves the keys, makes a new webhook secret, creates the two Pro plans
-# (₹199 a month, ₹1,999 a year) once per Razorpay mode, prints what to paste into Razorpay →
+# (₹399 a month, ₹3,999 a year) once per Razorpay mode, prints what to paste into Razorpay →
 # Webhooks, and restarts the relay so it reads them. Same keys again: keeps the plans and
 # the webhook secret. Anything failing puts relay.env back as it was.
 #
@@ -30,10 +30,11 @@ WEBHOOK_URL="https://ferrocast-relay.clearcraftlabs.com/billing/razorpay/webhook
 EVENTS="subscription.authenticated, subscription.activated, subscription.charged, subscription.pending,
               subscription.halted, subscription.cancelled, subscription.completed, subscription.paused,
               subscription.resumed, subscription.updated, refund.created, refund.processed, refund.failed"
-# Pro's prices in paise; the relay refuses checkout if a plan doesn't match its own
-# (crates/relay/src/billing/access.rs).
-MONTHLY_PAISE=19900
-YEARLY_PAISE=199900
+# Pro's prices in paise (crates/relay/src/billing/access.rs). A server whose plans were made
+# at an older price keeps working: the relay checks each plan's amount and makes its own
+# plan for today's price when they differ.
+MONTHLY_PAISE=39900
+YEARLY_PAISE=399900
 
 die() {
   echo "$*" >&2
@@ -243,7 +244,7 @@ else
     put_back "$b" "Razorpay didn't create the yearly plan (the monthly one, $monthly, is unused; ignore it)."
   setv RAZORPAY_PLAN_MONTHLY "$monthly"
   setv RAZORPAY_PLAN_YEARLY "$yearly"
-  echo "✓ Plans created: monthly $monthly (₹199), yearly $yearly (₹1,999)"
+  echo "✓ Plans created: monthly $monthly (₹399), yearly $yearly (₹3,999)"
 fi
 
 echo "Restarting the relay so it reads them…"

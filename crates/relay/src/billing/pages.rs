@@ -84,7 +84,7 @@ fn summary(s: &SubRow) -> String {
         "halted" => "Paused: every renewal attempt failed. Subscribe again from Ferrocast to get Pro back.".into(),
         "paused" => "Paused.".into(),
         "authenticated" => "Payment method set up. Pro starts with the first charge.".into(),
-        "created" => "Checkout isn't finished yet.".into(),
+        "created" | "released" => "Checkout isn't finished yet.".into(),
         "cancelled" | "completed" if access::is_pro(&a, now_ms()) => format!("Ended. Pro stays on until {until}."),
         "cancelled" | "completed" => "Ended.".into(),
         _ => "Expired.".into(),

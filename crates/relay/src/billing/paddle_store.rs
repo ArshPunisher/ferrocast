@@ -144,19 +144,51 @@ impl Db {
         rows.collect()
     }
 
-    /// The checkout a new subscription came from: the owner's newest one for this price that
-    /// isn't completed yet.
-    pub fn paddle_checkout_for(&self, kind: &str, owner: &str, price_id: &str) -> rusqlite::Result<Option<Checkout>> {
-        self.c()
-            .query_row(
-                &format!(
-                    "SELECT {CK_COLS} FROM paddle_checkouts WHERE owner_kind = ?1 AND owner_id = ?2 AND price_id = ?3
-                      AND status != 'completed' ORDER BY created_at DESC LIMIT 1"
-                ),
-                params![kind, owner, price_id],
-                checkout,
-            )
-            .optional()
+    /// Waiting checkouts made before `before` (ms): too old for the daily re-check above, and
+    /// still not paid or closed.
+    pub fn stale_ready_paddle_checkouts(&self, before: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts WHERE status = 'ready' AND created_at < ?1 ORDER BY created_at"
+        ))?;
+        let rows = q.query_map([before], checkout)?;
+        rows.collect()
+    }
+
+    /// Paddle subscriptions that were fully refunded but are still open in the relay's copy of
+    /// Paddle's status: Paddle may still renew (charge) them.
+    pub fn refunded_open_paddle_subs(&self) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        // The same list as everywhere else that asks whether a subscription is still open.
+        let open = super::access::OPEN.map(|s| format!("'{s}'")).join(", ");
+        let mut q = c.prepare(&format!(
+            "SELECT id FROM pro_subs WHERE gateway = 'paddle' AND refunded_at IS NOT NULL AND status IN ({open})"
+        ))?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Checkouts made since `since` (ms) that became a subscription but whose payment was never
+    /// recorded (its payment event was lost), for the daily re-check.
+    pub fn paid_paddle_checkouts_without_payment(&self, since: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts k WHERE k.status = 'completed' AND k.sub_id IS NOT NULL
+               AND k.created_at >= ?1
+               AND NOT EXISTS (SELECT 1 FROM pro_payments p WHERE p.payment_id = k.txn_id) ORDER BY k.created_at"
+        ))?;
+        let rows = q.query_map([since], checkout)?;
+        rows.collect()
+    }
+
+    /// Keeps a payment (a completed transaction) of a subscription the relay has, once.
+    pub fn add_paddle_payment(&self, sub: &str, p: &PaddlePay) -> rusqlite::Result<()> {
+        self.c().execute(
+            "INSERT OR IGNORE INTO pro_payments(payment_id, sub_id, amount, at, gateway, currency, tax)
+             VALUES (?1, ?2, ?3, ?4, 'paddle', ?5, ?6)",
+            params![p.txn_id, sub, p.amount, now_ms(), p.currency, p.tax],
+        )?;
+        Ok(())
     }
 
     /// `ready` → `abandoned`: a newer checkout replaced it. `true` if it changed.
@@ -165,6 +197,26 @@ impl Db {
             "UPDATE paddle_checkouts SET status = 'abandoned', updated_at = ?2 WHERE txn_id = ?1 AND status = 'ready'",
             params![txn, now_ms()],
         )? > 0)
+    }
+
+    /// `ready` → `released`: let go so it stops blocking its owner, but Paddle never said it was
+    /// canceled, so it may still be paid. The daily re-check keeps asking about it (see
+    /// [`Db::released_paddle_checkouts_since`]). `true` if it changed.
+    pub fn release_paddle_checkout(&self, txn: &str) -> rusqlite::Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE paddle_checkouts SET status = 'released', updated_at = ?2 WHERE txn_id = ?1 AND status = 'ready'",
+            params![txn, now_ms()],
+        )? > 0)
+    }
+
+    /// Checkouts let go unconfirmed, made since `since` (ms), for the daily re-check.
+    pub fn released_paddle_checkouts_since(&self, since: i64) -> rusqlite::Result<Vec<Checkout>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!(
+            "SELECT {CK_COLS} FROM paddle_checkouts WHERE status = 'released' AND created_at >= ?1 ORDER BY created_at"
+        ))?;
+        let rows = q.query_map([since], checkout)?;
+        rows.collect()
     }
 
     /// Changes a subscription's plan (a switch made in Paddle's dashboard or portal).

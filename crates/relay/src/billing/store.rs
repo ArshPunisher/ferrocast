@@ -32,9 +32,30 @@ INSERT OR IGNORE INTO pro_install_subs(install_id, sub_id, linked_at) SELECT ins
 /// older relay ignores the new columns and tables, and every existing query names its columns.
 /// Existing rows are Razorpay's (`gateway` defaults to it) except test grants (`comp_…`).
 ///
-/// Rolling back to a relay from before this migration is safe for Razorpay's rows. USD price
-/// rows in `pro_prices` (written from the Control Center) would be read by an old relay as
-/// INR ones, so delete those first if you roll back after setting a USD price.
+/// Rolling back to a relay from before this migration is safe for Razorpay's rows once
+/// [`ROLLBACK_PADDLE_SQL`] has been run first. An old relay doesn't read the new columns, so:
+/// - USD rows in `pro_prices` would be read as INR list prices;
+/// - a sale for USD only (`currencies` without INR) still stores its percentage in
+///   `pro_sales.discounts`, and the old relay would apply that percentage to INR checkouts.
+///
+/// This is only for a rollback before any Paddle sale. After one, `pro_subs` and `pro_payments`
+/// hold `gateway = 'paddle'` rows, which an old relay would read as Razorpay's and look up at
+/// Razorpay by their `sub_…` and `txn_…` ids. Roll forward instead.
+///
+/// The two statements run in one transaction, so a failure in the second leaves the first undone.
+/// The SQL deletes the USD price rows and stops (never deletes, so history stays) every sale that
+/// doesn't cover INR. Sales that cover INR, alone or with USD, keep running in rupees; their
+/// dollar-only settings (`prices_by_currency`) are simply not read.
+// Run by hand on the server (and by the test that keeps it correct), never by the relay itself.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ROLLBACK_PADDLE_SQL: &str = r#"
+BEGIN IMMEDIATE;
+DELETE FROM pro_prices WHERE currency <> 'INR';
+UPDATE pro_sales SET stopped_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, updated_by = 'rollback'
+ WHERE stopped_at IS NULL AND currencies NOT LIKE '%"INR"%';
+COMMIT;
+"#;
+
 pub(crate) const SCHEMA_PADDLE: &str = r#"
 ALTER TABLE pro_subs ADD COLUMN gateway TEXT NOT NULL DEFAULT 'razorpay';
 ALTER TABLE pro_subs ADD COLUMN customer_id TEXT;
@@ -264,6 +285,28 @@ impl Db {
         self.c().query_row("SELECT COUNT(*) FROM pro_installs WHERE sub_id = ?1", [sub], |r| r.get(0))
     }
 
+    /// Razorpay checkouts let go unconfirmed, made since `since` (ms), for the daily re-check.
+    pub fn released_rzp_subs_since(&self, since: i64) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT id FROM pro_subs WHERE status = 'released' AND gateway = 'razorpay' AND created_at >= ?1",
+        )?;
+        let rows = q.query_map([since], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Lets go of an unpaid Razorpay checkout nobody could ask about: `created` → `released`, and
+    /// only if it is still `created` (a payment recorded meanwhile stays). It no longer blocks
+    /// anything, but Razorpay never said it was cancelled, so the daily re-check keeps asking
+    /// about it ([`Db::released_rzp_subs_since`]). `true` if it changed.
+    pub fn release_unpaid_rzp_sub(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE pro_subs SET status = 'released', synced_at = ?2
+              WHERE id = ?1 AND status = 'created' AND gateway = 'razorpay'",
+            params![id, now_ms()],
+        )? > 0)
+    }
+
     /// Copies Razorpay's view. With an event id, records it in the same transaction, so a
     /// failure leaves the event unrecorded for Razorpay's retry, and a second delivery of
     /// the same event changes nothing.
@@ -421,8 +464,15 @@ impl Db {
         c.execute("DELETE FROM pro_manage WHERE expires_at < ?1", [now])?;
         // Paddle checkouts nobody paid for (never linked to a subscription).
         c.execute(
-            "DELETE FROM paddle_checkouts WHERE status != 'completed' AND sub_id IS NULL AND created_at < ?1",
+            "DELETE FROM paddle_checkouts WHERE status NOT IN ('completed', 'released') AND sub_id IS NULL
+               AND created_at < ?1",
             [now - 7 * 86_400_000],
+        )?;
+        // Ones let go without Paddle confirming them canceled are kept as long as the daily
+        // re-check looks for a late payment on them.
+        c.execute(
+            "DELETE FROM paddle_checkouts WHERE status = 'released' AND sub_id IS NULL AND created_at < ?1",
+            [now - super::paddle_flow::PAYMENT_RECHECK_MS],
         )?;
         // Link history for installs or subscriptions that are gone.
         c.execute(

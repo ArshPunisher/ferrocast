@@ -51,10 +51,13 @@ ssh "$host" "sudo test -f $dir/docker-compose.yml" || {
 ssh "$host" "sudo grep -q ghcr.io ~deploy/.docker/config.json 2>/dev/null" ||
   echo "WARNING: 'deploy' is not logged in to ghcr.io; deploys can't pull images until it is (DEPLOY.md §6)." >&2
 
-echo "Installing the deploy, Razorpay-keys, vault-key, pro-keys, pro-grant, bot-check, relay-backup and control-center-key scripts and the current compose file, and handing the relay files to 'deploy'..."
+echo "Installing the deploy, Razorpay-keys, Paddle-keys, vault-key, pro-keys, pro-grant, bot-check, relay-backup and control-center-key scripts and the current compose file, and handing the relay files to 'deploy'..."
 ssh "$host" "sudo install -m 755 -o root -g root /dev/stdin $dir/deploy.sh" <"$repo/deploy/relay-server-deploy.sh"
 # Pro's Razorpay keys are typed on the server with this (deploy/razorpay-keys.sh).
 ssh "$host" "sudo install -m 755 -o root -g root /dev/stdin $dir/razorpay-keys.sh" <"$repo/deploy/razorpay-keys.sh"
+# Pro's Paddle settings (international buyers, in US dollars) are typed on the server with this
+# (deploy/paddle-keys.sh).
+ssh "$host" "sudo install -m 755 -o root -g root /dev/stdin $dir/paddle-keys.sh" <"$repo/deploy/paddle-keys.sh"
 # The vault key for Pro's stored secrets is made on the server with this (deploy/vault-key.sh).
 ssh "$host" "sudo install -m 755 -o root -g root /dev/stdin $dir/vault-key.sh" <"$repo/deploy/vault-key.sh"
 # Pro's service keys (Google voices, the Discord bot) are typed on the server with this (deploy/pro-keys.sh).

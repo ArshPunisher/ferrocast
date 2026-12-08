@@ -334,6 +334,16 @@ impl Db {
         Ok(best_sub(self.account_subs(account_id)?, now))
     }
 
+    /// The account's verified email addresses (its own and its sign-in identities').
+    pub(crate) fn account_emails(&self, account_id: &str) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT email FROM accounts WHERE id = ?1 UNION SELECT email FROM account_identities WHERE account_id = ?1",
+        )?;
+        let rows = q.query_map([account_id], |r| r.get(0))?;
+        rows.collect()
+    }
+
     /// The (active) account an install is signed in to, if the install is among the account's
     /// `MAX_INSTALLS` most recently signed-in PCs.
     pub(crate) fn account_for_install(&self, install: &str, now: i64) -> rusqlite::Result<Option<String>> {
