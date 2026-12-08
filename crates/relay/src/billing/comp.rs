@@ -269,8 +269,8 @@ fn new_grant(tx: &rusqlite::Transaction<'_>, install: &str, length: Length, now:
     let id = format!("{PREFIX}{}", crate::random(12));
     let until = length.until(None, now);
     tx.execute(
-        "INSERT INTO pro_subs(id, plan, email_hash, status, current_end, cancel_at_end, created_at, synced_at)
-         VALUES (?1, ?2, '', 'active', ?3, 1, ?4, ?4)",
+        "INSERT INTO pro_subs(id, plan, email_hash, status, current_end, cancel_at_end, created_at, synced_at, gateway)
+         VALUES (?1, ?2, '', 'active', ?3, 1, ?4, ?4, 'comp')",
         params![id, PLAN, until, now],
     )?;
     super::store::link(tx, install, &id, now)?;

@@ -178,8 +178,8 @@ pub(crate) fn new_id(prefix: &str) -> String {
 }
 
 /// Sub rows the way `billing::store` reads them.
-const SUB_COLS: &str =
-    "s.id, s.plan, s.email_hash, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at";
+const SUB_COLS: &str = "s.id, s.plan, s.email_hash, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at, \
+     s.gateway, s.customer_id, s.currency";
 
 fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
     Ok(SubRow {
@@ -191,6 +191,9 @@ fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
         cancel_at_end: r.get::<_, i64>(5)? != 0,
         refunded_at: r.get(6)?,
         synced_at: r.get(7)?,
+        gateway: r.get(8)?,
+        customer_id: r.get(9)?,
+        currency: r.get(10)?,
     })
 }
 

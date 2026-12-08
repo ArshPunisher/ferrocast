@@ -48,6 +48,33 @@ impl Plan {
         }
     }
 
+    /// The default list price in US cents (Paddle, owner decision 28 Nov: US$13 a month,
+    /// US$129 a year, tax added at checkout).
+    pub fn amount_usd_cents(self) -> i64 {
+        match self {
+            Plan::Monthly => 1_300,
+            Plan::Yearly => 12_900,
+        }
+    }
+
+    /// The default list price in a currency's minor units (paise, cents); `None` for a
+    /// currency Pro isn't sold in.
+    pub fn default_amount(self, currency: &str) -> Option<i64> {
+        match currency {
+            "INR" => Some(self.amount_paise()),
+            "USD" => Some(self.amount_usd_cents()),
+            _ => None,
+        }
+    }
+
+    /// Paddle's `billing_cycle.interval`.
+    pub fn paddle_interval(self) -> &'static str {
+        match self {
+            Plan::Monthly => "month",
+            Plan::Yearly => "year",
+        }
+    }
+
     /// Billing cycles before Razorpay ends the subscription (10 years either way).
     pub fn total_count(self) -> i64 {
         match self {
@@ -64,15 +91,15 @@ impl Plan {
     }
 }
 
-/// Razorpay subscription statuses, grouped by what they mean for access.
-/// Paid and in force (`pending` = a renewal being retried).
-pub const PAID: [&str; 2] = ["active", "pending"];
+/// Subscription statuses (Razorpay's, plus Paddle's mapped onto them), grouped by what they
+/// mean for access. Paid and in force (`pending` and `past_due` = a renewal being retried).
+pub const PAID: [&str; 3] = ["active", "pending", "past_due"];
 /// Ended, but the period already paid for is honoured.
 pub const ENDED: [&str; 2] = ["cancelled", "completed"];
 /// A subscription in one of these blocks starting another one.
-pub const BLOCKING: [&str; 3] = ["authenticated", "active", "pending"];
+pub const BLOCKING: [&str; 4] = ["authenticated", "active", "pending", "past_due"];
 /// Not finished: worth asking Razorpay about again.
-pub const OPEN: [&str; 6] = ["created", "authenticated", "active", "pending", "halted", "paused"];
+pub const OPEN: [&str; 7] = ["created", "authenticated", "active", "pending", "past_due", "halted", "paused"];
 
 /// The relay's copy of one subscription, as far as access goes.
 #[derive(Debug, Clone, PartialEq, Eq)]

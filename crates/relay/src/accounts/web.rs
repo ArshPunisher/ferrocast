@@ -14,6 +14,8 @@ pub(super) fn routes() -> axum::Router<AppState> {
         .route("/r/v1/pcs", get(pcs))
         .route("/r/v1/pcs/{id}/connect", post(connect))
         .route("/r/v1/pro/checkout", post(checkout))
+        .route("/r/v1/pro/manage-link", post(manage_link))
+        .route("/r/v1/pro/cancel", post(cancel))
 }
 
 /// A PC's id for the web: stable, not the install id.
@@ -71,7 +73,19 @@ async fn connect(
     Ok(no_store((StatusCode::CREATED, axum::Json(v)).into_response()))
 }
 
-/// `POST /r/v1/pro/checkout {plan, code?}`: checkout for the account (its verified email).
+/// `POST /r/v1/pro/manage-link`: the account's billing page (Razorpay's) or portal (Paddle's).
+async fn manage_link(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let a = web_session_write(&st, &headers)?;
+    Ok(no_store(crate::billing::manage_link_account(&st, &a.account.id).await?))
+}
+
+/// `POST /r/v1/pro/cancel`: stop renewing the account's subscription; answers the new status.
+async fn cancel(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let a = web_session_write(&st, &headers)?;
+    Ok(no_store(crate::billing::cancel_account(&st, &a.account.id).await?))
+}
+
+/// `POST /r/v1/pro/checkout {plan, gateway?, code?}`: checkout for the account (its verified email).
 async fn checkout(
     State(st): State<AppState>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
