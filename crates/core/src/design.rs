@@ -54,6 +54,28 @@ pub fn supported_ability(s: &str) -> bool {
     SUPPORTED_ABILITIES.contains(&s)
 }
 
+/// Default signed Community Store catalog endpoint (companion `.sig` lives beside it).
+pub const STORE_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/ArshPunisher/ferrocast-store/main/store-catalog.json";
+/// File name the Store catalog is signed under (minisign trusted comment `file:<name>`).
+pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
+/// Primary public key baked into Ferrocast for Store catalog verification.
+pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
+/// Cold-storage backup public key (empty until generated offline and baked in before release).
+pub const STORE_CATALOG_BACKUP_KEY: &str = "";
+/// All baked Store catalog public keys (non-empty entries are tried).
+pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
+/// Hard byte caps for the signed Store catalog JSON and companion signature.
+pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SIG_BYTES: usize = 4 * 1024;
+pub const MAX_CREATORS: usize = 500;
+pub const MAX_ITEMS: usize = 1_000;
+
+/// Non-empty trimmed public keys baked into this build for Store catalog verification.
+pub fn baked_catalog_keys() -> Vec<String> {
+    STORE_CATALOG_KEYS.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+}
+
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;

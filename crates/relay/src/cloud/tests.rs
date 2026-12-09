@@ -737,3 +737,256 @@ async fn a_push_keeps_a_built_in_scenes_mark_like_the_web_does() {
     assert_eq!((s, code(&v)), (422, "invalid"), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("mark"), "{v}");
 }
+
+#[test]
+fn overlay_builtins_load_default_alert_and_fall_back_to_legacy_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let designs_dir = dir.path().join("designs");
+    std::fs::create_dir_all(&designs_dir).unwrap();
+
+    // Legacy transition fallback: designs/catalog.json works when default-alert.json isn't present.
+    let mut alert: Value = serde_json::from_str(ALERT).unwrap();
+    alert["id"] = json!("builtin.sparky-peeks");
+    alert["built_in"] = json!(true);
+    alert["branded"] = json!(true);
+    alert["origin"] = json!({ "type": "built_in" });
+    std::fs::write(
+        designs_dir.join("catalog.json"),
+        serde_json::to_vec(&json!({
+            "format": "ferrocast-designs",
+            "version": 1,
+            "designs": [alert]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let from_legacy = docs::load_overlays_builtins(dir.path());
+    assert_eq!(from_legacy.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+
+    // When designs/default-alert.json exists (single Design object), it takes precedence.
+    std::fs::write(designs_dir.join("default-alert.json"), serde_json::to_vec(&alert).unwrap()).unwrap();
+    std::fs::remove_file(designs_dir.join("catalog.json")).unwrap();
+    let from_single = docs::load_overlays_builtins(dir.path());
+    assert_eq!(from_single.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+}
+
+#[tokio::test]
+async fn cloud_catalog_refresh_loads_core_designs_persists_disk_cache_and_rejects_tamper() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::get;
+
+    const TEST_KEY: &str = include_str!("../../../engine/testdata/store_catalog/test-key.pub");
+    const TEST_KEY_BACKUP: &str = include_str!("../../../engine/testdata/store_catalog/test-key-backup.pub");
+    const CATALOG_COMPAT: &[u8] = include_bytes!("../../../engine/testdata/store_catalog/catalog-compat.json");
+    const CATALOG_COMPAT_SIG: &str = include_str!("../../../engine/testdata/store_catalog/catalog-compat.json.sig");
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new((
+        CATALOG_COMPAT.to_vec(),
+        CATALOG_COMPAT_SIG.to_string(),
+        None::<StatusCode>,
+    )));
+    let s1 = state.clone();
+    let s2 = state.clone();
+    let app = axum::Router::new()
+        .route(
+            "/store-catalog.json",
+            get(move || async move {
+                let st = s1.lock().unwrap().clone();
+                if let Some(c) = st.2 {
+                    Response::builder().status(c).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(st.0))
+                }
+            }),
+        )
+        .route(
+            "/store-catalog.json.sig",
+            get(move || async move {
+                let st = s2.lock().unwrap().clone();
+                if let Some(c) = st.2 {
+                    Response::builder().status(c).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(st.1))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let url = format!("http://127.0.0.1:{port}/store-catalog.json");
+
+    let dir = tempfile::tempdir().unwrap();
+    let overlays = dir.path().join("overlays");
+    std::fs::create_dir_all(overlays.join("designs")).unwrap();
+    let mut seed: Value = serde_json::from_str(ALERT).unwrap();
+    seed["id"] = json!("builtin.sparky-peeks");
+    seed["built_in"] = json!(true);
+    seed["branded"] = json!(true);
+    seed["origin"] = json!({ "type": "built_in" });
+    std::fs::write(overlays.join("designs/default-alert.json"), serde_json::to_vec(&seed).unwrap()).unwrap();
+    let cache_dir = dir.path().join("cache-root");
+
+    let cfg = CloudConfig::new(Some("http://overlays.test"), Some(overlays.clone()), None)
+        .with_cache_dir(cache_dir.clone())
+        .with_store_catalog(url.clone(), vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()], true);
+    let rt = Runtime::new(cfg.clone());
+
+    // Cold start (before cloud fetch): only Sparky peeks from default-alert.json.
+    assert_eq!(rt.builtins().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+
+    // Cloud refresh succeeds -> loads core built-ins + retains Sparky peeks + persists disk cache.
+    let count = rt.refresh_builtins().await.unwrap();
+    assert_eq!(count, 2);
+    assert!(catalog::disk_cache_path(&cache_dir).exists());
+    let ids: Vec<String> = rt.builtins().iter().map(|d| d.id.clone()).collect();
+    assert!(ids.contains(&"builtin.aurora-core".to_string()), "{ids:?}");
+    assert!(ids.contains(&"builtin.sparky-peeks".to_string()), "{ids:?}");
+
+    // Tampered catalog refresh errors without clobbering loaded builtins.
+    state.lock().unwrap().0[20] ^= 1;
+    assert!(rt.refresh_builtins().await.is_err());
+    assert!(rt.builtins().iter().any(|d| d.id == "builtin.aurora-core"));
+
+    // Offline restart with re-verified disk cache loads builtin.aurora-core immediately without HTTP.
+    state.lock().unwrap().2 = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let rt_restart = Runtime::new(cfg.clone());
+    let restarted_ids: Vec<String> = rt_restart.builtins().iter().map(|d| d.id.clone()).collect();
+    assert!(restarted_ids.contains(&"builtin.aurora-core".to_string()), "{restarted_ids:?}");
+    assert!(restarted_ids.contains(&"builtin.sparky-peeks".to_string()), "{restarted_ids:?}");
+
+    // Corrupt disk cache falls back cleanly to default-alert.json (Sparky peeks).
+    std::fs::write(catalog::disk_cache_path(&cache_dir), b"corrupt-cache").unwrap();
+    let rt_corrupt = Runtime::new(cfg);
+    assert_eq!(rt_corrupt.builtins().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+}
+
+#[tokio::test]
+async fn cloud_duplicate_preserves_origin_source() {
+    let w = world().await;
+    let u = w.cloud_user("dup-source@example.com").await;
+    let (s1, copy1) = w.web(&u, Method::POST, "/c/api/v1/designs/builtin.molten/duplicate", None).await;
+    assert_eq!(s1, 201, "{copy1}");
+    assert_eq!(copy1["origin"]["source"], "builtin.molten");
+    let cid = copy1["id"].as_str().unwrap();
+    let (s2, copy2) = w
+        .web(&u, Method::POST, &format!("/c/api/v1/designs/{cid}/duplicate"), Some(json!({ "name": "Copy Two" })))
+        .await;
+    assert_eq!(s2, 201, "{copy2}");
+    assert_eq!(copy2["origin"]["source"], "builtin.molten");
+}
+
+#[tokio::test]
+async fn cloud_catalog_revocation_persists_across_restart_and_empty_core_filters_pulled() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::get;
+
+    const TEST_KEY: &str = include_str!("../../../engine/testdata/store_catalog/test-key.pub");
+    const TEST_KEY_BACKUP: &str = include_str!("../../../engine/testdata/store_catalog/test-key-backup.pub");
+    const CATALOG_REVOKED: &[u8] = include_bytes!("../../../engine/testdata/store_catalog/catalog-revoked.json");
+    const CATALOG_REVOKED_SIG: &str = include_str!("../../../engine/testdata/store_catalog/catalog-revoked.json.sig");
+    const CATALOG_V2: &[u8] = include_bytes!("../../../engine/testdata/store_catalog/catalog-v2.json");
+    const CATALOG_V2_SIG: &str = include_str!("../../../engine/testdata/store_catalog/catalog-v2.json.sig");
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new((
+        CATALOG_REVOKED.to_vec(),
+        CATALOG_REVOKED_SIG.to_string(),
+        None::<StatusCode>,
+    )));
+    let s1 = state.clone();
+    let s2 = state.clone();
+    let app = axum::Router::new()
+        .route(
+            "/store-catalog.json",
+            get(move || async move {
+                let st = s1.lock().unwrap().clone();
+                if let Some(c) = st.2 {
+                    Response::builder().status(c).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(st.0))
+                }
+            }),
+        )
+        .route(
+            "/store-catalog.json.sig",
+            get(move || async move {
+                let st = s2.lock().unwrap().clone();
+                if let Some(c) = st.2 {
+                    Response::builder().status(c).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(st.1))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let url = format!("http://127.0.0.1:{port}/store-catalog.json");
+
+    let dir = tempfile::tempdir().unwrap();
+    let overlays = dir.path().join("overlays");
+    std::fs::create_dir_all(overlays.join("designs")).unwrap();
+    let mut alert: Value = serde_json::from_str(ALERT).unwrap();
+    alert["id"] = json!("builtin.sparky-peeks");
+    alert["built_in"] = json!(true);
+    alert["branded"] = json!(true);
+    alert["origin"] = json!({ "type": "built_in" });
+    let mut scene: Value = serde_json::from_str(SCENE).unwrap();
+    scene["id"] = json!("builtin.brb");
+    scene["built_in"] = json!(true);
+    scene["branded"] = json!(true);
+    scene["origin"] = json!({ "type": "built_in" });
+    std::fs::write(
+        overlays.join("designs/catalog.json"),
+        serde_json::to_vec(&json!({
+            "format": "ferrocast-designs",
+            "version": 1,
+            "designs": [alert, scene]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("cache-root");
+
+    let cfg = CloudConfig::new(Some("http://overlays.test"), Some(overlays), None)
+        .with_cache_dir(cache_dir.clone())
+        .with_store_catalog(url, vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()], true);
+    let rt1 = Runtime::new(cfg.clone());
+    // CATALOG_REVOKED (signed by backup key) revokes primary TEST_KEY and persists state.
+    let count = rt1.refresh_builtins().await.unwrap();
+    assert_eq!(count, 2);
+    let saved_state = catalog::load_catalog_state(&catalog::state_path(&cache_dir));
+    assert_eq!(saved_state.revoked_key_hashes, vec![catalog::key_hash(TEST_KEY)]);
+
+    // Simulate a restart where only the persisted revocation remains (floors zeroed, simulating a
+    // subsequent backup-signed catalog omitting `revoked_key_hashes`): primary TEST_KEY is still blocked.
+    catalog::write_catalog_state(
+        &catalog::state_path(&cache_dir),
+        &catalog::CatalogState {
+            floor_signed_at: 0,
+            floor_generated_at: 0,
+            revoked_key_hashes: saved_state.revoked_key_hashes.clone(),
+        },
+    )
+    .unwrap();
+    *state.lock().unwrap() = (CATALOG_V2.to_vec(), CATALOG_V2_SIG.to_string(), None);
+    let rt2 = Runtime::new(cfg);
+    assert!(rt2.refresh_builtins().await.is_err());
+
+    // Verified cache with zero core items still filters pulled legacy IDs cleanly while keeping Sparky peeks.
+    let pulled: std::collections::HashSet<String> = ["builtin.brb".into(), "builtin.sparky-peeks".into()].into();
+    let merged = rt2.merge_default_alert(Vec::new(), &pulled);
+    assert_eq!(merged.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+    // Also exercise Runtime::builtins() reading CATALOG_REVOKED (0 core items) from disk cache.
+    *state.lock().unwrap() = (CATALOG_REVOKED.to_vec(), CATALOG_REVOKED_SIG.to_string(), None);
+    let rt3 = Runtime::new(CloudConfig {
+        cache_dir: Some(cache_dir),
+        store_keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+        store_local: true,
+        ..rt2.cfg.clone()
+    });
+    assert!(rt3.builtins().iter().any(|d| d.id == "builtin.sparky-peeks"));
+}

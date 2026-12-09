@@ -16,6 +16,7 @@
 mod admin;
 mod bot;
 pub(crate) mod bus;
+pub(crate) mod catalog;
 pub(crate) mod community;
 #[cfg(test)]
 mod community_tests;
@@ -48,7 +49,7 @@ use std::sync::{Arc, RwLock};
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ferrocast_core::design::Design;
+use ferrocast_core::design::{DEFAULT_ALERT, Design, STORE_CATALOG_URL, baked_catalog_keys};
 use hmac::{Hmac, Mac};
 use rsa::sha2::Sha256;
 use serde_json::Value;
@@ -77,7 +78,7 @@ pub const SLEEP_AFTER_MS: i64 = 30 * 86_400_000;
 pub const HISTORY_MS: i64 = 30 * 86_400_000;
 
 /// Cloud mode's settings (`CloudConfig::from_env()` in production).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CloudConfig {
     /// `RELAY_OVERLAY_URL`'s origin; `None`: overlays are on the API host (`RELAY_PUBLIC_URL`).
     pub overlay_origin: Option<String>,
@@ -89,6 +90,30 @@ pub struct CloudConfig {
     pub max_active: usize,
     /// Overlay sockets open relay-wide (`CLOUD_MAX_SOCKETS`).
     pub max_sockets: usize,
+    /// Signed Store catalog URL (`STORE_CATALOG_URL` by default).
+    pub store_catalog_url: String,
+    /// Trusted minisign public keys for verifying the Store catalog.
+    pub store_keys: Vec<String>,
+    /// Allow plain loopback `http://127.0.0.1` catalog URLs (tests only).
+    pub store_local: bool,
+    /// Writable directory for `cache/store-catalog.signed` (usually `RELAY_DATA`'s parent).
+    pub cache_dir: Option<PathBuf>,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            overlay_origin: None,
+            overlays_dir: None,
+            key: None,
+            max_active: DEFAULT_MAX_ACTIVE,
+            max_sockets: DEFAULT_MAX_SOCKETS,
+            store_catalog_url: STORE_CATALOG_URL.into(),
+            store_keys: baked_catalog_keys(),
+            store_local: false,
+            cache_dir: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for CloudConfig {
@@ -99,6 +124,10 @@ impl std::fmt::Debug for CloudConfig {
             .field("key", &self.key.map(|_| "<redacted>"))
             .field("max_active", &self.max_active)
             .field("max_sockets", &self.max_sockets)
+            .field("store_catalog_url", &self.store_catalog_url)
+            .field("store_keys", &self.store_keys.len())
+            .field("store_local", &self.store_local)
+            .field("cache_dir", &self.cache_dir)
             .finish()
     }
 }
@@ -120,7 +149,23 @@ impl CloudConfig {
             key: secret.filter(|s| s.len() >= 16).map(|s| derive(s, "ferrocast cloud overlay v1")),
             max_active: DEFAULT_MAX_ACTIVE,
             max_sockets: DEFAULT_MAX_SOCKETS,
+            store_catalog_url: STORE_CATALOG_URL.into(),
+            store_keys: baked_catalog_keys(),
+            store_local: false,
+            cache_dir: None,
         }
+    }
+
+    pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.cache_dir = Some(dir);
+        self
+    }
+
+    pub fn with_store_catalog(mut self, url: impl Into<String>, keys: Vec<String>, local: bool) -> Self {
+        self.store_catalog_url = url.into();
+        self.store_keys = keys;
+        self.store_local = local;
+        self
     }
 
     pub fn from_env() -> CloudConfig {
@@ -151,8 +196,11 @@ impl CloudConfig {
 #[derive(Debug, Default)]
 pub(crate) struct Runtime {
     pub(crate) cfg: CloudConfig,
-    /// The built-in design catalogue (read from the overlay build once).
+    /// The built-in design catalogue (signed catalog -> disk cache -> bundled default-alert fallback).
     builtins: RwLock<Option<Arc<Vec<Design>>>>,
+    catalog_state: std::sync::Mutex<catalog::CatalogState>,
+    catalog_state_loaded: std::sync::atomic::AtomicBool,
+    refresh_lock: tokio::sync::Mutex<()>,
     /// The accounts' event buses in memory (docs/CLOUD.md §1).
     pub(crate) buses: bus::Buses,
     /// The ingest queue, started with its worker on first use.
@@ -182,19 +230,175 @@ impl Runtime {
         Runtime { cfg, ..Default::default() }
     }
 
-    /// The built-in designs (`designs/catalog.json` in the overlay build); none without one.
+    fn overlay_fallback_builtins(&self) -> Vec<Design> {
+        self.cfg.overlays_dir.as_deref().map_or_else(Vec::new, docs::load_overlays_builtins)
+    }
+
+    fn merge_default_alert(
+        &self,
+        mut core_designs: Vec<Design>,
+        pulled_ids: &std::collections::HashSet<String>,
+    ) -> Vec<Design> {
+        if core_designs.is_empty() {
+            return self
+                .overlay_fallback_builtins()
+                .into_iter()
+                .filter(|d| d.id == DEFAULT_ALERT || !pulled_ids.contains(&d.id))
+                .collect();
+        }
+        if !core_designs.iter().any(|d| d.id == DEFAULT_ALERT)
+            && let Some(default_alert) = self.overlay_fallback_builtins().into_iter().find(|d| d.id == DEFAULT_ALERT)
+        {
+            core_designs.push(default_alert);
+        }
+        docs::checked_builtins(core_designs)
+    }
+
+    fn merge_catalog_state(
+        st: &mut catalog::CatalogState,
+        signed_at: i64,
+        generated_at: i64,
+        revoked: &[String],
+    ) -> bool {
+        let mut changed = false;
+        if signed_at > st.floor_signed_at {
+            st.floor_signed_at = signed_at;
+            changed = true;
+        }
+        if generated_at > st.floor_generated_at {
+            st.floor_generated_at = generated_at;
+            changed = true;
+        }
+        for h in revoked {
+            let lower = h.to_ascii_lowercase();
+            if !st.revoked_key_hashes.contains(&lower) {
+                st.revoked_key_hashes.push(lower);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn ensure_catalog_state_loaded_sync(&self) {
+        if self.catalog_state_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(dir) = self.cfg.cache_dir.as_deref() {
+            let loaded = catalog::load_catalog_state(&catalog::state_path(dir));
+            let mut st = self.catalog_state.lock().unwrap_or_else(|p| p.into_inner());
+            Self::merge_catalog_state(
+                &mut st,
+                loaded.floor_signed_at,
+                loaded.floor_generated_at,
+                &loaded.revoked_key_hashes,
+            );
+        }
+        self.catalog_state_loaded.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    async fn ensure_catalog_state_loaded(&self) {
+        if self.catalog_state_loaded.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(dir) = self.cfg.cache_dir.clone() {
+            let loaded = tokio::task::spawn_blocking(move || catalog::load_catalog_state(&catalog::state_path(&dir)))
+                .await
+                .unwrap_or_default();
+            let mut st = self.catalog_state.lock().unwrap_or_else(|p| p.into_inner());
+            Self::merge_catalog_state(
+                &mut st,
+                loaded.floor_signed_at,
+                loaded.floor_generated_at,
+                &loaded.revoked_key_hashes,
+            );
+        }
+        self.catalog_state_loaded.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The built-in designs: re-verified disk cache first if populated, otherwise the overlay
+    /// build's `designs/default-alert.json` (or `designs/catalog.json` during transition). Updated
+    /// asynchronously from the signed Store catalog by [`Runtime::refresh_builtins`].
     pub(crate) fn builtins(&self) -> Arc<Vec<Design>> {
         if let Some(b) = self.builtins.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
             return b.clone();
         }
-        let list = self
-            .cfg
-            .overlays_dir
-            .as_ref()
-            .map_or_else(Vec::new, |d| docs::load_catalog(&d.join("designs/catalog.json")));
+        self.ensure_catalog_state_loaded_sync();
+        let cached = self.cfg.cache_dir.as_deref().and_then(|dir| {
+            let path = catalog::disk_cache_path(dir);
+            let (v, persist) = {
+                let mut st = self.catalog_state.lock().unwrap_or_else(|p| p.into_inner());
+                let v =
+                    catalog::read_and_verify_disk_cache(&path, &self.cfg.store_catalog_url, &self.cfg.store_keys, &st)?;
+                let changed = Self::merge_catalog_state(&mut st, v.signed_at, v.generated_at, &v.revoked_key_hashes);
+                (v, changed.then(|| st.clone()))
+            };
+            if let Some(snapshot) = persist
+                && let Err(e) = catalog::write_catalog_state(&catalog::state_path(dir), &snapshot)
+            {
+                tracing::warn!(error = %e, "couldn't write relay Store catalog state");
+            }
+            Some((v.core_designs, v.pulled_ids))
+        });
+        let list = match cached {
+            Some((core, pulled_ids)) => self.merge_default_alert(core, &pulled_ids),
+            None => self.overlay_fallback_builtins(),
+        };
         let list = Arc::new(list);
         *self.builtins.write().unwrap_or_else(|p| p.into_inner()) = Some(list.clone());
         list
+    }
+
+    /// Fetches, verifies, and applies `core` built-in designs from the signed Store catalog.
+    /// Failures leave existing cached or fallback built-ins untouched.
+    pub async fn refresh_builtins(&self) -> Result<usize, String> {
+        let _turn = self.refresh_lock.lock().await;
+        self.ensure_catalog_state_loaded().await;
+        let (verified, raw_bytes, sig, fetched_at) = catalog::fetch_signed_catalog(
+            &self.cfg.store_catalog_url,
+            &self.cfg.store_keys,
+            self.cfg.store_local,
+            &self.catalog_state,
+        )
+        .await?;
+        let persist_state = {
+            let mut st = self.catalog_state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.revoked_key_hashes.iter().any(|h| h.eq_ignore_ascii_case(&verified.signer_hash)) {
+                return Err("catalog signed by a revoked key".into());
+            }
+            if verified.signed_at < st.floor_signed_at || verified.generated_at < st.floor_generated_at {
+                return Err("catalog rollback refused".into());
+            }
+            let changed = Self::merge_catalog_state(
+                &mut st,
+                verified.signed_at,
+                verified.generated_at,
+                &verified.revoked_key_hashes,
+            );
+            changed.then(|| st.clone())
+        };
+        if let Some(dir) = self.cfg.cache_dir.clone() {
+            let url = self.cfg.store_catalog_url.clone();
+            let cache_io = tokio::task::spawn_blocking(move || {
+                if let Some(snapshot) = persist_state
+                    && let Err(e) = catalog::write_catalog_state(&catalog::state_path(&dir), &snapshot)
+                {
+                    tracing::warn!(error = %e, "couldn't write relay Store catalog state");
+                }
+                if let Err(e) =
+                    catalog::write_disk_cache(&catalog::disk_cache_path(&dir), &url, fetched_at, &sig, &raw_bytes)
+                {
+                    tracing::warn!(error = %e, "couldn't write relay Store catalog disk cache");
+                }
+            })
+            .await;
+            if let Err(e) = cache_io {
+                tracing::warn!(error = %e, "relay Store catalog persistence task failed");
+            }
+        }
+        let next = self.merge_default_alert(verified.core_designs, &verified.pulled_ids);
+        let count = next.len();
+        *self.builtins.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(next));
+        Ok(count)
     }
 
     /// Tests: a catalogue without a build folder.
@@ -530,6 +734,16 @@ pub(crate) fn docs_changed(st: &AppState, account: &str) {
 }
 
 // ── The hourly sweep ─────────────────────────────────────────────────────────────────
+
+/// Loads cached or bundled built-ins into memory without touching the network.
+pub fn init_catalog(st: &AppState) {
+    let _ = st.cloud.builtins();
+}
+
+/// Refreshes cloud mode's built-in designs from the signed Store catalog.
+pub async fn refresh_catalog(st: &AppState) -> Result<usize, String> {
+    st.cloud.refresh_builtins().await
+}
 
 /// Once an hour: connect hand-overs that were never finished (their sign-ins revoked), old
 /// tombstones, and channels whose subscriptions failed (tried again).

@@ -2457,6 +2457,7 @@ dependencies = [
  "hmac 0.12.1",
  "idna",
  "image",
+ "minisign-verify",
  "psl",
  "rand_core 0.6.4",
  "reqwest",
