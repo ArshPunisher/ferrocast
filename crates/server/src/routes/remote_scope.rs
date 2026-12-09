@@ -477,9 +477,9 @@ pub const CHAT_ALLOWED: &[Rule] = &[
     ("PUT", "/modules"),
 ];
 
-/// Alerts, goals and the overlays they show on. Custom alert HTML and fields stay on the PC
-/// (the handler refuses them for a key), putting an overlay into OBS needs `studio_control`,
-/// and media is read, never deleted.
+/// Alerts, goals and the overlays they show on. Custom alert HTML/fields and widget custom
+/// code stay on the PC (the handlers refuse them for a key), putting an overlay into OBS needs
+/// `studio_control`, and media is read, never deleted.
 pub const ALERTS_ALLOWED: &[Rule] = &[
     ("GET", "/live"),
     ("GET", "/overlays"),

@@ -583,6 +583,232 @@ async fn an_alerts_key_cannot_add_or_change_custom_alert_code() {
     assert_eq!(rig.call(reqwest::Method::POST, "/alert-rules", &tok, Some(create)).await, StatusCode::FORBIDDEN);
 }
 
+/// Custom widget code (`config.custom`) stays on the PC only, for an alerts API key as for a phone.
+#[tokio::test]
+async fn an_alerts_key_cannot_add_or_change_widget_custom_code() {
+    use ferrocast_core::design::{
+        Design, DesignContent, MotionTag, Origin, OriginKind, Scene, StyleTag, Tags, ThemeContent, WidgetContent,
+    };
+    use ferrocast_core::overlay::{Overlay, Preset, Widget, WidgetKind};
+
+    let rig = Rig::start().await;
+    let (_, tok) = rig.create_key("alerts", &[ApiKeyScope::Alerts]).await;
+
+    let call_json = |method: reqwest::Method, path: String, body: Value| {
+        let client = rig.client.clone();
+        let url = rig.url(&path);
+        let tok = tok.clone();
+        async move {
+            let res = client.request(method, url).bearer_auth(&tok).json(&body).send().await.unwrap();
+            let s = res.status();
+            let v: Value = res.json().await.unwrap_or(Value::Null);
+            (s, v)
+        }
+    };
+
+    let sample_custom = json!({
+        "enabled": true,
+        "html": "<div>{title}</div>",
+        "css": ".w { color: #eef0f4; }",
+        "fields": [{ "key": "accent", "label": "Accent", "type": "color", "default": "#33d4ff" }],
+        "field_values": { "accent": "#ffa424" }
+    });
+
+    // PC sets up an overlay with one custom widget and one plain widget.
+    let created = rig.engine.create_overlay("Main", Preset::Blank).await.unwrap();
+    let custom_w = Widget::new(
+        "goal-custom",
+        WidgetKind::Goal,
+        (40, 40, 400, 120),
+        json!({ "goal_id": "", "theme": "molten", "custom": sample_custom }),
+    );
+    let plain_w = Widget::new("chat-plain", WidgetKind::Chat, (40, 500, 400, 300), json!({ "theme": "daylight" }));
+    let ov = rig.engine.overlay(&created.id).await.unwrap();
+    rig.engine.update_overlay(Overlay { widgets: vec![custom_w.clone(), plain_w.clone()], ..ov }).await.unwrap();
+
+    // Round-tripping unchanged custom while editing other widget fields succeeds.
+    let ov_json: Value = rig
+        .client
+        .get(rig.url(&format!("/overlays/{}", created.id)))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut ok_edit = json!({
+        "name": "Key Renamed",
+        "width": 1920,
+        "height": 1080,
+        "widgets": ov_json["widgets"].clone(),
+    });
+    ok_edit["widgets"][0]["x"] = json!(120);
+    ok_edit["widgets"][1]["config"]["theme"] = json!("arcade");
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/overlays/{}", created.id), ok_edit.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Adding or changing `config.custom` on an overlay widget is refused (403).
+    for (label, mut bad) in [
+        ("add_to_plain", {
+            let mut b = ok_edit.clone();
+            b["widgets"][1]["config"]["custom"] = json!({ "enabled": true, "html": "<p>x</p>" });
+            b
+        }),
+        ("edit_html", {
+            let mut b = ok_edit.clone();
+            b["widgets"][0]["config"]["custom"]["html"] = json!("<p>edited</p>");
+            b
+        }),
+        ("edit_css", {
+            let mut b = ok_edit.clone();
+            b["widgets"][0]["config"]["custom"]["css"] = json!(".w { color: #000; }");
+            b
+        }),
+        ("strip_custom", {
+            let mut b = ok_edit.clone();
+            b["widgets"][0]["config"].as_object_mut().unwrap().remove("custom");
+            b
+        }),
+    ] {
+        let (s, v) =
+            call_json(reqwest::Method::PUT, format!("/overlays/{}", created.id), std::mem::take(&mut bad)).await;
+        assert_eq!(
+            (s, v["error"]["message"].as_str()),
+            (StatusCode::FORBIDDEN, Some("Custom widget code can only be added or changed on the PC itself.")),
+            "{label}: {v}"
+        );
+    }
+
+    // Designs (scene, theme, widget): POST with custom is refused, PUT round-trip succeeds, PUT change refused.
+    let base_design = |content: DesignContent| Design {
+        schema: 1,
+        id: String::new(),
+        name: "API Design".into(),
+        description: String::new(),
+        tags: Tags { style: StyleTag::Minimal, motion: MotionTag::Still },
+        pro: false,
+        built_in: false,
+        branded: false,
+        origin: Origin { kind: OriginKind::Scratch, from: None, source: None },
+        content,
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let scene_design = base_design(DesignContent::Scene(Scene {
+        key: "in_game".into(),
+        name: "In game".into(),
+        width: 1920,
+        height: 1080,
+        background: None,
+        layers: vec![custom_w.clone(), plain_w.clone()],
+    }));
+    let theme_design = base_design(DesignContent::Theme(ThemeContent {
+        scenes: vec![Scene {
+            key: "in_game".into(),
+            name: "In game".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![custom_w.clone(), plain_w.clone()],
+        }],
+        alert_design: None,
+    }));
+    let widget_design = base_design(DesignContent::Widget(WidgetContent {
+        widget: WidgetKind::Goal,
+        w: 400,
+        h: 120,
+        config: json!({ "goal_id": "", "custom": sample_custom }),
+        style: json!({}),
+    }));
+
+    for (label, d) in [("scene", &scene_design), ("theme", &theme_design), ("widget", &widget_design)] {
+        let (s, v) = call_json(reqwest::Method::POST, "/designs".into(), json!(d)).await;
+        assert_eq!(
+            (s, v["error"]["message"].as_str()),
+            (StatusCode::FORBIDDEN, Some("Custom widget code can only be added or changed on the PC itself.")),
+            "POST /designs ({label}): {v}"
+        );
+    }
+
+    let saved_scene = rig.engine.create_design(scene_design).await.unwrap();
+    let saved_theme = rig.engine.create_design(theme_design).await.unwrap();
+    let saved_widget = rig.engine.create_design(widget_design).await.unwrap();
+
+    let mut scene_ok = json!(saved_scene);
+    scene_ok["name"] = json!("Scene Key Edit");
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_scene.id), scene_ok.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut scene_bad = scene_ok;
+    scene_bad["content"]["layers"][0]["config"]["custom"]["html"] = json!("<p>hijack</p>");
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_scene.id), scene_bad).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    let mut theme_ok = json!(saved_theme);
+    theme_ok["name"] = json!("Theme Key Edit");
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_theme.id), theme_ok.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut theme_bad = theme_ok;
+    theme_bad["content"]["scenes"][0]["layers"][1]["config"]["custom"] = json!({ "enabled": true });
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_theme.id), theme_bad).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    let mut widget_ok = json!(saved_widget);
+    widget_ok["name"] = json!("Widget Key Edit");
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_widget.id), widget_ok.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut widget_bad = widget_ok;
+    widget_bad["content"]["config"]["custom"]["enabled"] = json!(false);
+    let (s, v) = call_json(reqwest::Method::PUT, format!("/designs/{}", saved_widget.id), widget_bad).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // Desktop PC session token is still allowed to create and edit custom widget code via HTTP.
+    let pc_scene = rig
+        .client
+        .post(rig.url("/designs"))
+        .bearer_auth(&rig.session_token)
+        .json(&json!(Design {
+            schema: 1,
+            id: String::new(),
+            name: "PC Scene".into(),
+            description: String::new(),
+            tags: Tags { style: StyleTag::Minimal, motion: MotionTag::Still },
+            pro: false,
+            built_in: false,
+            branded: false,
+            origin: Origin { kind: OriginKind::Scratch, from: None, source: None },
+            content: DesignContent::Scene(Scene {
+                key: "brb".into(),
+                name: "BRB".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![custom_w],
+            }),
+            created_at: 0,
+            updated_at: 0,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pc_scene.status(), StatusCode::CREATED);
+
+    let mut pc_ov = ok_edit;
+    pc_ov["widgets"][0]["config"]["custom"]["html"] = json!("<div>PC Updated</div>");
+    let pc_put = rig
+        .client
+        .put(rig.url(&format!("/overlays/{}", created.id)))
+        .bearer_auth(&rig.session_token)
+        .json(&pc_ov)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pc_put.status(), StatusCode::OK);
+
+    rig.engine.shutdown();
+}
+
 /// Revoking a key closes the sockets it has open at once, and an expired one is closed when it
 /// expires: a key that is off must not keep receiving the stream.
 #[tokio::test]

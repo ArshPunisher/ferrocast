@@ -390,6 +390,253 @@ async fn a_phone_cannot_add_or_change_custom_alert_code() {
     assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
 }
 
+fn sample_widget_custom(html: &str) -> Value {
+    json!({
+        "enabled": true,
+        "html": html,
+        "css": ".w { color: #eef0f4; }",
+        "fields": [{ "key": "accent", "label": "Accent", "type": "color", "default": "#33d4ff" }],
+        "field_values": { "accent": "#ffa424" }
+    })
+}
+
+/// Custom widget code (`config.custom`) stays on the PC only, like custom alert code: a paired
+/// phone may edit other fields on an overlay or design, but cannot create or change `config.custom`.
+#[tokio::test]
+async fn a_phone_cannot_add_or_change_widget_custom_code() {
+    use ferrocast_core::design::{
+        Design, DesignContent, MotionTag, Origin, OriginKind, Scene, StyleTag, Tags, ThemeContent, WidgetContent,
+    };
+    use ferrocast_core::overlay::{Overlay, Preset, Widget, WidgetKind};
+
+    let (h, _dir) = handler().await;
+    let engine = h.engine_for_tests();
+
+    // PC sets up an overlay with one custom widget and one plain widget.
+    let created = engine.create_overlay("Main", Preset::Blank).await.unwrap();
+    let custom_w = Widget::new(
+        "goal-custom",
+        WidgetKind::Goal,
+        (40, 40, 400, 120),
+        json!({ "goal_id": "", "theme": "molten", "custom": sample_widget_custom("<div>{title}</div>") }),
+    );
+    let plain_w = Widget::new("chat-plain", WidgetKind::Chat, (40, 500, 400, 300), json!({ "theme": "daylight" }));
+    let ov = engine.overlay(&created.id).await.unwrap();
+    engine.update_overlay(Overlay { widgets: vec![custom_w.clone(), plain_w.clone()], ..ov }).await.unwrap();
+
+    // Round-tripping unchanged `custom` while editing other fields passes.
+    let (s, ov_json) = ask(&h, "owner", "GET", &format!("/api/v1/overlays/{}", created.id), "").await;
+    assert_eq!(s, 200, "{ov_json}");
+    let mut ok_edit = json!({
+        "name": "Renamed",
+        "width": 1920,
+        "height": 1080,
+        "widgets": ov_json["widgets"].clone(),
+    });
+    ok_edit["widgets"][0]["x"] = json!(100);
+    ok_edit["widgets"][0]["config"]["theme"] = json!("arcade");
+    ok_edit["widgets"][1]["config"]["custom"] = json!(null);
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/overlays/{}", created.id), &ok_edit.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["name"], "Renamed");
+
+    // Creating or changing `config.custom` on an overlay widget is refused (403 not_allowed_for_role).
+    for (label, mutator) in [
+        (
+            "enable_on_plain",
+            Box::new(|w: &mut Value| w["widgets"][1]["config"]["custom"] = json!({ "enabled": true }))
+                as Box<dyn FnOnce(&mut Value)>,
+        ),
+        (
+            "disabled_with_html",
+            Box::new(|w: &mut Value| {
+                w["widgets"][1]["config"]["custom"] = json!({ "enabled": false, "html": "<p>x</p>" })
+            }),
+        ),
+        ("change_html", Box::new(|w: &mut Value| w["widgets"][0]["config"]["custom"]["html"] = json!("<p>new</p>"))),
+        (
+            "change_css",
+            Box::new(|w: &mut Value| w["widgets"][0]["config"]["custom"]["css"] = json!(".w { color: #fff; }")),
+        ),
+        ("change_enabled", Box::new(|w: &mut Value| w["widgets"][0]["config"]["custom"]["enabled"] = json!(false))),
+        ("change_fields", Box::new(|w: &mut Value| w["widgets"][0]["config"]["custom"]["fields"] = json!([]))),
+        (
+            "change_field_values",
+            Box::new(|w: &mut Value| {
+                w["widgets"][0]["config"]["custom"]["field_values"] = json!({ "accent": "#ffffff" })
+            }),
+        ),
+        (
+            "strip_custom",
+            Box::new(|w: &mut Value| {
+                w["widgets"][0]["config"].as_object_mut().unwrap().remove("custom");
+            }),
+        ),
+        ("null_custom", Box::new(|w: &mut Value| w["widgets"][0]["config"]["custom"] = json!(null))),
+        ("change_kind", Box::new(|w: &mut Value| w["widgets"][0]["kind"] = json!("alerts"))),
+        (
+            "new_widget_with_custom",
+            Box::new(|w: &mut Value| {
+                w["widgets"].as_array_mut().unwrap().push(json!({
+                    "id": "added", "kind": "label", "x": 10, "y": 10, "w": 200, "h": 60,
+                    "config": { "source": "latest_follower", "custom": sample_widget_custom("<span>{value}</span>") }
+                }));
+            }),
+        ),
+    ] {
+        let mut bad = ok_edit.clone();
+        mutator(&mut bad);
+        let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/overlays/{}", created.id), &bad.to_string()).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str(), v["error"]["message"].as_str()),
+            (
+                403,
+                Some("not_allowed_for_role"),
+                Some("Custom widget code can only be added or changed on the PC itself.")
+            ),
+            "{label}: {v}"
+        );
+    }
+
+    // Scene, theme, and widget designs carry widget config too: POST with custom is refused.
+    let base_design = |content: DesignContent| Design {
+        schema: 1,
+        id: String::new(),
+        name: "Custom Design".into(),
+        description: String::new(),
+        tags: Tags { style: StyleTag::Minimal, motion: MotionTag::Still },
+        pro: false,
+        built_in: false,
+        branded: false,
+        origin: Origin { kind: OriginKind::Scratch, from: None, source: None },
+        content,
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let scene_design = base_design(DesignContent::Scene(Scene {
+        key: "in_game".into(),
+        name: "In game".into(),
+        width: 1920,
+        height: 1080,
+        background: None,
+        layers: vec![custom_w.clone(), plain_w.clone()],
+    }));
+    let theme_design = base_design(DesignContent::Theme(ThemeContent {
+        scenes: vec![Scene {
+            key: "in_game".into(),
+            name: "In game".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![custom_w.clone(), plain_w.clone()],
+        }],
+        alert_design: None,
+    }));
+    let widget_design = base_design(DesignContent::Widget(WidgetContent {
+        widget: WidgetKind::Goal,
+        w: 400,
+        h: 120,
+        config: json!({ "goal_id": "", "custom": sample_widget_custom("<div>{title}</div>") }),
+        style: json!({}),
+    }));
+
+    for (label, d) in [("scene", &scene_design), ("theme", &theme_design), ("widget", &widget_design)] {
+        let (s, v) = ask(&h, "owner", "POST", "/api/v1/designs", &json!(d).to_string()).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str(), v["error"]["message"].as_str()),
+            (
+                403,
+                Some("not_allowed_for_role"),
+                Some("Custom widget code can only be added or changed on the PC itself.")
+            ),
+            "POST /designs ({label}): {v}"
+        );
+    }
+
+    // PC creates those designs; phone may round-trip `custom` unchanged on PUT, not modify it.
+    let saved_scene = engine.create_design(scene_design).await.unwrap();
+    let saved_theme = engine.create_design(theme_design).await.unwrap();
+    let saved_widget = engine.create_design(widget_design).await.unwrap();
+
+    let mut scene_ok = json!(saved_scene);
+    scene_ok["name"] = json!("Scene Renamed");
+    scene_ok["content"]["layers"][0]["x"] = json!(80);
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_scene.id), &scene_ok.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+
+    let mut scene_bad = scene_ok.clone();
+    scene_bad["content"]["layers"][0]["config"]["custom"]["html"] = json!("<p>hijack</p>");
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_scene.id), &scene_bad.to_string()).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    let mut theme_ok = json!(saved_theme);
+    theme_ok["name"] = json!("Theme Renamed");
+    theme_ok["content"]["scenes"][0]["layers"][1]["x"] = json!(90);
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_theme.id), &theme_ok.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+
+    let mut theme_bad = theme_ok.clone();
+    theme_bad["content"]["scenes"][0]["layers"][1]["config"]["custom"] = json!({ "css": ".a { color: #fff; }" });
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_theme.id), &theme_bad.to_string()).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    let mut widget_ok = json!(saved_widget);
+    widget_ok["name"] = json!("Widget Renamed");
+    widget_ok["content"]["style"]["accent"] = json!("#ff00aa");
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_widget.id), &widget_ok.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+
+    let mut widget_bad = widget_ok.clone();
+    widget_bad["content"]["config"]["custom"]["css"] = json!(".x { color: #000; }");
+    let (s, v) =
+        ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_widget.id), &widget_bad.to_string()).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    // Duplicate widget id in PUT /overlays/{id} or adding a new scene with custom in a theme cannot bypass.
+    let mut dup_bad = ok_edit.clone();
+    dup_bad["widgets"].as_array_mut().unwrap().push(json!({
+        "id": "goal-custom",
+        "kind": "goal",
+        "x": 40,
+        "y": 40,
+        "w": 400,
+        "h": 120,
+        "config": { "goal_id": "", "custom": sample_widget_custom("<div>{title}</div>") }
+    }));
+    dup_bad["widgets"].as_array_mut().unwrap().last_mut().unwrap()["config"]["custom"]["html"] = json!("<p>dup</p>");
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/overlays/{}", created.id), &dup_bad.to_string()).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    let mut theme_new_scene = theme_ok.clone();
+    theme_new_scene["content"]["scenes"].as_array_mut().unwrap().push(json!({
+        "key": "brb",
+        "name": "BRB",
+        "width": 1920,
+        "height": 1080,
+        "background": null,
+        "layers": [custom_w]
+    }));
+    let (s, v) =
+        ask(&h, "owner", "PUT", &format!("/api/v1/designs/{}", saved_theme.id), &theme_new_scene.to_string()).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    // Adding a plain widget and removing an existing widget from an overlay still works from a phone.
+    let mut plain_add = ok_edit.clone();
+    plain_add["widgets"].as_array_mut().unwrap().remove(0);
+    plain_add["widgets"].as_array_mut().unwrap().push(json!({
+        "id": "viewers-plain",
+        "kind": "viewers",
+        "x": 20,
+        "y": 20,
+        "w": 240,
+        "h": 80,
+        "config": { "platforms": ["twitch"], "theme": "molten" }
+    }));
+    let (s, v) = ask(&h, "owner", "PUT", &format!("/api/v1/overlays/{}", created.id), &plain_add.to_string()).await;
+    assert_eq!(s, 200, "{v}");
+}
+
 #[tokio::test]
 async fn the_pc_refuses_what_a_role_may_not_do_even_if_the_relay_let_it_through() {
     let (h, _dir) = handler().await;
