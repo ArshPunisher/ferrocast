@@ -175,6 +175,18 @@ impl RemoteHandler for Handler {
                 .hint("Everything else about an alert works from here."),
             );
         }
+        // Widget custom code (config.custom) is PC-only too, across overlays and designs.
+        if method == Method::PUT
+            && let Some(id) = overlay_id_target(rel)
+            && overlay_custom_code_change(&self.engine, id, &r.body).await
+        {
+            return error_response(not_allowed_widget_custom("Everything else about an overlay works from here."));
+        }
+        if let Some(id) = design_custom_target(&method, rel)
+            && design_custom_code_change(&self.engine, id, &r.body).await
+        {
+            return error_response(not_allowed_widget_custom("Everything else about a design works from here."));
+        }
         let mut builder =
             Request::builder().method(method.clone()).uri(r.path.as_str()).header(header::HOST, self.host.clone());
         let media = method == Method::GET && rel.starts_with("/media/");
@@ -252,6 +264,192 @@ pub(crate) fn rule_custom_changed(engine: &Engine, id: Option<&str>, new: &Value
         .unwrap_or_default();
     let none = json!([false, "", []]);
     custom_parts(new).into_iter().any(|(id, part)| part != *stored.get(&id).unwrap_or(&none))
+}
+
+pub(crate) const WIDGET_CUSTOM_PC_ONLY: &str = "Custom widget code can only be added or changed on the PC itself.";
+
+pub(crate) fn not_allowed_widget_custom(hint: &str) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "not_allowed_for_role", WIDGET_CUSTOM_PC_ONLY).hint(hint)
+}
+
+pub(crate) fn forbidden_widget_custom(hint: &str) -> ApiError {
+    ApiError::forbidden(WIDGET_CUSTOM_PC_ONLY).hint(hint)
+}
+
+pub(crate) fn widget_custom_error(is_remote: bool, remote_hint: &str, key_hint: &str) -> ApiError {
+    if is_remote { not_allowed_widget_custom(remote_hint) } else { forbidden_widget_custom(key_hint) }
+}
+
+fn overlay_id_target(rel: &str) -> Option<&str> {
+    rel.strip_prefix("/overlays/").filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn design_custom_target<'a>(method: &Method, rel: &'a str) -> Option<Option<&'a str>> {
+    if *method == Method::POST && rel == "/designs" {
+        Some(None)
+    } else if *method == Method::PUT {
+        rel.strip_prefix("/designs/")
+            .filter(|id| !id.is_empty() && !id.contains('/') && *id != "active-alert")
+            .map(Some)
+    } else {
+        None
+    }
+}
+
+fn custom_in_config(config: &Value) -> Option<&Value> {
+    config.get("custom").filter(|v| !v.is_null())
+}
+
+fn widget_kind_str(kind: ferrocast_core::overlay::WidgetKind) -> &'static str {
+    use ferrocast_core::overlay::WidgetKind as K;
+    match kind {
+        K::Alerts => "alerts",
+        K::Chat => "chat",
+        K::Events => "events",
+        K::Goal => "goal",
+        K::Label => "label",
+        K::Viewers => "viewers",
+        K::Poll => "poll",
+        K::Giveaway => "giveaway",
+        K::EndCredits => "end_credits",
+        K::EmoteWall => "emote_wall",
+        K::ChatHighlight => "chat_highlight",
+        K::Counter => "counter",
+        K::Layer => "layer",
+    }
+}
+
+fn widgets_entries_custom_changed<'a>(
+    stored: &[ferrocast_core::overlay::Widget],
+    new: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a Value>)>,
+) -> bool {
+    let stored: std::collections::HashMap<&str, (&str, Option<&Value>)> =
+        stored.iter().map(|w| (w.id.as_str(), (widget_kind_str(w.kind), custom_in_config(&w.config)))).collect();
+    new.into_iter().any(|(id, kind, custom)| {
+        let Some(&(old_kind, old_custom)) = stored.get(id) else {
+            return custom.is_some();
+        };
+        custom != old_custom || (custom.is_some() && kind != Some(old_kind))
+    })
+}
+
+fn widget_json_custom_changed(stored: &[ferrocast_core::overlay::Widget], new_widgets: &[Value]) -> bool {
+    widgets_entries_custom_changed(
+        stored,
+        new_widgets.iter().map(|w| {
+            let id = w.get("id").and_then(Value::as_str).unwrap_or_default();
+            let kind = w.get("kind").and_then(Value::as_str);
+            let custom = w.get("config").and_then(custom_in_config);
+            (id, kind, custom)
+        }),
+    )
+}
+
+/// Whether `new` widgets add, change, or strip `config.custom` compared to `stored`.
+pub(crate) fn widgets_custom_changed(
+    stored: &[ferrocast_core::overlay::Widget],
+    new: &[ferrocast_core::overlay::Widget],
+) -> bool {
+    widgets_entries_custom_changed(
+        stored,
+        new.iter().map(|w| (w.id.as_str(), Some(widget_kind_str(w.kind)), custom_in_config(&w.config))),
+    )
+}
+
+fn stored_widget_design(stored: Option<&ferrocast_core::design::Design>) -> (Option<&'static str>, Option<&Value>) {
+    match stored.map(|d| &d.content) {
+        Some(ferrocast_core::design::DesignContent::Widget(ow)) => {
+            (Some(widget_kind_str(ow.widget)), custom_in_config(&ow.config))
+        }
+        _ => (None, None),
+    }
+}
+
+fn stored_scene_layers(stored: Option<&ferrocast_core::design::Design>) -> &[ferrocast_core::overlay::Widget] {
+    match stored.map(|d| &d.content) {
+        Some(ferrocast_core::design::DesignContent::Scene(os)) => os.layers.as_slice(),
+        _ => &[],
+    }
+}
+
+fn stored_theme_scenes(
+    stored: Option<&ferrocast_core::design::Design>,
+) -> std::collections::HashMap<&str, &[ferrocast_core::overlay::Widget]> {
+    match stored.map(|d| &d.content) {
+        Some(ferrocast_core::design::DesignContent::Theme(ot)) => {
+            ot.scenes.iter().map(|s| (s.key.as_str(), s.layers.as_slice())).collect()
+        }
+        _ => std::collections::HashMap::new(),
+    }
+}
+
+/// Whether `new` design adds, changes, or strips `config.custom` on any widget/layer compared to `stored`.
+pub(crate) fn design_custom_changed(
+    stored: Option<&ferrocast_core::design::Design>,
+    new: &ferrocast_core::design::Design,
+) -> bool {
+    use ferrocast_core::design::DesignContent;
+    match &new.content {
+        DesignContent::Alert(_) => false,
+        DesignContent::Widget(nw) => {
+            let (old_kind, old_custom) = stored_widget_design(stored);
+            let new_custom = custom_in_config(&nw.config);
+            new_custom != old_custom || (new_custom.is_some() && Some(widget_kind_str(nw.widget)) != old_kind)
+        }
+        DesignContent::Scene(ns) => widgets_custom_changed(stored_scene_layers(stored), &ns.layers),
+        DesignContent::Theme(nt) => {
+            let old_scenes = stored_theme_scenes(stored);
+            nt.scenes.iter().any(|ns| {
+                let old_layers = old_scenes.get(ns.key.as_str()).copied().unwrap_or(&[]);
+                widgets_custom_changed(old_layers, &ns.layers)
+            })
+        }
+    }
+}
+
+fn design_json_custom_changed(stored: Option<&ferrocast_core::design::Design>, new: &Value) -> bool {
+    let Some(kind) = new.get("kind").and_then(Value::as_str) else { return false };
+    let Some(content) = new.get("content") else { return false };
+    match kind {
+        "widget" => {
+            let (old_kind, old_custom) = stored_widget_design(stored);
+            let new_kind = content.get("widget").and_then(Value::as_str);
+            let new_custom = content.get("config").and_then(custom_in_config);
+            new_custom != old_custom || (new_custom.is_some() && new_kind != old_kind)
+        }
+        "scene" => {
+            let Some(layers) = content.get("layers").and_then(Value::as_array) else { return false };
+            widget_json_custom_changed(stored_scene_layers(stored), layers)
+        }
+        "theme" => {
+            let Some(scenes) = content.get("scenes").and_then(Value::as_array) else { return false };
+            let old_scenes = stored_theme_scenes(stored);
+            scenes.iter().any(|s| {
+                let key = s.get("key").and_then(Value::as_str).unwrap_or_default();
+                let Some(layers) = s.get("layers").and_then(Value::as_array) else { return false };
+                let old_layers = old_scenes.get(key).copied().unwrap_or(&[]);
+                widget_json_custom_changed(old_layers, layers)
+            })
+        }
+        _ => false,
+    }
+}
+
+async fn overlay_custom_code_change(engine: &Engine, id: &str, body: &[u8]) -> bool {
+    let Ok(new) = serde_json::from_slice::<Value>(body) else { return false };
+    let Some(widgets) = new.get("widgets").and_then(Value::as_array) else { return false };
+    let stored = engine.overlay(id).await.ok();
+    let stored_widgets = stored.as_ref().map(|o| o.widgets.as_slice()).unwrap_or(&[]);
+    widget_json_custom_changed(stored_widgets, widgets)
+}
+
+async fn design_custom_code_change(engine: &Engine, id: Option<&str>, body: &[u8]) -> bool {
+    let Ok(new) = serde_json::from_slice::<Value>(body) else { return false };
+    let stored = match id {
+        Some(id) => engine.design(id).await.ok(),
+        None => None,
+    };
+    design_json_custom_changed(stored.as_ref(), &new)
 }
 
 fn lan_change(engine: &Engine, body: &[u8]) -> bool {

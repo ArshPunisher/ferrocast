@@ -173,10 +173,19 @@ pub struct OverlayEdit {
 
 pub async fn update_overlay(
     State(app): State<AppState>,
+    api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Path(id): Path<String>,
     Body(b): Body<OverlayEdit>,
 ) -> ApiResult<Json<Value>> {
     let current = app.engine.overlay(&id).await?;
+    if (api_key.is_some() || remote.is_some()) && crate::remote::widgets_custom_changed(&current.widgets, &b.widgets) {
+        return Err(crate::remote::widget_custom_error(
+            remote.is_some(),
+            "Everything else about an overlay works from here.",
+            "Everything else about an overlay works with an API key.",
+        ));
+    }
     let edited = Overlay { name: b.name, width: b.width, height: b.height, widgets: b.widgets, ..current };
     Ok(Json(json!(app.engine.update_overlay(edited).await?)))
 }

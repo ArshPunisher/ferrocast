@@ -24,7 +24,7 @@ pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
 /// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
 /// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
-/// `text_lines` on alert looks.
+/// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs.
 pub const MAX_SCHEMA: u32 = 5;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
@@ -1079,9 +1079,10 @@ impl Design {
         }
     }
 
-    /// True if this design sets a non-default `text_width` (`narrow` or `wide`) or `text_lines`
-    /// (`1` or `3`) on an alert look: older engines don't know those fields and would silently
-    /// drop them on save or import, so format 5 makes them say "made by a newer Ferrocast".
+    /// True if this design uses a format-5 feature: a non-default `text_width` or `text_lines` on
+    /// an alert look, or `config.custom` enabled or carrying non-empty `html`/`css` on a scene,
+    /// theme, or widget design. Older engines would drop these, so format 5 makes them say "made
+    /// by a newer Ferrocast".
     pub fn uses_v5_features(&self) -> bool {
         match &self.content {
             DesignContent::Alert(a) => a
@@ -1090,7 +1091,9 @@ impl Design {
                 .chain(a.platform_events.values().flat_map(|m| m.values()))
                 .flat_map(|looks| &looks.variations)
                 .any(|v| !v.look.text_width.is_normal() || v.look.text_lines != DEFAULT_TEXT_LINES),
-            DesignContent::Theme(_) | DesignContent::Scene(_) | DesignContent::Widget(_) => false,
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| s.layers.iter().any(|w| config_uses_custom(&w.config))),
+            DesignContent::Scene(s) => s.layers.iter().any(|w| config_uses_custom(&w.config)),
+            DesignContent::Widget(w) => config_uses_custom(&w.config),
         }
     }
 
@@ -1121,7 +1124,8 @@ impl Design {
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
     /// `3` when 4.1-only fields are used, `4` when a streamer's alert draws a character, or `5`
-    /// when an alert look sets a non-default `text_width` or `text_lines`.
+    /// when an alert look sets a non-default `text_width` or `text_lines`, or a scene, theme, or
+    /// widget design carries active/non-empty `config.custom`.
     pub fn required_schema(&self) -> u32 {
         if self.uses_v5_features() {
             5
@@ -1335,6 +1339,17 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
         w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
             || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
     })
+}
+
+/// True when a widget config carries `config.custom` that is enabled or has non-empty `html`/`css`.
+fn config_uses_custom(config: &serde_json::Value) -> bool {
+    let Some(custom) = config.get("custom").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let enabled = custom.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let has_html = custom.get("html").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_css = custom.get("css").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    enabled || has_html || has_css
 }
 
 /// True when a widget config names a 4.1-only text entrance or a `text_loop`.
@@ -3605,5 +3620,132 @@ pub(crate) mod tests {
             a.platform_events.insert(Platform::Kick, BTreeMap::new());
         }
         assert_eq!(d_plat.required_schema(), 2);
+    }
+
+    #[test]
+    fn scene_and_widget_design_validate_custom_code_with_schema_bump() {
+        let mut scene = alert_design("scene-custom");
+        scene.content = DesignContent::Scene(Scene {
+            key: "in_game".into(),
+            name: "In game".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![Widget::new(
+                "goal-1",
+                WidgetKind::Goal,
+                (40, 40, 400, 100),
+                json!({
+                    "goal_id": "",
+                    "theme": "molten",
+                    "custom": {
+                        "enabled": true,
+                        "html": "<div class=\"goal\">{title}: {current}/{target}</div>",
+                        "css": ".goal { color: #eef0f4; }",
+                        "fields": [{ "key": "bar_color", "label": "Bar", "type": "color", "default": "#33d4ff" }],
+                        "field_values": { "bar_color": "#ffa424" }
+                    }
+                }),
+            )],
+        });
+        assert_eq!(scene.required_schema(), 5);
+        scene.validate().unwrap();
+
+        if let DesignContent::Scene(ref mut s) = scene.content {
+            s.layers[0].config["custom"]["html"] = json!("<script>alert(1)</script>");
+        }
+        assert!(scene.validate().is_err());
+
+        let mut widget = alert_design("widget-custom");
+        widget.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Counter,
+            w: 320,
+            h: 96,
+            config: json!({
+                "preset": "followers",
+                "custom": {
+                    "enabled": true,
+                    "html": "<div>{label}: {count}</div>",
+                    "css": "",
+                    "fields": [],
+                    "field_values": {}
+                }
+            }),
+            style: json!({}),
+        });
+        assert_eq!(widget.required_schema(), 5);
+        widget.validate().unwrap();
+
+        if let DesignContent::Widget(ref mut w) = widget.content {
+            w.config["custom"]["field_values"] = json!({ "undeclared": 1 });
+        }
+        let err = widget.validate().unwrap_err().to_string();
+        assert!(err.starts_with("content.config.custom.field_values:"), "{err}");
+    }
+
+    #[test]
+    fn custom_code_requires_schema_5_across_scene_theme_and_widget_designs() {
+        assert_eq!(MAX_SCHEMA, 5);
+        let mk_scene = |custom: serde_json::Value| {
+            let mut d = alert_design("sc");
+            d.content = DesignContent::Scene(Scene {
+                key: "in_game".into(),
+                name: "In game".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("g", WidgetKind::Goal, (0, 0, 400, 100), json!({ "custom": custom }))],
+            });
+            d
+        };
+        let mk_theme = |custom: serde_json::Value| {
+            let mut d = alert_design("th");
+            d.content = DesignContent::Theme(ThemeContent {
+                scenes: vec![Scene {
+                    key: "in_game".into(),
+                    name: "In game".into(),
+                    width: 1920,
+                    height: 1080,
+                    background: None,
+                    layers: vec![Widget::new(
+                        "l",
+                        WidgetKind::Label,
+                        (0, 0, 300, 80),
+                        json!({ "source": "latest_follower", "custom": custom }),
+                    )],
+                }],
+                alert_design: None,
+            });
+            d
+        };
+        let mk_widget = |custom: serde_json::Value| {
+            let mut d = alert_design("wg");
+            d.content = DesignContent::Widget(WidgetContent {
+                widget: WidgetKind::Goal,
+                w: 400,
+                h: 100,
+                config: json!({ "custom": custom }),
+                style: json!({}),
+            });
+            d
+        };
+
+        for custom in [
+            json!({ "enabled": true }),
+            json!({ "enabled": false, "html": "<p>{title}</p>" }),
+            json!({ "enabled": false, "css": ".w{color:#fff}" }),
+        ] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert_eq!(d.required_schema(), 5, "custom={custom}");
+                let u = d.into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+                assert_eq!(u.schema, 5);
+            }
+        }
+
+        for custom in [json!(null), json!({}), json!({ "enabled": false, "html": "", "css": "" })] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert!(d.required_schema() <= 4, "custom={custom} got {}", d.required_schema());
+            }
+        }
     }
 }

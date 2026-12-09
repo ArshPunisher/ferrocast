@@ -4,15 +4,23 @@
 //! variations ("10+ months gets the gold one"). Selection is a pure function of the rules
 //! and the event so the editor can preview it and tests can pin it down.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::design::{Anim, AnimIn, AnimOut, TextAnim, TextLoop};
 use crate::event::{Event, EventKind, Platform};
-use crate::layer::{check_css, is_color};
-use crate::template::{KNOWN_VARS, Template, TemplateError, Vars, event_vars, with_plurals};
+pub use crate::layer::{
+    ALLOWED_ASSET_HOSTS, CustomField, CustomFieldKind, CustomRender as CustomAlertRender, MAX_CUSTOM_FIELDS,
+    MAX_CUSTOM_HTML, MAX_CUSTOM_HTML_BYTES, MAX_CUSTOM_VAR_CHARS, MAX_FIELD_KEY_LEN, MAX_FIELD_LABEL_LEN,
+    MAX_FIELD_TEXT_LEN, MAX_SELECT_OPTIONS,
+};
+use crate::layer::{
+    CustomCodeError, cap_custom_vars, check_css, check_custom_html as check_custom_html_shared, check_custom_html_size,
+    is_allowed_custom_token, resolve_custom_fields, validate_custom_fields as validate_custom_fields_shared,
+};
+use crate::template::{Template, TemplateError, Vars, event_vars, with_plurals};
 
 /// One condition. Variations combine them with all/any.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,34 +150,6 @@ pub fn platforms_for_kinds(kinds: &[String]) -> Vec<Platform> {
     out
 }
 
-/// Custom alert schema field kind exposed by a variation's custom HTML/CSS alert.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomFieldKind {
-    Text,
-    Number,
-    Color,
-    Toggle,
-    Select,
-}
-
-/// One typed custom field in a variation's schema.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CustomField {
-    pub key: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub kind: CustomFieldKind,
-    #[serde(default)]
-    pub default: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<String>,
-}
-
 /// Default alert entrance, exit and text effect for rules without explicit `anim`.
 pub fn default_alert_anim() -> Anim {
     Anim {
@@ -235,33 +215,11 @@ fn default_weight() -> u32 {
 
 /// Largest weight the editor accepts (keeps the sum far from overflow).
 pub const MAX_WEIGHT: u32 = 1_000;
-/// Maximum characters in custom HTML for one alert variation.
-pub const MAX_CUSTOM_HTML: usize = 20_000;
-/// Maximum UTF-8 bytes in custom HTML for one alert variation.
-pub const MAX_CUSTOM_HTML_BYTES: usize = 80_000;
-/// Maximum custom schema fields per variation.
-pub const MAX_CUSTOM_FIELDS: usize = 32;
 /// Most looks one rule may hold.
 pub const MAX_VARIATIONS: usize = 20;
-/// Longest viewer-supplied value sent to the custom frame (characters).
-pub const MAX_CUSTOM_VAR_CHARS: usize = 2_000;
 pub const MAX_IN_MS: u32 = 3_000;
 pub const MAX_OUT_MS: u32 = 3_000;
 pub const MAX_TEXT_DELAY_MS: u32 = 10_000;
-pub const MAX_FIELD_KEY_LEN: usize = 40;
-pub const MAX_FIELD_LABEL_LEN: usize = 80;
-pub const MAX_FIELD_TEXT_LEN: usize = 500;
-pub const MAX_SELECT_OPTIONS: usize = 20;
-
-/// Explicit static CDN hosts allowed in custom alert CSP (images/fonts only; no connect-src).
-pub const ALLOWED_ASSET_HOSTS: [&str; 6] = [
-    "https://static-cdn.jtvnw.net",
-    "https://yt3.ggpht.com",
-    "https://files.kick.com",
-    "https://cdn.ferrocast.com",
-    "https://cdn.discordapp.com",
-    "https://fonts.gstatic.com",
-];
 
 impl Variation {
     pub fn new(id: &str, title: &str) -> Self {
@@ -378,447 +336,36 @@ pub enum RuleError {
 pub const ALERT_KINDS: [&str; 8] =
     ["follow", "subscription", "gift_batch", "platform_gift", "paid_message", "tip", "raid", "reward_redemption"];
 
-fn schema_err(name: &str, reason: impl Into<String>) -> RuleError {
-    RuleError::CustomSchema { name: name.to_string(), reason: reason.into() }
-}
-
 fn anim_err(name: &str, reason: impl Into<String>) -> RuleError {
     RuleError::Anim { name: name.to_string(), reason: reason.into() }
 }
 
-fn is_valid_field_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_FIELD_KEY_LEN {
-        return false;
+fn map_custom_error(name: &str, err: CustomCodeError) -> RuleError {
+    match err {
+        CustomCodeError::HtmlTooLong => RuleError::CustomHtmlTooLong { name: name.to_string() },
+        CustomCodeError::Css(msg) => RuleError::CustomCss(msg),
+        CustomCodeError::Schema(reason) | CustomCodeError::FieldValue(reason) => {
+            RuleError::CustomSchema { name: name.to_string(), reason }
+        }
+        CustomCodeError::Html(reason) => RuleError::CustomHtml { name: name.to_string(), reason },
+        CustomCodeError::UnknownToken(token) => RuleError::UnknownToken { name: name.to_string(), token },
     }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    if !bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_') {
-        return false;
-    }
-    !matches!(key, "__proto__" | "constructor" | "prototype") && !KNOWN_VARS.contains(&key)
-}
-
-fn validate_field_value(var_name: &str, f: &CustomField, val: &Value) -> Result<(), RuleError> {
-    let key = &f.key;
-    match f.kind {
-        CustomFieldKind::Text => {
-            let s = val.as_str().ok_or_else(|| schema_err(var_name, format!("field '{key}': expected text")))?;
-            if s.chars().count() > MAX_FIELD_TEXT_LEN {
-                return Err(schema_err(
-                    var_name,
-                    format!("field '{key}': text can be up to {MAX_FIELD_TEXT_LEN} characters"),
-                ));
-            }
-        }
-        CustomFieldKind::Number => {
-            let n = val
-                .as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| schema_err(var_name, format!("field '{key}': expected a finite number")))?;
-            if let Some(min) = f.min
-                && n < min
-            {
-                return Err(schema_err(var_name, format!("field '{key}': value must be at least {min}")));
-            }
-            if let Some(max) = f.max
-                && n > max
-            {
-                return Err(schema_err(var_name, format!("field '{key}': value must be at most {max}")));
-            }
-        }
-        CustomFieldKind::Color => {
-            let s =
-                val.as_str().ok_or_else(|| schema_err(var_name, format!("field '{key}': expected a colour string")))?;
-            if !is_color(s) {
-                return Err(schema_err(var_name, format!("field '{key}': use #rrggbb or transparent")));
-            }
-        }
-        CustomFieldKind::Toggle => {
-            if !val.is_boolean() {
-                return Err(schema_err(var_name, format!("field '{key}': expected true or false")));
-            }
-        }
-        CustomFieldKind::Select => {
-            let s = val
-                .as_str()
-                .ok_or_else(|| schema_err(var_name, format!("field '{key}': expected one of the select options")))?;
-            if !f.options.iter().any(|opt| opt == s) {
-                return Err(schema_err(var_name, format!("field '{key}': '{s}' isn't one of its options")));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_custom_fields(
-    var_name: &str,
-    fields: &[CustomField],
-    values: &BTreeMap<String, Value>,
-) -> Result<HashSet<String>, RuleError> {
-    if fields.len() > MAX_CUSTOM_FIELDS {
-        return Err(schema_err(var_name, format!("can have at most {MAX_CUSTOM_FIELDS} custom fields")));
-    }
-    let mut keys = HashSet::with_capacity(fields.len());
-    let mut by_key = HashMap::with_capacity(fields.len());
-    for f in fields {
-        if !is_valid_field_key(&f.key) {
-            return Err(schema_err(
-                var_name,
-                format!(
-                    "field key '{}' must start with a lowercase letter, use a-z/0-9/_ (up to {MAX_FIELD_KEY_LEN} chars), and not collide with built-in tokens",
-                    f.key
-                ),
-            ));
-        }
-        if !keys.insert(f.key.clone()) {
-            return Err(schema_err(var_name, format!("duplicate custom field key '{}'", f.key)));
-        }
-        let label_len = f.label.trim().chars().count();
-        if label_len == 0 || label_len > MAX_FIELD_LABEL_LEN {
-            return Err(schema_err(
-                var_name,
-                format!("field '{}': label must be 1 to {MAX_FIELD_LABEL_LEN} characters", f.key),
-            ));
-        }
-        if f.kind == CustomFieldKind::Number {
-            if f.min.is_some_and(|x| !x.is_finite()) || f.max.is_some_and(|x| !x.is_finite()) {
-                return Err(schema_err(var_name, format!("field '{}': min and max must be finite numbers", f.key)));
-            }
-            if let (Some(min), Some(max)) = (f.min, f.max)
-                && min > max
-            {
-                return Err(schema_err(var_name, format!("field '{}': min cannot exceed max", f.key)));
-            }
-        }
-        if f.kind == CustomFieldKind::Select {
-            if f.options.is_empty() || f.options.len() > MAX_SELECT_OPTIONS {
-                return Err(schema_err(
-                    var_name,
-                    format!("field '{}': select fields need 1 to {MAX_SELECT_OPTIONS} options", f.key),
-                ));
-            }
-            let mut opt_seen = HashSet::with_capacity(f.options.len());
-            for opt in &f.options {
-                let n = opt.trim().chars().count();
-                if n == 0 || n > MAX_FIELD_LABEL_LEN || !opt_seen.insert(opt.as_str()) {
-                    return Err(schema_err(
-                        var_name,
-                        format!(
-                            "field '{}': select options must be unique and 1 to {MAX_FIELD_LABEL_LEN} chars",
-                            f.key
-                        ),
-                    ));
-                }
-            }
-        }
-        validate_field_value(var_name, f, &f.default)?;
-        by_key.insert(f.key.as_str(), f);
-    }
-    for (k, val) in values {
-        let Some(field) = by_key.get(k.as_str()) else {
-            return Err(schema_err(var_name, format!("unknown custom field value '{k}'")));
-        };
-        validate_field_value(var_name, field, val)?;
-    }
-    Ok(keys)
-}
-
-fn is_allowed_token(token: &str, custom_keys: &HashSet<String>) -> bool {
-    KNOWN_VARS.contains(&token) || custom_keys.contains(token)
 }
 
 fn validate_template_tokens(var_name: &str, src: &str, custom_keys: &HashSet<String>) -> Result<(), RuleError> {
     let parsed = Template::parse(src).map_err(|source| RuleError::Template { name: var_name.to_string(), source })?;
     for tok in parsed.variables() {
-        if !is_allowed_token(tok, custom_keys) {
+        if !is_allowed_custom_token(tok, custom_keys, &[]) {
             return Err(RuleError::UnknownToken { name: var_name.to_string(), token: tok.to_string() });
         }
     }
     Ok(())
 }
 
-/// Tags custom HTML may not use: anything that runs code, navigates, loads a page or a
-/// sound, or whose text the browser parses differently (raw text).
-const BANNED_TAGS: [&str; 33] = [
-    "script",
-    "meta",
-    "base",
-    "form",
-    "iframe",
-    "frame",
-    "frameset",
-    "object",
-    "embed",
-    "link",
-    "applet",
-    "noscript",
-    "noembed",
-    "noframes",
-    "xmp",
-    "plaintext",
-    "textarea",
-    "title",
-    "template",
-    "math",
-    "foreignobject",
-    "use",
-    "animate",
-    "set",
-    "animatemotion",
-    "animatetransform",
-    "input",
-    "button",
-    "select",
-    "audio",
-    "video",
-    "source",
-    "track",
-];
-
-/// Attributes that take a URL: only `#anchors`, small `data:image/` pictures and the
-/// allowed picture hosts are fine in them.
-const URL_ATTRS: [&str; 11] =
-    ["href", "src", "xlink:href", "poster", "data", "background", "srcset", "cite", "longdesc", "manifest", "icon"];
-
-/// Attributes a viewer's words may be written into (never a URL, style or handler).
-fn token_attr_ok(name: &str) -> bool {
-    matches!(name, "alt" | "title" | "aria-label" | "aria-description" | "aria-valuetext") || name.starts_with("data-")
-}
-
-fn html_err(name: &str, reason: impl Into<String>) -> RuleError {
-    RuleError::CustomHtml { name: name.to_string(), reason: reason.into() }
-}
-
-/// `{token}` names in `text` (a `{{` is a literal brace).
-fn tokens_in(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if chars.get(i + 1) == Some(&'{') {
-                i += 2;
-                continue;
-            }
-            // No closing brace anywhere after this one: nothing later can close either.
-            let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') else { break };
-            {
-                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                // The overlay reads `{name}` exactly (no spaces), so this does too.
-                let raw = inner.split('|').next().unwrap_or("").to_string();
-                if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
-                    out.push(raw);
-                }
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn url_attr_ok(value: &str) -> bool {
-    let v = value.trim().to_ascii_lowercase();
-    if v.chars().any(|c| c.is_control() || c.is_whitespace()) || v.contains('\\') {
-        return false;
-    }
-    if v.starts_with('#') {
-        return true;
-    }
-    // Entities (`&#106;avascript:`) only matter where a scheme could hide; a picture host's
-    // signed links (`?ex=…&hm=…`) legitimately carry `&`.
-    if v.contains('&') && !v.starts_with("https://") {
-        return false;
-    }
-    if let Some(rest) = v.strip_prefix("data:image/") {
-        return ["png", "jpeg", "gif", "webp", "avif"].iter().any(|t| rest.starts_with(&format!("{t};")));
-    }
-    if let Some(rest) = v.strip_prefix("https://") {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        return ALLOWED_ASSET_HOSTS.iter().any(|h| h.strip_prefix("https://") == Some(host));
-    }
-    false
-}
-
-/// Reads custom HTML the way a browser splits it into tags, text and `<style>` blocks, and
-/// refuses what could run code, navigate, fetch or break out of a token's context. The
-/// overlay's sandbox page enforces the same rules on the parsed document; this is the
-/// early, explained refusal at save time.
-fn check_custom_html(name: &str, html: &str, custom_keys: &HashSet<String>) -> Result<(), RuleError> {
-    let chars: Vec<char> = html.chars().collect();
-    let lower: Vec<char> = html.to_ascii_lowercase().chars().collect();
-    let unknown = |tok: &str| RuleError::UnknownToken { name: name.to_string(), token: tok.to_string() };
-    let mut i = 0;
-    let mut text = String::new();
-    let flush_text = |text: &mut String| -> Result<(), RuleError> {
-        for tok in tokens_in(text) {
-            if !is_allowed_token(&tok, custom_keys) {
-                return Err(unknown(&tok));
-            }
-        }
-        text.clear();
-        Ok(())
-    };
-    while i < chars.len() {
-        if chars[i] != '<' {
-            text.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        let rest: String = lower[i..chars.len().min(i + 9)].iter().collect();
-        if rest.starts_with("<!--") {
-            let Some(end) = (i + 4..chars.len().saturating_sub(2)).find(|&j| lower[j..j + 3] == ['-', '-', '>']) else {
-                return Err(html_err(name, "has a comment that never closes"));
-            };
-            i = end + 3;
-            continue;
-        }
-        if rest.starts_with("<!") || rest.starts_with("<?") {
-            let Some(end) = (i..chars.len()).find(|&j| chars[j] == '>') else {
-                return Err(html_err(name, "has markup that never closes"));
-            };
-            i = end + 1;
-            continue;
-        }
-        let next = chars.get(i + 1).copied().unwrap_or(' ');
-        if !(next.is_ascii_alphabetic() || (next == '/' && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic))) {
-            text.push('<');
-            i += 1;
-            continue;
-        }
-        flush_text(&mut text)?;
-        let closing = next == '/';
-        i += if closing { 2 } else { 1 };
-        let start = i;
-        while i < chars.len() && !(chars[i].is_whitespace() || chars[i] == '/' || chars[i] == '>') {
-            i += 1;
-        }
-        let tag: String = lower[start..i].iter().collect();
-        if tag.contains('{') {
-            return Err(html_err(name, "can't put a {token} in a tag name"));
-        }
-        if BANNED_TAGS.contains(&tag.as_str()) {
-            return Err(html_err(name, format!("can't use <{tag}>: custom alerts are HTML and CSS only")));
-        }
-        // Attributes.
-        let mut attrs: Vec<(String, String)> = Vec::new();
-        loop {
-            while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
-                i += 1;
-            }
-            if i >= chars.len() {
-                return Err(html_err(name, "has a tag that never closes"));
-            }
-            if chars[i] == '>' {
-                i += 1;
-                break;
-            }
-            let astart = i;
-            while i < chars.len() && !(chars[i].is_whitespace() || matches!(chars[i], '=' | '>' | '/')) {
-                i += 1;
-            }
-            let aname: String = lower[astart..i].iter().collect();
-            if aname.contains('{') || aname.is_empty() {
-                return Err(html_err(name, "can't put a {token} where an attribute name goes"));
-            }
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
-            }
-            let mut value = String::new();
-            if chars.get(i) == Some(&'=') {
-                i += 1;
-                while i < chars.len() && chars[i].is_whitespace() {
-                    i += 1;
-                }
-                match chars.get(i) {
-                    Some(&q) if q == '"' || q == '\'' => {
-                        i += 1;
-                        let vstart = i;
-                        while i < chars.len() && chars[i] != q {
-                            i += 1;
-                        }
-                        if i >= chars.len() {
-                            return Err(html_err(name, "has an attribute that never closes"));
-                        }
-                        value = chars[vstart..i].iter().collect();
-                        i += 1;
-                    }
-                    _ => {
-                        let vstart = i;
-                        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '>' {
-                            i += 1;
-                        }
-                        value = chars[vstart..i].iter().collect();
-                    }
-                }
-            }
-            attrs.push((aname, value));
-        }
-        if closing {
-            continue;
-        }
-        for (aname, value) in &attrs {
-            if aname.starts_with("on")
-                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping")
-            {
-                return Err(html_err(name, format!("can't use the \"{aname}\" attribute")));
-            }
-            if URL_ATTRS.contains(&aname.as_str()) {
-                if !tokens_in(value).is_empty() {
-                    return Err(html_err(name, format!("can't put a {{token}} in \"{aname}\"")));
-                }
-                if !url_attr_ok(value) {
-                    return Err(html_err(
-                        name,
-                        format!("\"{aname}\" can only be a #anchor, a data:image/ picture or an allowed picture host"),
-                    ));
-                }
-                continue;
-            }
-            if aname == "style" {
-                if !tokens_in(value).is_empty() {
-                    return Err(html_err(name, "can't put a {token} in a style attribute"));
-                }
-                check_css(&format!("variation '{name}' style attribute"), &format!("x{{{value}}}"))
-                    .map_err(RuleError::CustomCss)?;
-                continue;
-            }
-            for tok in tokens_in(value) {
-                if !token_attr_ok(aname) {
-                    return Err(html_err(
-                        name,
-                        format!(
-                            "can only put a {{token}} in text or in alt, title, aria-label and data-* (not \"{aname}\")"
-                        ),
-                    ));
-                }
-                if !is_allowed_token(&tok, custom_keys) {
-                    return Err(unknown(&tok));
-                }
-            }
-        }
-        if tag == "style" {
-            let close = (i..chars.len()).find(|&j| lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e']));
-            let end = close.unwrap_or(chars.len());
-            let css: String = chars[i..end].iter().collect();
-            // A `<` in a style's text: inside <svg> the browser reads it as a tag (a picture or a
-            // frame), which this checker took for CSS text. CSS needs none.
-            if css.contains('<') {
-                return Err(html_err(name, "can't put a < inside <style>"));
-            }
-            check_css(&format!("variation '{name}' <style>"), &css).map_err(RuleError::CustomCss)?;
-            i = end;
-        }
-    }
-    flush_text(&mut text)
-}
-
 /// Checks custom HTML against p2e sandbox rules (no scripts, active tags, handlers or external URLs).
 pub fn check_custom_alert_html(name: &str, html: &str, custom_keys: &HashSet<String>) -> Result<(), RuleError> {
-    check_custom_html(name, html, custom_keys)
+    check_custom_html_shared(html, custom_keys, &[], &format!("variation '{name}'"), "alerts")
+        .map_err(|e| map_custom_error(name, e))
 }
 
 /// Checks one variation (timings, CSS, custom fields, template tokens, and p2e custom HTML).
@@ -847,15 +394,14 @@ pub fn validate_variation(v: &Variation) -> Result<(), RuleError> {
     if v.anim.text_delay_ms >= v.duration_ms {
         return Err(anim_err(&v.name, "text effect delay must start before the alert ends"));
     }
-    if v.html.len() > MAX_CUSTOM_HTML_BYTES || v.html.chars().count() > MAX_CUSTOM_HTML {
-        return Err(RuleError::CustomHtmlTooLong { name: v.name.clone() });
-    }
+    check_custom_html_size(&v.html).map_err(|e| map_custom_error(&v.name, e))?;
     check_css(&format!("variation '{}'.css", v.name), &v.css).map_err(RuleError::CustomCss)?;
-    let custom_keys = validate_custom_fields(&v.name, &v.fields, &v.field_values)?;
+    let custom_keys =
+        validate_custom_fields_shared(&v.fields, &v.field_values, &[]).map_err(|e| map_custom_error(&v.name, e))?;
     for src in [&v.title, &v.body] {
         validate_template_tokens(&v.name, src, &custom_keys)?;
     }
-    check_custom_html(&v.name, &v.html, &custom_keys)
+    check_custom_alert_html(&v.name, &v.html, &custom_keys)
 }
 
 impl AlertRule {
@@ -938,15 +484,6 @@ pub fn select_with<'a>(rules: &'a [AlertRule], event: &Event, rng: &mut Rng) -> 
     rules.iter().filter(|r| r.applies_to(event)).find_map(|r| r.pick_with(event, rng).map(|v| (r, v)))
 }
 
-/// Custom alert payload rendered strictly inside a sandboxed overlay iframe (R25).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CustomAlertRender {
-    pub html: String,
-    pub css: String,
-    pub fields: BTreeMap<String, Value>,
-    pub vars: Vars,
-}
-
 /// What the overlay receives: text already rendered, media by id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderedAlert {
@@ -991,21 +528,12 @@ fn value_as_template_text(val: &Value) -> String {
     }
 }
 
-fn resolve_custom_fields(v: &Variation) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    for f in &v.fields {
-        let val = v.field_values.get(&f.key).unwrap_or(&f.default).clone();
-        out.insert(f.key.clone(), val);
-    }
-    out
-}
-
 /// Renders the chosen variation for `event`. Templates were validated when saved; a
 /// template that fails to parse here falls back to its raw text rather than dropping a
 /// paid alert.
 pub fn render(alert_id: &str, rule: &AlertRule, v: &Variation, event: &Event) -> RenderedAlert {
     let base_vars: Vars = event_vars(event);
-    let resolved_fields = resolve_custom_fields(v);
+    let resolved_fields = resolve_custom_fields(&v.fields, &v.field_values);
     let mut template_vars = base_vars.clone();
     for (k, val) in &resolved_fields {
         template_vars.entry(k.clone()).or_insert_with(|| value_as_template_text(val));
@@ -1018,10 +546,7 @@ pub fn render(alert_id: &str, rule: &AlertRule, v: &Variation, event: &Event) ->
         html: v.html.clone(),
         css: v.css.clone(),
         fields: resolved_fields,
-        vars: base_vars
-            .into_iter()
-            .map(|(k, v)| (k, v.chars().take(MAX_CUSTOM_VAR_CHARS).collect::<String>()))
-            .collect(),
+        vars: cap_custom_vars(base_vars),
     });
     RenderedAlert {
         alert_id: alert_id.into(),
@@ -1619,6 +1144,26 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
         // The overlay does not read `{ name }`, so it is not a token here either.
         assert!(custom_rule("<p>{ bogus }</p>").validate().is_ok());
+
+        // Shared custom-code fixes also apply to alert rules.
+        assert!(matches!(
+            custom_rule("<p>{ {bogus}</p>").validate(),
+            Err(RuleError::UnknownToken { ref token, .. }) if token == "bogus"
+        ));
+        for bad in [
+            "<!--><script>alert(1)</script><!-- -->",
+            "<!-- x --!><script>alert(1)</script><!-- -->",
+            "<style></stylex>.a{background:url(https://evil.example/a.png)}</style>",
+            "<svg><style>.a{background:&#x75;rl(https://evil.example/a.png)}</style></svg>",
+            "<img srcset=\"https://cdn.discordapp.com/a.png\">",
+            "<p>&#123;bogus&#125;</p>",
+        ] {
+            assert!(custom_rule(bad).validate().is_err(), "alert rule should reject: {bad}");
+        }
+        let mut css_rule = sub_rule();
+        css_rule.variations[0].custom_enabled = true;
+        css_rule.variations[0].css = "div{background:u\\72\r\nl(https://t.test/p.gif)}".into();
+        assert!(matches!(css_rule.validate(), Err(RuleError::CustomCss(_))));
     }
 
     #[test]
