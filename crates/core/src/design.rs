@@ -3812,4 +3812,55 @@ pub(crate) mod tests {
             }
         }
     }
+
+    fn release_env_enabled() -> bool {
+        std::env::var("FERROCAST_RELEASE").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+    }
+
+    fn validate_backup_key_for_release(
+        require_backup: bool,
+        primary: &str,
+        backup: &str,
+        baked: &[String],
+    ) -> std::result::Result<(), &'static str> {
+        if primary.trim().is_empty() {
+            return Err("primary STORE_CATALOG_KEY must be baked");
+        }
+        if require_backup {
+            if backup.trim().is_empty() {
+                return Err("STORE_CATALOG_BACKUP_KEY must be baked before release");
+            }
+            if baked.len() < 2 {
+                return Err("release builds must bake both primary and backup Store catalog keys");
+            }
+            if primary.trim() == backup.trim() {
+                return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+            }
+        } else if !backup.trim().is_empty() && primary.trim() == backup.trim() {
+            return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_build_requires_baked_store_catalog_backup_key() {
+        assert!(validate_backup_key_for_release(false, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_ok());
+        assert!(validate_backup_key_for_release(true, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyA", &["keyA".into(), "keyA".into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyB", &["keyA".into(), "keyB".into()]).is_ok());
+
+        let require_backup = cfg!(not(debug_assertions)) || release_env_enabled();
+        assert_eq!(
+            validate_backup_key_for_release(
+                require_backup,
+                STORE_CATALOG_KEY,
+                STORE_CATALOG_BACKUP_KEY,
+                &baked_catalog_keys(),
+            ),
+            Ok(())
+        );
+    }
 }

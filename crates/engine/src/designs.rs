@@ -266,16 +266,13 @@ impl Engine {
         }
         let did = id.to_string();
         let matched = self
-            .db(move |s| {
-                let installs = repo::store_catalog::list_installs(s)?;
-                if let Some(rec) = installs.into_iter().find(|r| r.design_ids.iter().any(|d| d == &did)) {
-                    return Ok(Some(rec.item_id));
+            .db(move |s| match repo::store_catalog::design_and_item(s, &did) {
+                Ok((d, item)) => Ok(item.or(d.origin.source)),
+                Err(StoreError::NotFound(_)) => {
+                    let installs = repo::store_catalog::list_installs(s)?;
+                    Ok(installs.into_iter().find(|r| r.design_ids.iter().any(|d| d == &did)).map(|r| r.item_id))
                 }
-                match repo::designs::get(s, &did) {
-                    Ok(d) => Ok(d.origin.source),
-                    Err(StoreError::NotFound(_)) => Ok(None),
-                    Err(e) => Err(e),
-                }
+                Err(e) => Err(e),
             })
             .await
             .ok()
@@ -425,11 +422,54 @@ impl Engine {
         self.place_scene(&design, &scene, &o.name, Some(&o.id)).await
     }
 
+    /// Deletes a Store-managed design row under `alert_design_lock`, resetting or clearing DB
+    /// `active_alert` when it still matches `did`. Returns `true` when a non-pulled active alert
+    /// was cleared to `None` so callers can record `cleared_active_alert`.
+    pub(crate) async fn delete_store_design(&self, did: &str, item_pulled: bool) -> Result<bool, EngineError> {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        let raw_active = self.db(repo::designs::active_alert).await?;
+        let mut reset_pulled = false;
+        let mut clear_active = false;
+        if raw_active.as_deref() == Some(did) {
+            if item_pulled || self.is_design_pulled(did).await.is_some() {
+                reset_pulled = true;
+            } else if self.active_alert_design().await?.as_deref() == Some(did) {
+                clear_active = true;
+            }
+        }
+        let id = did.to_string();
+        match self.db(move |s| repo::designs::delete(s, &id)).await {
+            Ok(()) | Err(EngineError::Store(StoreError::NotFound(_))) => {}
+            Err(e) => return Err(e),
+        }
+        if reset_pulled {
+            self.reset_pulled_active_alert_to_default_locked().await?;
+            return Ok(false);
+        }
+        if clear_active {
+            self.set_active_alert_design_locked(None).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn reset_pulled_active_alert_to_default_locked(&self) -> Result<(), EngineError> {
+        self.db(|s| repo::designs::set_active_alert(s, Some(DEFAULT_ALERT))).await?;
+        let pin = self.builtin(DEFAULT_ALERT);
+        self.pin_builtin_alert_setting(pin.as_ref()).await;
+        self.refresh_active_design().await;
+        Ok(())
+    }
+
     pub async fn delete_design(&self, id: &str) -> Result<(), EngineError> {
         if id.starts_with(BUILTIN_PREFIX) {
             return Err(built_in_refusal("deleted"));
         }
-        if self.active_alert_design().await?.as_deref() == Some(id) {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        let raw_active = self.db(repo::designs::active_alert).await?;
+        let is_raw_active = raw_active.as_deref() == Some(id);
+        let is_pulled = is_raw_active && self.is_design_pulled(id).await.is_some();
+        if is_raw_active && !is_pulled {
             return Err(EngineError::Refused {
                 status: 409,
                 code: "in_use",
@@ -439,13 +479,31 @@ impl Engine {
             });
         }
         let did = id.to_string();
-        self.db(move |s| repo::designs::delete(s, &did)).await
+        self.db(move |s| repo::designs::delete(s, &did)).await?;
+        if is_pulled {
+            self.reset_pulled_active_alert_to_default_locked().await?;
+        }
+        Ok(())
     }
 
     /// The streamer's own copy of any design, without branding. A theme's built-in alert
     /// design is copied along, so using the copy never brings the mark back.
     pub async fn duplicate_design(&self, id: &str, name: Option<&str>) -> Result<Design, EngineError> {
-        let source = self.design(id).await?;
+        self.check_design_not_pulled(id).await?;
+        let (source, owning_item_id) = if id.starts_with(BUILTIN_PREFIX) {
+            (self.design(id).await?, None)
+        } else {
+            let did = id.to_string();
+            self.db(move |s| repo::store_catalog::design_and_item(s, &did)).await.map_err(|e| match e {
+                EngineError::Store(StoreError::NotFound(what)) => EngineError::NotFound(what),
+                other => other,
+            })?
+        };
+        if let Some(ref item_id) = owning_item_id
+            && let Some(reason) = self.pulled_reason(item_id)
+        {
+            return Err(crate::store_catalog::pulled_error(&reason));
+        }
         let name = name.map(|n| short(n, ferrocast_core::design::MAX_NAME)).filter(|n| !n.is_empty());
         let mut copy = source.clone();
         copy.name = name.unwrap_or_else(|| short(&format!("{} copy", source.name), ferrocast_core::design::MAX_NAME));
@@ -458,7 +516,11 @@ impl Engine {
                 None => None,
             };
         }
-        let origin_source = if source.built_in { Some(source.id.clone()) } else { source.origin.source.clone() };
+        let origin_source = if source.built_in {
+            Some(source.id.clone())
+        } else {
+            owning_item_id.or_else(|| source.origin.source.clone())
+        };
         let origin =
             Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: origin_source };
         let mine = copy.into_user(ferrocast_store::new_id(), origin, now().0);
@@ -508,6 +570,10 @@ impl Engine {
     /// Picks the alert design every alert plays with (`None`: the rules' own look).
     pub async fn set_active_alert_design(&self, id: Option<&str>) -> Result<Option<String>, EngineError> {
         let _guard = self.inner.alert_design_lock.lock().await;
+        self.set_active_alert_design_locked(id).await
+    }
+
+    async fn set_active_alert_design_locked(&self, id: Option<&str>) -> Result<Option<String>, EngineError> {
         let mut pinned: Option<Design> = None;
         if let Some(id) = id {
             self.check_design_not_pulled(id).await?;

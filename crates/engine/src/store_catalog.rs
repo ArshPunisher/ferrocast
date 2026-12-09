@@ -1415,6 +1415,10 @@ fn item_view(r: &StoreItemRaw, installed_version: Option<&str>) -> StoreItem {
     }
 }
 
+fn visible_last_undo(last_undo: Option<StoreUndoSummary>, pulled: &[PulledItem]) -> Option<StoreUndoSummary> {
+    last_undo.filter(|u| u.action == "install" || !pulled.iter().any(|p| p.id == u.item_id))
+}
+
 fn installed_view(
     rec: &StoreInstallRecord,
     raw_items: Option<&[StoreItemRaw]>,
@@ -1677,6 +1681,46 @@ impl Engine {
             .flatten()
     }
 
+    async fn persist_catalog_floor_and_revocations(
+        &self,
+        src: &Source,
+        floor: CatalogFloor,
+        revoked: &[String],
+        signed_at: i64,
+        generated_at: i64,
+        revoked_key_hashes: &[String],
+    ) -> Result<(), EngineError> {
+        if is_debug_override(src) {
+            return Ok(());
+        }
+        let mut next_revoked = revoked.to_vec();
+        for h in revoked_key_hashes {
+            let lower = h.to_ascii_lowercase();
+            if !next_revoked.iter().any(|x| x.eq_ignore_ascii_case(&lower)) {
+                next_revoked.push(lower);
+            }
+        }
+        let next_floor = CatalogFloor {
+            signed_at: signed_at.max(floor.signed_at),
+            generated_at: generated_at.max(floor.generated_at),
+        };
+        let revoked_changed = next_revoked != revoked;
+        let floor_changed = next_floor != floor;
+        if revoked_changed || floor_changed {
+            self.db(move |s| {
+                if revoked_changed {
+                    repo::settings::set(s, REVOKED_KEYS_SETTING, &next_revoked)?;
+                }
+                if floor_changed {
+                    repo::settings::set(s, FLOOR_KEY, &next_floor)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Loads any re-verified disk-cached Store catalog's `core` built-in designs into memory at
     /// startup without blocking on the network. Invalid/missing cache falls back silently to the
     /// shipped seed (`builtin.sparky-peeks`).
@@ -1689,7 +1733,20 @@ impl Engine {
         let Ok((floor, revoked)) = self.floor_and_revoked(&src).await else {
             return;
         };
-        if let Some((verified, _, _, _)) = self.load_verified_disk_cache_locked(&src, floor, &revoked).await {
+        if let Some((verified, _, _, signed_at)) = self.load_verified_disk_cache_locked(&src, floor, &revoked).await {
+            if let Err(e) = self
+                .persist_catalog_floor_and_revocations(
+                    &src,
+                    floor,
+                    &revoked,
+                    signed_at,
+                    verified.generated_at,
+                    &verified.revoked_key_hashes,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "couldn't persist Store catalog floor/revocations from disk cache");
+            }
             self.apply_catalog_builtins(&verified).await;
         }
     }
@@ -1800,6 +1857,15 @@ impl Engine {
                 if let Some((verified, fetched_at, signer_hash, signed_at)) =
                     self.load_verified_disk_cache_locked(&src, floor, &revoked).await
                 {
+                    self.persist_catalog_floor_and_revocations(
+                        &src,
+                        floor,
+                        &revoked,
+                        signed_at,
+                        verified.generated_at,
+                        &verified.revoked_key_hashes,
+                    )
+                    .await?;
                     if source_id(&current_source()) == source_id(&src) {
                         *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCatalog {
                             from: source_id(&src),
@@ -1877,7 +1943,6 @@ impl Engine {
                 "This can be an old copy served by mistake or on purpose. Try again later.",
             ));
         }
-        let mut next_revoked = revoked.clone();
         if !preview_only && !verified.revoked_key_hashes.is_empty() {
             if verified.revoked_key_hashes.iter().any(|h| h.eq_ignore_ascii_case(&signer_hash)) {
                 return Err(refused(
@@ -1887,6 +1952,7 @@ impl Engine {
                     "Wait for the catalog maintainers to repair it.",
                 ));
             }
+            let mut next_revoked = revoked.clone();
             for h in &verified.revoked_key_hashes {
                 let lower = h.to_ascii_lowercase();
                 if !next_revoked.contains(&lower) {
@@ -1902,25 +1968,15 @@ impl Engine {
                 ));
             }
         }
-        let next = CatalogFloor {
-            signed_at: signed.timestamp.max(floor.signed_at),
-            generated_at: verified.generated_at.max(floor.generated_at),
-        };
-        let revoked_changed = !preview_only && next_revoked != revoked;
-        let floor_changed =
-            !preview_only && (next.signed_at != floor.signed_at || next.generated_at != floor.generated_at);
-        if revoked_changed || floor_changed {
-            self.db(move |s| {
-                if revoked_changed {
-                    repo::settings::set(s, REVOKED_KEYS_SETTING, &next_revoked)?;
-                }
-                if floor_changed {
-                    repo::settings::set(s, FLOOR_KEY, &next)?;
-                }
-                Ok(())
-            })
-            .await?;
-        }
+        self.persist_catalog_floor_and_revocations(
+            src,
+            floor,
+            &revoked,
+            signed.timestamp,
+            verified.generated_at,
+            &verified.revoked_key_hashes,
+        )
+        .await?;
         let fetched_at = now().0;
         // Only while the source it came from is still the current one: a fetch that began under
         // another source and finished after a switch answers its own caller but is not kept.
@@ -1988,14 +2044,14 @@ impl Engine {
             }
             Err(err) if !fresh && !matches!(err, EngineError::Refused { code: "catalog_not_open", .. }) => {
                 let recs = self.db(repo::store_catalog::list_installs).await?;
-                let last_undo = self.db(repo::store_catalog::latest_undo).await?;
                 let pulled = self.pulled_items();
+                let last_undo = visible_last_undo(self.db(repo::store_catalog::latest_undo).await?, &pulled);
                 let installed = recs.iter().map(|r| installed_view(r, None, &pulled, last_undo.as_ref())).collect();
                 Ok(StoreCatalogView {
                     version: 1,
                     generated_at: 0,
                     fetched_at: 0,
-                    stale: true,
+                    stale: false,
                     source: StoreCatalogSource::Bundled,
                     refresh_error: Some(StoreRefreshError::from_engine_error(&err)),
                     creators: Vec::new(),
@@ -2017,7 +2073,7 @@ impl Engine {
         refresh_error: Option<StoreRefreshError>,
     ) -> Result<StoreCatalogView, EngineError> {
         let recs = self.db(repo::store_catalog::list_installs).await?;
-        let last_undo = self.db(repo::store_catalog::latest_undo).await?;
+        let last_undo = visible_last_undo(self.db(repo::store_catalog::latest_undo).await?, &verified.pulled);
         let mut by_id: HashMap<String, StoreInstallRecord> = HashMap::new();
         for r in &recs {
             by_id.insert(r.item_id.clone(), r.clone());
@@ -2047,12 +2103,13 @@ impl Engine {
     /// `GET /api/v1/store/installed` — works cleanly even when catalog fetch fails or is offline.
     pub async fn store_installed(&self) -> Result<StoreInstalledView, EngineError> {
         let recs = self.db(repo::store_catalog::list_installs).await?;
-        let last_undo = self.db(repo::store_catalog::latest_undo).await?;
+        let raw_undo = self.db(repo::store_catalog::latest_undo).await?;
         let here = source_id(&current_source());
         let cached = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|c| c.from == here).cloned();
         let cached_items = cached.as_ref().map(|c| c.catalog.items.as_slice());
         let engine_pulled = self.pulled_items();
         let pulled: &[PulledItem] = cached.as_ref().map_or(engine_pulled.as_slice(), |c| c.catalog.pulled.as_slice());
+        let last_undo = visible_last_undo(raw_undo, pulled);
         let installed = recs.iter().map(|r| installed_view(r, cached_items, pulled, last_undo.as_ref())).collect();
         Ok(StoreInstalledView { installed, last_undo })
     }
@@ -2326,24 +2383,14 @@ impl Engine {
         if action == "update"
             && let Some(old) = existing
         {
+            let item_pulled = self.pulled_reason(&item.id).is_some();
             for did in old.design_ids.iter().filter(|d| !applied.snap.updated_design_ids.contains(d)) {
-                if self.active_alert_design().await?.as_deref() == Some(did.as_str()) {
-                    self.set_active_alert_design(None).await?;
+                if self.delete_store_design(did, item_pulled).await? {
                     applied.snap.cleared_active_alert = Some(did.clone());
                 }
-                self.delete_design_row(did).await?;
             }
         }
         Ok(())
-    }
-
-    /// Removes a design row; one that is already gone is fine (a retry may have removed it).
-    async fn delete_design_row(&self, id: &str) -> Result<(), EngineError> {
-        let id = id.to_string();
-        match self.db(move |s| repo::designs::delete(s, &id)).await {
-            Err(EngineError::Store(ferrocast_store::StoreError::NotFound(_))) => Ok(()),
-            other => other,
-        }
     }
 
     /// Puts back what a Store action changed, using only what the action itself recorded:
@@ -2359,15 +2406,9 @@ impl Engine {
                 first_error.get_or_insert(e);
             }
         };
+        let item_pulled = self.pulled_reason(item_id).is_some();
         for did in &snap.created_design_ids {
-            let r = async {
-                if self.active_alert_design().await?.as_deref() == Some(did.as_str()) {
-                    self.set_active_alert_design(None).await?;
-                }
-                self.delete_design_row(did).await
-            }
-            .await;
-            note(r);
+            note(self.delete_store_design(did, item_pulled).await.map(|_| ()));
         }
         for d in &snap.prev_designs {
             if snap.updated_design_ids.contains(&d.id) {
@@ -2795,18 +2836,16 @@ impl Engine {
         existing: &StoreInstallRecord,
         snap: &mut StoreUndoSnapshot,
     ) -> Result<(), EngineError> {
-        let active = self.active_alert_design().await?;
+        let item_pulled = self.pulled_reason(&existing.item_id).is_some();
         for did in &existing.design_ids {
             if let Ok(d) = self.design(did).await {
                 snap.prev_designs.push(d);
             }
         }
         for did in &existing.design_ids {
-            if active.as_deref() == Some(did.as_str()) && self.active_alert_design().await?.is_some() {
-                self.set_active_alert_design(None).await?;
+            if self.delete_store_design(did, item_pulled).await? {
                 snap.cleared_active_alert = Some(did.clone());
             }
-            self.delete_design_row(did).await?;
         }
         let prefix = format!("store:{}:", existing.item_id);
         for rule_id in &existing.rule_ids {
@@ -2898,6 +2937,11 @@ impl Engine {
         // The entry stays until everything is put back: a failed undo can be tried again.
         let tok = latest.token.clone();
         let entry = self.db(move |s| repo::store_catalog::peek_undo(s, Some(&tok))).await?;
+        if entry.action != "install"
+            && let Some(reason) = self.pulled_reason(&entry.item_id)
+        {
+            return Err(pulled_error(&reason));
+        }
         // A default look the action put back is the person's: if they edited it since, undoing
         // would overwrite their edit. Refuse before anything is touched; the entry stays.
         for c in &entry.snapshot.rule_changes {
@@ -4066,6 +4110,14 @@ mod tests {
     const CATALOG_SELF_REVOKE: &[u8] = include_bytes!("../testdata/store_catalog/catalog-self-revoke.json");
     const CATALOG_SELF_REVOKE_SIG: &str = include_str!("../testdata/store_catalog/catalog-self-revoke.json.sig");
 
+    fn release_backup_key_guard_active() -> bool {
+        cfg!(not(debug_assertions))
+            || std::env::var("FERROCAST_RELEASE").ok().is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            })
+    }
+
     #[test]
     fn baked_keys_decode_and_backup_slot_is_empty_safe() {
         let baked = baked_keys();
@@ -4076,7 +4128,14 @@ mod tests {
             let text = String::from_utf8(decoded).expect("utf-8 minisign key");
             minisign_verify::PublicKey::decode(&text).expect("valid minisign public key");
         }
-        if !STORE_CATALOG_BACKUP_KEY.trim().is_empty() {
+        if release_backup_key_guard_active() {
+            assert!(
+                !STORE_CATALOG_BACKUP_KEY.trim().is_empty(),
+                "STORE_CATALOG_BACKUP_KEY must be baked before release"
+            );
+            assert!(baked.len() >= 2, "release builds must bake both primary and backup Store catalog keys");
+            assert_ne!(STORE_CATALOG_KEY.trim(), STORE_CATALOG_BACKUP_KEY.trim());
+        } else if !STORE_CATALOG_BACKUP_KEY.trim().is_empty() {
             assert_ne!(STORE_CATALOG_KEY.trim(), STORE_CATALOG_BACKUP_KEY.trim());
         }
         // Two-key verification succeeds when backup slot contains a second key alongside empty slots.
@@ -4247,6 +4306,7 @@ mod tests {
         assert_eq!(cold_designs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
         let cold_cat = engine.store_catalog(false).await.unwrap();
         assert_eq!(cold_cat.source, StoreCatalogSource::Bundled);
+        assert!(!cold_cat.stale, "bundled fallback has no snapshot to mark stale");
         assert!(cold_cat.refresh_error.is_some());
         assert!(cold_cat.items.is_empty());
         assert!(engine.store_catalog(true).await.is_err());
@@ -4544,6 +4604,14 @@ mod tests {
             Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
         ));
         engine.delete_design(&glow_copy.id).await.unwrap();
+        assert_eq!(
+            engine.db(repo::designs::active_alert).await.unwrap().as_deref(),
+            Some("builtin.sparky-peeks"),
+            "deleting pulled duplicate must rewrite DB active_alert to default"
+        );
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        engine.refresh_active_design().await;
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
 
         // 3. Make Store-installed alert active, then pull both Store items -> active alert swaps,
         //    live overlays stay intact, follow_design & use_design refuse 410, installed exposes
@@ -4603,8 +4671,16 @@ mod tests {
         assert_eq!(alert_frame["design"]["design_id"], "builtin.sparky-peeks");
         engine.ack(alert_frame["alert_id"].as_str().unwrap(), ferrocast_core::queue::AckPhase::Finished).await;
 
-        // Uninstall still succeeds cleanly for pulled items.
+        // Uninstall still succeeds cleanly for pulled items and rewrites dangling active_alert to default.
         engine.uninstall_store_item("aurora-pulse").await.unwrap();
+        assert_eq!(
+            engine.db(repo::designs::active_alert).await.unwrap().as_deref(),
+            Some("builtin.sparky-peeks"),
+            "uninstalling pulled active alert must rewrite DB active_alert to default"
+        );
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        engine.refresh_active_design().await;
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
         engine.uninstall_store_item("arcade-ticker-alert").await.unwrap();
         clear_source();
     }
@@ -4650,6 +4726,351 @@ mod tests {
         let _ = std::fs::remove_file(disk_cache_path(&engine.store()));
         let offline_dup = engine.install_store_item("aurora-pulse").await;
         assert!(matches!(offline_dup, Err(EngineError::Conflict(_))), "{offline_dup:?}");
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn pulled_item_undo_is_refused_for_uninstall_and_update_but_allowed_for_install() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let (engine, state, _dir) = fixture().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = current_source();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+
+        // 1. Uninstall of a pulled plugin cannot be undone (nor exposed in last_undo).
+        engine.install_store_item("soft-dimmer-shader").await.unwrap();
+        assert_eq!(engine.plugins().await.len(), 1);
+
+        let mut pulled_plugin_cat = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        pulled_plugin_cat.generated_at += 1;
+        pulled_plugin_cat.items.retain(|i| i.id != "soft-dimmer-shader");
+        pulled_plugin_cat.pulled.push(PulledItem {
+            id: "soft-dimmer-shader".into(),
+            reason: "Crash in shader".into(),
+            pulled_at: 1_794_100_000_000,
+        });
+        engine.publish_catalog(&src, ts1 + 1, TEST_KEY, pulled_plugin_cat.clone()).await.unwrap();
+
+        let un = engine.uninstall_store_item("soft-dimmer-shader").await.unwrap();
+        assert!(engine.plugins().await.is_empty());
+        assert!(engine.store_installed().await.unwrap().last_undo.is_none());
+        assert!(engine.store_catalog(false).await.unwrap().last_undo.is_none());
+
+        for res in
+            [engine.undo_store_action(Some(&un.undo.token)).await.err(), engine.undo_store_action(None).await.err()]
+        {
+            assert!(
+                matches!(res, Some(EngineError::Refused { status: 410, code: "store_item_pulled", .. })),
+                "{res:?}"
+            );
+        }
+        assert!(engine.plugins().await.is_empty(), "pulled plugin must stay uninstalled");
+
+        // 2. Pre-pull update cannot be undone after the item is pulled.
+        engine.install_store_item("aurora-pulse").await.unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_V2.to_vec();
+            st.sig = CATALOG_V2_SIG.into();
+        }
+        engine.store_catalog(true).await.unwrap();
+        let upd = engine.update_store_item("aurora-pulse").await.unwrap();
+        assert_eq!(upd.installed.as_ref().unwrap().version, "1.1.0");
+
+        let mut pulled_theme_cat = parse_and_validate_catalog(CATALOG_V2, &src).unwrap();
+        pulled_theme_cat.generated_at += 1000;
+        pulled_theme_cat.items.retain(|i| i.id != "aurora-pulse");
+        pulled_theme_cat.pulled.push(PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Bad update".into(),
+            pulled_at: 1_794_100_005_000,
+        });
+        let ts2 = verify_store(CATALOG_V2, CATALOG_V2_SIG, TEST_KEY).unwrap().timestamp;
+        engine.publish_catalog(&src, ts2 + 1, TEST_KEY, pulled_theme_cat.clone()).await.unwrap();
+
+        let inst_view = engine.store_installed().await.unwrap();
+        assert!(inst_view.last_undo.is_none());
+        let aurora = inst_view.installed.iter().find(|i| i.item_id == "aurora-pulse").unwrap();
+        assert!(!aurora.can_undo && aurora.undo_token.is_none());
+        assert!(matches!(
+            engine.undo_store_action(Some(&upd.undo.token)).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert_eq!(
+            engine
+                .store_installed()
+                .await
+                .unwrap()
+                .installed
+                .iter()
+                .find(|i| i.item_id == "aurora-pulse")
+                .unwrap()
+                .version,
+            "1.1.0"
+        );
+
+        // 3. Undoing an "install" of a now-pulled item IS allowed because it removes the pulled item.
+        let installed_widget = engine.install_store_item("foundry-goal-widget").await.unwrap();
+        let mut pulled_widget_cat = pulled_theme_cat;
+        pulled_widget_cat.generated_at += 1000;
+        pulled_widget_cat.items.retain(|i| i.id != "foundry-goal-widget");
+        pulled_widget_cat.pulled.push(PulledItem {
+            id: "foundry-goal-widget".into(),
+            reason: "Bad widget".into(),
+            pulled_at: 1_794_100_006_000,
+        });
+        engine.publish_catalog(&src, ts2 + 2, TEST_KEY, pulled_widget_cat).await.unwrap();
+        assert!(engine.store_installed().await.unwrap().last_undo.is_some());
+        let reverted = engine.undo_store_action(Some(&installed_widget.undo.token)).await.unwrap();
+        assert_eq!(reverted.reverted_action, "install");
+        assert!(reverted.installed.iter().all(|i| i.item_id != "foundry-goal-widget"));
+
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn duplicating_store_design_records_item_id_and_enforces_pulled() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let (engine, _state, _dir) = fixture().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = current_source();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+
+        // Install aurora-pulse (its archive design id "src-aurora-alert" differs from item_id "aurora-pulse").
+        let inst = engine.install_store_item("aurora-pulse").await.unwrap();
+        let installed_alert = inst.designs.iter().find(|d| d.kind() == DesignKind::Alert).unwrap().clone();
+        assert_eq!(installed_alert.origin.source.as_deref(), Some("src-aurora-alert"));
+
+        // Duplicating before pull records item_id ("aurora-pulse") on the duplicate while keeping original untouched.
+        let pre_dup = engine.duplicate_design(&installed_alert.id, Some("My Aurora Copy")).await.unwrap();
+        assert_eq!(pre_dup.origin.source.as_deref(), Some("aurora-pulse"));
+        assert_eq!(
+            engine.design(&installed_alert.id).await.unwrap().origin.source.as_deref(),
+            Some("src-aurora-alert")
+        );
+        let pre_dup2 = engine.duplicate_design(&pre_dup.id, None).await.unwrap();
+        assert_eq!(pre_dup2.origin.source.as_deref(), Some("aurora-pulse"));
+
+        engine.set_active_alert_design(Some(&pre_dup.id)).await.unwrap();
+
+        // Pull aurora-pulse -> active duplicate immediately swaps to Sparky peeks, and duplicating either
+        // the installed design or its duplicate returns 410 store_item_pulled.
+        let mut pulled_cat = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        pulled_cat.generated_at += 1;
+        pulled_cat.items.retain(|i| i.id != "aurora-pulse");
+        pulled_cat.pulled.push(PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Removed store pack".into(),
+            pulled_at: 1_794_100_000_000,
+        });
+        engine.publish_catalog(&src, ts1 + 1, TEST_KEY, pulled_cat).await.unwrap();
+
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+        assert!(matches!(
+            engine.duplicate_design(&installed_alert.id, None).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert!(matches!(
+            engine.duplicate_design(&pre_dup.id, None).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert!(matches!(
+            engine.use_design(&pre_dup.id, Default::default()).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert!(matches!(
+            engine.set_active_alert_design(Some(&pre_dup.id)).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+
+        // Deleting the pulled duplicate rewrites DB active_alert to default instead of leaving a dangling UUID.
+        engine.delete_design(&pre_dup.id).await.unwrap();
+        assert_eq!(engine.db(repo::designs::active_alert).await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn uninstalling_pulled_active_alert_rewrites_db_setting_to_default_without_undo_restore() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let (engine, _state, _dir) = fixture().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = current_source();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+
+        let inst = engine.install_store_item("aurora-pulse").await.unwrap();
+        let alert_id = inst.designs.iter().find(|d| d.kind() == DesignKind::Alert).unwrap().id.clone();
+        engine.set_active_alert_design(Some(&alert_id)).await.unwrap();
+
+        let mut pulled_cat = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        pulled_cat.generated_at += 1;
+        pulled_cat.items.retain(|i| i.id != "aurora-pulse");
+        pulled_cat.pulled.push(PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Broken theme assets".into(),
+            pulled_at: 1_794_100_000_000,
+        });
+        engine.publish_catalog(&src, ts1 + 1, TEST_KEY, pulled_cat).await.unwrap();
+
+        let un = engine.uninstall_store_item("aurora-pulse").await.unwrap();
+        assert_eq!(engine.db(repo::designs::active_alert).await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        engine.refresh_active_design().await;
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+        let entry = engine
+            .db({
+                let tok = un.undo.token.clone();
+                move |s| repo::store_catalog::peek_undo(s, Some(&tok))
+            })
+            .await
+            .unwrap();
+        assert!(entry.snapshot.cleared_active_alert.is_none());
+
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn undoing_install_of_pulled_active_alert_rewrites_db_setting_to_default() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let (engine, _state, _dir) = fixture().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = current_source();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+
+        let inst = engine.install_store_item("aurora-pulse").await.unwrap();
+        let alert_id = inst.designs.iter().find(|d| d.kind() == DesignKind::Alert).unwrap().id.clone();
+        engine.set_active_alert_design(Some(&alert_id)).await.unwrap();
+
+        let mut pulled_cat = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        pulled_cat.generated_at += 1;
+        pulled_cat.items.retain(|i| i.id != "aurora-pulse");
+        pulled_cat.pulled.push(PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Broken theme assets".into(),
+            pulled_at: 1_794_100_000_000,
+        });
+        engine.publish_catalog(&src, ts1 + 1, TEST_KEY, pulled_cat).await.unwrap();
+
+        let reverted = engine.undo_store_action(Some(&inst.undo.token)).await.unwrap();
+        assert_eq!(reverted.reverted_action, "install");
+        assert_eq!(engine.db(repo::designs::active_alert).await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        engine.refresh_active_design().await;
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn disk_cache_reload_re_persists_floor_and_revoked_keys_after_db_restore() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+            local: true,
+        };
+        set_source(src.clone());
+
+        // Day 1: accept CATALOG_V1 and record Day 1 DB floor.
+        engine.store_catalog(true).await.unwrap();
+        let day1_floor = engine.floor_and_revoked(&src).await.unwrap().0;
+
+        // Day 2: accept backup-signed CATALOG_REVOKED (revokes TEST_KEY, raises floor); written to disk cache.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_REVOKED.to_vec();
+            st.sig = CATALOG_REVOKED_SIG.into();
+        }
+        engine.store_catalog(true).await.unwrap();
+        let day2_floor = engine.floor_and_revoked(&src).await.unwrap().0;
+        assert!(day2_floor.generated_at > day1_floor.generated_at);
+
+        // Day 3 (Part A): simulate DB backup restore to Day 1 while disk cache keeps Day 2.
+        engine
+            .db(move |s| {
+                repo::settings::set(s, FLOOR_KEY, &day1_floor)?;
+                repo::settings::set(s, REVOKED_KEYS_SETTING, &Vec::<String>::new())
+            })
+            .await
+            .unwrap();
+        clear_cache();
+
+        engine.load_cached_catalog_builtins().await;
+        let (restored_floor, restored_revoked) = engine.floor_and_revoked(&src).await.unwrap();
+        assert_eq!(restored_floor, day2_floor, "startup disk-cache reload must re-persist floor");
+        assert!(
+            restored_revoked.contains(&key_hash(TEST_KEY)),
+            "startup disk-cache reload must re-persist revocations"
+        );
+
+        // Subsequent cloud fetch signed by revoked TEST_KEY must be rejected.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_V2.to_vec();
+            st.sig = CATALOG_V2_SIG.into();
+        }
+        let revoked_err = engine.store_catalog(true).await;
+        assert!(
+            matches!(revoked_err, Err(EngineError::Refused { status: 502, code: "store_bad_signature", .. })),
+            "{revoked_err:?}"
+        );
+
+        // Part B: fetch_verified_catalog_with_fallback (store_catalog(false)) also re-persists floor on disk reload.
+        let (engine2, _dir2, _s2, _c2) = crate::automation::tests::engine().await;
+        engine2.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_V1.to_vec();
+            st.sig = CATALOG_V1_SIG.into();
+        }
+        engine2.store_catalog(true).await.unwrap();
+        let compat_day1_floor = engine2.floor_and_revoked(&src).await.unwrap().0;
+
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_COMPAT.to_vec();
+            st.sig = CATALOG_COMPAT_SIG.into();
+        }
+        engine2.store_catalog(true).await.unwrap();
+        let compat_day2_floor = engine2.floor_and_revoked(&src).await.unwrap().0;
+        assert!(compat_day2_floor.generated_at > compat_day1_floor.generated_at);
+
+        engine2.db(move |s| repo::settings::set(s, FLOOR_KEY, &compat_day1_floor)).await.unwrap();
+        clear_cache();
+        state.lock().unwrap().fail_catalog = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+        let fallback = engine2.store_catalog(false).await.unwrap();
+        assert_eq!(fallback.source, StoreCatalogSource::Cache);
+        assert_eq!(
+            engine2.floor_and_revoked(&src).await.unwrap().0,
+            compat_day2_floor,
+            "fallback disk-cache reload must re-persist floor"
+        );
+
+        // Cloud comes back serving older CATALOG_V2 (older than CATALOG_COMPAT): must be rejected as rollback.
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_catalog = None;
+            st.catalog = CATALOG_V2.to_vec();
+            st.sig = CATALOG_V2_SIG.into();
+        }
+        let rollback_err = engine2.store_catalog(true).await;
+        assert!(
+            matches!(rollback_err, Err(EngineError::Refused { status: 502, code: "store_catalog_rollback", .. })),
+            "{rollback_err:?}"
+        );
+
         clear_source();
     }
 }

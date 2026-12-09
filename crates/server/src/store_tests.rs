@@ -16,8 +16,11 @@ use serde_json::{Value, json};
 use super::*;
 
 const TEST_KEY: &str = include_str!("../../engine/testdata/store_catalog/test-key.pub");
+const TEST_KEY_BACKUP: &str = include_str!("../../engine/testdata/store_catalog/test-key-backup.pub");
 const CATALOG_V1: &[u8] = include_bytes!("../../engine/testdata/store_catalog/catalog.json");
 const CATALOG_V1_SIG: &str = include_str!("../../engine/testdata/store_catalog/catalog.json.sig");
+const CATALOG_COMPAT: &[u8] = include_bytes!("../../engine/testdata/store_catalog/catalog-compat.json");
+const CATALOG_COMPAT_SIG: &str = include_str!("../../engine/testdata/store_catalog/catalog-compat.json.sig");
 const PKG_THEME_V1: &[u8] =
     include_bytes!("../../engine/testdata/store_catalog/packages/aurora-pulse-1.0.0.ferrodesign");
 const PKG_ALERT: &[u8] = include_bytes!("../../engine/testdata/store_catalog/packages/arcade-ticker-1.0.0.ferroalert");
@@ -286,10 +289,6 @@ async fn a_device_on_the_network_cannot_install_or_undo() {
 
 #[tokio::test]
 async fn offline_bundled_fallback_and_core_designs_materialize_via_http() {
-    const TEST_KEY_BACKUP: &str = include_str!("../../engine/testdata/store_catalog/test-key-backup.pub");
-    const CATALOG_COMPAT: &[u8] = include_bytes!("../../engine/testdata/store_catalog/catalog-compat.json");
-    const CATALOG_COMPAT_SIG: &str = include_str!("../../engine/testdata/store_catalog/catalog-compat.json.sig");
-
     let _guard = SERVER_STORE_LOCK.lock().await;
     ferrocast_engine::store_catalog::clear_source();
     let fail = Arc::new(Mutex::new(true));
@@ -336,11 +335,12 @@ async fn offline_bundled_fallback_and_core_designs_materialize_via_http() {
         local: true,
     });
 
-    // Offline cold start -> 200 OK with source: "bundled" and refresh_error populated.
+    // Offline cold start -> 200 OK with source: "bundled", stale: false, and refresh_error populated.
     let res = client.get(format!("{base}/api/v1/store/catalog?fresh=false")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let offline: Value = res.json().await.unwrap();
     assert_eq!(offline["source"], json!("bundled"));
+    assert_eq!(offline["stale"], json!(false));
     assert!(offline["refresh_error"]["code"].is_string());
 
     // Cloud recovers -> ?fresh=true succeeds and core built-ins appear in GET /api/v1/designs.
@@ -413,6 +413,117 @@ async fn offline_bundled_fallback_and_core_designs_materialize_via_http() {
         .await
         .unwrap();
     assert!(inst["installed"].is_array());
+
+    ferrocast_engine::store_catalog::clear_source();
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn store_http_pulled_blocks_undo_and_duplicate_and_preserves_item_id_origin() {
+    let _guard = SERVER_STORE_LOCK.lock().await;
+    let (base, token, client, engine, _dir, fstate) = start().await;
+    let url = |p: &str| format!("{base}/api/v1{p}");
+
+    // Install aurora-pulse & arcade-ticker-alert while CATALOG_V1 is served, and verify duplicate
+    // records the catalog item_id ("aurora-pulse").
+    let ires = client
+        .post(url("/store/install"))
+        .bearer_auth(&token)
+        .json(&json!({ "id": "aurora-pulse" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ires.status(), StatusCode::CREATED);
+    let iv: Value = ires.json().await.unwrap();
+    let alert_id = iv["designs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "alert")
+        .and_then(|d| d["id"].as_str())
+        .unwrap()
+        .to_string();
+    let dup = client
+        .post(url(&format!("/designs/{alert_id}/duplicate")))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CREATED);
+    let dup_v: Value = dup.json().await.unwrap();
+    assert_eq!(dup_v["origin"]["source"], json!("aurora-pulse"));
+
+    let ires2 = client
+        .post(url("/store/install"))
+        .bearer_auth(&token)
+        .json(&json!({ "id": "arcade-ticker-alert" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ires2.status(), StatusCode::CREATED);
+
+    // Switch server to CATALOG_COMPAT (where arcade-ticker-alert is pulled) with a source trusting both keys.
+    {
+        let mut st = fstate.lock().unwrap();
+        st.catalog = CATALOG_COMPAT.to_vec();
+        st.sig = CATALOG_COMPAT_SIG.into();
+    }
+    let s1 = fstate.clone();
+    let s2 = fstate.clone();
+    let app = Router::new()
+        .route(
+            "/catalog.json",
+            get(move || async move { Response::new(Body::from(s1.lock().unwrap().catalog.clone())) }),
+        )
+        .route(
+            "/catalog.json.sig",
+            get(move || async move { Response::new(Body::from(s2.lock().unwrap().sig.clone())) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    set_source(Source {
+        url: format!("http://127.0.0.1:{port}/catalog.json"),
+        keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+        local: true,
+    });
+
+    let cat_res = client.get(url("/store/catalog?fresh=true")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(cat_res.status(), StatusCode::OK);
+
+    // Uninstalling the pulled alert pack succeeds, last_undo is hidden, and POST /store/undo refuses 410.
+    let un = client
+        .post(url("/store/uninstall"))
+        .bearer_auth(&token)
+        .json(&json!({ "id": "arcade-ticker-alert" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(un.status(), StatusCode::OK);
+    let un_v: Value = un.json().await.unwrap();
+    let tok = un_v["undo"]["token"].as_str().unwrap();
+
+    let inst_after: Value =
+        client.get(url("/store/installed")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert!(inst_after["last_undo"].is_null());
+
+    let undo_res =
+        client.post(url("/store/undo")).bearer_auth(&token).json(&json!({ "token": tok })).send().await.unwrap();
+    assert_eq!(undo_res.status(), StatusCode::GONE);
+    let undo_err: Value = undo_res.json().await.unwrap();
+    assert_eq!(undo_err["error"]["code"], json!("store_item_pulled"));
+
+    let dup_pulled = client
+        .post(url("/designs/arcade-ticker-alert/duplicate"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_pulled.status(), StatusCode::GONE);
+    let dup_err: Value = dup_pulled.json().await.unwrap();
+    assert_eq!(dup_err["error"]["code"], json!("store_item_pulled"));
 
     ferrocast_engine::store_catalog::clear_source();
     engine.shutdown();
