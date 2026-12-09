@@ -173,6 +173,29 @@ Widget `config` per kind:
   - `music` (the wave player or the heartbeat line, with the song): `{ look?: "wave" | "pulse", color?, color2?, text_color?, background? (a panel behind it, hidden with it), font?: FontFamily, title_size? 8…160, show_title? (default true), only_playing? (default true: shown only while music plays) }`
   - `sound` (heard, not seen): `{ on_show?: Stinger, on_show_media?: MediaRef, loop?: "rain" | "wind" | "pad" | "hum", loop_media?: MediaRef, last_ticks?, at_zero?: Stinger, volume? 0…1, duck? }`, `Stinger` = `"whoosh" | "riser" | "impact" | "tick" | "chime" | "glitch"`. `on_show` plays when the screen comes on air, `loop` while it is, `last_ticks` ticks each of a timer's last ten seconds on that screen, `at_zero` plays when it ends, `duck` plays quieter while music plays. The sounds are files in the overlay bundle; a browser source Ferrocast makes sends its audio through OBS (below)
 - Any live widget may carry a style from a widget design: `config.style = { variant?, font?, text?, accent?, background?, track?, muted?, radius? 0…64, font_size? 8…120, uppercase?, brand?: BrandSpot, bar_height? 2…40, border_width? 0…8, border?, shadow?: "none" | "soft" | "strong", shadow_color?, outline_width? 0…4, outline?, title_font?: FontFamily, title_color?, title_size? 8…120, value_font?: FontFamily, value_color?, value_size? 8…120, enter?: WidgetAnim, exit?: WidgetAnim, anim_ms? 100…2000 }`, `WidgetAnim = "none" | "fade" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "pop" | "zoom"`, with `config.design_id` and `config.branded` (unknown keys in `config.style` are ignored).
+- **Code tab for scene widgets (`config.custom`, optional):** any widget (`alerts`…`counter`, or `layer`) may carry `config.custom?: WidgetCustom | null`:
+  ```ts
+  type CustomField = {
+    key: string;       // ^[a-z][a-z0-9_]{0,39}$, unique, not __proto__/constructor/prototype, not in KNOWN_VARS
+    label: string;     // 1–80 trimmed chars
+    type: "text" | "number" | "color" | "toggle" | "select";
+    default: string | number | boolean; // validated against type, min/max, or options
+    min?: number | null;  // number only, finite, min <= max
+    max?: number | null;  // number only, finite
+    options?: string[];   // select only, 1–20 unique non-empty strings (1–80 trimmed chars)
+  };
+  type WidgetCustom = {
+    enabled?: boolean;                    // default false
+    html?: string;                        // default "", <= 20,000 chars and <= 80,000 UTF-8 bytes
+    css?: string;                         // default "", check_css (<= 20,000 chars)
+    fields?: CustomField[];               // default [], up to 32 items
+    field_values?: Record<string, string | number | boolean>; // default {}; keys must be declared in fields
+  };
+  ```
+  - **Same security and validation rules as alert custom code (R25):** validated whenever `config.custom` is present and non-null (even when `enabled` is `false`). No JavaScript: HTML-and-CSS only (`html` refuses `<script>`, `<meta>`, `<base>`, `<form>`, frames, `<object>`/`<embed>`, `<link>`, `<applet>`, raw-text/SVG animation tags, `<input>`/`<button>`/`<select>`, `<audio>`/`<video>`/`<source>`/`<track>`, `on*` handlers, `srcdoc`/`formaction`/`action`/`http-equiv`/`ping`, `javascript:` URLs, non-picture URLs outside `#anchor`/`data:image/{png,jpeg,gif,webp,avif}`/the 6 allowed CDN hosts, and checks every `<style>` block and `style` attribute with `check_css`; `css` passes `check_css`, no `@import`, `url()` only `data:image/…`). `field_values` rejects undeclared keys and type/range mismatches (`text` ≤ 500 chars, `number` finite within `[min, max]`, `color` `#rgb`/`#rrggbb`/`#rrggbbaa`/`transparent`, `toggle` boolean, `select` in `options`).
+  - **`{token}` placement and allowed names:** `{token}`s are allowed only in HTML text and `alt`/`title`/`aria-label`/`aria-description`/`aria-valuetext`/`data-*` attributes (`{{...}}` escapes literal braces). Allowed names are declared `fields` keys, `KNOWN_VARS` (`name`, `user`, `platform`, `amount`, `currency`, `message`, `months`, `months_text`, `tier`, `gifter`, `count`, `count_text`, `value`, `unit`, `viewers`, `viewers_text`, `reward`, `cost`), and the widget kind's live-state tokens: `goal` (`title`, `kind`, `current`, `target`, `percent`, `remaining`), `label` (`label`), `counter` (`label`, `goal`, `percent`, `remaining`, `twitch`, `youtube`, `kick`), `viewers` (`total`, `twitch`, `youtube`, `kick`), `poll` (`question`, `total`, `closed`, `status`), `giveaway` (`prize`, `keyword`, `entries`, `winner`, `open`, `status`), `end_credits` (`title`, `total`), `emote_wall` (`total`), `chat_highlight` (`color`), `layer` (`text`, `label`, `time`, `title`, `artist`, `playing`). Unknown `{token}` names fail with 400 (`config.custom.html: unknown token '{...}'.`).
+  - **Size caps & backward compatibility:** `Overlay` still enforces the 64 KB cap on serialized `Widget.config` (`WidgetContent` enforces 16 KB). `Widget.config` is a free-form JSON object whose unknown keys are ignored by older engines (`3.8.x`–`4.1.x`), so `config.custom` requires no Design schema bump on its own (the design's minimum `schema` is still determined solely by its other features).
+  - **Overlay rendering contract (for `ferrocast-web`):** `config.custom` is stored on the widget and delivered verbatim in `snapshot` and `config` frames (§6). When `config.custom?.enabled` is true, the overlay must render it inside a strict sandboxed iframe (no `allow-same-origin`, same CSP + inert `DOMParser` sanitization + `--field-<key>` CSS custom properties + text-only `{token}` substitution as custom alerts), never into the main overlay DOM. Note `/alert-sandbox` runs one-shot per alert (`done = true` after the first message), so live widgets that re-render on state updates need a live-updating sandbox receiver using the same sanitizer/CSP rules.
 
 Colours are `#rgb`, `#rrggbb`, `#rrggbbaa` or `transparent`. `MediaRef` is a media library id or `asset:<path>` (a file bundled with the app, lowercase `a-z 0-9 / _ . -`). `FontFamily` is letters, digits, spaces and hyphens (1–60). Every check fails with 400 naming the field (`layer 'title': config.color: "red;}" isn't a colour; use #rrggbb.`).
 
@@ -296,7 +319,7 @@ type WidgetStyle = { variant?: string; font?: FontFamily; text?: Color; accent?:
                      title_font?: FontFamily; title_color?: Color; title_size?: number /* 8–120 */;
                      value_font?: FontFamily; value_color?: Color; value_size?: number /* 8–120 */;
                      enter?: WidgetAnim; exit?: WidgetAnim; anim_ms?: number /* 100–2000 */ }
-type WidgetContent = { widget: WidgetKind /* not "layer" */; w: 40–1920; h: 20–1080; config: object /* starting settings, no style */; style: WidgetStyle }
+type WidgetContent = { widget: WidgetKind /* not "layer" */; w: 40–1920; h: 20–1080; config: object /* starting settings (may carry optional `custom`), no style; ≤ 16 KB */; style: WidgetStyle }
 
 type AlertDesignView = { design_id: string; variation_id: string; event_key: EventKey; branded: boolean; look: AlertLook;
                          title_parts: { text: string; hl: boolean }[]; body_parts: { text: string; hl: boolean }[];
