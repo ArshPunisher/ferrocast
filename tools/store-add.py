@@ -223,6 +223,22 @@ KNOWN_VARS = {
     "cost",
 }
 
+WIDGET_BUILTIN_VARS: dict[str, tuple[str, ...]] = {
+    "alerts": (),
+    "chat": (),
+    "events": (),
+    "chat_highlight": ("color",),
+    "emote_wall": ("total",),
+    "goal": ("title", "kind", "current", "target", "percent", "remaining"),
+    "label": ("label",),
+    "viewers": ("total", "twitch", "youtube", "kick"),
+    "poll": ("question", "total", "closed", "status"),
+    "giveaway": ("prize", "keyword", "entries", "winner", "open", "status"),
+    "end_credits": ("title", "total"),
+    "counter": ("label", "goal", "percent", "remaining", "twitch", "youtube", "kick"),
+    "layer": ("text", "label", "time", "title", "artist", "playing"),
+}
+
 BANNED_HTML_TAGS = {
     "script",
     "meta",
@@ -513,6 +529,7 @@ def verify_store_signature(
     keys_clean = [k.strip() for k in pubkeys if isinstance(k, str) and k.strip()]
     if not keys_clean:
         raise ValidationError("no trusted public keys configured for signature verification")
+    parsed_keys = [(k, *_parse_minisign_pubkey(k)) for k in keys_clean]
     alg, sig_key_id, sig_bytes, trusted_body, gsig = _parse_minisign_sig(sig_text)
     ts, fname = _parse_trusted_comment(trusted_body)
     if fname != CATALOG_FILENAME:
@@ -521,8 +538,7 @@ def verify_store_signature(
     revoked = set(revoked_hashes or [])
 
     saw_revoked_match = False
-    for key_b64 in keys_clean:
-        key_id, pub_bytes = _parse_minisign_pubkey(key_b64)
+    for key_b64, key_id, pub_bytes in parsed_keys:
         if key_id != sig_key_id:
             continue
         if not _ed25519_verify(pub_bytes, msg, sig_bytes):
@@ -542,7 +558,10 @@ def verify_store_signature(
 
 def _load_pubkey_arg(spec: str) -> str:
     if os.path.isfile(spec):
-        return _read_bytes(spec, MAX_SIG_BYTES, f'public key "{spec}"').decode("utf-8").strip()
+        try:
+            return _read_bytes(spec, MAX_SIG_BYTES, f'public key "{spec}"').decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as err:
+            raise ValidationError(f'public key "{spec}": invalid UTF-8 ({err})') from err
     return spec.strip()
 
 
@@ -902,12 +921,16 @@ def validate_template_tokens(var_name: str, src: str, custom_keys: set[str]) -> 
             i += 1
 
 
-def _is_valid_field_key(key: str) -> bool:
+def _is_valid_field_key(key: str, extra_builtin_vars: tuple[str, ...] = ()) -> bool:
     if not isinstance(key, str) or not (1 <= len(key) <= MAX_FIELD_KEY_LEN):
         return False
     if not RE_FIELD_KEY.fullmatch(key):
         return False
-    return key not in ("__proto__", "constructor", "prototype") and key not in KNOWN_VARS
+    return (
+        key not in ("__proto__", "constructor", "prototype")
+        and key not in KNOWN_VARS
+        and key not in extra_builtin_vars
+    )
 
 
 def _validate_field_value(var_name: str, field_def: dict[str, Any], value: Any) -> None:
@@ -941,7 +964,12 @@ def _validate_field_value(var_name: str, field_def: dict[str, Any], value: Any) 
         raise ValidationError(f"variation '{var_name}': field '{key}': unsupported type '{kind}'")
 
 
-def validate_custom_fields(var_name: str, fields: Any, values: Any) -> set[str]:
+def validate_custom_fields(
+    var_name: str,
+    fields: Any,
+    values: Any,
+    extra_builtin_vars: tuple[str, ...] = (),
+) -> set[str]:
     if not isinstance(fields, list):
         raise ValidationError(f"variation '{var_name}': fields must be a list")
     if not isinstance(values, dict):
@@ -954,7 +982,7 @@ def validate_custom_fields(var_name: str, fields: Any, values: Any) -> set[str]:
         if not isinstance(f, dict):
             raise ValidationError(f"variation '{var_name}': each custom field must be an object")
         key = f.get("key")
-        if not _is_valid_field_key(key):
+        if not _is_valid_field_key(key, extra_builtin_vars):
             raise ValidationError(f"variation '{var_name}': invalid custom field key '{key}'")
         if key in keys:
             raise ValidationError(f"variation '{var_name}': duplicate custom field key '{key}'")
@@ -1014,7 +1042,56 @@ def _token_attr_ok(name: str) -> bool:
     return name in ("alt", "title", "aria-label", "aria-description", "aria-valuetext") or name.startswith("data-")
 
 
-def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> None:
+def _contains_html_char_ref(s: str) -> bool:
+    n = len(s)
+    for i in range(n - 1):
+        if s[i] == "&" and (s[i + 1] == "#" or (s[i + 1].isascii() and s[i + 1].isalpha())):
+            return True
+    return False
+
+
+def _has_encoded_brace(s: str) -> bool:
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] != "&":
+            i += 1
+            continue
+        if i + 1 < n and s[i + 1] == "#":
+            j = i + 2
+            radix = 10
+            if j < n and s[j] in ("x", "X"):
+                radix = 16
+                j += 1
+            start = j
+            val = 0
+            while j < n:
+                ch = s[j]
+                if radix == 16 and ch in "0123456789abcdefABCDEF":
+                    val = min(0x10FFFF, val * 16 + int(ch, 16))
+                    j += 1
+                elif radix == 10 and "0" <= ch <= "9":
+                    val = min(0x10FFFF, val * 10 + int(ch))
+                    j += 1
+                else:
+                    break
+            if j > start and val in (123, 125):
+                return True
+            i += 1
+            continue
+        rest = s[i + 1 : i + 8].lower()
+        if any(rest.startswith(name) for name in ("lbrace;", "rbrace;", "lcub;", "rcub;")):
+            return True
+        i += 1
+    return False
+
+
+def check_custom_html(
+    var_name: str,
+    html_src: str,
+    custom_keys: set[str],
+    extra_builtin_vars: tuple[str, ...] = (),
+) -> None:
     if not isinstance(html_src, str):
         raise ValidationError(f"variation '{var_name}': custom HTML must be text")
     lower = html_src.lower()
@@ -1027,8 +1104,10 @@ def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> No
             return
         chunk = "".join(text_buf)
         text_buf.clear()
+        if _has_encoded_brace(chunk):
+            raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references for '{{' or '}}'")
         for tok in tokens_in(chunk):
-            if tok not in KNOWN_VARS and tok not in custom_keys:
+            if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
                 raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
 
     while i < n:
@@ -1038,7 +1117,14 @@ def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> No
             continue
         rest = lower[i : min(n, i + 9)]
         if rest.startswith("<!--"):
+            if (i + 4 < n and html_src[i + 4] == ">") or (
+                i + 5 < n and html_src[i + 4] == "-" and html_src[i + 5] == ">"
+            ):
+                raise ValidationError(f"variation '{var_name}': custom HTML can't use '<!-->' or '<!--->' comments")
             end = lower.find("-->", i + 4)
+            bang_end = lower.find("--!>", i + 4)
+            if bang_end != -1 and (end == -1 or bang_end < end):
+                raise ValidationError(f"variation '{var_name}': custom HTML can't use '--!>' to close a comment")
             if end == -1:
                 raise ValidationError(f"variation '{var_name}': custom HTML has a comment that never closes")
             i = end + 3
@@ -1126,16 +1212,20 @@ def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> No
                     )
                 continue
             if aname == "style":
+                if _contains_html_char_ref(val):
+                    raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references in style")
                 if tokens_in(val):
                     raise ValidationError(f"variation '{var_name}': custom HTML can't put {{token}} in style attribute")
                 check_css(f"variation '{var_name}' style attribute", f"x{{{val}}}")
                 continue
+            if _has_encoded_brace(val):
+                raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references for '{{' or '}}'")
             for tok in tokens_in(val):
                 if not _token_attr_ok(aname):
                     raise ValidationError(
                         f'variation \'{var_name}\': custom HTML cannot put {{{tok}}} in attribute "{aname}"'
                     )
-                if tok not in KNOWN_VARS and tok not in custom_keys:
+                if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
                     raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
         if tag == "style":
             end = lower.find("</style", i)
@@ -1144,6 +1234,8 @@ def check_custom_html(var_name: str, html_src: str, custom_keys: set[str]) -> No
             css_block = html_src[i:end]
             if "<" in css_block:
                 raise ValidationError(f"variation '{var_name}': custom HTML can't put < inside <style>")
+            if _contains_html_char_ref(css_block):
+                raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references inside <style>")
             check_css(f"variation '{var_name}' <style>", css_block)
             i = end
     flush_text()
@@ -1331,8 +1423,6 @@ def validate_design_object(
     else:
         if not is_built_in:
             raise ValidationError(f"{prefix}: core items must set built_in=true")
-        if is_branded and not is_built_in:
-            raise ValidationError(f"{prefix}: branded designs must be built_in")
         if not is_branded and _design_has_brand_layer(design):
             raise ValidationError(f"{prefix}: Ferrocast brand layer requires branded=true")
 
@@ -1349,9 +1439,60 @@ def validate_design_object(
         raise ValidationError(f"{prefix}.content: must be an object")
     if kind == "alert":
         _validate_alert_design_media(content, prefix)
+    elif kind == "widget":
+        _validate_widget_config_custom(content.get("widget"), content.get("config"), f"{prefix}.content.config")
+    elif kind == "scene":
+        _validate_scene_custom_widgets(content, f"{prefix}.content")
+    elif kind == "theme":
+        scenes = content.get("scenes")
+        if isinstance(scenes, list):
+            for idx, sc in enumerate(scenes):
+                if isinstance(sc, dict):
+                    _validate_scene_custom_widgets(sc, f"{prefix}.content.scenes[{idx}]")
     # Walk layers recursively for custom CSS / brand mark / URL hygiene.
     _check_design_content_safety(content, prefix, allow_brand_layer=allow_builtin)
     return design
+
+
+def _validate_widget_config_custom(widget_kind: Any, config: Any, path: str) -> None:
+    if not isinstance(config, dict):
+        return
+    custom = config.get("custom")
+    if custom is None:
+        return
+    if not isinstance(custom, dict):
+        raise ValidationError(f"{path}.custom: must be an object")
+    enabled = custom.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValidationError(f"{path}.custom.enabled: must be true or false")
+    html_src = custom.get("html", "")
+    if not isinstance(html_src, str):
+        raise ValidationError(f"{path}.custom.html: must be text")
+    if len(html_src.encode("utf-8")) > MAX_CUSTOM_HTML_BYTES or len(html_src) > MAX_CUSTOM_HTML:
+        raise ValidationError(f"{path}.custom.html: custom HTML exceeds {MAX_CUSTOM_HTML} chars")
+    css = custom.get("css", "")
+    check_css(f"{path}.custom.css", css)
+    extra_vars = WIDGET_BUILTIN_VARS.get(widget_kind, ()) if isinstance(widget_kind, str) else ()
+    custom_keys = validate_custom_fields(
+        path,
+        custom.get("fields", []),
+        custom.get("field_values", {}),
+        extra_builtin_vars=extra_vars,
+    )
+    check_custom_html(path, html_src, custom_keys, extra_builtin_vars=extra_vars)
+
+
+def _validate_scene_custom_widgets(scene: dict[str, Any], path: str) -> None:
+    layers = scene.get("layers")
+    if not isinstance(layers, list):
+        return
+    for idx, layer in enumerate(layers):
+        if isinstance(layer, dict):
+            _validate_widget_config_custom(
+                layer.get("kind"),
+                layer.get("config"),
+                f"{path}.layers[{idx}].config",
+            )
 
 
 def _check_design_content_safety(obj: Any, path: str, *, allow_brand_layer: bool = False) -> None:
@@ -2211,16 +2352,25 @@ def _plan_writes(
     return to_write
 
 
-def _referenced_local_paths(items: list[dict[str, Any]]) -> set[str]:
+def _referenced_local_paths(items: Any) -> set[str]:
     paths: set[str] = set()
+    if not isinstance(items, list):
+        return paths
     for it in items:
-        pkg_url = it.get("package", {}).get("url")
+        if not isinstance(it, dict):
+            continue
+        pkg = it.get("package")
+        pkg_url = pkg.get("url") if isinstance(pkg, dict) else None
         if isinstance(pkg_url, str) and is_relative_catalog_path(pkg_url):
             paths.add(pkg_url)
-        for asset in it.get("assets", []):
-            aurl = asset.get("url")
-            if isinstance(aurl, str) and is_relative_catalog_path(aurl):
-                paths.add(aurl)
+        assets = it.get("assets", [])
+        if isinstance(assets, list):
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                aurl = asset.get("url")
+                if isinstance(aurl, str) and is_relative_catalog_path(aurl):
+                    paths.add(aurl)
     return paths
 
 
@@ -2335,7 +2485,7 @@ def _sync_one_builtin_item(
     pkg_sha = sha256_bytes(pkg_bytes)
     if pkg_sha != pkg.get("sha256"):
         raise ValidationError(f'core built-in "{item_id}": package sha256 mismatch for "{pkg_url}"')
-    _, designs = inspect_design_archive(pkg_bytes)
+    manifest, designs = inspect_design_archive(pkg_bytes)
     _resolve_inside(store_dir, pkg_url, "package.url")
     pending_writes.append((pkg_url, pkg_bytes))
 
@@ -2349,6 +2499,8 @@ def _sync_one_builtin_item(
         raise ValidationError(f'core built-in "{item_id}": preview.design must be a JSON object')
     preview_design["id"] = item_id
     preview_design["built_in"] = True
+    if not isinstance(preview_design.get("origin"), dict) or preview_design["origin"].get("type") != "built_in":
+        preview_design["origin"] = {"type": "built_in", "from": None}
     if _design_has_brand_layer(preview_design):
         preview_design["branded"] = True
     else:
@@ -2357,8 +2509,17 @@ def _sync_one_builtin_item(
     preview_obj["design"] = preview_design
 
     max_design_schema = max(max(int(d["schema"]) for d in designs), int(preview_design["schema"]))
+    if manifest.get("schema_version") is not None:
+        max_design_schema = max(max_design_schema, int(manifest["schema_version"]))
     raw_sv = exp_item.get("schema_version")
-    schema_version = max(int(raw_sv), max_design_schema) if _is_int(raw_sv) else max_design_schema
+    if raw_sv is not None:
+        if not _is_int(raw_sv) or not (1 <= raw_sv <= MAX_DESIGN_SCHEMA):
+            raise ValidationError(
+                f'core built-in "{item_id}": schema_version {raw_sv!r} must be 1..={MAX_DESIGN_SCHEMA}'
+            )
+        schema_version = max(int(raw_sv), max_design_schema)
+    else:
+        schema_version = max_design_schema
     if not (1 <= schema_version <= MAX_DESIGN_SCHEMA):
         raise ValidationError(f'core built-in "{item_id}": schema_version {schema_version} exceeds {MAX_DESIGN_SCHEMA}')
 
@@ -2424,16 +2585,19 @@ def _sync_one_builtin_item(
         "stats": stats,
         "preview": preview_obj,
     }
-    if exp_item.get("abilities") is not None:
-        if not isinstance(exp_item["abilities"], list):
+    raw_abilities = exp_item.get("abilities")
+    if raw_abilities is None:
+        raw_abilities = manifest.get("abilities")
+    if raw_abilities is not None:
+        if not isinstance(raw_abilities, list):
             raise ValidationError(f'core built-in "{item_id}": abilities must be a list')
-        candidate["abilities"] = list(exp_item["abilities"])
+        candidate["abilities"] = list(raw_abilities)
     if exp_item.get("alert_events") is not None:
         if not isinstance(exp_item["alert_events"], list):
             raise ValidationError(f'core built-in "{item_id}": alert_events must be a list')
         if exp_item["alert_events"]:
             candidate["alert_events"] = list(exp_item["alert_events"])
-    if exp_item.get("min_app_version"):
+    if exp_item.get("min_app_version") is not None:
         candidate["min_app_version"] = exp_item["min_app_version"]
 
     if existing is not None:
@@ -2608,6 +2772,18 @@ def cmd_edit(args: argparse.Namespace) -> None:
     )
     if not has_change:
         raise ValidationError("edit needs at least one field to change")
+    contradictory = [
+        ("--tags", args.tags is not None, "--clear-tags", args.clear_tags),
+        ("--min-app-version", args.min_app_version is not None, "--clear-min-app-version", args.clear_min_app_version),
+        ("--abilities", args.abilities is not None, "--clear-abilities", args.clear_abilities),
+        ("--headline", args.headline is not None, "--clear-headline", args.clear_headline),
+        ("--subline", args.subline is not None, "--clear-subline", args.clear_subline),
+        ("--scenes-hint", args.scenes_hint is not None, "--clear-scenes-hint", args.clear_scenes_hint),
+        ("--has-alerts", args.has_alerts is not None, "--clear-has-alerts", args.clear_has_alerts),
+    ]
+    for set_flag, has_set, clr_flag, has_clr in contradictory:
+        if has_set and has_clr:
+            raise ValidationError(f"cannot combine {set_flag} and {clr_flag}")
     if args.drop_preview_design and target.get("core"):
         raise ValidationError(f'cannot drop preview.design on core item "{args.id}"')
 
@@ -2777,9 +2953,12 @@ def cmd_undo(args: argparse.Namespace) -> None:
     key_path = _absolute_key_path(args.key)
     _preflight_signing_key(key_path, args.no_sign)
     _, current_cat = _load_catalog(store_dir)
-    current_gen = int(current_cat.get("generated_at", 0))
-    if current_gen < 0:
-        raise ValidationError("current generated_at must be non-negative")
+    if not isinstance(current_cat, dict):
+        current_cat = {}
+    current_gen_raw = current_cat.get("generated_at", 0)
+    if not _is_int(current_gen_raw) or current_gen_raw < 0:
+        raise ValidationError("current generated_at must be a non-negative integer")
+    current_gen = int(current_gen_raw)
 
     proc = subprocess.run(
         ["git", "-C", store_dir, "rev-parse", "--verify", f"{rev}^{{commit}}"],
@@ -2847,7 +3026,7 @@ def cmd_undo(args: argparse.Namespace) -> None:
     validate_catalog(
         next_cat,
         store_dir=store_dir,
-        previous_generated_at=current_gen + 1,
+        previous_generated_at=prev_floor + 1,
         verify_disk_files=False,
     )
     delete_candidates = _referenced_local_paths(current_cat.get("items", []))
@@ -2856,7 +3035,7 @@ def cmd_undo(args: argparse.Namespace) -> None:
         next_cat,
         key_path,
         args.no_sign,
-        current_gen + 1,
+        prev_floor + 1,
         writes,
         delete_candidates,
         _referenced_local_paths(next_cat["items"]),
@@ -2968,6 +3147,8 @@ def cmd_add(args: argparse.Namespace) -> None:
     if pkg_format == "ferrodesign":
         manifest, designs = inspect_design_archive(pack_bytes)
         inferred_schema_version = max(int(d["schema"]) for d in designs)
+        if manifest.get("schema_version") is not None:
+            inferred_schema_version = max(inferred_schema_version, int(manifest["schema_version"]))
         m_kind = manifest.get("kind")
         if inferred_kind is None:
             if m_kind == "scene":
@@ -3138,7 +3319,11 @@ def cmd_add(args: argparse.Namespace) -> None:
     abilities = (
         _parse_tags(args.abilities)
         if args.abilities is not None
-        else (list(existing.get("abilities", [])) if existing and "abilities" in existing else None)
+        else (
+            list(manifest["abilities"])
+            if pkg_format == "ferrodesign" and manifest.get("abilities") is not None
+            else (list(existing.get("abilities", [])) if existing and "abilities" in existing else None)
+        )
     )
 
     new_item: dict[str, Any] = {
@@ -3172,7 +3357,7 @@ def cmd_add(args: argparse.Namespace) -> None:
         new_item["alert_events"] = inferred_alert_events
     elif inferred_kind == "alert" and existing and existing.get("alert_events"):
         new_item["alert_events"] = existing["alert_events"]
-    if min_app_version:
+    if min_app_version is not None:
         new_item["min_app_version"] = min_app_version
 
     next_cat = dict(cat)
@@ -3385,7 +3570,10 @@ def cmd_verify(args: argparse.Namespace) -> None:
         sig_path = os.path.join(store_dir, SIGNATURE_FILENAME)
         if not os.path.isfile(sig_path):
             raise ValidationError(f"no {SIGNATURE_FILENAME} found in {store_dir}")
-        sig_text = _read_bytes(sig_path, MAX_SIG_BYTES, SIGNATURE_FILENAME).decode("utf-8", errors="strict")
+        try:
+            sig_text = _read_bytes(sig_path, MAX_SIG_BYTES, SIGNATURE_FILENAME).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as err:
+            raise ValidationError(f"{SIGNATURE_FILENAME} isn't readable UTF-8: {err}") from err
         raw_keys = [_load_pubkey_arg(k) for k in args.pubkey] if args.pubkey else list(DEFAULT_PUBLIC_KEYS)
         ts, _, key_hash = verify_store_signature(
             raw,

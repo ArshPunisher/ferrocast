@@ -2452,5 +2452,321 @@ class StoreSlice6SubcommandsTest(StoreBase):
         self.assertIn("port", err2.getvalue().lower())
 
 
+class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
+    """Covers ferrocast-store CI workflow contract and disk/schema verification edges."""
+
+    def test_store_ci_workflow_covers_signature_size_hashes_schema_and_core_design(self) -> None:
+        ci_path = TOOLS_DIR / "store-ci.yml"
+        self.assertTrue(ci_path.is_file(), "tools/store-ci.yml must exist")
+        text = ci_path.read_text(encoding="utf-8")
+
+        self.assertIn("push:", text)
+        self.assertIn("pull_request:", text)
+        self.assertIn("contents: read", text)
+        self.assertIn("ubuntu-24.04", text)
+        self.assertIn("python3 tools/store-add.py verify", text)
+        self.assertNotIn("--no-sig", text)
+        self.assertIn("STORE_BACKUP_PUBLIC_KEY", text)
+        self.assertIn("2097152", text)
+        self.assertIn("1572864", text)
+        self.assertIn("::warning", text)
+        self.assertIn("tools/check_previews.py", text)
+        self.assertIn("tools.test_store_add", text)
+
+        # Ensure GitHub expressions are bound via env vars, never directly interpolated in run: blocks.
+        in_run_block = False
+        run_indent = 0
+        for line in text.splitlines():
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped and not stripped.startswith("#") and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    self.assertNotIn("${{", line, f"unsafe expression in run block: {line}")
+                    continue
+            if re.match(r"^\s*run:\s*\|", line):
+                in_run_block = True
+                run_indent = indent
+            elif re.match(r"^\s*run:\s*\S", line):
+                self.assertNotIn("${{", line, f"unsafe inline expression in run line: {line}")
+
+    def test_verify_fails_on_core_item_without_preview_design(self) -> None:
+        pack = _make_ferrodesign_bytes(design_id="builtin.no-preview", built_in=False, branded=False)
+        pkg_rel = "packages/builtin.no-preview-1.0.0.ferrodesign"
+        (self.repo / "packages").mkdir(exist_ok=True)
+        (self.repo / pkg_rel).write_bytes(pack)
+
+        cat = _base_catalog(generated_at=2000)
+        cat["items"].append(
+            {
+                "id": "builtin.no-preview",
+                "kind": "alert",
+                "title": "No Preview",
+                "summary": "Core item missing preview.design.",
+                "version": "1.0.0",
+                "creator_id": "ferrocast",
+                "core": True,
+                "schema_version": 1,
+                "tags": ["alert"],
+                "license": "MIT",
+                "sandboxed": False,
+                "featured": False,
+                "created_at": 2000,
+                "updated_at": 2000,
+                "package": {
+                    "format": "ferrodesign",
+                    "url": pkg_rel,
+                    "sha256": hashlib.sha256(pack).hexdigest(),
+                    "size": len(pack),
+                },
+                "assets": [],
+                "stats": {"installs": 0, "rating_avg": 0.0, "rating_count": 0},
+                "preview": {
+                    "palette": ["#111111", "#222222", "#ff5500"],
+                    "style": "minimal",
+                    "motion": "still",
+                },
+            }
+        )
+        (self.repo / "store-catalog.json").write_bytes(store_add.catalog_bytes(cat))
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["verify", "--repo", str(self.repo), "--no-sig"])
+        self.assertEqual(rc, 1)
+        self.assertIn("preview.design", err.getvalue())
+
+    def test_verify_fails_on_package_or_asset_sha256_mismatch(self) -> None:
+        png = self.src / "preview.png"
+        png.write_bytes(_png(b"ci-test"))
+        self.assertEqual(self.add("p.ferrodesign", "hash-check", "1.0.0", "--preview", str(png))[0], 0)
+
+        # Corrupt package byte -> verify fails on sha256 mismatch (same length).
+        pkg_path = self.repo / "packages/hash-check-1.0.0.ferrodesign"
+        orig_pkg = pkg_path.read_bytes()
+        tampered_pkg = bytes([orig_pkg[0] ^ 0xFF]) + orig_pkg[1:]
+        pkg_path.write_bytes(tampered_pkg)
+
+        out1, err1 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out1), redirect_stderr(err1):
+            rc1 = store_add.main(["verify", "--repo", str(self.repo), "--no-sig"])
+        self.assertEqual(rc1, 1)
+        self.assertIn("sha256", err1.getvalue().lower())
+        pkg_path.write_bytes(orig_pkg)
+
+        # Corrupt asset byte -> verify fails on sha256 mismatch.
+        asset_path = self.repo / "assets/hash-check-preview.png"
+        orig_asset = asset_path.read_bytes()
+        asset_path.write_bytes(orig_asset[:-1] + bytes([orig_asset[-1] ^ 0xFF]))
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            rc2 = store_add.main(["verify", "--repo", str(self.repo), "--no-sig"])
+        self.assertEqual(rc2, 1)
+        self.assertIn("sha256", err2.getvalue().lower())
+
+    def test_verify_enforces_schema_bounds_and_size_warning_threshold(self) -> None:
+        self.assertEqual(self.add("p.ferrodesign", "schema-check", "1.0.0")[0], 0)
+        cat = self.catalog()
+        cat["items"][0]["schema_version"] = 6
+        (self.repo / "store-catalog.json").write_bytes(store_add.catalog_bytes(cat))
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["verify", "--repo", str(self.repo), "--no-sig"])
+        self.assertEqual(rc, 1)
+        self.assertIn("schema_version", err.getvalue())
+
+        warn_err = io.StringIO()
+        with redirect_stderr(warn_err):
+            store_add.warn_if_catalog_large(store_add.WARN_CATALOG_BYTES)
+        self.assertIn("WARNING", warn_err.getvalue())
+
+    def test_schema5_widget_custom_code_and_html_comment_desync_validation(self) -> None:
+        goal_design = {
+            "schema": 5,
+            "id": "goal-custom",
+            "name": "Goal Custom",
+            "description": "Custom HTML goal widget",
+            "tags": {"style": "tech", "motion": "smooth"},
+            "pro": False,
+            "built_in": False,
+            "branded": False,
+            "origin": {"type": "scratch", "from": None},
+            "kind": "widget",
+            "content": {
+                "widget": "goal",
+                "w": 420,
+                "h": 80,
+                "style": {"variant": "clean_glass"},
+                "config": {
+                    "custom": {
+                        "enabled": True,
+                        "html": "<div>{title}: {current}/{target} ({percent}%) {badge}</div>",
+                        "css": ".box { color: #ffffff; }",
+                        "fields": [{"key": "badge", "label": "Badge", "type": "text", "default": "LIVE"}],
+                        "field_values": {"badge": "SUB"},
+                    }
+                },
+            },
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "format": "ferrodesign",
+                        "version": 1,
+                        "app_version": "4.2.0",
+                        "created_at": 0,
+                        "name": "Goal Custom",
+                        "kind": "widget",
+                        "designs": 1,
+                        "files": {},
+                    }
+                ),
+            )
+            zf.writestr("designs/1.json", json.dumps(goal_design))
+
+        rc, _, err = self.add("goal-ok.ferrodesign", "goal-custom", "1.0.0", pack=buf.getvalue())
+        self.assertEqual(rc, 0, err)
+
+        # Bad <script> inside schema-5 widget config.custom.html is refused.
+        bad_script = _patch_zip_entry(
+            buf.getvalue(),
+            "designs/1.json",
+            lambda raw: raw.replace(b"{badge}", b"<script>evil()</script>"),
+        )
+        rc_s, _, err_s = self.add("goal-script.ferrodesign", "goal-bad-script", "1.0.0", pack=bad_script)
+        self.assertEqual(rc_s, 1)
+        self.assertIn("<script>", err_s.lower())
+
+        # Custom field colliding with widget built-in var (`current` on goal) is refused.
+        bad_field = _patch_zip_entry(
+            buf.getvalue(),
+            "designs/1.json",
+            lambda raw: raw.replace(b'"badge"', b'"current"'),
+        )
+        rc_f, _, err_f = self.add("goal-field.ferrodesign", "goal-bad-field", "1.0.0", pack=bad_field)
+        self.assertEqual(rc_f, 1)
+        self.assertIn("invalid custom field key", err_f.lower())
+
+        # Abrupt HTML5 comment close (`<!-->` / `--!>`) in custom HTML is refused.
+        for bad_comment in ("<!--><script>alert(1)</script>", "<!-- ok --!><b>{name}</b>"):
+            bad_alert = _make_ferroalert_bytes(html=bad_comment)
+            rc_c, _, err_c = self.add("comment.ferroalert", "bad-comment", "1.0.0", pack=bad_alert)
+            self.assertEqual(rc_c, 1, bad_comment)
+            self.assertIn("comment", err_c.lower())
+
+    def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
+        self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)
+        before = (self.repo / "store-catalog.json").read_bytes()
+        rc_e, _, err_e = self.run_cli(["edit", "edit-flags", "--tags", "bold", "--clear-tags"])
+        self.assertEqual(rc_e, 1)
+        self.assertIn("cannot combine", err_e.lower())
+        self.assertEqual((self.repo / "store-catalog.json").read_bytes(), before)
+
+        # sync-builtins refuses invalid non-int schema_version on exported item.
+        exp_dir = self.root / "exp_bad_sv"
+        _write_export_folder(exp_dir, [("builtin.bad-sv", "theme", "Bad SV", _make_ferrodesign_bytes(design_id="builtin.bad-sv"))])
+        exp_cat = json.loads((exp_dir / "store-catalog.json").read_text("utf-8"))
+        exp_cat["items"][0]["schema_version"] = "4"
+        (exp_dir / "store-catalog.json").write_text(json.dumps(exp_cat), encoding="utf-8")
+        rc_sv, _, err_sv = self.run_cli(["sync-builtins", str(exp_dir)])
+        self.assertEqual(rc_sv, 1)
+        self.assertIn("schema_version", err_sv)
+
+        # verify cleanly refuses non-UTF-8 .sig bytes without traceback.
+        (self.repo / "store-catalog.json.sig").write_bytes(b"\xff\xfe\xfd")
+        out_v, err_v = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_v), redirect_stderr(err_v):
+            rc_v = store_add.main(["verify", "--repo", str(self.repo)])
+        self.assertEqual(rc_v, 1)
+        self.assertIn("utf-8", err_v.getvalue().lower())
+        self.assertNotIn("Traceback", err_v.getvalue())
+
+    def test_preview_missing_sig_warns_and_serve_binds_loopback(self) -> None:
+        self.assertEqual(self.add("p.ferrodesign", "srv-item", "1.0.0")[0], 0)
+        servers: list[tuple] = []
+
+        class FakeServer:
+            def __init__(self, addr, _handler):
+                servers.append(addr)
+
+            def serve_forever(self):
+                raise KeyboardInterrupt()
+
+            def server_close(self):
+                servers.append(("closed",))
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(store_add.http.server, "ThreadingHTTPServer", side_effect=FakeServer):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = store_add.main(["preview", "--repo", str(self.repo), "--port", "9444", "--serve"])
+        self.assertEqual(rc, 0)
+        self.assertIn("WARNING", err.getvalue())
+        self.assertEqual(servers, [("127.0.0.1", 9444), ("closed",)])
+
+    @unittest.skipUnless(_cargo_tauri_available(), "cargo tauri signer not installed")
+    def test_verify_accepts_backup_pubkey_alongside_primary_and_rejects_malformed_second_key(self) -> None:
+        key_dir = self.root / "dual_keys"
+        key_dir.mkdir()
+        env = os.environ.copy()
+        cargo_bin = os.path.expanduser("~/.cargo/bin")
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["CI"] = "true"
+        env["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = "ephemeral-pw"
+        for name in ("primary.key", "backup.key"):
+            gen = subprocess.run(
+                ["cargo", "tauri", "signer", "generate", "-p", "ephemeral-pw", "-w", str(key_dir / name)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+
+        pack = self.src / "dual.ferrodesign"
+        pack.write_bytes(_make_alert_design_bytes(design_id="dual-pack", schema=4))
+        with mock.patch.dict(os.environ, {"TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "ephemeral-pw"}):
+            out_a, err_a = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_a), redirect_stderr(err_a):
+                rc_a = store_add.main(
+                    [
+                        "add",
+                        str(pack),
+                        "--repo",
+                        str(self.repo),
+                        "--key",
+                        str(key_dir / "backup.key"),
+                        "--id",
+                        "dual-pack",
+                        "--title",
+                        "Dual Pack",
+                        "--summary",
+                        "Signed with backup key",
+                        "--version",
+                        "1.0.0",
+                    ]
+                )
+            self.assertEqual(rc_a, 0, err_a.getvalue())
+
+        p_pub = str(key_dir / "primary.key.pub")
+        b_pub = str(key_dir / "backup.key.pub")
+        out_v, err_v = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_v), redirect_stderr(err_v):
+            rc_v = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", p_pub, "--pubkey", b_pub])
+        self.assertEqual(rc_v, 0, err_v.getvalue())
+        self.assertIn("verified", out_v.getvalue().lower())
+
+        # Malformed second key must fail verification even when the first key matches.
+        out_m, err_m = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_m), redirect_stderr(err_m):
+            rc_m = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", b_pub, "--pubkey", "not-valid-b64"])
+        self.assertEqual(rc_m, 1)
+        self.assertIn("public key", err_m.getvalue().lower())
+
+
 if __name__ == "__main__":
     unittest.main()
