@@ -121,6 +121,35 @@ async fn the_catalogue_reads_only_good_built_ins() {
     assert_eq!(crate::assets::parse_catalog(br#"{"format":"other","version":1,"designs":[]}"#), vec![]);
     assert_eq!(crate::assets::parse_catalog(br#"{"format":"ferrocast-designs","version":9,"designs":[]}"#), vec![]);
     assert_eq!(crate::assets::parse_catalog(CATALOGUE.as_bytes()).len(), 3, "the garbage entry is skipped");
+
+    let mut single: Value = serde_json::from_str(ALERT).unwrap();
+    single["id"] = json!("builtin.sparky-peeks");
+    single["built_in"] = json!(true);
+    single["branded"] = json!(true);
+    let single_bytes = serde_json::to_vec(&single).unwrap();
+    let parsed_single = crate::assets::parse_default_alert(&single_bytes);
+    assert_eq!(parsed_single.len(), 1);
+    assert_eq!(parsed_single[0].id, "builtin.sparky-peeks");
+    assert!(parsed_single[0].built_in);
+
+    let env_bytes = serde_json::to_vec(&json!({
+        "format": "ferrocast-designs",
+        "version": 1,
+        "designs": [single, { "garbage": true }]
+    }))
+    .unwrap();
+    let parsed_env = crate::assets::parse_default_alert(&env_bytes);
+    assert_eq!(parsed_env.len(), 1);
+    assert_eq!(parsed_env[0].id, "builtin.sparky-peeks");
+
+    let mut bad = serde_json::from_str::<Value>(ALERT).unwrap();
+    bad["id"] = json!("user-custom");
+    assert!(crate::assets::parse_default_alert(&serde_json::to_vec(&bad).unwrap()).is_empty());
+
+    // Invalid/empty default-alert.json falls back cleanly to legacy designs/catalog.json.
+    let fallback = crate::assets::parse_builtins_from_slices(Some(b"{not-json"), Some(CATALOGUE.as_bytes()));
+    assert_eq!(fallback.len(), 3);
+    assert_eq!(fallback[0].id, "builtin.molten");
 }
 
 #[tokio::test]
@@ -407,17 +436,26 @@ async fn media_a_design_uses_cant_be_deleted() {
 /// web side ships must parse and pass the engine's own checks, so the two never drift.
 #[tokio::test]
 async fn the_web_catalogue_passes_the_engines_checks() {
-    let path = std::env::var("FERROCAST_WEB_DIST")
+    let dist = std::env::var("FERROCAST_WEB_DIST")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../ferrocast-web/dist"))
-        .join("overlays/designs/catalog.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        eprintln!("no web build at {}; skipped", path.display());
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../ferrocast-web/dist"));
+    let default_path = dist.join("overlays/designs/default-alert.json");
+    let catalog_path = dist.join("overlays/designs/catalog.json");
+    let (parsed, count) = if let Ok(bytes) = std::fs::read(&default_path) {
+        let parsed = crate::assets::parse_default_alert(&bytes);
+        let expected = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("designs").and_then(|d| d.as_array()).map(Vec::len))
+            .unwrap_or(1);
+        (parsed, expected)
+    } else if let Ok(bytes) = std::fs::read(&catalog_path) {
+        let raw: Value = serde_json::from_slice(&bytes).unwrap();
+        let count = raw["designs"].as_array().map(Vec::len).unwrap_or(0);
+        (crate::assets::parse_catalog(&bytes), count)
+    } else {
+        eprintln!("no web build at {}; skipped", dist.display());
         return;
     };
-    let raw: Value = serde_json::from_slice(&bytes).unwrap();
-    let count = raw["designs"].as_array().map(Vec::len).unwrap_or(0);
-    let parsed = crate::assets::parse_catalog(&bytes);
     assert_eq!(parsed.len(), count, "every built-in parses in Rust");
     for d in &parsed {
         d.validate().unwrap_or_else(|e| panic!("{}: {e}", d.id));

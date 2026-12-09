@@ -35,13 +35,45 @@ const OVERLAY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'sel
     img-src 'self' data: https:; media-src 'self' data: blob:; font-src 'self' data: https:; \
     connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// The design catalogue bundled with the overlays (`designs/catalog.json`, written by the
-/// web build). A missing or unreadable catalogue means no built-ins, never a failed start.
+pub(crate) fn parse_builtins_from_slices(
+    default_alert: Option<&[u8]>,
+    legacy_catalog: Option<&[u8]>,
+) -> Vec<ferrocast_core::design::Design> {
+    if let Some(bytes) = default_alert {
+        let parsed = parse_default_alert(bytes);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(bytes) = legacy_catalog {
+        return parse_catalog(bytes);
+    }
+    Vec::new()
+}
+
+/// The design catalogue bundled with the overlays: prefers `designs/default-alert.json`
+/// (single default alert design `builtin.sparky-peeks`), falling back to `designs/catalog.json`
+/// during the transition. A missing or unreadable file means no built-ins, never a failed start.
 pub(crate) fn builtin_designs() -> Vec<ferrocast_core::design::Design> {
-    let Some(file) = Overlays::get("designs/catalog.json") else {
-        return Vec::new();
+    let default_alert = Overlays::get("designs/default-alert.json");
+    let legacy_catalog = Overlays::get("designs/catalog.json");
+    parse_builtins_from_slices(
+        default_alert.as_ref().map(|f| f.data.as_ref()),
+        legacy_catalog.as_ref().map(|f| f.data.as_ref()),
+    )
+}
+
+/// Reads `designs/default-alert.json`: accepts either a single `Design` object or a
+/// `{ format: "ferrocast-designs", version: 1, designs: [...] }` envelope.
+pub(crate) fn parse_default_alert(bytes: &[u8]) -> Vec<ferrocast_core::design::Design> {
+    let keep = |mut d: ferrocast_core::design::Design| {
+        d.built_in = true;
+        (d.id.starts_with(ferrocast_engine::designs::BUILTIN_PREFIX) && d.validate().is_ok()).then_some(d)
     };
-    parse_catalog(&file.data)
+    if let Ok(d) = serde_json::from_slice::<ferrocast_core::design::Design>(bytes) {
+        return keep(d).into_iter().collect();
+    }
+    parse_catalog(bytes).into_iter().filter_map(keep).collect()
 }
 
 #[derive(serde::Deserialize)]

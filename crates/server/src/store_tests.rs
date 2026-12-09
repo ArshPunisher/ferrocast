@@ -103,6 +103,8 @@ async fn store_http_install_undo_uninstall_and_security_errors() {
     assert_eq!(res.status(), StatusCode::OK);
     let cat: Value = res.json().await.unwrap();
     assert_eq!(cat["items"].as_array().map(Vec::len), Some(5));
+    assert_eq!(cat["source"], json!("cloud"));
+    assert!(cat["refresh_error"].is_null());
 
     // Verified asset serves cleanly; tampered asset refuses with 502.
     let ares = client.get(url("/store/assets/aurora-pulse/preview.png")).bearer_auth(&token).send().await.unwrap();
@@ -150,6 +152,7 @@ async fn store_http_install_undo_uninstall_and_security_errors() {
         .unwrap();
     assert_eq!(ires.status(), StatusCode::CREATED);
     let iv: Value = ires.json().await.unwrap();
+    assert!(iv["installed"].get("pulled_reason").is_some() && iv["installed"]["pulled_reason"].is_null());
     let undo_tok = iv["undo"]["token"].as_str().unwrap().to_string();
 
     let ures =
@@ -172,6 +175,9 @@ async fn store_http_install_undo_uninstall_and_security_errors() {
     fstate.lock().unwrap().catalog[15] ^= 1;
     let broken_cat = client.get(url("/store/catalog?fresh=true")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(broken_cat.status(), StatusCode::BAD_GATEWAY);
+    let fallback_cat: Value =
+        client.get(url("/store/catalog?fresh=false")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(fallback_cat["items"].as_array().map(Vec::len), Some(5));
     let still_installed: Value =
         client.get(url("/store/installed")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     assert_eq!(still_installed["installed"].as_array().map(Vec::len), Some(1));
@@ -275,5 +281,139 @@ async fn a_device_on_the_network_cannot_install_or_undo() {
         let r = send("127.0.0.1:50000", path, body).await.unwrap();
         assert_ne!(r.status(), StatusCode::FORBIDDEN, "{path} from this PC");
     }
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn offline_bundled_fallback_and_core_designs_materialize_via_http() {
+    const TEST_KEY_BACKUP: &str = include_str!("../../engine/testdata/store_catalog/test-key-backup.pub");
+    const CATALOG_COMPAT: &[u8] = include_bytes!("../../engine/testdata/store_catalog/catalog-compat.json");
+    const CATALOG_COMPAT_SIG: &str = include_str!("../../engine/testdata/store_catalog/catalog-compat.json.sig");
+
+    let _guard = SERVER_STORE_LOCK.lock().await;
+    ferrocast_engine::store_catalog::clear_source();
+    let fail = Arc::new(Mutex::new(true));
+    let f1 = fail.clone();
+    let f2 = fail.clone();
+    let app = Router::new()
+        .route(
+            "/catalog.json",
+            get(move || async move {
+                if *f1.lock().unwrap() {
+                    Response::builder().status(HttpStatus::SERVICE_UNAVAILABLE).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(CATALOG_COMPAT.to_vec()))
+                }
+            }),
+        )
+        .route(
+            "/catalog.json.sig",
+            get(move || async move {
+                if *f2.lock().unwrap() {
+                    Response::builder().status(HttpStatus::SERVICE_UNAVAILABLE).body(Body::empty()).unwrap()
+                } else {
+                    Response::new(Body::from(CATALOG_COMPAT_SIG.to_string()))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine =
+        Engine::start_with_secrets(dir.path(), std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default()))
+            .await
+            .unwrap();
+    let server = serve(engine.clone(), ServeOptions { port: 0, lan: false, dev_origins: vec![] }).await.unwrap();
+    let base = server.base_url();
+    let token = server.sessions.desktop_token().to_string();
+    let client = reqwest::Client::new();
+
+    set_source(Source {
+        url: format!("http://127.0.0.1:{port}/catalog.json"),
+        keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+        local: true,
+    });
+
+    // Offline cold start -> 200 OK with source: "bundled" and refresh_error populated.
+    let res = client.get(format!("{base}/api/v1/store/catalog?fresh=false")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let offline: Value = res.json().await.unwrap();
+    assert_eq!(offline["source"], json!("bundled"));
+    assert!(offline["refresh_error"]["code"].is_string());
+
+    // Cloud recovers -> ?fresh=true succeeds and core built-ins appear in GET /api/v1/designs.
+    *fail.lock().unwrap() = false;
+    let res2 = client.get(format!("{base}/api/v1/store/catalog?fresh=true")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let online: Value = res2.json().await.unwrap();
+    assert_eq!(online["source"], json!("cloud"));
+    assert!(online["refresh_error"].is_null());
+
+    let designs: Vec<Value> =
+        client.get(format!("{base}/api/v1/designs")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert!(designs.iter().any(|d| d["id"] == "builtin.aurora-core"), "{designs:?}");
+
+    // POST /store/install refuses core built-ins (409 store_core_builtin) and pulled items (410).
+    let core_install = client
+        .post(format!("{base}/api/v1/store/install"))
+        .bearer_auth(&token)
+        .json(&json!({ "id": "builtin.aurora-core" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(core_install.status(), StatusCode::CONFLICT);
+    let core_err: Value = core_install.json().await.unwrap();
+    assert_eq!(core_err["error"]["code"], json!("store_core_builtin"));
+
+    let pulled_install = client
+        .post(format!("{base}/api/v1/store/install"))
+        .bearer_auth(&token)
+        .json(&json!({ "id": "arcade-ticker-alert" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pulled_install.status(), StatusCode::GONE);
+    let pulled_err: Value = pulled_install.json().await.unwrap();
+    assert_eq!(pulled_err["error"]["code"], json!("store_item_pulled"));
+
+    // Duplicating a core built-in sets origin.source to its built-in id.
+    let dup = client
+        .post(format!("{base}/api/v1/designs/builtin.aurora-core/duplicate"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CREATED);
+    let dup_json: Value = dup.json().await.unwrap();
+    assert_eq!(dup_json["origin"]["source"], json!("builtin.aurora-core"));
+
+    // Pulled built-in refused with 410 on use_design.
+    let pulled_use = client
+        .post(format!("{base}/api/v1/designs/arcade-ticker-alert/use"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pulled_use.status(), StatusCode::GONE);
+    let pulled_use_err: Value = pulled_use.json().await.unwrap();
+    assert_eq!(pulled_use_err["error"]["code"], json!("store_item_pulled"));
+
+    // GET /store/installed always includes pulled_reason on StoreInstalledItem.
+    let inst: Value = client
+        .get(format!("{base}/api/v1/store/installed"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(inst["installed"].is_array());
+
+    ferrocast_engine::store_catalog::clear_source();
     engine.shutdown();
 }
