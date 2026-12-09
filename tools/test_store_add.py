@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import gc
 import hashlib
@@ -32,6 +33,7 @@ except ImportError:  # pragma: no cover - Windows
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
+DESIGN_RS = REPO_ROOT / "crates" / "core" / "src" / "design.rs"
 STORE_CATALOG_RS = REPO_ROOT / "crates" / "engine" / "src" / "store_catalog.rs"
 _REAL_SUBPROCESS_RUN = subprocess.run
 
@@ -215,19 +217,36 @@ def _rust_const(path: Path, name: str, seen: tuple[str, ...] = ()) -> int:
     return total
 
 
+def _rust_const_any(paths: tuple[Path, ...], name: str) -> int:
+    for path in paths:
+        try:
+            return _rust_const(path, name)
+        except AssertionError:
+            continue
+    raise AssertionError(f"constant {name} not found in {', '.join(str(p) for p in paths)}")
+
+
+@unittest.skipUnless(STORE_CATALOG_RS.is_file() and DESIGN_RS.is_file(), "Ferrocast Rust repo not present")
 class StoreAddBoundsTest(unittest.TestCase):
     def test_bounds_match_store_catalog_rs(self) -> None:
         rs = STORE_CATALOG_RS.read_text("utf-8")
-        const = lambda name: _rust_const(STORE_CATALOG_RS, name)  # noqa: E731
+        design_rs = DESIGN_RS.read_text("utf-8")
+        const_shared = lambda name: _rust_const_any((DESIGN_RS, STORE_CATALOG_RS), name)  # noqa: E731
+        const_catalog = lambda name: _rust_const(STORE_CATALOG_RS, name)  # noqa: E731
 
-        self.assertEqual(store_add.MAX_CATALOG_BYTES, const("MAX_CATALOG_BYTES"))
-        self.assertEqual(store_add.MAX_SIG_BYTES, const("MAX_SIG_BYTES"))
-        self.assertEqual(store_add.MAX_CREATORS, const("MAX_CREATORS"))
-        self.assertEqual(store_add.MAX_ITEMS, const("MAX_ITEMS"))
-        self.assertEqual(store_add.MAX_DESIGN_PACKAGE_BYTES, const("MAX_DESIGN_PACKAGE_BYTES"))
-        self.assertEqual(store_add.MAX_ALERT_PACKAGE_BYTES, const("MAX_ALERT_PACKAGE_BYTES"))
-        self.assertEqual(store_add.MAX_PLUGIN_PACKAGE_BYTES, const("MAX_PLUGIN_PACKAGE_BYTES"))
-        self.assertEqual(store_add.MAX_ASSET_BYTES, const("MAX_ASSET_BYTES"))
+        self.assertEqual(store_add.MAX_CATALOG_BYTES, const_shared("MAX_CATALOG_BYTES"))
+        self.assertEqual(store_add.MAX_SIG_BYTES, const_shared("MAX_SIG_BYTES"))
+        self.assertEqual(store_add.MAX_CREATORS, const_shared("MAX_CREATORS"))
+        self.assertEqual(store_add.MAX_ITEMS, const_shared("MAX_ITEMS"))
+        self.assertEqual(store_add.MAX_PULLED, const_shared("MAX_ITEMS"))
+        self.assertEqual(store_add.MAX_DESIGN_PACKAGE_BYTES, const_catalog("MAX_DESIGN_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_ALERT_PACKAGE_BYTES, const_catalog("MAX_ALERT_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_PLUGIN_PACKAGE_BYTES, const_catalog("MAX_PLUGIN_PACKAGE_BYTES"))
+        self.assertEqual(store_add.MAX_ASSET_BYTES, const_catalog("MAX_ASSET_BYTES"))
+        if re.search(r"\bconst\s+MAX_ABILITIES\b", design_rs):
+            self.assertEqual(store_add.MAX_ABILITIES_PER_ITEM, _rust_const(DESIGN_RS, "MAX_ABILITIES"))
+        if ".take(64)" in rs:
+            self.assertEqual(store_add.MAX_REVOKED_KEYS, 64)
         self.assertIn("if item.tags.len() > 8", rs)
         self.assertEqual(store_add.MAX_TAGS_PER_ITEM, 8)
         self.assertIn("if item.assets.len() > 16", rs)
@@ -243,8 +262,8 @@ class StoreAddBoundsTest(unittest.TestCase):
         self.assertGreater(max_file, max_zip)
 
     def test_design_schema_graphic_ids_and_keys_match_rust(self) -> None:
-        design_rs = (REPO_ROOT / "crates" / "core" / "src" / "design.rs").read_text("utf-8")
-        max_schema = _rust_const(REPO_ROOT / "crates" / "core" / "src" / "design.rs", "MAX_SCHEMA")
+        design_rs = DESIGN_RS.read_text("utf-8")
+        max_schema = _rust_const(DESIGN_RS, "MAX_SCHEMA")
         self.assertEqual(store_add.MAX_DESIGN_SCHEMA, max_schema)
         self.assertEqual(store_add.MAX_DESIGN_SCHEMA, 5)
 
@@ -258,9 +277,17 @@ class StoreAddBoundsTest(unittest.TestCase):
         self.assertEqual(store_add.DEFAULT_ALERT_ID, m_def.group(1))
 
         rs = STORE_CATALOG_RS.read_text("utf-8")
-        m_key = re.search(r'pub const STORE_CATALOG_KEY:\s*&str\s*=\s*"([^"]+)";', rs)
+        m_key = re.search(r'pub const STORE_CATALOG_KEY:\s*&str\s*=\s*"([^"]+)";', design_rs)
+        if m_key is None:
+            m_key = re.search(r'pub const STORE_CATALOG_KEY:\s*&str\s*=\s*"([^"]+)";', rs)
         self.assertIsNotNone(m_key)
         self.assertIn(m_key.group(1), store_add.DEFAULT_PUBLIC_KEYS)
+
+        m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', design_rs)
+        if m_backup is None:
+            m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', rs)
+        if m_backup is not None and m_backup.group(1).strip():
+            self.assertIn(m_backup.group(1).strip(), store_add.DEFAULT_PUBLIC_KEYS)
 
         self.assertEqual(store_add.WARN_CATALOG_BYTES, int(1.5 * 1024 * 1024))
         self.assertLess(store_add.WARN_CATALOG_BYTES, store_add.MAX_CATALOG_BYTES)
@@ -1895,6 +1922,45 @@ class StoreSchemaCompactAndVerifyTest(StoreBase):
         with self.assertRaises(store_add.ValidationError):
             store_add.validate_catalog(bad_ab, store_dir=str(self.repo), verify_disk_files=False)
 
+        # `pulled` entries follow docs/API.md (`reason?`, `pulled_at?` optional; empty reason allowed).
+        minimal_pulled = copy.deepcopy(cat)
+        minimal_pulled["pulled"] = [{"id": "old-bad-pack"}]
+        store_add.validate_catalog(minimal_pulled, store_dir=str(self.repo), verify_disk_files=False)
+
+        empty_reason_pulled = copy.deepcopy(cat)
+        empty_reason_pulled["pulled"] = [{"id": "old-bad-pack", "reason": ""}]
+        store_add.validate_catalog(empty_reason_pulled, store_dir=str(self.repo), verify_disk_files=False)
+
+        bad_pulled_ts = copy.deepcopy(cat)
+        bad_pulled_ts["pulled"] = [{"id": "old-bad-pack", "pulled_at": -1}]
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(bad_pulled_ts, store_dir=str(self.repo), verify_disk_files=False)
+
+        for bad_entry in (
+            {"id": "old-bad-pack", "reason": None},
+            {"id": "old-bad-pack", "pulled_at": None},
+        ):
+            bad_null_pulled = copy.deepcopy(cat)
+            bad_null_pulled["pulled"] = [bad_entry]
+            with self.assertRaises(store_add.ValidationError):
+                store_add.validate_catalog(bad_null_pulled, store_dir=str(self.repo), verify_disk_files=False)
+
+        # `list` handles minimal pulled entries (omitted `reason`/`pulled_at`).
+        (self.repo / "store-catalog.json").write_bytes(store_add.catalog_bytes(minimal_pulled))
+        rc_ls, out_ls, err_ls = self.run_cli(["list"])
+        self.assertEqual(rc_ls, 0, err_ls)
+        self.assertIn("old-bad-pack", out_ls)
+
+        # `revoked_key_hashes` allows up to 64 hashes (matching docs/API.md and Rust .take(64)).
+        rev64 = copy.deepcopy(cat)
+        rev64["revoked_key_hashes"] = [f"{i:064x}" for i in range(64)]
+        store_add.validate_catalog(rev64, store_dir=str(self.repo), verify_disk_files=False)
+
+        rev65 = copy.deepcopy(cat)
+        rev65["revoked_key_hashes"] = [f"{i:064x}" for i in range(65)]
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(rev65, store_dir=str(self.repo), verify_disk_files=False)
+
     def test_add_updates_inferred_scenes_hint_and_has_alerts_on_theme_update(self) -> None:
         pack1 = _make_ferrodesign_bytes(design_id="theme-hints")
         rc1, _, err1 = self.add("h1.ferrodesign", "theme-hints", "1.0.0", pack=pack1)
@@ -1934,6 +2000,7 @@ class StoreSchemaCompactAndVerifyTest(StoreBase):
         self.assertEqual(item3["preview"]["scenes_hint"], 7)
         self.assertFalse(item3["preview"]["has_alerts"])
 
+    @unittest.skipUnless(STORE_CATALOG_RS.is_file(), "Ferrocast Rust repo not present")
     def test_verify_opens_committed_rust_fixture_and_rejects_tampering(self) -> None:
         fixture_dir = REPO_ROOT / "crates" / "engine" / "testdata" / "store_catalog"
         pub_key = (fixture_dir / "test-key.pub").read_text("utf-8").strip()
@@ -2457,7 +2524,11 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
 
     def test_store_ci_workflow_covers_signature_size_hashes_schema_and_core_design(self) -> None:
         ci_path = TOOLS_DIR / "store-ci.yml"
-        self.assertTrue(ci_path.is_file(), "tools/store-ci.yml must exist")
+        if not ci_path.is_file():
+            alt_path = REPO_ROOT / ".github" / "workflows" / "catalog.yml"
+            if alt_path.is_file():
+                ci_path = alt_path
+        self.assertTrue(ci_path.is_file(), "tools/store-ci.yml or .github/workflows/catalog.yml must exist")
         text = ci_path.read_text(encoding="utf-8")
 
         self.assertIn("push:", text)
@@ -2766,6 +2837,193 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             rc_m = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", b_pub, "--pubkey", "not-valid-b64"])
         self.assertEqual(rc_m, 1)
         self.assertIn("public key", err_m.getvalue().lower())
+
+    def test_rejects_non_core_builtin_ids_and_mismatched_core_preview_design_kind(self) -> None:
+        pack = _make_ferrodesign_bytes(design_id="community-pack")
+        rc_cmd, _, err_cmd = self.add("comm.ferrodesign", "builtin.spoof-pack", "1.0.0", pack=pack)
+        self.assertEqual(rc_cmd, 1)
+        self.assertIn("builtin.", err_cmd.lower())
+        self.assertEqual(self.catalog()["items"], [])
+
+        # Direct catalog validation also rejects non-core items with `builtin.*` ids.
+        self.assertEqual(self.add("comm-ok.ferrodesign", "comm-ok", "1.0.0", pack=pack)[0], 0)
+        spoof_cat = self.catalog()
+        spoof_cat["items"][0]["id"] = "builtin.spoof-pack"
+        with self.assertRaises(store_add.ValidationError) as ctx_spoof:
+            store_add.validate_catalog(spoof_cat, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("builtin.", str(ctx_spoof.exception).lower())
+
+        # Valid core item pairs (theme->theme, alert->alert, widget->widget, overlay->scene) pass;
+        # every mismatched pair is rejected.
+        def _core_design(design_id: str, design_kind: str) -> dict:
+            if design_kind == "alert":
+                content: dict = {
+                    "events": {
+                        "follow": {
+                            "variations": [
+                                {
+                                    "id": "f0",
+                                    "name": "Every follow",
+                                    "condition": None,
+                                    "priority": 0,
+                                    "look": {"media": {"kind": "none", "ref": None}, "css": ""},
+                                }
+                            ]
+                        }
+                    }
+                }
+            elif design_kind == "theme":
+                content = {"scenes": [{"key": "in_game", "name": "In game", "width": 1920, "height": 1080, "layers": []}]}
+            elif design_kind == "scene":
+                content = {"key": "in_game", "name": "In game", "width": 1920, "height": 1080, "layers": []}
+            else:
+                content = {"widget": "label", "w": 300, "h": 80, "style": {}, "config": {}}
+            return {
+                "schema": 1,
+                "id": design_id,
+                "name": "Core Design",
+                "description": "Core",
+                "tags": {"style": "tech", "motion": "smooth"},
+                "built_in": True,
+                "branded": False,
+                "origin": {"type": "built_in", "from": None},
+                "kind": design_kind,
+                "content": content,
+            }
+
+        valid_pairs = {
+            "theme": "theme",
+            "alert": "alert",
+            "widget": "widget",
+            "overlay": "scene",
+        }
+        pkg_rel = spoof_cat["items"][0]["package"]["url"]
+        pkg_meta = spoof_cat["items"][0]["package"]
+        for item_kind, expected_design_kind in valid_pairs.items():
+            for design_kind in ("theme", "alert", "widget", "scene"):
+                item_id = f"builtin.core-{item_kind}"
+                cat = _base_catalog()
+                cat["items"].append(
+                    {
+                        "id": item_id,
+                        "kind": item_kind,
+                        "title": "Core Test",
+                        "summary": "Core summary.",
+                        "version": "1.0.0",
+                        "creator_id": "ferrocast",
+                        "core": True,
+                        "schema_version": 1,
+                        "tags": ["core"],
+                        "license": "Proprietary",
+                        "sandboxed": False,
+                        "featured": False,
+                        "created_at": 1000,
+                        "updated_at": 1000,
+                        "package": dict(pkg_meta, url=pkg_rel),
+                        "assets": [],
+                        "stats": {"installs": 0, "rating_avg": 0.0, "rating_count": 0},
+                        "preview": {
+                            "palette": ["#101216", "#33d4ff", "#ffa424"],
+                            "style": "tech",
+                            "motion": "smooth",
+                            "design": _core_design(item_id, design_kind),
+                        },
+                    }
+                )
+                if design_kind == expected_design_kind:
+                    store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+                else:
+                    with self.assertRaises(store_add.ValidationError, msg=f"{item_kind} vs {design_kind}") as ctx_k:
+                        store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+                    self.assertIn("kind", str(ctx_k.exception).lower())
+
+        # Core plugin items are rejected.
+        core_plugin = {
+            **copy.deepcopy(spoof_cat["items"][0]),
+            "id": "builtin.core-plugin",
+            "kind": "plugin",
+            "creator_id": "ferrocast",
+            "core": True,
+            "plugin_kind": "effect",
+            "plugin_id": "com.ferrocast.corefx",
+            "package": {**spoof_cat["items"][0]["package"], "format": "ferroplugin"},
+        }
+        plugin_cat = _base_catalog()
+        plugin_cat["items"].append(core_plugin)
+        with self.assertRaises(store_add.ValidationError) as ctx_p:
+            store_add.validate_catalog(plugin_cat, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("plugin", str(ctx_p.exception).lower())
+
+        # sync-builtins also refuses mismatched preview.design.kind on exported core item.
+        exp_dir = self.root / "exp_bad_kind"
+        _write_export_folder(
+            exp_dir,
+            [("builtin.bad-kind", "overlay", "Bad Kind", _make_ferrodesign_bytes(design_id="builtin.bad-kind", kind="theme"))],
+        )
+        rc_sync, _, err_sync = self.run_cli(["sync-builtins", str(exp_dir)])
+        self.assertEqual(rc_sync, 1)
+        self.assertIn("kind", err_sync.lower())
+
+    def test_ed25519_decodepoint_rejects_noncanonical_zero_with_sign_bit_1(self) -> None:
+        q = store_add._ED25519_Q
+        for y in (1, q - 1):
+            canon = bytearray(y.to_bytes(32, "little"))
+            pt = store_add._ed_decodepoint(bytes(canon))
+            self.assertIsNotNone(pt)
+            self.assertEqual(pt[0], 0)
+
+            non_canon = bytearray(canon)
+            non_canon[31] |= 0x80
+            self.assertIsNone(
+                store_add._ed_decodepoint(bytes(non_canon)),
+                f"non-canonical y={y} with sign bit 1 must be rejected",
+            )
+
+        # verify_store_signature must reject a forged signature using non-canonical y=1, sign=1.
+        forged_point = bytearray((1).to_bytes(32, "little"))
+        forged_point[31] |= 0x80
+        pub_raw = b"Ed" + b"\x01" * 8 + bytes(forged_point)
+        pub_b64 = base64.b64encode(
+            ("untrusted comment: forged pub\n" + base64.b64encode(pub_raw).decode("ascii") + "\n").encode("utf-8")
+        ).decode("ascii")
+        sig_bin = b"Ed" + b"\x01" * 8 + bytes(forged_point) + (0).to_bytes(32, "little")
+        gsig = bytes(forged_point) + (0).to_bytes(32, "little")
+        sig_text = (
+            "untrusted comment: forged sig\n"
+            + base64.b64encode(sig_bin).decode("ascii")
+            + "\ntrusted comment: timestamp:1796000000\tfile:store-catalog.json\n"
+            + base64.b64encode(gsig).decode("ascii")
+            + "\n"
+        )
+        sig_b64 = base64.b64encode(sig_text.encode("utf-8")).decode("ascii")
+        with self.assertRaises(store_add.ValidationError):
+            store_add.verify_store_signature(b"{}", sig_b64, [pub_b64])
+
+    def test_rust_const_lookup_handles_cloud_catalog_moved_constants(self) -> None:
+        fake_design = self.root / "design.rs"
+        fake_catalog = self.root / "store_catalog.rs"
+        fake_design.write_text(
+            "\n".join(
+                [
+                    'pub const STORE_CATALOG_KEY: &str = "TESTKEY";',
+                    "pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;",
+                    "pub const MAX_SIG_BYTES: usize = 4 * 1024;",
+                    "pub const MAX_CREATORS: usize = 500;",
+                    "pub const MAX_ITEMS: usize = 1_000;",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        fake_catalog.write_text(
+            "pub use ferrocast_core::design::{MAX_CATALOG_BYTES, MAX_CREATORS, MAX_ITEMS, MAX_SIG_BYTES, STORE_CATALOG_KEY};\n"
+            "pub const MAX_ALERT_PACKAGE_BYTES: usize = 512 * 1024;\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_rust_const_any((fake_design, fake_catalog), "MAX_CATALOG_BYTES"), 2 * 1024 * 1024)
+        self.assertEqual(_rust_const_any((fake_design, fake_catalog), "MAX_SIG_BYTES"), 4 * 1024)
+        self.assertEqual(_rust_const_any((fake_design, fake_catalog), "MAX_CREATORS"), 500)
+        self.assertEqual(_rust_const_any((fake_design, fake_catalog), "MAX_ITEMS"), 1_000)
+        self.assertEqual(_rust_const_any((fake_design, fake_catalog), "MAX_ALERT_PACKAGE_BYTES"), 512 * 1024)
 
 
 if __name__ == "__main__":

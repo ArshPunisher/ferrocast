@@ -59,7 +59,7 @@ MAX_SIG_BYTES = 4 * 1024
 MAX_CREATORS = 500
 MAX_ITEMS = 1_000
 MAX_PULLED = 1_000
-MAX_REVOKED_KEYS = 32
+MAX_REVOKED_KEYS = 64
 MAX_DESIGN_PACKAGE_BYTES = 100 * 1024 * 1024
 MAX_ALERT_PACKAGE_BYTES = 512 * 1024
 MAX_PLUGIN_PACKAGE_BYTES = 2 * 1024 * 1024
@@ -73,7 +73,8 @@ STORE_CATALOG_KEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkK"
     "UldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK"
 )
-DEFAULT_PUBLIC_KEYS = (STORE_CATALOG_KEY,)
+STORE_CATALOG_BACKUP_KEY = ""
+DEFAULT_PUBLIC_KEYS = tuple(k for k in (STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY) if k)
 
 # `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`, `crates/core/src/design.rs`).
 MAX_DESIGN_SCHEMA = 5
@@ -113,6 +114,12 @@ MAX_SELECT_OPTIONS = 20
 MAX_TEMPLATE_CHARS = 2_000
 
 STORE_CATEGORIES = ("theme", "alert", "widget", "overlay", "plugin")
+CORE_ITEM_KIND_TO_DESIGN_KIND = {
+    "theme": "theme",
+    "alert": "alert",
+    "widget": "widget",
+    "overlay": "scene",
+}
 PACKAGE_FORMATS = ("ferrodesign", "ferroalert", "ferroplugin")
 ALLOWED_CATEGORY_FORMAT = {
     ("theme", "ferrodesign"),
@@ -429,10 +436,10 @@ def _ed_decodepoint(b: bytes) -> tuple[int, int, int, int] | None:
         x = _ed_xrecover(y)
     except ValidationError:
         return None
-    if (x & 1) != (b[31] >> 7):
-        x = q - x
     if (x == 0) and (b[31] >> 7):
         return None
+    if (x & 1) != (b[31] >> 7):
+        x = q - x
     if (-x * x + y * y - 1 - _ED25519_D * x * x * y * y) % q != 0:
         return None
     return (x, y, 1, (x * y) % q)
@@ -535,7 +542,7 @@ def verify_store_signature(
     if fname != CATALOG_FILENAME:
         raise ValidationError(f"signature is for '{fname}', not '{CATALOG_FILENAME}'")
     msg = hashlib.blake2b(catalog_raw, digest_size=64).digest() if alg == b"ED" else catalog_raw
-    revoked = set(revoked_hashes or [])
+    revoked = {h.strip().lower() for h in (revoked_hashes or []) if isinstance(h, str) and h.strip()}
 
     saw_revoked_match = False
     for key_b64, key_id, pub_bytes in parsed_keys:
@@ -1715,6 +1722,8 @@ def validate_item(
             raise ValidationError(f'core item "{item_id}": id must start with "builtin."')
         if creator_id != "ferrocast":
             raise ValidationError(f'core item "{item_id}": creator_id must be "ferrocast"')
+    elif item_id.startswith("builtin."):
+        raise ValidationError(f'item id "{item_id}": builtin.* is reserved for core items')
     check_plain_text("title", item.get("title"), 60, False)
     check_plain_text("summary", item.get("summary"), 200, False)
     check_version("version", item.get("version"))
@@ -1751,6 +1760,8 @@ def validate_item(
         raise ValidationError(f'package.format "{pkg_fmt}": must be ferrodesign, ferroalert, or ferroplugin')
     if (kind, pkg_fmt) not in ALLOWED_CATEGORY_FORMAT:
         raise ValidationError(f'kind "{kind}" cannot use package format "{pkg_fmt}"')
+    if is_core and kind == "plugin":
+        raise ValidationError(f'core item "{item_id}": core item cannot be a plugin')
     if is_core and pkg_fmt != "ferrodesign":
         raise ValidationError(f'core item "{item_id}": package format must be ferrodesign')
 
@@ -1884,8 +1895,15 @@ def validate_item(
         raise ValidationError(f'core item "{item_id}": preview.design is required')
     if preview.get("design") is not None:
         pd = validate_design_object(preview["design"], prefix="preview.design", allow_builtin=is_core)
-        if is_core and pd.get("id") != item_id:
-            raise ValidationError(f'core item "{item_id}": preview.design.id must match item id')
+        if is_core:
+            if pd.get("id") != item_id:
+                raise ValidationError(f'core item "{item_id}": preview.design.id must match item id')
+            expected_pd_kind = CORE_ITEM_KIND_TO_DESIGN_KIND.get(kind)
+            if pd.get("kind") != expected_pd_kind:
+                raise ValidationError(
+                    f'core item "{item_id}": preview.design.kind "{pd.get("kind")}" '
+                    f'must be "{expected_pd_kind}" for item kind "{kind}"'
+                )
         if "schema_version" in item and schema_version < int(pd["schema"]):
             raise ValidationError(
                 f'schema_version ({schema_version}) is below preview.design.schema ({pd["schema"]})'
@@ -1970,10 +1988,12 @@ def validate_catalog(
         if pid in item_ids:
             raise ValidationError(f"pulled item '{pid}' cannot also appear in 'items'")
         pulled_ids.add(pid)
-        check_plain_text("pulled.reason", entry.get("reason"), 200, False)
-        pat = entry.get("pulled_at")
-        if not _is_int(pat) or pat < 0:
-            raise ValidationError(f"pulled '{pid}': pulled_at must be a non-negative integer timestamp in ms")
+        if "reason" in entry:
+            check_plain_text("pulled.reason", entry["reason"], 200, True)
+        if "pulled_at" in entry:
+            pat = entry["pulled_at"]
+            if not _is_int(pat) or pat < 0:
+                raise ValidationError(f"pulled '{pid}': pulled_at must be a non-negative integer timestamp in ms")
 
     revoked = cat.get("revoked_key_hashes", [])
     if not isinstance(revoked, list):
@@ -3114,7 +3134,10 @@ def cmd_list(args: argparse.Namespace) -> None:
     if pulled:
         print(f"Pulled ({len(pulled)}):")
         for entry in pulled:
-            print(f"  - {entry['id']} (pulled_at={entry['pulled_at']}): {entry['reason']}")
+            pat = entry.get("pulled_at")
+            pat_str = f"pulled_at={pat}" if pat is not None else "pulled_at=?"
+            reason_str = entry.get("reason") or "(no reason)"
+            print(f"  - {entry['id']} ({pat_str}): {reason_str}")
 
 
 def cmd_add(args: argparse.Namespace) -> None:
@@ -3198,6 +3221,8 @@ def cmd_add(args: argparse.Namespace) -> None:
     existing = next((it for it in cat["items"] if it.get("id") == args.id), None)
     if existing and existing.get("core"):
         raise ValidationError(f'item "{args.id}" is a core item; use sync-builtins or edit instead')
+    if args.id.startswith("builtin."):
+        raise ValidationError(f'item id "{args.id}": builtin.* is reserved for core items; use sync-builtins instead')
 
     title = args.title if args.title is not None else (existing.get("title") if existing else None)
     summary = args.summary if args.summary is not None else (existing.get("summary") if existing else None)
