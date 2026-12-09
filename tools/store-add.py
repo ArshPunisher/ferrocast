@@ -19,9 +19,12 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import copy
 import errno
+import functools
 import hashlib
 import html as html_lib
+import http.server
 import io
 import ipaddress
 import json
@@ -2254,6 +2257,655 @@ def _parse_tags(raw_tags: list[str] | None) -> list[str]:
     return out
 
 
+def _sort_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda it: (
+            not bool(it.get("featured", False)),
+            str(it.get("title", "")).lower(),
+            str(it.get("id", "")),
+        ),
+    )
+
+
+def _git_show_bounded(store_dir: str, commit: str, rel_path: str, limit: int, label: str) -> bytes:
+    spec = f"{commit}:{rel_path}"
+    proc = subprocess.Popen(
+        ["git", "-C", store_dir, "show", spec],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        data = proc.stdout.read(limit + 1)
+        if len(data) > limit:
+            proc.kill()
+            proc.wait()
+            raise ValidationError(f"{label} in {commit} is over the {limit} byte limit")
+        err_bytes = proc.stderr.read(4096)
+        rc = proc.wait()
+        if rc != 0:
+            msg = err_bytes.decode("utf-8", errors="replace").strip() or f"missing {spec}"
+            raise ValidationError(f"git show {spec} failed: {msg}")
+        return data
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def _sync_one_builtin_item(
+    exp_item: Any,
+    export_dir: str,
+    store_dir: str,
+    existing: dict[str, Any] | None,
+    pulled_ids: set[str],
+    next_generated_at: int,
+    pending_writes: list[tuple[str, bytes]],
+    skip_pulled: bool,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validates and normalizes one exported built-in item -> (item_or_None, status)."""
+    if not isinstance(exp_item, dict):
+        raise ValidationError("export catalog item must be an object")
+    item_id = exp_item.get("id")
+    if not good_store_id(item_id) or not str(item_id).startswith("builtin."):
+        raise ValidationError(f'core built-in id "{item_id}": must be a valid store id starting with "builtin."')
+    if exp_item.get("creator_id") != "ferrocast":
+        raise ValidationError(f'core built-in "{item_id}": creator_id must be "ferrocast"')
+    if item_id in pulled_ids:
+        if skip_pulled:
+            return None, "skipped_pulled"
+        raise ValidationError(f'core built-in "{item_id}" is in pulled; pass --skip-pulled or unpull first')
+    if existing is not None and not existing.get("core"):
+        raise ValidationError(f'item "{item_id}" already exists in store as a non-core item')
+
+    pkg = exp_item.get("package")
+    if not isinstance(pkg, dict) or pkg.get("format") != "ferrodesign":
+        raise ValidationError(f'core built-in "{item_id}": package.format must be "ferrodesign"')
+    pkg_url = pkg.get("url")
+    if not isinstance(pkg_url, str) or not is_relative_catalog_path(pkg_url):
+        raise ValidationError(f'core built-in "{item_id}": package.url must be a catalog-relative path')
+    pkg_path = _resolve_inside(export_dir, pkg_url, f'export package "{pkg_url}"')
+    if not os.path.isfile(pkg_path):
+        raise ValidationError(f'core built-in "{item_id}": package not found in export ({pkg_url})')
+    pkg_bytes = _read_bytes(pkg_path, MAX_DESIGN_PACKAGE_BYTES, f'export package "{pkg_url}"')
+    if len(pkg_bytes) != pkg.get("size"):
+        raise ValidationError(f'core built-in "{item_id}": package size mismatch for "{pkg_url}"')
+    pkg_sha = sha256_bytes(pkg_bytes)
+    if pkg_sha != pkg.get("sha256"):
+        raise ValidationError(f'core built-in "{item_id}": package sha256 mismatch for "{pkg_url}"')
+    _, designs = inspect_design_archive(pkg_bytes)
+    _resolve_inside(store_dir, pkg_url, "package.url")
+    pending_writes.append((pkg_url, pkg_bytes))
+
+    exp_preview = exp_item.get("preview")
+    if not isinstance(exp_preview, dict):
+        raise ValidationError(f'core built-in "{item_id}": missing preview object')
+    preview_obj = copy.deepcopy(exp_preview)
+    raw_design = preview_obj.get("design")
+    preview_design = copy.deepcopy(raw_design) if raw_design is not None else copy.deepcopy(designs[0])
+    if not isinstance(preview_design, dict):
+        raise ValidationError(f'core built-in "{item_id}": preview.design must be a JSON object')
+    preview_design["id"] = item_id
+    preview_design["built_in"] = True
+    if _design_has_brand_layer(preview_design):
+        preview_design["branded"] = True
+    else:
+        preview_design["branded"] = bool(preview_design.get("branded", False))
+    validate_design_object(preview_design, prefix=f"{item_id}.preview.design", allow_builtin=True)
+    preview_obj["design"] = preview_design
+
+    max_design_schema = max(max(int(d["schema"]) for d in designs), int(preview_design["schema"]))
+    raw_sv = exp_item.get("schema_version")
+    schema_version = max(int(raw_sv), max_design_schema) if _is_int(raw_sv) else max_design_schema
+    if not (1 <= schema_version <= MAX_DESIGN_SCHEMA):
+        raise ValidationError(f'core built-in "{item_id}": schema_version {schema_version} exceeds {MAX_DESIGN_SCHEMA}')
+
+    exp_assets = exp_item.get("assets") or []
+    if not isinstance(exp_assets, list):
+        raise ValidationError(f'core built-in "{item_id}": assets must be a list')
+    if exp_assets:
+        new_assets = copy.deepcopy(exp_assets)
+        for asset in new_assets:
+            if not isinstance(asset, dict) or not isinstance(asset.get("url"), str) or not is_relative_catalog_path(asset["url"]):
+                raise ValidationError(f'core built-in "{item_id}": invalid exported asset entry')
+            apath = _resolve_inside(export_dir, asset["url"], f'export asset "{asset["url"]}"')
+            if not os.path.isfile(apath):
+                raise ValidationError(f'core built-in "{item_id}": asset "{asset["url"]}" missing from export')
+            abytes = _read_bytes(apath, MAX_ASSET_BYTES, f'export asset "{asset["url"]}"')
+            if len(abytes) != asset.get("size") or sha256_bytes(abytes) != asset.get("sha256"):
+                raise ValidationError(f'core built-in "{item_id}": asset "{asset["url"]}" size/sha256 mismatch')
+            _resolve_inside(store_dir, asset["url"], "asset.url")
+            pending_writes.append((asset["url"], abytes))
+    elif existing is not None:
+        new_assets = copy.deepcopy(existing.get("assets", []))
+    else:
+        new_assets = []
+
+    featured = bool(exp_item.get("featured", False)) or (bool(existing.get("featured", False)) if existing else False)
+    stats = (
+        copy.deepcopy(existing["stats"])
+        if existing and isinstance(existing.get("stats"), dict)
+        else copy.deepcopy(exp_item.get("stats") or {"installs": 0, "rating_avg": 0.0, "rating_count": 0})
+    )
+    created_at = (
+        int(existing["created_at"])
+        if existing and _is_int(existing.get("created_at")) and existing["created_at"] > 0
+        else next_generated_at
+    )
+
+    raw_tags = exp_item.get("tags")
+    if raw_tags is not None and not isinstance(raw_tags, list):
+        raise ValidationError(f'core built-in "{item_id}": tags must be a list')
+
+    candidate: dict[str, Any] = {
+        "id": item_id,
+        "kind": exp_item.get("kind"),
+        "title": exp_item.get("title"),
+        "summary": exp_item.get("summary"),
+        "version": exp_item.get("version"),
+        "creator_id": "ferrocast",
+        "core": True,
+        "schema_version": schema_version,
+        "tags": list(raw_tags or []),
+        "license": exp_item.get("license"),
+        "sandboxed": bool(exp_item.get("sandboxed", False)),
+        "featured": featured,
+        "created_at": created_at,
+        "updated_at": next_generated_at,
+        "package": {
+            "format": "ferrodesign",
+            "url": pkg_url,
+            "sha256": pkg_sha,
+            "size": len(pkg_bytes),
+        },
+        "assets": new_assets,
+        "stats": stats,
+        "preview": preview_obj,
+    }
+    if exp_item.get("abilities") is not None:
+        if not isinstance(exp_item["abilities"], list):
+            raise ValidationError(f'core built-in "{item_id}": abilities must be a list')
+        candidate["abilities"] = list(exp_item["abilities"])
+    if exp_item.get("alert_events") is not None:
+        if not isinstance(exp_item["alert_events"], list):
+            raise ValidationError(f'core built-in "{item_id}": alert_events must be a list')
+        if exp_item["alert_events"]:
+            candidate["alert_events"] = list(exp_item["alert_events"])
+    if exp_item.get("min_app_version"):
+        candidate["min_app_version"] = exp_item["min_app_version"]
+
+    if existing is not None:
+        norm_old = {k: v for k, v in existing.items() if k not in ("created_at", "updated_at")}
+        norm_new = {k: v for k, v in candidate.items() if k not in ("created_at", "updated_at")}
+        if norm_old == norm_new and _is_int(existing.get("updated_at")) and existing["updated_at"] > 0:
+            candidate["updated_at"] = existing["updated_at"]
+            return candidate, "unchanged"
+        return candidate, "updated"
+    return candidate, "added"
+
+
+def cmd_sync_builtins(args: argparse.Namespace) -> None:
+    """Imports core `.ferrodesign` packs and catalog metadata from the web exporter's output dir."""
+    store_dir = args.repo
+    export_dir = os.path.abspath(args.export_dir)
+    if not os.path.isdir(export_dir):
+        raise ValidationError(f"export directory not found: {args.export_dir}")
+
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+
+    exp_cat_path = os.path.join(export_dir, CATALOG_FILENAME)
+    if not os.path.isfile(exp_cat_path):
+        raise ValidationError(f"no {CATALOG_FILENAME} found in export directory {args.export_dir}")
+    exp_raw = _read_bytes(exp_cat_path, MAX_CATALOG_BYTES, f"export {CATALOG_FILENAME}")
+    try:
+        exp_cat = loads_strict(exp_raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"export {CATALOG_FILENAME} isn't readable UTF-8 JSON: {err}") from err
+    if not isinstance(exp_cat, dict) or exp_cat.get("version") != 1:
+        raise ValidationError(f"export {CATALOG_FILENAME} must be version 1")
+    exp_creators = exp_cat.get("creators")
+    exp_items = exp_cat.get("items")
+    if not isinstance(exp_creators, list) or not isinstance(exp_items, list) or not exp_items:
+        raise ValidationError(f"export {CATALOG_FILENAME} must contain non-empty 'creators' and 'items' arrays")
+
+    next_creators = list(cat["creators"])
+    known_creator_ids = {c.get("id") for c in next_creators}
+    for c in exp_creators:
+        cid = check_creator(c)
+        if cid not in known_creator_ids:
+            next_creators.append(copy.deepcopy(c))
+            known_creator_ids.add(cid)
+    if "ferrocast" not in known_creator_ids:
+        raise ValidationError("no 'ferrocast' creator found in store or export catalog")
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+    pulled_ids = {str(p.get("id")) for p in cat.get("pulled", []) if isinstance(p, dict)}
+    existing_by_id = {str(it.get("id")): it for it in cat["items"]}
+
+    seen_exp_ids: set[str] = set()
+    synced_items: list[dict[str, Any]] = []
+    pending_writes: list[tuple[str, bytes]] = []
+    counts = {"added": 0, "updated": 0, "unchanged": 0, "skipped_pulled": 0}
+
+    for exp_item in exp_items:
+        iid = exp_item.get("id") if isinstance(exp_item, dict) else None
+        if isinstance(iid, str):
+            if iid in seen_exp_ids:
+                raise ValidationError(f'export catalog has duplicate item "{iid}"')
+            seen_exp_ids.add(iid)
+        synced, status = _sync_one_builtin_item(
+            exp_item,
+            export_dir,
+            store_dir,
+            existing_by_id.get(str(iid)) if isinstance(iid, str) else None,
+            pulled_ids,
+            next_generated_at,
+            pending_writes,
+            args.skip_pulled,
+        )
+        counts[status] += 1
+        if synced is not None:
+            synced_items.append(synced)
+
+    kept_existing: list[dict[str, Any]] = []
+    pruned_items: list[dict[str, Any]] = []
+    replaced_old_items: list[dict[str, Any]] = []
+    for it in cat["items"]:
+        iid = str(it.get("id"))
+        if it.get("core"):
+            if iid in seen_exp_ids:
+                replaced_old_items.append(it)
+            elif not args.prune:
+                kept_existing.append(it)
+            else:
+                pruned_items.append(it)
+        else:
+            kept_existing.append(it)
+
+    next_items = _sort_items(kept_existing + synced_items)
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_cat["creators"] = next_creators
+    next_cat["items"] = next_items
+
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+    writes = _plan_writes(store_dir, kept_existing, pending_writes)
+    delete_candidates = _referenced_local_paths(replaced_old_items + pruned_items)
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        writes,
+        delete_candidates,
+        _referenced_local_paths(next_items),
+    )
+    print(
+        f"synced {len(synced_items)} core item(s) "
+        f"(added={counts['added']}, updated={counts['updated']}, unchanged={counts['unchanged']}, "
+        f"pruned={len(pruned_items)}, skipped_pulled={counts['skipped_pulled']})"
+    )
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: sync {len(synced_items)} core built-ins", result)
+
+
+def cmd_edit(args: argparse.Namespace) -> None:
+    """Edits metadata or preview/media assets of an existing item without replacing its package."""
+    store_dir = args.repo
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+
+    if not good_store_id(args.id):
+        raise ValidationError(f'item id "{args.id}": invalid format')
+    target = next((it for it in cat["items"] if it.get("id") == args.id), None)
+    if target is None:
+        raise ValidationError(f'item "{args.id}" not found in {CATALOG_FILENAME}')
+
+    has_change = any(
+        [
+            args.title is not None,
+            args.summary is not None,
+            args.tags is not None,
+            args.clear_tags,
+            args.license is not None,
+            args.featured is not None,
+            args.sandboxed is not None,
+            args.min_app_version is not None,
+            args.clear_min_app_version,
+            args.schema_version is not None,
+            args.abilities is not None,
+            args.clear_abilities,
+            args.palette is not None,
+            args.style is not None,
+            args.motion is not None,
+            args.headline is not None,
+            args.clear_headline,
+            args.subline is not None,
+            args.clear_subline,
+            args.scenes_hint is not None,
+            args.clear_scenes_hint,
+            args.has_alerts is not None,
+            args.clear_has_alerts,
+            args.preview is not None,
+            args.media is not None,
+            args.drop_preview_design,
+        ]
+    )
+    if not has_change:
+        raise ValidationError("edit needs at least one field to change")
+    if args.drop_preview_design and target.get("core"):
+        raise ValidationError(f'cannot drop preview.design on core item "{args.id}"')
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+
+    updated = copy.deepcopy(target)
+    if args.title is not None:
+        updated["title"] = args.title
+    if args.summary is not None:
+        updated["summary"] = args.summary
+    if args.clear_tags:
+        updated["tags"] = []
+    elif args.tags is not None:
+        updated["tags"] = _parse_tags(args.tags)
+    if args.license is not None:
+        updated["license"] = args.license
+    if args.featured is not None:
+        updated["featured"] = bool(args.featured)
+    if args.sandboxed is not None:
+        updated["sandboxed"] = bool(args.sandboxed)
+    if args.clear_min_app_version:
+        updated.pop("min_app_version", None)
+    elif args.min_app_version is not None:
+        updated["min_app_version"] = args.min_app_version
+    if args.schema_version is not None:
+        updated["schema_version"] = args.schema_version
+    if args.clear_abilities:
+        updated.pop("abilities", None)
+    elif args.abilities is not None:
+        updated["abilities"] = _parse_tags(args.abilities)
+
+    preview_obj = dict(updated.get("preview") or {})
+    if args.palette is not None:
+        preview_obj["palette"] = list(args.palette)
+    if args.style is not None:
+        preview_obj["style"] = args.style
+    if args.motion is not None:
+        preview_obj["motion"] = args.motion
+    if args.clear_headline:
+        preview_obj.pop("headline", None)
+    elif args.headline is not None:
+        preview_obj["headline"] = args.headline
+    if args.clear_subline:
+        preview_obj.pop("subline", None)
+    elif args.subline is not None:
+        preview_obj["subline"] = args.subline
+    if args.clear_scenes_hint:
+        preview_obj.pop("scenes_hint", None)
+    elif args.scenes_hint is not None:
+        preview_obj["scenes_hint"] = args.scenes_hint
+    if args.clear_has_alerts:
+        preview_obj.pop("has_alerts", None)
+    elif args.has_alerts is not None:
+        preview_obj["has_alerts"] = bool(args.has_alerts)
+    if args.drop_preview_design:
+        preview_obj.pop("design", None)
+    updated["preview"] = preview_obj
+
+    pending_asset_writes: list[tuple[str, bytes]] = []
+    if args.preview is not None or args.media is not None:
+        kept_assets = list(target.get("assets", []))
+        if args.preview is not None:
+            kept_assets = [a for a in kept_assets if a.get("role") != "preview"]
+            for p in args.preview:
+                entry, rel, raw = _infer_asset_entry(store_dir, args.id, p, "preview")
+                kept_assets.append(entry)
+                pending_asset_writes.append((rel, raw))
+        if args.media is not None:
+            kept_assets = [a for a in kept_assets if a.get("role") != "media"]
+            for m in args.media:
+                entry, rel, raw = _infer_asset_entry(store_dir, args.id, m, "media")
+                kept_assets.append(entry)
+                pending_asset_writes.append((rel, raw))
+        updated["assets"] = kept_assets
+
+    updated["updated_at"] = next_generated_at
+    other_items = [it for it in cat["items"] if it.get("id") != args.id]
+    next_items = _sort_items(other_items + [updated])
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_cat["items"] = next_items
+
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+    writes = _plan_writes(store_dir, other_items, pending_asset_writes)
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        writes,
+        _referenced_local_paths([target]),
+        _referenced_local_paths(next_items),
+    )
+    print(f"edited {args.id}")
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: edit {args.id}", result)
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    """Emergency-pulls an item: deletes it from items/disk and appends a top-level pulled tombstone."""
+    store_dir = args.repo
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    if not good_store_id(args.id):
+        raise ValidationError(f'item id "{args.id}": invalid format')
+    if args.id == DEFAULT_ALERT_ID:
+        raise ValidationError(f"cannot pull {DEFAULT_ALERT_ID}: it is the built-in default alert")
+    reason = check_plain_text("reason", args.reason, 200, False)
+
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+
+    existing_pulled = list(cat.get("pulled", []))
+    if any(isinstance(p, dict) and p.get("id") == args.id for p in existing_pulled):
+        raise ValidationError(f'item "{args.id}" is already in pulled')
+
+    target = next((it for it in cat["items"] if it.get("id") == args.id), None)
+    remaining = [it for it in cat["items"] if it.get("id") != args.id]
+
+    prev_generated_at = int(cat["generated_at"])
+    next_generated_at = _bump_generated_at(prev_generated_at)
+    existing_pulled.append({"id": args.id, "reason": reason, "pulled_at": next_generated_at})
+
+    next_cat = dict(cat)
+    next_cat["generated_at"] = next_generated_at
+    next_cat["items"] = remaining
+    next_cat["pulled"] = existing_pulled
+
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=prev_generated_at,
+        verify_disk_files=False,
+    )
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        prev_generated_at,
+        {},
+        _referenced_local_paths([target]) if target is not None else set(),
+        _referenced_local_paths(remaining),
+    )
+    print(f"pulled {args.id} (deleted {len(result.deleted)} file(s): {', '.join(result.deleted) or 'none'})")
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: pull {args.id}", result)
+
+
+def cmd_undo(args: argparse.Namespace) -> None:
+    """Restores a previous git revision's catalog and files, bumping generated_at strictly higher."""
+    store_dir = args.repo
+    rev = args.rev
+    if not isinstance(rev, str) or not rev.strip() or rev.strip().startswith("-"):
+        raise ValidationError(f'invalid git revision "{rev}"')
+    rev = rev.strip()
+
+    key_path = _absolute_key_path(args.key)
+    _preflight_signing_key(key_path, args.no_sign)
+    _, current_cat = _load_catalog(store_dir)
+    current_gen = int(current_cat.get("generated_at", 0))
+    if current_gen < 0:
+        raise ValidationError("current generated_at must be non-negative")
+
+    proc = subprocess.run(
+        ["git", "-C", store_dir, "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise ValidationError(f'git revision "{rev}" not found in {store_dir}')
+    commit = proc.stdout.strip()
+
+    prev_raw = _git_show_bounded(store_dir, commit, CATALOG_FILENAME, MAX_CATALOG_BYTES, CATALOG_FILENAME)
+    try:
+        prev_cat = loads_strict(prev_raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"{CATALOG_FILENAME} at {rev} isn't readable UTF-8 JSON: {err}") from err
+    validate_catalog(prev_cat, store_dir=store_dir, verify_disk_files=False)
+
+    writes: dict[str, bytes] = {}
+    for item in prev_cat["items"]:
+        pkg = item["package"]
+        pkg_url = pkg["url"]
+        if is_relative_catalog_path(pkg_url):
+            dest = _resolve_inside(store_dir, pkg_url, "package.url")
+            need = True
+            if os.path.isfile(dest):
+                try:
+                    existing_bytes = _read_bytes(dest, max_package_size_for_format(pkg["format"]), pkg_url)
+                    need = len(existing_bytes) != pkg["size"] or sha256_bytes(existing_bytes) != pkg["sha256"]
+                except ValidationError:
+                    need = True
+            if need:
+                data = _git_show_bounded(
+                    store_dir,
+                    commit,
+                    pkg_url,
+                    max_package_size_for_format(pkg["format"]),
+                    f'package "{pkg_url}"',
+                )
+                if len(data) != pkg["size"] or sha256_bytes(data) != pkg["sha256"]:
+                    raise ValidationError(f'restored package "{pkg_url}" at {rev} fails size/sha256 check')
+                writes[pkg_url] = data
+
+        for asset in item.get("assets", []):
+            aurl = asset["url"]
+            if is_relative_catalog_path(aurl):
+                dest = _resolve_inside(store_dir, aurl, "asset.url")
+                need = True
+                if os.path.isfile(dest):
+                    try:
+                        existing_bytes = _read_bytes(dest, MAX_ASSET_BYTES, aurl)
+                        need = len(existing_bytes) != asset["size"] or sha256_bytes(existing_bytes) != asset["sha256"]
+                    except ValidationError:
+                        need = True
+                if need:
+                    data = _git_show_bounded(store_dir, commit, aurl, MAX_ASSET_BYTES, f'asset "{aurl}"')
+                    if len(data) != asset["size"] or sha256_bytes(data) != asset["sha256"]:
+                        raise ValidationError(f'restored asset "{aurl}" at {rev} fails size/sha256 check')
+                    writes[aurl] = data
+
+    prev_floor = max(current_gen, int(prev_cat["generated_at"]))
+    next_generated_at = _bump_generated_at(prev_floor)
+    next_cat = dict(prev_cat)
+    next_cat["generated_at"] = next_generated_at
+
+    validate_catalog(
+        next_cat,
+        store_dir=store_dir,
+        previous_generated_at=current_gen + 1,
+        verify_disk_files=False,
+    )
+    delete_candidates = _referenced_local_paths(current_cat.get("items", []))
+    result = _publish_change(
+        store_dir,
+        next_cat,
+        key_path,
+        args.no_sign,
+        current_gen + 1,
+        writes,
+        delete_candidates,
+        _referenced_local_paths(next_cat["items"]),
+    )
+    short_sha = commit[:8]
+    print(
+        f"undid catalog to {rev} ({short_sha}) with generated_at={next_generated_at} "
+        f"(restored {len(writes)} file(s), deleted {len(result.deleted)} file(s))"
+    )
+    if result.signed:
+        print(f"signed: {SIGNATURE_FILENAME}")
+    _print_git_next_steps(store_dir, f"store: undo to {short_sha}", result)
+
+
+def cmd_preview(args: argparse.Namespace) -> None:
+    """Validates catalog and prints (or starts) local FERROCAST_STORE_URL instructions for dev builds."""
+    store_dir = args.repo
+    if not (1 <= args.port <= 65535):
+        raise ValidationError(f"port {args.port}: must be 1..=65535")
+
+    _, cat = _load_catalog(store_dir)
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    warn_if_catalog_large(os.path.getsize(os.path.join(store_dir, CATALOG_FILENAME)))
+
+    sig_path = os.path.join(store_dir, SIGNATURE_FILENAME)
+    if not os.path.isfile(sig_path):
+        print(
+            f"WARNING: {SIGNATURE_FILENAME} is missing; debug Ferrocast builds require a valid signature.",
+            file=sys.stderr,
+        )
+
+    url = f"http://127.0.0.1:{args.port}/{CATALOG_FILENAME}"
+    print("Local store server (127.0.0.1 only, debug builds verify signature against pinned key):")
+    print(f"  python3 -m http.server {args.port} --bind 127.0.0.1 --directory {shlex.quote(os.path.abspath(store_dir))}")
+    print("\nPoint a dev Ferrocast app at this local catalog:")
+    print(f"  FERROCAST_STORE_URL={url}")
+
+    if args.serve:
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.path.abspath(store_dir))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+        print(f"\nServing {store_dir} on {url} (Ctrl+C to stop)...")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+
+
 def cmd_list(args: argparse.Namespace) -> None:
     _, cat = _load_catalog(args.repo)
     validate_catalog(cat, store_dir=args.repo, verify_disk_files=True)
@@ -2525,8 +3177,7 @@ def cmd_add(args: argparse.Namespace) -> None:
 
     next_cat = dict(cat)
     next_cat["generated_at"] = next_generated_at
-    next_items = [it for it in cat["items"] if it.get("id") != args.id] + [new_item]
-    next_items.sort(key=lambda it: (not bool(it.get("featured", False)), str(it.get("title", "")).lower()))
+    next_items = _sort_items([it for it in cat["items"] if it.get("id") != args.id] + [new_item])
     next_cat["items"] = next_items
 
     # Everything is checked in memory first: nothing is written until it all passes.
@@ -2649,7 +3300,7 @@ def cmd_curate(args: argparse.Namespace) -> None:
             nxt["assets"] = [a for a in it.get("assets", []) if a.get("name") not in gone]
             dropped_items.append({"assets": [a for a in it.get("assets", []) if a.get("name") in gone]})
         next_items.append(nxt)
-    next_items.sort(key=lambda it: (not bool(it.get("featured", False)), str(it.get("title", "")).lower()))
+    next_items = _sort_items(next_items)
     next_cat = dict(cat)
     next_cat["generated_at"] = next_generated_at
     next_cat["items"] = next_items
@@ -2817,6 +3468,73 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_rm, use_suppress=True)
     p_rm.add_argument("id", help="Pack id to remove")
 
+    p_sb = sub.add_parser("sync-builtins", help="Sync core built-in packs from web exporter directory")
+    _add_common_flags(p_sb, use_suppress=True)
+    p_sb.add_argument("export_dir", help="Output folder from web export-builtins script")
+    p_sb.add_argument(
+        "--prune",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Remove core items no longer present in export_dir (default: true)",
+    )
+    p_sb.add_argument(
+        "--skip-pulled",
+        action="store_true",
+        help="Skip any exported id present in catalog.pulled instead of failing",
+    )
+
+    p_ed = sub.add_parser("edit", help="Edit an existing item's metadata or previews without replacing its package")
+    _add_common_flags(p_ed, use_suppress=True)
+    p_ed.add_argument("id", help="Item id to edit")
+    p_ed.add_argument("--title", help="Display title (1-60 chars)")
+    p_ed.add_argument("--summary", help="Short summary (1-200 chars)")
+    p_ed.add_argument("--tags", nargs="*", help="Up to 8 lowercase tags (space or comma separated)")
+    p_ed.add_argument("--clear-tags", action="store_true", help="Clear item tags")
+    p_ed.add_argument("--license", dest="license", help="SPDX / short license")
+    p_ed.add_argument("--featured", action=argparse.BooleanOptionalAction, default=None, help="Mark item featured")
+    p_ed.add_argument("--sandboxed", action=argparse.BooleanOptionalAction, default=None, help="Mark item sandboxed")
+    p_ed.add_argument("--min-app-version", help="Minimum compatible Ferrocast version")
+    p_ed.add_argument("--clear-min-app-version", action="store_true", help="Remove min_app_version")
+    p_ed.add_argument("--schema-version", type=int, help="Minimum design schema_version (1..5)")
+    p_ed.add_argument("--abilities", nargs="*", help="Up to 16 required ability slugs")
+    p_ed.add_argument("--clear-abilities", action="store_true", help="Remove abilities list")
+    p_ed.add_argument("--palette", nargs=3, metavar=("BG", "ARC", "ACCENT"), help="3 hex/transparent preview colours")
+    p_ed.add_argument("--style", choices=STYLE_TAGS, help="Preview style tag")
+    p_ed.add_argument("--motion", choices=MOTION_TAGS, help="Preview motion tag")
+    p_ed.add_argument("--headline", help="Preview card headline (<=80 chars)")
+    p_ed.add_argument("--clear-headline", action="store_true", help="Remove preview headline")
+    p_ed.add_argument("--subline", help="Preview card subline (<=120 chars)")
+    p_ed.add_argument("--clear-subline", action="store_true", help="Remove preview subline")
+    p_ed.add_argument("--scenes-hint", type=int, help="Number of scenes for theme preview badge")
+    p_ed.add_argument("--clear-scenes-hint", action="store_true", help="Remove preview scenes_hint")
+    p_ed.add_argument("--has-alerts", action=argparse.BooleanOptionalAction, default=None, help="Theme preview badge has alerts")
+    p_ed.add_argument("--clear-has-alerts", action="store_true", help="Remove preview has_alerts")
+    p_ed.add_argument("--preview", nargs="*", help="Replace preview image assets")
+    p_ed.add_argument("--media", nargs="*", help="Replace companion media assets")
+    p_ed.add_argument(
+        "--drop-preview-design",
+        action="store_true",
+        help="Remove redundant preview.design on non-core items",
+    )
+
+    p_pl = sub.add_parser("pull", help="Emergency-pull an item (remove files + add top-level pulled tombstone)")
+    _add_common_flags(p_pl, use_suppress=True)
+    p_pl.add_argument("id", help="Item id to pull")
+    p_pl.add_argument("--reason", required=True, help="Short reason why the item was pulled (1-200 chars)")
+
+    p_un = sub.add_parser("undo", help="Re-publish a previous git catalog commit with higher generated_at")
+    _add_common_flags(p_un, use_suppress=True)
+    p_un.add_argument("--rev", default="HEAD~1", help="Git revision to restore (default: HEAD~1)")
+
+    p_pv = sub.add_parser("preview", help="Validate catalog and print local FERROCAST_STORE_URL preview command")
+    p_pv.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help=f"path to ferrocast-store clone (default: {DEFAULT_STORE_DIR})",
+    )
+    p_pv.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
+    p_pv.add_argument("--serve", action="store_true", help="Start local 127.0.0.1 HTTP server until Ctrl+C")
+
     p_cu = sub.add_parser("curate", help="Feature packs (list them first) and drop named preview pictures")
     _add_common_flags(p_cu, use_suppress=True)
     p_cu.add_argument("--feature", action="append", metavar="ID", help="Mark this pack featured (repeatable)")
@@ -2860,6 +3578,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             with _store_lock(args.repo):
                 cmd_remove(args)
+        elif args.command == "sync-builtins":
+            with _store_lock(args.repo):
+                cmd_sync_builtins(args)
+        elif args.command == "edit":
+            with _store_lock(args.repo):
+                cmd_edit(args)
+        elif args.command == "pull":
+            with _store_lock(args.repo):
+                cmd_pull(args)
+        elif args.command == "undo":
+            with _store_lock(args.repo):
+                cmd_undo(args)
+        elif args.command == "preview":
+            cmd_preview(args)
         elif args.command == "curate":
             with _store_lock(args.repo):
                 cmd_curate(args)

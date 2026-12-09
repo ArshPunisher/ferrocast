@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ except ImportError:  # pragma: no cover - Windows
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 STORE_CATALOG_RS = REPO_ROOT / "crates" / "engine" / "src" / "store_catalog.rs"
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 _SPEC = importlib.util.spec_from_file_location("store_add", TOOLS_DIR / "store-add.py")
 assert _SPEC and _SPEC.loader
@@ -1040,7 +1042,9 @@ class StoreBase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _fake_sign(self, cmd, cwd=None, env=None, **_kw):
+    def _fake_sign(self, cmd, cwd=None, env=None, **kw):
+        if cmd and cmd[0] == "git":
+            return _REAL_SUBPROCESS_RUN(cmd, cwd=cwd, env=env, **kw)
         self.sign_calls.append({"cmd": cmd, "cwd": cwd})
         if not self.sign_ok:
             return subprocess.CompletedProcess(cmd, 1)
@@ -2036,6 +2040,416 @@ class StoreSchemaCompactAndVerifyTest(StoreBase):
             rv_rc = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", str(pub_path)])
         self.assertEqual(rv_rc, 1)
         self.assertIn("revoked", rv_err.getvalue().lower())
+
+
+def _write_export_folder(
+    export_dir: Path,
+    specs: list[tuple[str, str, str, bytes]],
+    *,
+    creator_id: str = "ferrocast",
+    include_preview_design: bool = True,
+    preview_built_in: bool = False,
+) -> dict:
+    (export_dir / "packages").mkdir(parents=True, exist_ok=True)
+    (export_dir / "assets").mkdir(parents=True, exist_ok=True)
+    items = []
+    for item_id, kind, title, pkg_bytes in specs:
+        pkg_rel = f"packages/{item_id}-1.0.0.ferrodesign"
+        (export_dir / pkg_rel).write_bytes(pkg_bytes)
+        with zipfile.ZipFile(io.BytesIO(pkg_bytes), "r") as zf:
+            design = json.loads(zf.read("designs/1.json"))
+        design["built_in"] = preview_built_in
+        preview: dict = {
+            "palette": ["#101216", "#33d4ff", "#ffa424"],
+            "style": design["tags"]["style"],
+            "motion": design["tags"]["motion"],
+            "headline": title,
+            "subline": f"{title} summary",
+        }
+        if include_preview_design:
+            preview["design"] = design
+        item: dict = {
+            "id": item_id,
+            "kind": kind,
+            "title": title,
+            "summary": f"{title} summary.",
+            "version": "1.0.0",
+            "creator_id": creator_id,
+            "tags": ["core", design["tags"]["style"], design["tags"]["motion"]],
+            "license": "GPL-3.0-only",
+            "sandboxed": False,
+            "featured": False,
+            "min_app_version": "4.1.2" if design["schema"] == 4 else "1.0.0",
+            "created_at": 0,
+            "updated_at": 0,
+            "package": {
+                "format": "ferrodesign",
+                "url": pkg_rel,
+                "sha256": _sha256(pkg_bytes),
+                "size": len(pkg_bytes),
+            },
+            "assets": [],
+            "stats": {"installs": 0, "rating_avg": 0.0, "rating_count": 0},
+            "preview": preview,
+        }
+        if kind == "alert":
+            item["alert_events"] = ["follow"]
+        items.append(item)
+    cat = {
+        "version": 1,
+        "generated_at": 1_796_700_000_000,
+        "creators": [_base_catalog()["creators"][0]],
+        "items": items,
+    }
+    (export_dir / "store-catalog.json").write_text(json.dumps(cat), encoding="utf-8")
+    return cat
+
+
+class StoreSlice6SubcommandsTest(StoreBase):
+    def test_sync_builtins_imports_updates_prunes_and_preserves_community_items(self) -> None:
+        # Start with one community pack in the store.
+        rc_c, _, err_c = self.add("comm.ferrodesign", "community-pack", "1.0.0")
+        self.assertEqual(rc_c, 0, err_c)
+
+        exp1 = self.root / "export1"
+        _write_export_folder(
+            exp1,
+            [
+                ("builtin.sparky-peeks", "alert", "Sparky peeks", _make_alert_design_bytes(design_id="builtin.sparky-peeks", schema=4)),
+                ("builtin.forge", "theme", "Forge", _make_ferrodesign_bytes(design_id="builtin.forge", kind="theme")),
+                ("builtin.old-scene", "overlay", "Old Scene", _make_ferrodesign_bytes(design_id="builtin.old-scene", kind="scene", manifest_kind="scene")),
+            ],
+            preview_built_in=False,
+        )
+        rc, out, err = self.run_cli(["sync-builtins", str(exp1)], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("synced 3 core", out.lower())
+        cat = self.catalog()
+        by_id = {i["id"]: i for i in cat["items"]}
+        self.assertIn("community-pack", by_id)
+        self.assertFalse(by_id["community-pack"].get("core", False))
+        for cid in ("builtin.sparky-peeks", "builtin.forge", "builtin.old-scene"):
+            self.assertTrue(by_id[cid]["core"])
+            self.assertTrue(by_id[cid]["preview"]["design"]["built_in"])
+            self.assertTrue((self.repo / by_id[cid]["package"]["url"]).is_file())
+            with zipfile.ZipFile(self.repo / by_id[cid]["package"]["url"]) as zf:
+                pkg_d = json.loads(zf.read("designs/1.json"))
+                self.assertFalse(pkg_d["built_in"])
+                self.assertFalse(pkg_d["branded"])
+        self.assertEqual(by_id["builtin.sparky-peeks"]["schema_version"], 4)
+
+        # Curate builtin.forge as featured; a subsequent sync should preserve featured and prune old-scene.
+        rc_f, _, err_f = self.run_cli(["curate", "--feature", "builtin.forge"])
+        self.assertEqual(rc_f, 0, err_f)
+
+        exp2 = self.root / "export2"
+        _write_export_folder(
+            exp2,
+            [
+                ("builtin.sparky-peeks", "alert", "Sparky peeks", _make_alert_design_bytes(design_id="builtin.sparky-peeks", schema=4)),
+                ("builtin.forge", "theme", "Forge Updated", _make_ferrodesign_bytes(design_id="builtin.forge", kind="theme")),
+            ],
+            preview_built_in=True,
+        )
+        rc2, _, err2 = self.run_cli(["sync-builtins", str(exp2)])
+        self.assertEqual(rc2, 0, err2)
+        cat2 = self.catalog()
+        by_id2 = {i["id"]: i for i in cat2["items"]}
+        self.assertIn("community-pack", by_id2)
+        self.assertNotIn("builtin.old-scene", by_id2)
+        self.assertFalse((self.repo / "packages/builtin.old-scene-1.0.0.ferrodesign").exists())
+        self.assertTrue(by_id2["builtin.forge"]["featured"])
+        self.assertEqual(by_id2["builtin.forge"]["title"], "Forge Updated")
+
+        # --no-prune keeps removed core item if requested.
+        exp3 = self.root / "export3"
+        _write_export_folder(
+            exp3,
+            [("builtin.sparky-peeks", "alert", "Sparky peeks", _make_alert_design_bytes(design_id="builtin.sparky-peeks", schema=4))],
+        )
+        rc3, _, err3 = self.run_cli(["sync-builtins", str(exp3), "--no-prune"])
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("builtin.forge", {i["id"] for i in self.catalog()["items"]})
+
+    def test_sync_builtins_refuses_bad_ids_non_ferrocast_and_pulled_items(self) -> None:
+        exp_bad = self.root / "export_bad"
+        _write_export_folder(
+            exp_bad,
+            [("not-builtin", "theme", "Not Builtin", _make_ferrodesign_bytes(design_id="not-builtin"))],
+        )
+        rc, _, err = self.run_cli(["sync-builtins", str(exp_bad)])
+        self.assertEqual(rc, 1)
+        self.assertIn("builtin.", err)
+
+        exp_ok = self.root / "export_ok"
+        _write_export_folder(
+            exp_ok,
+            [("builtin.spark-burst", "alert", "Spark burst", _make_alert_design_bytes(design_id="builtin.spark-burst", schema=4, graphic="spark-burst"))],
+        )
+        self.assertEqual(self.run_cli(["sync-builtins", str(exp_ok)])[0], 0)
+        self.assertEqual(self.run_cli(["pull", "builtin.spark-burst", "--reason", "Crash fix"])[0], 0)
+
+        # Re-syncing a pulled item fails unless --skip-pulled is passed.
+        rc_p, _, err_p = self.run_cli(["sync-builtins", str(exp_ok)])
+        self.assertEqual(rc_p, 1)
+        self.assertIn("pulled", err_p.lower())
+
+        # With another non-pulled item, --skip-pulled imports the rest cleanly.
+        exp_mix = self.root / "export_mix"
+        _write_export_folder(
+            exp_mix,
+            [
+                ("builtin.spark-burst", "alert", "Spark burst", _make_alert_design_bytes(design_id="builtin.spark-burst", schema=4, graphic="spark-burst")),
+                ("builtin.sparky-peeks", "alert", "Sparky peeks", _make_alert_design_bytes(design_id="builtin.sparky-peeks", schema=4)),
+            ],
+        )
+        rc_sp, out_sp, err_sp = self.run_cli(["sync-builtins", str(exp_mix), "--skip-pulled"])
+        self.assertEqual(rc_sp, 0, err_sp)
+        ids = {i["id"] for i in self.catalog()["items"]}
+        self.assertEqual(ids, {"builtin.sparky-peeks"})
+        self.assertIn("skipped", out_sp.lower())
+
+    def test_sync_builtins_with_real_web_exporter_and_129_items_fits_under_2_mb(self) -> None:
+        web_cli = REPO_ROOT.parent / "ferrocast-web-rel42" / "tools" / "export-builtins.mjs"
+        if not web_cli.is_file() or shutil.which("node") is None:
+            self.skipTest("sibling ferrocast-web-rel42 exporter or node not present")
+
+        exp_dir = self.root / "real_web_export"
+        proc = subprocess.run(
+            ["node", str(web_cli), "--out", str(exp_dir), "--generated-at", "1796700000000"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rc, _, err = self.run_cli(["sync-builtins", str(exp_dir)])
+        self.assertEqual(rc, 0, err)
+        cat = self.catalog()
+        core_items = [i for i in cat["items"] if i.get("core")]
+        self.assertEqual(len(core_items), 100)
+        self.assertTrue(all(i["preview"]["design"]["built_in"] for i in core_items))
+
+        # Add 29 lightweight community items (matching 100 core + 29 community) -> must fit < 2 MiB.
+        for n in range(29):
+            pack = _make_ferrodesign_bytes(design_id=f"comm-item-{n:02d}")
+            pkg_rel = f"packages/comm-item-{n:02d}-1.0.0.ferrodesign"
+            (self.repo / pkg_rel).write_bytes(pack)
+            cat["items"].append(
+                {
+                    "id": f"comm-item-{n:02d}",
+                    "kind": "theme",
+                    "title": f"Community Theme {n}",
+                    "summary": "Community theme with WebP previews and no redundant preview.design.",
+                    "version": "1.0.0",
+                    "creator_id": "ferrocast",
+                    "tags": ["minimal", "smooth", "theme"],
+                    "license": "CC-BY-4.0",
+                    "sandboxed": False,
+                    "featured": False,
+                    "created_at": 1_796_700_000_000,
+                    "updated_at": 1_796_700_000_000,
+                    "package": {
+                        "format": "ferrodesign",
+                        "url": pkg_rel,
+                        "sha256": _sha256(pack),
+                        "size": len(pack),
+                    },
+                    "assets": [],
+                    "stats": {"installs": 0, "rating_avg": 0.0, "rating_count": 0},
+                    "preview": {
+                        "palette": ["#101216", "#33d4ff", "#ffa424"],
+                        "style": "minimal",
+                        "motion": "smooth",
+                        "scenes_hint": 6,
+                        "has_alerts": True,
+                    },
+                }
+            )
+        cat["generated_at"] += 1
+        raw = store_add.catalog_bytes(cat)
+        self.assertLess(len(raw), store_add.MAX_CATALOG_BYTES)
+        store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+
+    def test_edit_updates_metadata_previews_and_drops_community_preview_design(self) -> None:
+        png1 = self.src / "old.png"
+        png1.write_bytes(_png(b"old"))
+        png2 = self.src / "new.png"
+        png2.write_bytes(_png(b"new"))
+        self.assertEqual(self.add("edit.ferrodesign", "edit-me", "1.0.0", "--preview", str(png1))[0], 0)
+
+        # Empty edit is refused.
+        rc_empty, _, err_empty = self.run_cli(["edit", "edit-me"])
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("at least one", err_empty.lower())
+
+        rc, out, err = self.run_cli(
+            [
+                "edit",
+                "edit-me",
+                "--title",
+                "Edited Title",
+                "--summary",
+                "Updated summary text.",
+                "--tags",
+                "bold,cozy",
+                "--featured",
+                "--min-app-version",
+                "4.2.0",
+                "--schema-version",
+                "5",
+                "--abilities",
+                "design.v5,alert.sandbox.v1",
+                "--palette",
+                "#000000",
+                "#111111",
+                "#222222",
+                "--style",
+                "bold",
+                "--motion",
+                "bouncy",
+                "--headline",
+                "New Headline",
+                "--subline",
+                "New Subline",
+                "--scenes-hint",
+                "6",
+                "--has-alerts",
+                "--preview",
+                str(png2),
+                "--drop-preview-design",
+            ],
+            sign=True,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("edited edit-me", out.lower())
+        item = self.catalog()["items"][0]
+        self.assertEqual(item["title"], "Edited Title")
+        self.assertEqual(item["summary"], "Updated summary text.")
+        self.assertEqual(item["tags"], ["bold", "cozy"])
+        self.assertTrue(item["featured"])
+        self.assertEqual(item["min_app_version"], "4.2.0")
+        self.assertEqual(item["schema_version"], 5)
+        self.assertEqual(item["abilities"], ["design.v5", "alert.sandbox.v1"])
+        self.assertEqual(item["preview"]["palette"], ["#000000", "#111111", "#222222"])
+        self.assertEqual(item["preview"]["scenes_hint"], 6)
+        self.assertTrue(item["preview"]["has_alerts"])
+        self.assertNotIn("design", item["preview"])
+        self.assertFalse((self.repo / "assets/edit-me-old.png").exists())
+        self.assertTrue((self.repo / "assets/edit-me-new.png").is_file())
+
+        # Clear optional fields & drop-preview-design refused on core item.
+        rc_clr, _, err_clr = self.run_cli(
+            ["edit", "edit-me", "--clear-min-app-version", "--clear-abilities", "--clear-tags"]
+        )
+        self.assertEqual(rc_clr, 0, err_clr)
+        cleared = self.catalog()["items"][0]
+        self.assertNotIn("min_app_version", cleared)
+        self.assertNotIn("abilities", cleared)
+        self.assertEqual(cleared["tags"], [])
+
+        exp = self.root / "exp_core_edit"
+        _write_export_folder(exp, [("builtin.forge", "theme", "Forge", _make_ferrodesign_bytes(design_id="builtin.forge"))])
+        self.assertEqual(self.run_cli(["sync-builtins", str(exp)])[0], 0)
+        rc_core, _, err_core = self.run_cli(["edit", "builtin.forge", "--drop-preview-design"])
+        self.assertEqual(rc_core, 1)
+        self.assertIn("core", err_core.lower())
+
+    def test_pull_tombstones_item_deletes_files_blocks_sparky_peeks_and_blocks_readd(self) -> None:
+        png = self.src / "p.png"
+        png.write_bytes(PNG_BYTES)
+        self.assertEqual(self.add("p.ferrodesign", "bad-pack", "1.0.0", "--preview", str(png))[0], 0)
+        rc, out, err = self.run_cli(["pull", "bad-pack", "--reason", "Broken shader asset"], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pulled bad-pack", out.lower())
+        cat = self.catalog()
+        self.assertEqual(cat["items"], [])
+        self.assertEqual(len(cat["pulled"]), 1)
+        self.assertEqual(cat["pulled"][0]["id"], "bad-pack")
+        self.assertEqual(cat["pulled"][0]["reason"], "Broken shader asset")
+        self.assertFalse((self.repo / "packages/bad-pack-1.0.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "assets/bad-pack-p.png").exists())
+
+        # Pulling an already-removed id still records tombstone; duplicate pull is refused.
+        rc_rm_pull, _, err_rm_pull = self.run_cli(["pull", "previously-deleted", "--reason", "Legal request"])
+        self.assertEqual(rc_rm_pull, 0, err_rm_pull)
+        rc_dup, _, err_dup = self.run_cli(["pull", "bad-pack", "--reason", "Again"])
+        self.assertEqual(rc_dup, 1)
+        self.assertIn("already in pulled", err_dup.lower())
+
+        # Refuses pulling builtin.sparky-peeks.
+        rc_sp, _, err_sp = self.run_cli(["pull", "builtin.sparky-peeks", "--reason", "Try pulling default"])
+        self.assertEqual(rc_sp, 1)
+        self.assertIn("sparky-peeks", err_sp.lower())
+
+        # Refuses re-adding a pulled item id.
+        rc_readd, _, err_readd = self.add("p2.ferrodesign", "bad-pack", "1.0.1")
+        self.assertEqual(rc_readd, 1)
+        self.assertIn("pulled", err_readd.lower())
+
+    def test_undo_restores_previous_git_catalog_and_files_with_strictly_higher_generated_at(self) -> None:
+        def git(*args: str) -> str:
+            p = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+
+        png1 = self.src / "v1.png"
+        png1.write_bytes(_png(b"v1"))
+        self.assertEqual(self.add("v1.ferrodesign", "pack-a", "1.0.0", "--preview", str(png1))[0], 0)
+        git("add", ".")
+        git("commit", "-m", "v1: pack-a 1.0.0")
+        v1_cat = self.catalog()
+
+        # Commit 2: update pack-a to 1.1.0 (deletes 1.0.0 pkg and v1.png) and add pack-b.
+        png2 = self.src / "v2.png"
+        png2.write_bytes(_png(b"v2"))
+        self.assertEqual(self.add("v1b.ferrodesign", "pack-a", "1.1.0", "--preview", str(png2))[0], 0)
+        self.assertEqual(self.add("b.ferrodesign", "pack-b", "1.0.0")[0], 0)
+        git("add", ".")
+        git("commit", "-m", "v2: update pack-a, add pack-b")
+        v2_cat = self.catalog()
+        self.assertFalse((self.repo / "packages/pack-a-1.0.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "assets/pack-a-v1.png").exists())
+        self.assertTrue((self.repo / "packages/pack-b-1.0.0.ferrodesign").is_file())
+
+        # Undo restores HEAD~1 catalog and files, deletes pack-b, bumps generated_at strictly higher.
+        rc, out, err = self.run_cli(["undo"], sign=True)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("undid", out.lower())
+        restored_cat = self.catalog()
+        self.assertGreater(restored_cat["generated_at"], v2_cat["generated_at"])
+        self.assertEqual(restored_cat["items"], v1_cat["items"])
+        self.assertTrue((self.repo / "packages/pack-a-1.0.0.ferrodesign").is_file())
+        self.assertTrue((self.repo / "assets/pack-a-v1.png").is_file())
+        self.assertFalse((self.repo / "packages/pack-a-1.1.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "packages/pack-b-1.0.0.ferrodesign").exists())
+        self.assertFalse((self.repo / "assets/pack-a-v2.png").exists())
+
+        # Flag injection (with =) and invalid rev are refused.
+        rc_bad, _, err_bad = self.run_cli(["undo", "--rev=--upload-pack=evil"])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("rev", err_bad.lower())
+
+        rc_missing, _, err_missing = self.run_cli(["undo", "--rev", "does-not-exist"])
+        self.assertEqual(rc_missing, 1)
+        self.assertIn("not found", err_missing.lower())
+
+    def test_preview_prints_local_server_and_ferrocast_store_url(self) -> None:
+        self.assertEqual(self.add("p.ferrodesign", "prev-item", "1.0.0", sign=True)[0], 0)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["preview", "--repo", str(self.repo), "--port", "9123"])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("FERROCAST_STORE_URL=http://127.0.0.1:9123/store-catalog.json", out.getvalue())
+        self.assertIn("127.0.0.1", out.getvalue())
+
+        # Invalid port refused.
+        out2, err2 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            rc2 = store_add.main(["preview", "--repo", str(self.repo), "--port", "70000"])
+        self.assertEqual(rc2, 1)
+        self.assertIn("port", err2.getvalue().lower())
 
 
 if __name__ == "__main__":
