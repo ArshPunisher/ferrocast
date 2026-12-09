@@ -156,6 +156,22 @@ fn adjustments_end_pro_only_when_the_whole_payment_is_refunded() {
 }
 
 #[test]
+fn adjustment_row_keeps_only_refunds_and_chargebacks() {
+    let row = |action: &str, id: &str| {
+        json!({
+            "id": id,
+            "action": action,
+            "status": "approved",
+            "totals": { "total": "500" },
+            "created_at": "2026-09-01T00:00:00Z"
+        })
+    };
+    assert!(paddle::adjustment_row(&row("refund", "adj_01r")).is_some());
+    assert!(paddle::adjustment_row(&row("chargeback", "adj_01c")).is_some());
+    assert_eq!(paddle::adjustment_row(&row("credit", "adj_01k")), None, "Paddle credits are not refunds");
+}
+
+#[test]
 fn logs_never_carry_paddles_error_text() {
     let e = paddle::PaddleError::Refused(400, "email buyer@example.com is not valid".into());
     assert!(!e.safe().contains("buyer@"), "{}", e.safe());

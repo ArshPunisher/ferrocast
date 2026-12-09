@@ -865,3 +865,43 @@ async fn a_price_save_that_waited_on_paddle_is_the_newest_save() {
             .unwrap();
     assert!(retired >= made, "retired {retired} before it was made {made}");
 }
+
+#[tokio::test]
+async fn paddle_approved_and_pending_refunds_count_in_admin_accounting() {
+    let t = start_with(true, true).await;
+    let now = now_ms();
+    seed_paddle(&t, now);
+
+    // Seed real Paddle adjustment rows as stored from `paddle::adjustment_row` (`approved` / `pending_approval`).
+    let approved = crate::billing::paddle::adjustment_row(&json!({
+        "id": "adj_01approved", "action": "refund", "status": "approved",
+        "totals": { "total": "5000" }, "created_at": "2026-09-01T00:00:00Z"
+    }))
+    .unwrap();
+    let pending = crate::billing::paddle::adjustment_row(&json!({
+        "id": "adj_01pending", "action": "chargeback", "status": "pending_approval",
+        "totals": { "total": "1300" }, "created_at": "2026-09-01T00:00:00Z"
+    }))
+    .unwrap();
+    t.st.db.put_refunds("txn_01yearly", &[approved]).unwrap();
+    t.st.db.put_refunds("txn_01pastdue", &[pending]).unwrap();
+
+    let u = t.get("/users/sub_01paddleyearly").await;
+    assert_eq!(u["payments"][0]["refunded"], 5_000);
+    assert_eq!(u["payments"][0]["pending_refunds"], 0);
+
+    let u2 = t.get("/users/sub_01paddlepastdue").await;
+    assert_eq!(u2["payments"][0]["refunded"], 0);
+    assert_eq!(u2["payments"][0]["pending_refunds"], 1);
+
+    let p = t.get("/payments?days=7&gateway=paddle").await;
+    assert_eq!(
+        p["totals"][0],
+        json!({ "currency": "USD", "payments": 2, "gross": 16_522, "tax": 2_322, "refunded": 5_000, "net": 11_522 })
+    );
+    let refunded_only = t.get("/payments?days=7&refunded_only=true").await;
+    let ids: Vec<&str> =
+        refunded_only["payments"].as_array().unwrap().iter().filter_map(|p| p["payment_id"].as_str()).collect();
+    assert!(ids.contains(&"txn_01yearly"), "{refunded_only}");
+    assert!(ids.contains(&"txn_01pastdue"), "{refunded_only}");
+}

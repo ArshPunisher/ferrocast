@@ -459,8 +459,8 @@ async fn user(
     let read = || -> rusqlite::Result<Value> {
         let mut q = c.prepare(
             "SELECT p.payment_id, p.amount, p.at,
-                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'processed'), 0),
-                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'pending'),
+                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('processed', 'approved')), 0),
+                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('pending', 'pending_approval')),
                 p.gateway, p.currency, p.tax
                FROM pro_payments p WHERE p.sub_id = ?1 ORDER BY p.at DESC",
         )?;
@@ -582,8 +582,8 @@ async fn payments(
     let read = || -> rusqlite::Result<Value> {
         let mut stmt = c.prepare(
             "SELECT p.payment_id, p.sub_id, s.plan, p.amount, p.at, s.refunded_at,
-                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'processed'), 0),
-                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'pending'),
+                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('processed', 'approved')), 0),
+                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('pending', 'pending_approval')),
                 (SELECT MAX(at) FROM pro_refunds r WHERE r.payment_id = p.payment_id),
                 p.gateway, p.currency, p.tax
                FROM pro_payments p LEFT JOIN pro_subs s ON s.id = p.sub_id
