@@ -73,7 +73,10 @@ STORE_CATALOG_KEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkK"
     "UldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK"
 )
-STORE_CATALOG_BACKUP_KEY = ""
+STORE_CATALOG_BACKUP_KEY = (
+    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NUIyQzA2QjIyMURGNzQK"
+    "UldSMDN5R3lCaXhiRk9vMVk0MWhwNEJ6S29sVFdFNVp5WFpBakNKeG5iVlZoVFNIUm5QMlBDMFAK"
+)
 DEFAULT_PUBLIC_KEYS = tuple(k for k in (STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY) if k)
 
 # `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`, `crates/core/src/design.rs`).
@@ -771,35 +774,122 @@ def asset_matches_mime(mime: str, data: bytes) -> bool:
     return False
 
 
+def _is_css_ident_char(ch: str) -> bool:
+    return (ch.isascii() and (ch.isalnum() or ch in ("_", "-"))) or not ch.isascii()
+
+
+def _starts_valid_css_escape(src: str, i: int) -> bool:
+    return i + 1 < len(src) and src[i] == "\\" and src[i + 1] != "\n"
+
+
+def _read_css_escape(src: str, i: int, raw_out: list[str]) -> tuple[str | None, int]:
+    if not _starts_valid_css_escape(src, i):
+        return None, i
+    n = len(src)
+    raw_out.append("\\")
+    i += 1
+    hx: list[str] = []
+    while len(hx) < 6 and i < n and src[i] in "0123456789abcdefABCDEF":
+        raw_out.append(src[i])
+        hx.append(src[i])
+        i += 1
+    if not hx:
+        ch = src[i]
+        raw_out.append(ch)
+        return ch, i + 1
+    if i < n and src[i] in (" ", "\t", "\n"):
+        raw_out.append(src[i])
+        i += 1
+    cp = int("".join(hx), 16)
+    ch = chr(cp) if 1 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd"
+    return ch, i
+
+
+def _consume_css_ident(src: str, i: int, raw_out: list[str]) -> tuple[str, int]:
+    n = len(src)
+    decoded: list[str] = []
+    while i < n:
+        esc, nxt = _read_css_escape(src, i, raw_out)
+        if esc is not None:
+            decoded.append(esc.lower())
+            i = nxt
+        elif _is_css_ident_char(src[i]):
+            raw_out.append(src[i])
+            decoded.append(src[i].lower())
+            i += 1
+        else:
+            break
+    return "".join(decoded), i
+
+
+def _is_html5_whitespace(ch: str) -> bool:
+    return ch in ("\t", "\n", "\x0c", "\r", " ")
+
+
 def normalize_css(css: str) -> str:
-    """Strip CSS comments (ignoring comment tokens inside strings) and decode hex/char escapes."""
+    """Strip CSS comments (respecting strings, unquoted/escaped url(), hash/at tokens, and escapes)."""
+    preprocessed = css.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
     no_comments: list[str] = []
-    n = len(css)
+    n = len(preprocessed)
     i = 0
     quote: str | None = None
     while i < n:
-        ch = css[i]
+        ch = preprocessed[i]
         if quote is not None:
             no_comments.append(ch)
+            i += 1
             if ch == "\\":
-                i += 1
                 if i < n:
-                    no_comments.append(css[i])
+                    no_comments.append(preprocessed[i])
+                    i += 1
             elif ch == quote or ch == "\n":
                 quote = None
-            i += 1
             continue
         if ch in ('"', "'"):
             quote = ch
             no_comments.append(ch)
             i += 1
-        elif ch == "/" and i + 1 < n and css[i + 1] == "*":
+        elif ch == "/" and i + 1 < n and preprocessed[i + 1] == "*":
             i += 2
             while i < n:
-                if css[i] == "*" and i + 1 < n and css[i + 1] == "/":
+                if preprocessed[i] == "*" and i + 1 < n and preprocessed[i + 1] == "/":
                     i += 2
                     break
                 i += 1
+        elif ch in ("#", "@") or ("0" <= ch <= "9"):
+            if "0" <= ch <= "9":
+                while i < n and "0" <= preprocessed[i] <= "9":
+                    no_comments.append(preprocessed[i])
+                    i += 1
+                if i + 1 < n and preprocessed[i] == "." and "0" <= preprocessed[i + 1] <= "9":
+                    no_comments.append(".")
+                    i += 1
+                    while i < n and "0" <= preprocessed[i] <= "9":
+                        no_comments.append(preprocessed[i])
+                        i += 1
+            else:
+                no_comments.append(ch)
+                i += 1
+            _, i = _consume_css_ident(preprocessed, i, no_comments)
+        elif _is_css_ident_char(ch) or _starts_valid_css_escape(preprocessed, i):
+            ident, i = _consume_css_ident(preprocessed, i, no_comments)
+            if ident == "url" and i < n and preprocessed[i] == "(":
+                no_comments.append("(")
+                i += 1
+                j = i
+                while j < n and preprocessed[j] in (" ", "\t", "\n"):
+                    j += 1
+                if not (j < n and preprocessed[j] in ('"', "'")):
+                    while i < n:
+                        u = preprocessed[i]
+                        no_comments.append(u)
+                        i += 1
+                        if u == "\\":
+                            if i < n and preprocessed[i] != "\n":
+                                no_comments.append(preprocessed[i])
+                                i += 1
+                        elif u == ")":
+                            break
         else:
             no_comments.append(ch)
             i += 1
@@ -1153,7 +1243,7 @@ def check_custom_html(
         closing = nxt == "/"
         i += 2 if closing else 1
         start = i
-        while i < n and not (html_src[i].isspace() or html_src[i] in ("/", ">")):
+        while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("/", ">")):
             i += 1
         tag = lower[start:i]
         if "{" in tag:
@@ -1164,7 +1254,7 @@ def check_custom_html(
             )
         attrs: list[tuple[str, str]] = []
         while True:
-            while i < n and (html_src[i].isspace() or html_src[i] == "/"):
+            while i < n and (_is_html5_whitespace(html_src[i]) or html_src[i] == "/"):
                 i += 1
             if i >= n:
                 raise ValidationError(f"variation '{var_name}': custom HTML has a tag that never closes")
@@ -1172,19 +1262,19 @@ def check_custom_html(
                 i += 1
                 break
             astart = i
-            while i < n and not (html_src[i].isspace() or html_src[i] in ("=", ">", "/")):
+            while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("=", ">", "/")):
                 i += 1
             aname = lower[astart:i]
             if not aname or "{" in aname:
                 raise ValidationError(
                     f"variation '{var_name}': custom HTML can't put a {{token}} where an attribute name goes"
                 )
-            while i < n and html_src[i].isspace():
+            while i < n and _is_html5_whitespace(html_src[i]):
                 i += 1
             val = ""
             if i < n and html_src[i] == "=":
                 i += 1
-                while i < n and html_src[i].isspace():
+                while i < n and _is_html5_whitespace(html_src[i]):
                     i += 1
                 if i < n and html_src[i] in ('"', "'"):
                     q = html_src[i]
@@ -1200,7 +1290,7 @@ def check_custom_html(
                     i += 1
                 else:
                     vstart = i
-                    while i < n and not html_src[i].isspace() and html_src[i] != ">":
+                    while i < n and not _is_html5_whitespace(html_src[i]) and html_src[i] != ">":
                         i += 1
                     val = html_src[vstart:i]
             attrs.append((aname, val))

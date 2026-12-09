@@ -245,7 +245,7 @@ async fn detail(
 }
 
 /// Why an account grant didn't happen.
-enum GrantRefused {
+pub(crate) enum GrantRefused {
     Paying(String),
     Db(rusqlite::Error),
 }
@@ -259,7 +259,7 @@ impl From<rusqlite::Error> for GrantRefused {
 impl Db {
     /// Gives (or extends) free Pro to an account for some days (capped at 90 from now) or
     /// forever, like an install's grant: one `comp_` subscription that belongs to the account.
-    fn account_grant(
+    pub(crate) fn account_grant(
         &self,
         account: &str,
         length: comp::Length,
@@ -324,6 +324,8 @@ impl Db {
             params![id, by.source, by.actor, by.note, length.days(), until, now],
         )?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok((id, until, extended))
     }
 

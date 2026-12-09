@@ -588,14 +588,27 @@ impl Engine {
     }
 
     /// Redeems a Pro code. A grant code gives free Pro: `{kind: "grant", status, redeemed}`.
-    /// A discount code changes nothing yet: `{kind: "discount", code, percent_off, prices}`, for
-    /// the checkout that follows.
+    /// A discount code changes nothing yet: `{kind: "discount", code, percent_off, applies_period,
+    /// prices, currency?, by_currency?, valid_until?}`, for the checkout that follows.
     pub async fn pro_redeem(&self, code: &str) -> Result<Value, EngineError> {
         let v = self.pro_call(reqwest::Method::POST, "/v1/pro/redeem", Some(json!({ "code": code.trim() }))).await?;
         self.account_refresh_soon();
         if v["kind"] == "discount" {
-            return Ok(json!({ "kind": "discount", "code": v["code"], "percent_off": v["percent_off"],
-                              "applies_period": v["applies_period"], "prices": v["prices"] }));
+            let mut out = json!({
+                "kind": "discount",
+                "code": v["code"],
+                "percent_off": v["percent_off"],
+                "applies_period": v["applies_period"],
+                "prices": v["prices"],
+            });
+            if let (Some(src), Some(dst)) = (v.as_object(), out.as_object_mut()) {
+                for key in ["currency", "by_currency", "valid_until"] {
+                    if let Some(val) = src.get(key) {
+                        dst.insert(key.into(), val.clone());
+                    }
+                }
+            }
+            return Ok(out);
         }
         let redeemed = v["redeemed"].clone();
         let s: ProStatus =

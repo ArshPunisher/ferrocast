@@ -286,8 +286,11 @@ class StoreAddBoundsTest(unittest.TestCase):
         m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', design_rs)
         if m_backup is None:
             m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', rs)
-        if m_backup is not None and m_backup.group(1).strip():
-            self.assertIn(m_backup.group(1).strip(), store_add.DEFAULT_PUBLIC_KEYS)
+        self.assertIsNotNone(m_backup)
+        self.assertTrue(m_backup.group(1).strip())
+        self.assertEqual(store_add.STORE_CATALOG_BACKUP_KEY, m_backup.group(1).strip())
+        self.assertIn(m_backup.group(1).strip(), store_add.DEFAULT_PUBLIC_KEYS)
+        self.assertNotEqual(store_add.STORE_CATALOG_KEY, store_add.STORE_CATALOG_BACKUP_KEY)
 
         self.assertEqual(store_add.WARN_CATALOG_BYTES, int(1.5 * 1024 * 1024))
         self.assertLess(store_add.WARN_CATALOG_BYTES, store_add.MAX_CATALOG_BYTES)
@@ -2730,6 +2733,32 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             rc_c, _, err_c = self.add("comment.ferroalert", "bad-comment", "1.0.0", pack=bad_alert)
             self.assertEqual(rc_c, 1, bad_comment)
             self.assertIn("comment", err_c.lower())
+
+    def test_html5_whitespace_desync_and_url_css_comments_are_rejected(self) -> None:
+        for bad_html in (
+            "<div title=\u00a0\"><style>body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}</style><script>alert(1)</script><span a=\">",
+            "<div title=\u000b\"><script>alert(1)</script><span a=\">",
+            "<div title=\u00a0x onclick=alert(1)></div>",
+            "<script\x0c>alert(1)</script>",
+        ):
+            with self.assertRaises(store_add.ValidationError, msg=repr(bad_html)):
+                store_add.check_custom_html("Default", bad_html, set())
+
+        for bad_css in (
+            "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
+            "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
+            "a{content:'x\r';/*';background:url(https://evil.test/ping.png);content:'*/'}",
+            r"a{background:u\72l(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);/* */}",
+            r"a{background:\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
+            r"a{x:\/*;background:url(https://evil.test/ping.png);y:*/}",
+            r'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+            r'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+        ):
+            with self.assertRaises(store_add.ValidationError, msg=bad_css):
+                store_add.check_css("style", bad_css)
+
+        store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA" /* comment */)}')
+        store_add.check_css("style", r'a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}')
 
     def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)

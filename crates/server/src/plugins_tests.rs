@@ -229,3 +229,67 @@ async fn the_catalog_is_closed_without_its_key() {
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(s.get("/plugins").await.json::<Value>().await.unwrap().as_array().is_some_and(|a| a.is_empty()));
 }
+
+/// Custom alert sandbox CSS normalization strips comments quote- and url()-aware, matching `normalize_css`.
+#[test]
+fn alert_sandbox_bootstrap_css_stripping_is_quote_and_url_aware() {
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let bootstrap = include_str!("../assets/alert-sandbox-bootstrap.js");
+    let probe = r#"
+const fs = require('node:fs');
+const src = fs.readFileSync(0, 'utf8');
+const start = src.indexOf('/** Lowercase CSS');
+const end = src.indexOf('function urlOk');
+if (start === -1 || end === -1) throw new Error('missing CSS sanitizer block');
+const MAX_CSS = 80000;
+const fnBody = src.slice(start, end) + '\nreturn { normCss, cssOk };';
+const { normCss, cssOk } = new Function('MAX_CSS', fnBody)(MAX_CSS);
+
+const badCases = [
+  "body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{content:"/*";background:url("https://evil.test/ping.png");content:"*/"}',
+  'body{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}',
+  'body{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}',
+  "body{content:'a\r';/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{background:\\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{background:u\\72l(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
+  'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+  'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+];
+for (const c of badCases) {
+  if (cssOk(c)) throw new Error('expected cssOk to reject: ' + c);
+}
+if (!cssOk('a{background:url("data:image/png;base64,AAA" /* comment */)}')) {
+  throw new Error('expected valid quoted data:image url + comment to pass');
+}
+if (!cssOk('body{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}')) {
+  throw new Error('expected valid double-backslash + real comment to pass');
+}
+if (normCss('a{/* hi */color:red}') !== 'a{color:red}') throw new Error('real comment mismatch');
+if (normCss('.x{content:"/* not a comment */"}') !== '.x{content:"/* not a comment */"}') {
+  throw new Error('quoted comment mismatch');
+}
+if (normCss('.x{content:"a\\"/*"}') !== '.x{content:"a"/*"}') {
+  throw new Error('escaped quote mismatch');
+}
+"#;
+    let mut child = std::process::Command::new("node")
+        .args(["-e", probe])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(bootstrap.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "node check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

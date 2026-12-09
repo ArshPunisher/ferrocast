@@ -166,14 +166,7 @@ impl RemoteHandler for Handler {
             && rel.starts_with("/alert-rules")
             && custom_code_change(&self.engine, rel, &r.body)
         {
-            return error_response(
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "not_allowed_for_role",
-                    "Custom alert code can only be added or changed on the PC itself.",
-                )
-                .hint("Everything else about an alert works from here."),
-            );
+            return error_response(alert_custom_error(true));
         }
         // Widget custom code (config.custom) is PC-only too, across overlays and designs.
         if method == Method::PUT
@@ -252,6 +245,9 @@ fn custom_parts(rule: &Value) -> std::collections::BTreeMap<String, Value> {
 /// stored (a rule round-tripped unchanged, or a new look with none, is fine).
 fn custom_code_change(engine: &Engine, rel: &str, body: &[u8]) -> bool {
     let Ok(new) = serde_json::from_slice::<Value>(body) else { return false };
+    if let Some(id) = rel.strip_prefix("/alert-rules/").and_then(|s| s.strip_suffix("/clone-platform")) {
+        return new.get("rule").is_some_and(|rule| rule_custom_changed(engine, Some(id), rule));
+    }
     rule_custom_changed(engine, rel.strip_prefix("/alert-rules/"), &new)
 }
 
@@ -264,6 +260,17 @@ pub(crate) fn rule_custom_changed(engine: &Engine, id: Option<&str>, new: &Value
         .unwrap_or_default();
     let none = json!([false, "", []]);
     custom_parts(new).into_iter().any(|(id, part)| part != *stored.get(&id).unwrap_or(&none))
+}
+
+pub(crate) const ALERT_CUSTOM_PC_ONLY: &str = "Custom alert code can only be added or changed on the PC itself.";
+
+pub(crate) fn alert_custom_error(is_remote: bool) -> ApiError {
+    if is_remote {
+        ApiError::new(StatusCode::FORBIDDEN, "not_allowed_for_role", ALERT_CUSTOM_PC_ONLY)
+            .hint("Everything else about an alert works from here.")
+    } else {
+        ApiError::forbidden(ALERT_CUSTOM_PC_ONLY).hint("Everything else about an alert works with an API key.")
+    }
 }
 
 pub(crate) const WIDGET_CUSTOM_PC_ONLY: &str = "Custom widget code can only be added or changed on the PC itself.";

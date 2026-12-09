@@ -586,8 +586,12 @@ pub fn txn_totals(txn: &Value) -> Option<(i64, i64, String)> {
     Some((total, minor(&t["tax"]).unwrap_or(0), currency))
 }
 
-/// One adjustment the relay keeps: (id, amount, status, at ms).
+/// One adjustment the relay keeps: (id, amount, status, at ms). Only refunds and chargebacks
+/// count; credits are ignored.
 pub fn adjustment_row(a: &Value) -> Option<(String, i64, String, i64)> {
+    if !matches!(a["action"].as_str(), Some("refund" | "chargeback")) {
+        return None;
+    }
     let id = a["id"].as_str().filter(|i| is_id(i, "adj_"))?.to_string();
     let amount = minor(&a.pointer("/totals/total").cloned().unwrap_or(Value::Null))?;
     let status = a["status"].as_str().unwrap_or("").chars().take(32).collect();

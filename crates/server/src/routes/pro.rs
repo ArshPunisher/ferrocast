@@ -354,6 +354,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discount_redeem_passes_through_by_currency_currency_and_valid_until() {
+        use ferrocast_relay::billing::codes::CodeRow;
+        let w = world_with(true, true, true).await;
+        let valid_until = 1_900_000_000_000_i64;
+        w.relay_db
+            .add_code(&CodeRow {
+                code: "USD30".into(),
+                kind: "discount".into(),
+                days: None,
+                percent_off: Some(30),
+                applies_period: Some("monthly".into()),
+                max_uses: None,
+                valid_until: Some(valid_until),
+                active: true,
+                note: None,
+                created_by: "owner@example.com".into(),
+                created_at: 1,
+                used: 0,
+            })
+            .unwrap();
+
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "USD30" }))).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["kind"], "discount");
+        assert_eq!(v["currency"], "INR");
+        assert_eq!(v["valid_until"], valid_until);
+        assert_eq!(v["by_currency"]["INR"]["prices"]["monthly"]["amount"], 27_900);
+        assert_eq!(v["by_currency"]["USD"]["currency"], "USD");
+        assert_eq!(v["by_currency"]["USD"]["prices"]["monthly"]["amount"], 900);
+        assert_eq!(v["by_currency"]["USD"]["prices"]["monthly"]["code_applies"], true);
+        assert_eq!(v["by_currency"]["USD"]["prices"]["yearly"]["code_applies"], false);
+    }
+
+    #[tokio::test]
     async fn settings_pro_shows_not_on_sale_and_refuses_checkout() {
         let w = world(false, true).await;
         let (s, v) = w.call(reqwest::Method::GET, "/pro", None).await;

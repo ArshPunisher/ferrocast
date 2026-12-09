@@ -388,6 +388,38 @@ async fn a_phone_cannot_add_or_change_custom_alert_code() {
     create["variations"][0]["html"] = json!("<p>x</p>");
     let (s, v) = ask(&h, "owner", "POST", "/api/v1/alert-rules", &create.to_string()).await;
     assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    // `clone-platform` must enforce the same PC-only custom alert code guard on `body.rule`.
+    for change in [
+        json!({ "custom_enabled": true }),
+        json!({ "html": "<p>{name}</p>" }),
+        json!({ "fields": [{ "key": "tag", "label": "Tag", "type": "text", "default": "x" }] }),
+    ] {
+        let mut override_rule = rule.clone();
+        for (k, val) in change.as_object().unwrap() {
+            override_rule["variations"][0][k] = val.clone();
+        }
+        let body = json!({ "platform": "twitch", "rule": override_rule });
+        let (s, v) =
+            ask(&h, "owner", "POST", &format!("/api/v1/alert-rules/{id}/clone-platform"), &body.to_string()).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (403, Some("not_allowed_for_role")),
+            "clone-platform {change}: {v}"
+        );
+    }
+    // `clone-platform` without custom-code edits still succeeds for a paired phone.
+    let mut ok_override = rule.clone();
+    ok_override["variations"][0]["volume"] = json!(65);
+    let (s, v) = ask(
+        &h,
+        "owner",
+        "POST",
+        &format!("/api/v1/alert-rules/{id}/clone-platform"),
+        &json!({ "platform": "twitch", "rule": ok_override }).to_string(),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
 }
 
 fn sample_widget_custom(html: &str) -> Value {

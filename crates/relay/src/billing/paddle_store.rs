@@ -303,6 +303,8 @@ impl Db {
         }
         write_sync(&tx, &sub.id, s, now)?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok(Applied::Done)
     }
 }

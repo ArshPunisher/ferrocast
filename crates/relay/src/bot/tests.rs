@@ -2047,6 +2047,41 @@ async fn every_way_pro_starts_wakes_the_bots_watcher() {
 }
 
 #[tokio::test]
+async fn paddle_settle_and_account_grant_wake_the_bots_watcher() {
+    use crate::billing::comp::{GrantBy, Length};
+    use crate::billing::paddle_store::{PaddlePay, PaddleSub};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(&dir.path().join("relay.db")).unwrap());
+    let woke = |db: Arc<Db>| async move {
+        tokio::time::timeout(Duration::from_millis(500), db.wait_pro_changed()).await.is_ok()
+    };
+
+    db.add_install("i1", &crate::hash("secret")).unwrap();
+    db.paddle_settle(
+        Some("evt_pdl_1"),
+        &PaddleSub {
+            id: "sub_01pdl".into(),
+            plan: "monthly".into(),
+            email_hash: "eh".into(),
+            currency: "USD".into(),
+            customer_id: Some("ctm_01".into()),
+            owner: Some(("install".into(), "i1".into())),
+            price: None,
+        },
+        &Synced { status: "active".into(), current_end: Some(now_ms() + 30 * DAY), cancel_at_end: Some(false) },
+        Some(&PaddlePay { txn_id: "txn_01".into(), amount: 1_300, tax: 0, currency: "USD".into() }),
+        None,
+    )
+    .unwrap();
+    assert!(woke(db.clone()).await, "paddle_settle must wake the bot watcher");
+
+    let (acct, _) = db.account_sign_in("grant@example.com", None, now_ms()).unwrap();
+    assert!(db.account_grant(&acct.id, Length::Days(14), &GrantBy::cli(), now_ms()).is_ok());
+    assert!(woke(db.clone()).await, "account_grant must wake the bot watcher");
+}
+
+#[tokio::test]
 async fn disconnect_stays_open_after_pro_ends() {
     let w = world().await;
     let auth = w.pro("i1", "sub_1");
