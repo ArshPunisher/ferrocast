@@ -184,21 +184,35 @@ pub fn check_css(path: &str, css: &str) -> Check {
     Ok(())
 }
 
+fn is_css_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\\') || !c.is_ascii()
+}
+
+fn is_html5_whitespace(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
+}
+
 /// Lowercase CSS with comments removed and backslash escapes decoded, the way a browser
 /// tokenises it, so `u\72l(`, `@\69mport` or `ur\l(` can't sneak past the checks.
 pub fn normalize_css(css: &str) -> String {
     // CSS Syntax 3 §3.3: normalize CRLF, CR, and FF to LF before comment stripping and escapes.
     let preprocessed = css.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
-    // Comments are removed the way a browser reads them: a `/*` inside a quoted string is
-    // text, not a comment, so `content:"/*"` can't hide a later `url(...)` from the check.
+    // Comments are removed the way a browser reads them: `/*` inside a quoted string or an
+    // unquoted `url(...)` is text, not a comment, so neither can hide a later `url(...)`.
+    let chars: Vec<char> = preprocessed.chars().collect();
     let mut no_comments = String::with_capacity(preprocessed.len());
-    let mut it = preprocessed.chars().peekable();
     let mut quote: Option<char> = None;
-    while let Some(c) = it.next() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         if let Some(q) = quote {
             no_comments.push(c);
+            i += 1;
             if c == '\\' {
-                no_comments.extend(it.next());
+                if i < chars.len() {
+                    no_comments.push(chars[i]);
+                    i += 1;
+                }
             } else if c == q || c == '\n' {
                 quote = None;
             }
@@ -207,17 +221,50 @@ pub fn normalize_css(css: &str) -> String {
         if c == '"' || c == '\'' {
             quote = Some(c);
             no_comments.push(c);
-        } else if c == '/' && it.peek() == Some(&'*') {
-            it.next();
-            let mut prev = '\0';
-            for n in it.by_ref() {
-                if prev == '*' && n == '/' {
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
                     break;
                 }
-                prev = n;
+                i += 1;
+            }
+        } else if (i == 0 || !is_css_ident_char(chars[i - 1]))
+            && chars.get(i..i + 4).is_some_and(|w| {
+                w[0].eq_ignore_ascii_case(&'u')
+                    && w[1].eq_ignore_ascii_case(&'r')
+                    && w[2].eq_ignore_ascii_case(&'l')
+                    && w[3] == '('
+            })
+        {
+            for &w in &chars[i..i + 4] {
+                no_comments.push(w);
+            }
+            i += 4;
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\n') {
+                j += 1;
+            }
+            if !matches!(chars.get(j), Some(&'"' | &'\'')) {
+                while i < chars.len() {
+                    let u = chars[i];
+                    no_comments.push(u);
+                    i += 1;
+                    if u == '\\' {
+                        if i < chars.len() && chars[i] != '\n' {
+                            no_comments.push(chars[i]);
+                            i += 1;
+                        }
+                    } else if u == ')' {
+                        break;
+                    }
+                }
             }
         } else {
             no_comments.push(c);
+            i += 1;
         }
     }
     let mut out = String::with_capacity(no_comments.len());
@@ -917,7 +964,7 @@ pub fn check_custom_html(
         let closing = next == '/';
         i += if closing { 2 } else { 1 };
         let start = i;
-        while i < chars.len() && !(chars[i].is_whitespace() || chars[i] == '/' || chars[i] == '>') {
+        while i < chars.len() && !(is_html5_whitespace(chars[i]) || chars[i] == '/' || chars[i] == '>') {
             i += 1;
         }
         let tag: String = lower[start..i].iter().collect();
@@ -930,7 +977,7 @@ pub fn check_custom_html(
         // Attributes.
         let mut attrs: Vec<(String, String)> = Vec::new();
         loop {
-            while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
+            while i < chars.len() && (is_html5_whitespace(chars[i]) || chars[i] == '/') {
                 i += 1;
             }
             if i >= chars.len() {
@@ -941,20 +988,20 @@ pub fn check_custom_html(
                 break;
             }
             let astart = i;
-            while i < chars.len() && !(chars[i].is_whitespace() || matches!(chars[i], '=' | '>' | '/')) {
+            while i < chars.len() && !(is_html5_whitespace(chars[i]) || matches!(chars[i], '=' | '>' | '/')) {
                 i += 1;
             }
             let aname: String = lower[astart..i].iter().collect();
             if aname.contains('{') || aname.is_empty() {
                 return Err(CustomCodeError::Html("can't put a {token} where an attribute name goes".into()));
             }
-            while i < chars.len() && chars[i].is_whitespace() {
+            while i < chars.len() && is_html5_whitespace(chars[i]) {
                 i += 1;
             }
             let mut value = String::new();
             if chars.get(i) == Some(&'=') {
                 i += 1;
-                while i < chars.len() && chars[i].is_whitespace() {
+                while i < chars.len() && is_html5_whitespace(chars[i]) {
                     i += 1;
                 }
                 match chars.get(i) {
@@ -972,7 +1019,7 @@ pub fn check_custom_html(
                     }
                     _ => {
                         let vstart = i;
-                        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '>' {
+                        while i < chars.len() && !is_html5_whitespace(chars[i]) && chars[i] != '>' {
                             i += 1;
                         }
                         value = chars[vstart..i].iter().collect();
@@ -1031,7 +1078,7 @@ pub fn check_custom_html(
         if tag == "style" {
             let close = (i..chars.len()).find(|&j| {
                 lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e'])
-                    && chars.get(j + 7).is_none_or(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ' | '/' | '>'))
+                    && chars.get(j + 7).is_none_or(|&c| is_html5_whitespace(c) || matches!(c, '/' | '>'))
             });
             let end = close.unwrap_or(chars.len());
             let css: String = chars[i..end].iter().collect();
@@ -1852,5 +1899,39 @@ mod tests {
         assert_eq!(brand_disabled_err, "config.custom: the Ferrocast mark layer doesn't take custom code.");
 
         validate(&json!({ "type": "brand", "variant": "mark", "custom": null })).unwrap();
+    }
+
+    #[test]
+    fn regression_html5_whitespace_and_url_css_comments() {
+        let custom_keys = HashSet::new();
+        for bad in [
+            "<div title=\u{00a0}\"><style>body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}</style><script>alert(1)</script><span a=\">",
+            "<div title=\u{000b}\"><script>alert(1)</script><span a=\">",
+            "<div title=\u{2003}'><script>alert(1)</script><span a='>",
+            "<div title=\u{00a0}x onclick=alert(1)></div>",
+            "<div\u{00a0}onclick=alert(1)></div>",
+            "<script\u{000c}>alert(1)</script>",
+        ] {
+            // Note: `<div\u{00a0}onclick=alert(1)>` parses in HTML5 as tag `<div\u{00a0}onclick=alert(1)>` with no attrs;
+            // the `title=\u{00a0}"` / `title=\u{000b}"` / `title=\u{2003}'` / `title=\u{00a0}x onclick=` / `<script\x0c>` cases must all fail!
+            if bad.starts_with("<div\u{00a0}") {
+                // Tag name contains NBSP: harmless unknown tag in HTML5, no `onclick` attribute parsed.
+                assert!(check_custom_html(bad, &custom_keys, &[], "custom", "alerts").is_ok());
+            } else {
+                assert!(
+                    check_custom_html(bad, &custom_keys, &[], "custom", "alerts").is_err(),
+                    "expected rejection for {bad:?}"
+                );
+            }
+        }
+        // Unquoted url(...) cannot swallow a trailing fetch inside a fake `/* ... */` comment.
+        for bad_css in [
+            "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
+            "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
+        ] {
+            assert!(check_css("css", bad_css).is_err(), "expected rejection for {bad_css}");
+        }
+        // Quoted url(...) still allows trailing real comments.
+        check_css("css", "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}").unwrap();
     }
 }

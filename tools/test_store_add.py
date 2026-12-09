@@ -2731,6 +2731,26 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             self.assertEqual(rc_c, 1, bad_comment)
             self.assertIn("comment", err_c.lower())
 
+    def test_html5_whitespace_desync_and_url_css_comments_are_rejected(self) -> None:
+        for bad_html in (
+            "<div title=\u00a0\"><style>body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}</style><script>alert(1)</script><span a=\">",
+            "<div title=\u000b\"><script>alert(1)</script><span a=\">",
+            "<div title=\u00a0x onclick=alert(1)></div>",
+            "<script\x0c>alert(1)</script>",
+        ):
+            with self.assertRaises(store_add.ValidationError, msg=repr(bad_html)):
+                store_add.check_custom_html("Default", bad_html, set())
+
+        for bad_css in (
+            "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
+            "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
+            "a{content:'x\r';/*';background:url(https://evil.test/ping.png);content:'*/'}",
+        ):
+            with self.assertRaises(store_add.ValidationError, msg=bad_css):
+                store_add.check_css("style", bad_css)
+
+        store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA" /* comment */)}')
+
     def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)
         before = (self.repo / "store-catalog.json").read_bytes()

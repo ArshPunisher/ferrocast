@@ -771,35 +771,61 @@ def asset_matches_mime(mime: str, data: bytes) -> bool:
     return False
 
 
+def _is_css_ident_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in ("_", "-", "\\")) or not ch.isascii()
+
+
+def _is_html5_whitespace(ch: str) -> bool:
+    return ch in ("\t", "\n", "\x0c", "\r", " ")
+
+
 def normalize_css(css: str) -> str:
-    """Strip CSS comments (ignoring comment tokens inside strings) and decode hex/char escapes."""
+    """Strip CSS comments (ignoring comment tokens inside strings or unquoted url()) and decode escapes."""
+    preprocessed = css.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
     no_comments: list[str] = []
-    n = len(css)
+    n = len(preprocessed)
     i = 0
     quote: str | None = None
     while i < n:
-        ch = css[i]
+        ch = preprocessed[i]
         if quote is not None:
             no_comments.append(ch)
+            i += 1
             if ch == "\\":
-                i += 1
                 if i < n:
-                    no_comments.append(css[i])
+                    no_comments.append(preprocessed[i])
+                    i += 1
             elif ch == quote or ch == "\n":
                 quote = None
-            i += 1
             continue
         if ch in ('"', "'"):
             quote = ch
             no_comments.append(ch)
             i += 1
-        elif ch == "/" and i + 1 < n and css[i + 1] == "*":
+        elif ch == "/" and i + 1 < n and preprocessed[i + 1] == "*":
             i += 2
             while i < n:
-                if css[i] == "*" and i + 1 < n and css[i + 1] == "/":
+                if preprocessed[i] == "*" and i + 1 < n and preprocessed[i + 1] == "/":
                     i += 2
                     break
                 i += 1
+        elif (i == 0 or not _is_css_ident_char(preprocessed[i - 1])) and preprocessed[i : i + 4].lower() == "url(":
+            no_comments.append(preprocessed[i : i + 4])
+            i += 4
+            j = i
+            while j < n and preprocessed[j] in (" ", "\t", "\n"):
+                j += 1
+            if not (j < n and preprocessed[j] in ('"', "'")):
+                while i < n:
+                    u = preprocessed[i]
+                    no_comments.append(u)
+                    i += 1
+                    if u == "\\":
+                        if i < n and preprocessed[i] != "\n":
+                            no_comments.append(preprocessed[i])
+                            i += 1
+                    elif u == ")":
+                        break
         else:
             no_comments.append(ch)
             i += 1
@@ -1153,7 +1179,7 @@ def check_custom_html(
         closing = nxt == "/"
         i += 2 if closing else 1
         start = i
-        while i < n and not (html_src[i].isspace() or html_src[i] in ("/", ">")):
+        while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("/", ">")):
             i += 1
         tag = lower[start:i]
         if "{" in tag:
@@ -1164,7 +1190,7 @@ def check_custom_html(
             )
         attrs: list[tuple[str, str]] = []
         while True:
-            while i < n and (html_src[i].isspace() or html_src[i] == "/"):
+            while i < n and (_is_html5_whitespace(html_src[i]) or html_src[i] == "/"):
                 i += 1
             if i >= n:
                 raise ValidationError(f"variation '{var_name}': custom HTML has a tag that never closes")
@@ -1172,19 +1198,19 @@ def check_custom_html(
                 i += 1
                 break
             astart = i
-            while i < n and not (html_src[i].isspace() or html_src[i] in ("=", ">", "/")):
+            while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("=", ">", "/")):
                 i += 1
             aname = lower[astart:i]
             if not aname or "{" in aname:
                 raise ValidationError(
                     f"variation '{var_name}': custom HTML can't put a {{token}} where an attribute name goes"
                 )
-            while i < n and html_src[i].isspace():
+            while i < n and _is_html5_whitespace(html_src[i]):
                 i += 1
             val = ""
             if i < n and html_src[i] == "=":
                 i += 1
-                while i < n and html_src[i].isspace():
+                while i < n and _is_html5_whitespace(html_src[i]):
                     i += 1
                 if i < n and html_src[i] in ('"', "'"):
                     q = html_src[i]
@@ -1200,7 +1226,7 @@ def check_custom_html(
                     i += 1
                 else:
                     vstart = i
-                    while i < n and not html_src[i].isspace() and html_src[i] != ">":
+                    while i < n and not _is_html5_whitespace(html_src[i]) and html_src[i] != ">":
                         i += 1
                     val = html_src[vstart:i]
             attrs.append((aname, val))

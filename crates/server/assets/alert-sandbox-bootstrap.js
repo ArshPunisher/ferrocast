@@ -99,13 +99,114 @@
 
   /** Lowercase CSS with comments dropped and escapes decoded, as a browser reads it. */
   function normCss(css) {
-    var s = css.replace(/\/\*[\s\S]*?\*\//g, '')
-    s = s.replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?/g, function (_, h) {
-      var n = parseInt(h, 16)
-      return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ''
-    })
-    s = s.replace(/\\([\s\S])/g, '$1')
-    return s.toLowerCase()
+    function isIdentChar(c) {
+      return (
+        (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c === '_' ||
+        c === '-' ||
+        c === '\\' ||
+        c.charCodeAt(0) >= 0x80
+      )
+    }
+    function isWs(c) {
+      return c === ' ' || c === '\t' || c === '\n'
+    }
+    var pre = css.replace(/\r\n/g, '\n').replace(/[\r\x0c]/g, '\n')
+    var noComments = ''
+    var i = 0
+    var n = pre.length
+    var quote = ''
+    while (i < n) {
+      var c = pre.charAt(i)
+      if (quote) {
+        noComments += c
+        i++
+        if (c === '\\') {
+          if (i < n) {
+            noComments += pre.charAt(i)
+            i++
+          }
+        } else if (c === quote || c === '\n') {
+          quote = ''
+        }
+        continue
+      }
+      if (c === '"' || c === "'") {
+        quote = c
+        noComments += c
+        i++
+      } else if (c === '/' && i + 1 < n && pre.charAt(i + 1) === '*') {
+        i += 2
+        while (i < n) {
+          if (pre.charAt(i) === '*' && i + 1 < n && pre.charAt(i + 1) === '/') {
+            i += 2
+            break
+          }
+          i++
+        }
+      } else if (
+        (i === 0 || !isIdentChar(pre.charAt(i - 1))) &&
+        pre.slice(i, i + 4).toLowerCase() === 'url('
+      ) {
+        noComments += pre.slice(i, i + 4)
+        i += 4
+        var j = i
+        while (j < n && isWs(pre.charAt(j))) j++
+        var next = j < n ? pre.charAt(j) : ''
+        if (next !== '"' && next !== "'") {
+          while (i < n) {
+            var u = pre.charAt(i)
+            noComments += u
+            i++
+            if (u === '\\') {
+              if (i < n && pre.charAt(i) !== '\n') {
+                noComments += pre.charAt(i)
+                i++
+              }
+            } else if (u === ')') {
+              break
+            }
+          }
+        }
+      } else {
+        noComments += c
+        i++
+      }
+    }
+    var out = ''
+    var m = noComments.length
+    var k = 0
+    while (k < m) {
+      var ch = noComments.charAt(k)
+      if (ch !== '\\') {
+        out += ch
+        k++
+        continue
+      }
+      k++
+      var hex = ''
+      while (hex.length < 6 && k < m && /[0-9a-fA-F]/.test(noComments.charAt(k))) {
+        hex += noComments.charAt(k)
+        k++
+      }
+      if (!hex) {
+        if (k < m) {
+          var nxt = noComments.charAt(k)
+          if (nxt !== '\n') out += nxt
+          k++
+        }
+        continue
+      }
+      if (k < m && isWs(noComments.charAt(k))) k++
+      var cp = parseInt(hex, 16)
+      out +=
+        cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+          ? String.fromCodePoint(cp)
+          : '\ufffd'
+    }
+    return out.toLowerCase()
   }
   function cssOk(css) {
     if (css.length > MAX_CSS) return false
