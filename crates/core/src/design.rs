@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::{Condition, MAX_DURATION_MS, MIN_DURATION_MS, RenderedAlert, amount_of};
 use crate::event::{Event, EventKind, Platform};
-use crate::layer::{self, Check, check_css, color, font_family, media_ref};
+use crate::layer::{self, Check, check_css, check_css_canonical, color, font_family, media_ref};
 use crate::money::ValueUnit;
 use crate::overlay::{Overlay, Widget, WidgetKind};
 use crate::template::{Template, TextPart, event_vars, with_plurals};
@@ -1104,6 +1104,18 @@ impl Design {
         }
     }
 
+    /// Validates the design and canonicalizes every CSS and custom HTML field in place so stored
+    /// designs match what the browser renders.
+    pub fn canonicalize(&mut self) -> Result<(), DesignError> {
+        self.validate()?;
+        match &mut self.content {
+            DesignContent::Alert(a) => a.canonicalize().map_err(invalid),
+            DesignContent::Theme(t) => t.canonicalize().map_err(invalid),
+            DesignContent::Scene(s) => s.canonicalize("content").map_err(invalid),
+            DesignContent::Widget(w) => w.canonicalize().map_err(invalid),
+        }
+    }
+
     pub fn kind(&self) -> DesignKind {
         self.content.kind()
     }
@@ -1360,6 +1372,24 @@ impl AlertContent {
             .any(|v| v.look.media.kind == MediaKind::Graphic)
     }
 
+    fn canonicalize(&mut self) -> Check {
+        for (key, looks) in &mut self.events {
+            let base = format!("content.events.{}", key.key());
+            for (i, v) in looks.variations.iter_mut().enumerate() {
+                v.look.canonicalize(&format!("{base}.variations[{i}].look"))?;
+            }
+        }
+        for (platform, map) in &mut self.platform_events {
+            for (key, looks) in map {
+                let base = format!("content.platform_events.{}.{}", platform.key(), key.key());
+                for (i, v) in looks.variations.iter_mut().enumerate() {
+                    v.look.canonicalize(&format!("{base}.variations[{i}].look"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Check {
         if self.events.is_empty() && self.platform_events.values().all(BTreeMap::is_empty) {
             return Err("content.events: add a look for at least one event.".into());
@@ -1557,9 +1587,23 @@ impl AlertLook {
         }
         check_css(&format!("{path}.css"), &self.css)
     }
+
+    fn canonicalize(&mut self, path: &str) -> Check {
+        self.validate(path)?;
+        self.css = check_css_canonical(&format!("{path}.css"), &self.css)?;
+        Ok(())
+    }
 }
 
 impl ThemeContent {
+    fn canonicalize(&mut self) -> Check {
+        self.validate()?;
+        for (i, s) in self.scenes.iter_mut().enumerate() {
+            s.canonicalize(&format!("content.scenes[{i}]"))?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Check {
         if self.scenes.is_empty() || self.scenes.len() > MAX_SCENES {
             return Err(format!("content.scenes: a theme has 1 to {MAX_SCENES} scenes."));
@@ -1600,6 +1644,14 @@ impl Scene {
         as_overlay.validate().map_err(|e| format!("{path}.layers: {e}."))
     }
 
+    fn canonicalize(&mut self, path: &str) -> Check {
+        self.validate(path)?;
+        let mut as_overlay = self.as_overlay("scene", None);
+        as_overlay.canonicalize().map_err(|e| format!("{path}.layers: {e}."))?;
+        self.layers = as_overlay.widgets;
+        Ok(())
+    }
+
     /// The overlay this scene becomes (also how its layers are checked).
     pub fn as_overlay(&self, id: &str, design: Option<crate::overlay::DesignRef>) -> Overlay {
         Overlay {
@@ -1631,6 +1683,16 @@ impl WidgetContent {
         layer::validate_widget_style(&self.style).map_err(|e| e.replacen("config.style", "content.style", 1))?;
         crate::overlay::validate_widget_config(self.widget, &self.config)
             .map_err(|e| e.replacen("config.", "content.config.", 1))
+    }
+
+    fn canonicalize(&mut self) -> Check {
+        self.validate()?;
+        crate::overlay::canonicalize_widget_config(self.widget, &mut self.config)
+            .map_err(|e| e.replacen("config.", "content.config.", 1))?;
+        if serde_json::to_string(&self.config).map(|s| s.len()).unwrap_or(usize::MAX) > 16 * 1024 {
+            return Err("content.config: the settings are too big.".into());
+        }
+        Ok(())
     }
 
     /// The widget config with the style folded in, as an overlay stores it.
@@ -3869,35 +3931,55 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn builtin_design_with_plain_css_passes_and_saved_disallowed_css_drops_on_render() {
+    fn canonicalizable_and_41_css_render_kept_while_unsafe_css_drops_on_render() {
         let mut builtin = alert_design("builtin.plain");
         builtin.built_in = true;
         builtin.branded = true;
         if let DesignContent::Alert(ref mut a) = builtin.content {
             a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
-                ".fa-plate{border-radius:12px} .fa-sub::before{content:'•'}".into();
+                "/* v4.1 */ .fa-plate{border-radius:12px} .fa-text::before{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}".into();
         }
-        builtin.validate().unwrap();
+        builtin.canonicalize().unwrap();
+        if let DesignContent::Alert(ref a) = builtin.content {
+            let tip_css = &a.events.get(&EventKey::Tip).unwrap().variations[0].look.css;
+            assert_eq!(
+                tip_css,
+                " .fa-plate{border-radius:12px} .fa-text::before{content:\"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"}"
+            );
+        }
 
-        let mut bad = builtin.clone();
-        if let DesignContent::Alert(ref mut a) = bad.content {
+        // Uncanonicalized 4.1 neon-kanban CSS still renders cleanly via render-time canonicalization.
+        let mut kanban = alert_design("saved.neon_kanban");
+        if let DesignContent::Alert(ref mut a) = kanban.content {
             a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
-                "/* note */ .fa-plate{content:'\\2022'}".into();
+                ".fa-text::before{content:\"L\\A I\\A V\\A E\"}".into();
         }
-        let msg = bad.validate().unwrap_err().to_string();
-        assert!(
-            msg.contains("Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."),
-            "{msg}"
-        );
-
-        // Saved user design that predates the rule still renders cleanly with its CSS dropped.
+        kanban.validate().unwrap();
         let e = live("tip", Platform::Twitch);
-        let (key, dv) = pick(&bad, &e).unwrap();
+        let (k_key, k_dv) = pick(&kanban, &e).unwrap();
         let rules = crate::alert::default_rules();
         let (rule, var) = select(&rules, &e).unwrap();
-        let mut a = render("a-saved", rule, var, &e);
-        render_onto(&mut a, &bad, key, dv, &e);
-        assert_eq!(a.css, "");
-        assert_eq!(a.design.unwrap().look.css, "");
+        let mut rendered_kanban = render("a-kanban", rule, var, &e);
+        render_onto(&mut rendered_kanban, &kanban, k_key, k_dv, &e);
+        assert_eq!(rendered_kanban.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
+        assert_eq!(rendered_kanban.design.unwrap().look.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
+
+        let mut bad = builtin.clone();
+        for unsafe_css in [
+            "a{background:u\\72l(https://evil.test/p.png)}",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
+        ] {
+            if let DesignContent::Alert(ref mut a) = bad.content {
+                a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css = unsafe_css.into();
+            }
+            assert!(bad.validate().is_err(), "{unsafe_css}");
+
+            // Saved user design with blocked URL drops cleanly on render.
+            let (key, dv) = pick(&bad, &e).unwrap();
+            let mut a = render("a-saved", rule, var, &e);
+            render_onto(&mut a, &bad, key, dv, &e);
+            assert_eq!(a.css, "");
+            assert_eq!(a.design.unwrap().look.css, "");
+        }
     }
 }

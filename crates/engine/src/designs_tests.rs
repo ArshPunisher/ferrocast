@@ -676,19 +676,37 @@ async fn saved_user_design_with_disallowed_css_still_loads_and_drops_css_on_rend
     builtin_plain.origin.kind = OriginKind::BuiltIn;
     if let DesignContent::Alert(ref mut a) = builtin_plain.content {
         a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
-            ".fa-plate { border-radius: 10px; content: '•'; }".into();
+            "/* v4.1 */ .fa-text::before{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}".into();
     }
     e.set_builtin_designs(vec![builtin_plain]).await;
-    assert!(e.design("builtin.plain-css").await.is_ok());
+    let bi = e.design("builtin.plain-css").await.unwrap();
+    if let DesignContent::Alert(ref a) = bi.content {
+        assert_eq!(
+            a.events[&EventKey::Tip].variations[0].look.css,
+            " .fa-text::before{content:\"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"}"
+        );
+    }
 
+    // Creating a design canonicalizes and stores canonical CSS (never raw comments/escapes).
+    let mut create_req = alert_fixture();
+    if let DesignContent::Alert(ref mut a) = create_req.content {
+        a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+            ".fa-text::before{content:\"L\\A I\\A V\\A E\"}".into();
+    }
+    let created = e.create_design(create_req).await.unwrap();
+    if let DesignContent::Alert(ref a) = e.design(&created.id).await.unwrap().content {
+        assert_eq!(a.events[&EventKey::Tip].variations[0].look.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
+    }
+
+    // Legacy saved 4.0/4.1 design with comments & escapes in DB renders cleanly with CSS kept (canonicalized).
     let mine = e.create_design(alert_fixture()).await.unwrap();
-    let mut legacy = mine.clone();
-    if let DesignContent::Alert(ref mut a) = legacy.content {
+    let mut legacy_canon = mine.clone();
+    if let DesignContent::Alert(ref mut a) = legacy_canon.content {
         a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
             "/* saved */ .fa-plate { content: '\\2022'; }".into();
     }
-    let id = legacy.id.clone();
-    let json_data = serde_json::to_string(&legacy).unwrap();
+    let id = legacy_canon.id.clone();
+    let json_data = serde_json::to_string(&legacy_canon).unwrap();
     e.db(move |s| {
         s.write(|tx| {
             tx.execute("UPDATE designs SET data = ?2 WHERE id = ?1", [&id, &json_data])?;
@@ -697,19 +715,43 @@ async fn saved_user_design_with_disallowed_css_still_loads_and_drops_css_on_rend
     })
     .await
     .unwrap();
-
-    // Saved user design still lists, loads, activates, and plays without crashing, dropping only the CSS.
-    let listed = e.designs(None).await.unwrap();
-    assert!(listed.iter().any(|d| d.id == mine.id));
-    let loaded = e.design(&mine.id).await.unwrap();
-    assert!(matches!(
-        &loaded.content,
-        DesignContent::Alert(a) if a.events[&EventKey::Tip].variations[0].look.css.contains("/* saved */")
-    ));
     e.set_active_alert_design(Some(&mine.id)).await.unwrap();
     let mut rx = e.subscribe_overlays();
     e.test("tip", None).await.unwrap();
-    let rendered = next_alert(&mut rx).await;
+    let rendered_canon = next_alert(&mut rx).await;
+    assert_eq!(rendered_canon["css"], " .fa-plate { content: '•'; }");
+    assert_eq!(rendered_canon["design"]["look"]["css"], " .fa-plate { content: '•'; }");
+
+    // Truly unsafe saved user design (e.g., escaped external URL) still loads and drops only CSS on render.
+    let (e2, _d2) = engine().await;
+    let mine_bad = e2.create_design(alert_fixture()).await.unwrap();
+    let mut legacy_bad = mine_bad.clone();
+    if let DesignContent::Alert(ref mut a) = legacy_bad.content {
+        a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+            ".fa-plate { background: u\\72l(https://evil.test/p.png); }".into();
+    }
+    let bad_id = legacy_bad.id.clone();
+    let bad_json = serde_json::to_string(&legacy_bad).unwrap();
+    e2.db(move |s| {
+        s.write(|tx| {
+            tx.execute("UPDATE designs SET data = ?2 WHERE id = ?1", [&bad_id, &bad_json])?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    let listed = e2.designs(None).await.unwrap();
+    assert!(listed.iter().any(|d| d.id == mine_bad.id));
+    let loaded = e2.design(&mine_bad.id).await.unwrap();
+    assert!(matches!(
+        &loaded.content,
+        DesignContent::Alert(a) if a.events[&EventKey::Tip].variations[0].look.css.contains("u\\72l")
+    ));
+    e2.set_active_alert_design(Some(&mine_bad.id)).await.unwrap();
+    let mut rx2 = e2.subscribe_overlays();
+    e2.test("tip", None).await.unwrap();
+    let rendered = next_alert(&mut rx2).await;
     assert_eq!(rendered["css"], "");
     assert_eq!(rendered["design"]["look"]["css"], "");
 }

@@ -17,9 +17,9 @@ pub use crate::layer::{
     MAX_FIELD_TEXT_LEN, MAX_SELECT_OPTIONS,
 };
 use crate::layer::{
-    CustomCodeError, cap_custom_vars, check_css, check_custom_html as check_custom_html_shared, check_custom_html_size,
-    is_allowed_custom_token, render_safe_css, resolve_custom_fields,
-    validate_custom_fields as validate_custom_fields_shared,
+    CustomCodeError, canonicalize_custom_html, cap_custom_vars, check_css, check_css_canonical,
+    check_custom_html as check_custom_html_shared, check_custom_html_size, is_allowed_custom_token, render_safe_css,
+    render_safe_custom_html, resolve_custom_fields, validate_custom_fields as validate_custom_fields_shared,
 };
 use crate::template::{Template, TemplateError, Vars, event_vars, with_plurals};
 
@@ -405,6 +405,18 @@ pub fn validate_variation(v: &Variation) -> Result<(), RuleError> {
     check_custom_alert_html(&v.name, &v.html, &custom_keys)
 }
 
+/// Checks one variation and rewrites `v.css` and custom HTML `<style>` / `style=""` /
+/// presentation attributes to their canonical forms so stored code matches rendered output.
+pub fn canonicalize_variation(v: &mut Variation) -> Result<(), RuleError> {
+    validate_variation(v)?;
+    v.css = check_css_canonical(&format!("variation '{}'.css", v.name), &v.css).map_err(RuleError::CustomCss)?;
+    let custom_keys =
+        validate_custom_fields_shared(&v.fields, &v.field_values, &[]).map_err(|e| map_custom_error(&v.name, e))?;
+    v.html = canonicalize_custom_html(&v.html, &custom_keys, &[], &format!("variation '{}'", v.name), "alerts")
+        .map_err(|e| map_custom_error(&v.name, e))?;
+    Ok(())
+}
+
 impl AlertRule {
     /// Checks everything the editor should refuse to save.
     pub fn validate(&self) -> Result<(), RuleError> {
@@ -422,6 +434,15 @@ impl AlertRule {
         }
         for v in &self.variations {
             validate_variation(v)?;
+        }
+        Ok(())
+    }
+
+    /// Validates the rule and canonicalizes every variation's CSS and custom HTML in place.
+    pub fn canonicalize(&mut self) -> Result<(), RuleError> {
+        self.validate()?;
+        for v in &mut self.variations {
+            canonicalize_variation(v)?;
         }
         Ok(())
     }
@@ -545,7 +566,7 @@ pub fn render(alert_id: &str, rule: &AlertRule, v: &Variation, event: &Event) ->
     let body = fill(&v.body);
     let css = render_safe_css(&v.css);
     let custom = v.custom_enabled.then(|| CustomAlertRender {
-        html: v.html.clone(),
+        html: render_safe_custom_html(&v.html),
         css: css.clone(),
         fields: resolved_fields,
         vars: cap_custom_vars(base_vars),
@@ -1017,7 +1038,7 @@ mod tests {
         ];
         r.variations[0].field_values.insert("badge_label".into(), serde_json::json!("Founder"));
         r.variations[0].html =
-            "<div class='card'><span>{badge_label}</span><b>{name}</b><style>.card{color:#fff}</style></div>".into();
+            "<style>.card{color:#fff}</style><div class='card'><span>{badge_label}</span><b>{name}</b></div>".into();
         r.variations[0].css = ".card { border-radius: 12px; }".into();
         assert!(r.validate().is_ok());
 
@@ -1087,7 +1108,7 @@ mod tests {
             "<img src=\"data:image/png;base64,AAAA\" alt=\"\">",
             "<div style=\"color:#fff;background:linear-gradient(red,blue)\" title=\"{name}\">x</div>",
             "<style>.card{color:#fff}</style><p class=\"card\" data-who=\"{name}\">{{literal}}</p>",
-            "<!-- a note --><p>{amount|default:\"0\"}</p>",
+            "<p>{amount|default:\"0\"}</p>",
         ] {
             let r = custom_rule(good);
             assert!(r.validate().is_ok(), "should be accepted: {good}: {:?}", r.validate());
@@ -1167,32 +1188,60 @@ mod tests {
         css_rule.variations[0].css = "div{background:u\\72\r\nl(https://t.test/p.gif)}".into();
         assert!(matches!(css_rule.validate(), Err(RuleError::CustomCss(_))));
 
-        // Round-2 CSS bypass payloads are rejected in alert rule CSS, <style>, and style="".
+        // Bypass payloads are rejected in alert rule CSS, <style>, and HTML/SVG attributes.
         for bad in [
             "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
             "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
-            "/* comment */ .card { color: #fff; }",
-            ".card { content: \"\\2022\"; }",
+            "a{background:u\\72l(https://x)}",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
         ] {
             let mut r_css = sub_rule();
             r_css.variations[0].css = bad.into();
             assert!(matches!(r_css.validate(), Err(RuleError::CustomCss(_))), "{bad}");
             assert!(custom_rule(&format!("<style>{bad}</style>")).validate().is_err(), "<style>{bad}");
         }
-        assert!(
-            custom_rule("<div style=\"x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)\"></div>")
-                .validate()
-                .is_err()
-        );
+        for bad_html in [
+            "<div style=\"x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)\"></div>",
+            "<!-- a note --><p>{amount|default:\"0\"}</p>",
+            "<!--><svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2)}body{font-family:a;background:ur<use>x</use>l(https://example.com/x.png)}</style></svg><!-- -->",
+            "<!--><svg><style><g>body{background:{a|default:ur}{b|default:l(https://example.com/x.png)}}</g></style></svg><!-- -->",
+            "<svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/x.woff2)}</style></svg>",
+            "<svg width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" mask=\"url(https://example.com/x.png)\" filter=\"url(https://example.com/x.svg#f)\" cursor=\"url(https://example.com/c.png), auto\"/></svg>",
+            "<svg><rect mask=\"image-set('https://example.com/x.png' 1x)\"/></svg>",
+            "<div style=\"background:&#117;rl(https://example.com/x.png)\"></div>",
+        ] {
+            assert!(custom_rule(bad_html).validate().is_err(), "{bad_html}");
+        }
 
-        // Saved alert variation with disallowed CSS still renders without crashing and drops the CSS.
+        // Canonicalizable comment/escape CSS & 4.1 escapes canonicalize and stay intact on save + render.
+        let mut canon_rule = sub_rule();
+        canon_rule.variations[0].custom_enabled = true;
+        canon_rule.variations[0].html =
+            "<style>.card{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}</style><div style=\"content:&quot;L\\A I\\A V\\A E&quot;;color:red\">{name}</div>".into();
+        canon_rule.variations[0].css = "/* old */ .card { content: \"\\2022\"; }".into();
+        canon_rule.canonicalize().unwrap();
+        assert_eq!(canon_rule.variations[0].css, " .card { content: \"•\"; }");
+        assert!(canon_rule.variations[0].html.contains("PLAY ▶\u{00a0}\u{00a0}SP 00:00:12"));
+        assert!(canon_rule.variations[0].html.contains("L\nI\nV\nE"));
+        let kept = render("a-canon", &canon_rule, &canon_rule.variations[0], &sub_with_months(3));
+        assert_eq!(kept.css, " .card { content: \"•\"; }");
+        assert!(kept.custom.unwrap().css.contains("•"));
+
+        // Legacy saved comment CSS renders canonicalized even without pre-save migration;
+        // truly unsafe saved CSS/HTML still drops safely at render.
         let mut legacy_rule = sub_rule();
         legacy_rule.variations[0].custom_enabled = true;
-        legacy_rule.variations[0].html = "<p>{name}</p>".into();
+        legacy_rule.variations[0].html = "<!-- note --><svg><style>body{color:red}</style></svg><p>{name}</p>".into();
         legacy_rule.variations[0].css = "/* old */ .card { color: red; }".into();
-        let rendered = render("a-legacy", &legacy_rule, &legacy_rule.variations[0], &sub_with_months(3));
-        assert_eq!(rendered.css, "");
-        assert_eq!(rendered.custom.unwrap().css, "");
+        let rendered_ok = render("a-legacy-ok", &legacy_rule, &legacy_rule.variations[0], &sub_with_months(3));
+        assert_eq!(rendered_ok.css, " .card { color: red; }");
+        assert_eq!(rendered_ok.custom.as_ref().unwrap().css, " .card { color: red; }");
+        assert_eq!(rendered_ok.custom.as_ref().unwrap().html, "<svg></svg><p>{name}</p>");
+
+        legacy_rule.variations[0].css = "body{background:u\\72l(https://evil.test/p.png)}".into();
+        let rendered_bad = render("a-legacy-bad", &legacy_rule, &legacy_rule.variations[0], &sub_with_months(3));
+        assert_eq!(rendered_bad.css, "");
+        assert_eq!(rendered_bad.custom.unwrap().css, "");
     }
 
     #[test]

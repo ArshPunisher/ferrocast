@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use ferrocast_core::alert::{ALERT_KINDS, Variation, default_rules, validate_variation};
+use ferrocast_core::alert::{ALERT_KINDS, Variation, canonicalize_variation, default_rules, validate_variation};
 pub use ferrocast_core::design::{
     DEFAULT_ALERT, Design, DesignKind, EventKey, MAX_ABILITIES, MAX_CATALOG_BYTES, MAX_CREATORS, MAX_ITEMS, MAX_SCHEMA,
     MAX_SIG_BYTES, MotionTag, STORE_CATALOG_BACKUP_KEY, STORE_CATALOG_FILE, STORE_CATALOG_KEY, STORE_CATALOG_KEYS,
@@ -1294,7 +1294,7 @@ fn event_key_str(k: EventKey) -> &'static str {
 }
 
 fn check_alert_bundle(bytes: &[u8]) -> Result<StoreAlertBundle, EngineError> {
-    let bundle: StoreAlertBundle = serde_json::from_slice(bytes).map_err(|e| {
+    let mut bundle: StoreAlertBundle = serde_json::from_slice(bytes).map_err(|e| {
         refused(422, "store_unsafe_package", format!("The alert package isn't readable JSON: {e}"), "Try another item.")
     })?;
     if bundle.schema != 1 {
@@ -1330,8 +1330,8 @@ fn check_alert_bundle(bytes: &[u8]) -> Result<StoreAlertBundle, EngineError> {
             return Err(refused(422, "store_unsafe_package", "Unsupported alert event.", "Try another item."));
         }
     }
-    for v in &bundle.variations {
-        validate_variation(v).map_err(|e| {
+    for v in &mut bundle.variations {
+        canonicalize_variation(v).map_err(|e| {
             refused(
                 422,
                 "store_unsafe_package",
@@ -2267,7 +2267,7 @@ impl Engine {
                     );
                     let mut next = rule.clone();
                     next.variations = merged.variations;
-                    next.validate().map_err(|e| EngineError::Invalid(e.to_string()))?;
+                    next.canonicalize().map_err(|e| EngineError::Invalid(e.to_string()))?;
                     // The user's own default, taken out by this pack's: kept with the install (the
                     // one displaced first stays across updates, which find the pack's own there).
                     if let Some(v) = merged.displaced
@@ -2303,7 +2303,7 @@ impl Engine {
                         if let Some((out, change)) = leave_rule(&rule.variations, &item.id, rule_id, kind, kept) {
                             let mut next = rule.clone();
                             next.variations = out;
-                            next.validate().map_err(|e| EngineError::Invalid(e.to_string()))?;
+                            next.canonicalize().map_err(|e| EngineError::Invalid(e.to_string()))?;
                             if !change.restored.is_empty() {
                                 applied.displaced.retain(|d| &d.rule_id != rule_id);
                             }
@@ -3574,8 +3574,8 @@ mod tests {
         for bad_css in [
             "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
             "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
-            "/* comment */ .card { color: #fff; }",
-            ".card { content: \"\\2022\"; }",
+            "a{background:u\\72l(https://x)}",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
         ] {
             let bad_css_alert = serde_json::json!({
                 "schema": 1,
@@ -3611,6 +3611,42 @@ mod tests {
                 "expected refusal for {bad_css}: {blocked_css:?}"
             );
         }
+
+        // Canonicalizable 4.1 comment/escape CSS and style/entity rewrites pass and store canonical output.
+        let canon_alert = serde_json::json!({
+            "schema": 1,
+            "id": "good.css",
+            "name": "Good CSS Alert",
+            "events": ["follow"],
+            "variations": [{
+                "id": "v1",
+                "name": "v1",
+                "condition": null,
+                "priority": 0,
+                "weight": 1,
+                "title": "{name}",
+                "body": "{message}",
+                "image": null,
+                "sound": null,
+                "volume": 70,
+                "duration_ms": 5000,
+                "tts": false,
+                "layout": "stack",
+                "css": "/* comment */ .card { content: \"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"; }",
+                "anim": { "in": "fade", "out": "fade", "text": "none", "in_ms": 300, "out_ms": 300, "text_delay_ms": 100 },
+                "custom_enabled": true,
+                "html": "<style>.k{/* x */content:\"L\\A I\\A V\\A E\"}</style><div class=\"card\" style=\"/* c */color:red\">{name}</div>",
+                "fields": [],
+                "field_values": {}
+            }]
+        })
+        .to_string();
+        let checked = check_alert_bundle(canon_alert.as_bytes()).unwrap();
+        assert_eq!(checked.variations[0].css, " .card { content: \"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"; }");
+        assert_eq!(
+            checked.variations[0].html,
+            "<style>.k{content:\"L\nI\nV\nE\"}</style><div class=\"card\" style=\"color:red\">{name}</div>"
+        );
     }
 
     #[tokio::test]

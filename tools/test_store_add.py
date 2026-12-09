@@ -923,6 +923,12 @@ class StoreAddValidationRefusalsTest(unittest.TestCase):
                 "css_escape",
                 "<div>{name}</div>",
                 r"div{background:u\72l(https://evil.test/p.gif)}",
+                "url() can only use data:image/... pictures; files from the internet aren't allowed",
+            ),
+            (
+                "css_unclosed_comment",
+                "<div>{name}</div>",
+                "div{color:red/* unclosed}",
                 "Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.",
             ),
             ("unknown_token", "<div>{secret_token}</div>", "", "unknown template token '{secret_token}'"),
@@ -2727,8 +2733,13 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
         self.assertEqual(rc_f, 1)
         self.assertIn("invalid custom field key", err_f.lower())
 
-        # Abrupt HTML5 comment close (`<!-->` / `--!>`) in custom HTML is refused.
-        for bad_comment in ("<!--><script>alert(1)</script>", "<!-- ok --!><b>{name}</b>"):
+        # HTML comments anywhere in custom HTML are refused.
+        for bad_comment in (
+            "<!--><script>alert(1)</script>",
+            "<!-- ok --!><b>{name}</b>",
+            "<!-- note --><p>{name}</p>",
+            "<!----><div>{name}</div>",
+        ):
             bad_alert = _make_ferroalert_bytes(html=bad_comment)
             rc_c, _, err_c = self.add("comment.ferroalert", "bad-comment", "1.0.0", pack=bad_alert)
             self.assertEqual(rc_c, 1, bad_comment)
@@ -2743,36 +2754,47 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             "<style></stylex>.a{background:url(https://evil.example/a.png)}</style>",
             '<div style="x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)"></div>',
             '<style>body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}</style>',
+            # Security review findings 1, 2, 3:
+            '<!--><svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2)}body{font-family:a;background:ur<use>x</use>l(https://example.com/x.png)}</style></svg><!-- -->',
+            '<!--><svg><style><g>body{background:{a|default:ur}{b|default:l(https://example.com/x.png)}}</g></style></svg><!-- -->',
+            '<svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/x.woff2)}</style></svg>',
+            '<svg><style><g>body{background:{a|default:ur}{b|default:l(https://example.com/x.png)}}</g></style></svg>',
+            '<div><style>.a{color:red}</style></div>',
+            '<style>.a{content:"\\3c/style><script>alert(1)</script>"}</style>',
+            '<svg width="100" height="100"><rect width="100" height="100" mask="url(https://example.com/x.png)" filter="url(https://example.com/x.svg#f)" cursor="url(https://example.com/c.png), auto"/></svg>',
+            '<svg><rect mask="image-set(\'https://example.com/x.png\' 1x)"/></svg>',
+            '<svg><rect fill="u\\72l(https://example.com/x.png)"/></svg>',
+            '<div style="background:&#117;rl(https://example.com/x.png)"></div>',
+            '<div style="background:&#117rl(https://example.com/x.png)"></div>',
         ):
             with self.assertRaises(store_add.ValidationError, msg=repr(bad_html)):
                 store_add.check_custom_html("Default", bad_html, set())
 
         for bad_css in (
-            # Round-1 payloads
+            # Round-1 unquoted url( + comment bypass payloads
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
             "a{content:'x\r';/*';background:url(https://evil.test/ping.png);content:'*/'}",
             r"a{background:u\72l(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);/* */}",
             r"a{background:\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
-            r"a{x:\/*;background:url(https://evil.test/ping.png);y:*/}",
             r'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
             r'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
-            'a{background:url("data:image/png;base64,AAA" /* comment */)}',
-            r'a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
+            # Required explicit negative tests
+            r"u\72l(https://x)",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
             # Round-2 payloads
             "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
             "<!--url(data:image/png;base64,AAA/*){}body{background:url(https://evil.test/ping.png)}a{x:*/}",
             "body{x:\u00a0url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
             "body{x:\u00a9url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
             'body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
-            'body{content:"\\a\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
             'body{content:"\\61\r/*";background:url(https://evil.test/ping.png);content:"*/"}',
             'body{content:"\\61\r\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
             'body{content:"\\61\x0c/*";background:url(https://evil.test/ping.png);content:"*/"}',
-            # Direct comment/backslash refusals
-            "a{/* hi */color:red}",
-            r'a{content:"\2022"}',
-            # Case-insensitive raw blocklist checks
+            # Trailing backslash / unclosed comment
+            "a{x:\\",
+            "a{/* unclosed",
+            # Case-insensitive blocklist checks
             "@IMPORT 'x.css';",
             "div{background:URL(https://evil.test/p.png)}",
             "div{background:ImAgE-sEt('https://evil.test/a.png' 1x)}",
@@ -2785,20 +2807,87 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             with self.assertRaises(store_add.ValidationError, msg=bad_css):
                 store_add.check_css("style", bad_css)
 
-        with self.assertRaises(store_add.ValidationError) as ctx:
-            store_add.check_css("style", "a{/* comment */color:red}")
-        self.assertIn("Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.", str(ctx.exception))
+        # Canonicalizable safe CSS (comments, escapes, 4.1 designs) passes and returns canonical form.
+        self.assertEqual(store_add.check_css_canonical("style", "a{/* comment */color:red}"), "a{color:red}")
+        self.assertEqual(store_add.check_css_canonical("style", r'a{content:"\2022"}'), 'a{content:"•"}')
+        self.assertEqual(
+            store_add.check_css_canonical("style", 'a{background:url("data:image/png;base64,AAA" /* comment */)}'),
+            'a{background:url("data:image/png;base64,AAA" )}',
+        )
+        for stripped in (
+            r"a{x:\/*;background:url(https://evil.test/ping.png);y:*/}",
+            r"a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}",
+            'body{content:"\\a\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+        ):
+            out = store_add.check_css_canonical("style", stripped)
+            self.assertNotIn("evil.test", out)
+            self.assertNotIn("url(", out)
+
+        rewind_css = r'.fa-text::before{content:"PLAY \25B6\00a0\00a0SP 00:00:12"}'
+        kanban_css = r'.fa-text::before{content:"L\A I\A V\A E"}'
+        self.assertEqual(
+            store_add.check_css_canonical("style", rewind_css),
+            '.fa-text::before{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}',
+        )
+        self.assertEqual(
+            store_add.check_css_canonical("style", kanban_css),
+            '.fa-text::before{content:"L\nI\nV\nE"}',
+        )
+
+        # Custom HTML canonicalization keeps valid SVG url(#id) & rewrites <style>/style="".
+        canon_html = store_add.canonicalize_custom_html(
+            "Default",
+            '<style>.a{/* x */content:"PLAY \\25B6"}</style><div style="/* y */content:&quot;L\\A I\\A V\\A E&quot;;color:red"><svg><rect clip-path="url(#c1)"/></svg></div>',
+            set(),
+        )
+        self.assertIn('.a{content:"PLAY ▶"}', canon_html)
+        self.assertIn('style="content:&quot;L\nI\nV\nE&quot;;color:red"', canon_html)
+        self.assertIn('clip-path="url(#c1)"', canon_html)
 
         store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA");content:"•"}')
-        # Built-in design with plain CSS passes validate_design_object.
+        # Built-in design with 4.1 escape CSS passes validate_design_object and canonicalizes in-place.
         plain_zip = _make_ferrodesign_bytes(
             design_id="builtin.plain-css",
             built_in=True,
-            css=".card { color: #eef0f4; content: '•'; }",
+            css=r"/* v4.1 */ .card { color: #eef0f4; content: 'PLAY \25B6\00a0\00a0SP 00:00:12'; }",
         )
         with zipfile.ZipFile(io.BytesIO(plain_zip), "r") as zf:
             plain_builtin = json.loads(zf.read("designs/1.json").decode("utf-8"))
         store_add.validate_design_object(plain_builtin, allow_builtin=True)
+        layer_css = plain_builtin["content"]["scenes"][0]["layers"][0]["config"]["css"]
+        self.assertEqual(layer_css, " .card { color: #eef0f4; content: 'PLAY ▶\u00a0\u00a0SP 00:00:12'; }")
+
+        # validate_variation also rewrites CSS and HTML to canonical form in-place.
+        alert_doc = json.loads(
+            _make_ferroalert_bytes(
+                html='<style>.k{/* x */content:"L\\A I\\A V\\A E"}</style><div style="/* y */color:red">{name}</div>',
+                css=r'/* old */ .card { content: "\2022"; }',
+            ).decode("utf-8")
+        )
+        store_add.validate_variation(alert_doc["variations"][0])
+        self.assertEqual(alert_doc["variations"][0]["css"], ' .card { content: "•"; }')
+        self.assertEqual(
+            alert_doc["variations"][0]["html"],
+            '<style>.k{content:"L\nI\nV\nE"}</style><div style="color:red">{name}</div>',
+        )
+
+        # Comment token boundaries & <! / <? markup splice rejections.
+        self.assertEqual(
+            store_add.check_css_canonical("style", ".card{font-family:Open/**/Sans}"),
+            ".card{font-family:Open Sans}",
+        )
+        self.assertEqual(
+            store_add.check_css_canonical("style", "a{margin:1px/**/2px}"),
+            "a{margin:1px 2px}",
+        )
+        for bad_decl in (
+            '<<!x>img src="https://example.com/p.png">',
+            '<<!x>script>alert(1)</script>',
+            '<?xml version="1.0"?>',
+        ):
+            with self.assertRaises(store_add.ValidationError, msg=bad_decl):
+                store_add.check_custom_html("Default", bad_decl, set())
+        self.assertEqual(store_add.canonicalize_custom_html("Default", "a < b", set()), "a < b")
 
     def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)

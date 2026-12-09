@@ -33,7 +33,7 @@ impl Engine {
             url: self.cloud_url_for(&o.id).unwrap_or_else(|| format!("{}/o/{}/", self.base_url(), o.token)),
             width: o.width,
             height: o.height,
-            widgets: o.widgets.clone(),
+            widgets: ferrocast_core::overlay::safe_render_widgets(&o.widgets),
             updated_at: o.updated_at,
             design: o.design.clone(),
         }
@@ -110,7 +110,7 @@ impl Engine {
     /// Saves an edited overlay and pushes the new layout to its open pages. A built-in
     /// design's mark can't be edited away (`check_branding`).
     pub async fn update_overlay(&self, mut o: Overlay) -> Result<OverlayView, EngineError> {
-        o.validate().map_err(|e| EngineError::Invalid(e.to_string()))?;
+        o.canonicalize().map_err(|e| EngineError::Invalid(e.to_string()))?;
         let current = self.overlay(&o.id).await?;
         self.check_branding(&current, &o)?;
         // Whether it follows its design is the engine's to say: a changed layout stops it.

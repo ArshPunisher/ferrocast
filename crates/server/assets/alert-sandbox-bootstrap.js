@@ -58,6 +58,25 @@
     track: 1,
   }
   var BANNED_ATTRS = { srcdoc: 1, formaction: 1, action: 1, 'http-equiv': 1, ping: 1 }
+  var CSS_VALUE_ATTRS = {
+    mask: 1,
+    'mask-image': 1,
+    filter: 1,
+    'clip-path': 1,
+    fill: 1,
+    stroke: 1,
+    marker: 1,
+    'marker-start': 1,
+    'marker-mid': 1,
+    'marker-end': 1,
+    cursor: 1,
+    'shape-outside': 1,
+    'offset-path': 1,
+    color: 1,
+    'stop-color': 1,
+    'flood-color': 1,
+    'lighting-color': 1,
+  }
   var URL_ATTRS = {
     href: 1,
     src: 1,
@@ -97,10 +116,158 @@
     )
   }
 
-  function cssOk(css) {
-    if (typeof css !== 'string' || css.length > MAX_CSS) return false
-    if (css.indexOf('/*') !== -1 || css.indexOf('\\') !== -1) return false
-    var l = css.toLowerCase()
+  function isHexDigit(c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+  }
+  function isCssIdentChar(c) {
+    return !!c && (/[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) >= 0x80)
+  }
+  function decodeCodePoint(hex) {
+    var cp = parseInt(hex, 16)
+    if (!isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return '\ufffd'
+    }
+    return String.fromCodePoint(cp)
+  }
+  function stripCssComments(src) {
+    if (src.indexOf('/*') === -1) return src
+    var out = ''
+    var quote = null
+    var inUrl = false
+    for (var i = 0; i < src.length; i++) {
+      var c = src.charAt(i)
+      if (quote !== null) {
+        out += c
+        if (c === '\\') {
+          if (i + 1 < src.length) {
+            var n = src.charAt(i + 1)
+            if (isHexDigit(n)) {
+              var j = i + 1
+              var count = 0
+              while (j < src.length && count < 6 && isHexDigit(src.charAt(j))) {
+                out += src.charAt(j)
+                j += 1
+                count += 1
+              }
+              if (
+                j < src.length &&
+                (src.charAt(j) === ' ' || src.charAt(j) === '\t' || src.charAt(j) === '\n')
+              ) {
+                out += src.charAt(j)
+                j += 1
+              }
+              i = j - 1
+            } else {
+              out += n
+              i += 1
+            }
+          }
+        } else if (c === quote || c === '\n') {
+          quote = null
+        }
+      } else if (inUrl) {
+        out += c
+        if (c === '\\') {
+          if (i + 1 < src.length) {
+            out += src.charAt(i + 1)
+            i += 1
+          }
+        } else if (c === ')') {
+          inUrl = false
+        }
+      } else if (c === '\\') {
+        out += c
+        if (i + 1 < src.length && src.charAt(i + 1) !== '\n') {
+          out += src.charAt(i + 1)
+          i += 1
+        }
+      } else if (c === '"' || c === "'") {
+        quote = c
+        out += c
+      } else if (c === '/' && src.charAt(i + 1) === '*') {
+        var end = src.indexOf('*/', i + 2)
+        if (end === -1) {
+          out += '/*'
+          i += 1
+        } else {
+          i = end + 1
+        }
+      } else if (
+        (c === 'u' || c === 'U') &&
+        src.slice(i, i + 4).toLowerCase() === 'url(' &&
+        !isCssIdentChar(i > 0 ? src.charAt(i - 1) : '')
+      ) {
+        var q = i + 4
+        while (
+          q < src.length &&
+          (src.charAt(q) === ' ' || src.charAt(q) === '\t' || src.charAt(q) === '\n')
+        ) {
+          q += 1
+        }
+        if (src.charAt(q) !== '"' && src.charAt(q) !== "'") inUrl = true
+        out += src.slice(i, i + 4)
+        i += 3
+      } else {
+        out += c
+      }
+    }
+    return out
+  }
+  function decodeCssEscapes(src) {
+    if (src.indexOf('\\') === -1) return src
+    var out = ''
+    for (var i = 0; i < src.length; i++) {
+      var c = src.charAt(i)
+      if (c !== '\\') {
+        out += c
+        continue
+      }
+      if (i + 1 >= src.length) {
+        out += '\\'
+        continue
+      }
+      var next = src.charAt(i + 1)
+      if (next === '\n') {
+        i += 1
+        continue
+      }
+      if (isHexDigit(next)) {
+        var hex = ''
+        var j = i + 1
+        while (j < src.length && hex.length < 6 && isHexDigit(src.charAt(j))) {
+          hex += src.charAt(j)
+          j += 1
+        }
+        if (
+          j < src.length &&
+          (src.charAt(j) === ' ' || src.charAt(j) === '\t' || src.charAt(j) === '\n')
+        ) {
+          j += 1
+        }
+        out += decodeCodePoint(hex)
+        i = j - 1
+        continue
+      }
+      out += next
+      i += 1
+    }
+    return out
+  }
+  function canonicalizeCss(css) {
+    var cur = css.replace(/\r\n|\r|\f/g, '\n').replace(/\0/g, '\ufffd')
+    for (var pass = 0; pass < 3; pass++) {
+      var next = decodeCssEscapes(stripCssComments(cur))
+      if (next === cur) break
+      cur = next
+    }
+    return cur
+  }
+  function checkAndCanonicalizeCss(css, allowDataImageUrl) {
+    if (typeof css !== 'string' || css.length > MAX_CSS) return null
+    var canon = canonicalizeCss(css)
+    if (canon.length > MAX_CSS) return null
+    if (canon.indexOf('/*') !== -1 || canon.indexOf('\\') !== -1) return null
+    var l = canon.toLowerCase()
     var bad = [
       '@import',
       'expression(',
@@ -109,16 +276,21 @@
       'behavior:',
       'image-set(',
       'src(',
+      'image(',
     ]
-    for (var i = 0; i < bad.length; i++) if (l.indexOf(bad[i]) !== -1) return false
+    for (var i = 0; i < bad.length; i++) if (l.indexOf(bad[i]) !== -1) return null
     var at = l.indexOf('url(')
     while (at !== -1) {
+      if (!allowDataImageUrl) return null
       var afterOpen = l.slice(at + 4)
       var inner = afterOpen.replace(/^[ \t\n\r\f]+/, '').replace(/^["']+/, '')
-      if (inner.indexOf('data:image/') !== 0) return false
+      if (inner.indexOf('data:image/') !== 0) return null
       at = l.indexOf('url(', at + 4)
     }
-    return true
+    return canon
+  }
+  function isFragmentUrlOnly(value) {
+    return /^\s*url\(\s*(["']?)#[A-Za-z0-9_:-]+\1\s*\)\s*$/i.test(String(value))
   }
   function urlOk(value) {
     var v = String(value).trim().toLowerCase()
@@ -136,7 +308,7 @@
     return false
   }
 
-  function sanitize(node) {
+  function sanitize(node, isRoot) {
     var kids = Array.prototype.slice.call(node.childNodes)
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i]
@@ -151,23 +323,50 @@
         continue
       }
       if (name === 'style') {
-        var rawCss = c.textContent || ''
-        if (rawCss.indexOf('<') !== -1 || !cssOk(rawCss)) {
+        if (!isRoot || c.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
           node.removeChild(c)
           continue
         }
+        sanitize(c, false)
+        var styleKids = Array.prototype.slice.call(c.childNodes)
+        for (var sk = 0; sk < styleKids.length; sk++) {
+          if (styleKids[sk].nodeType !== 3) c.removeChild(styleKids[sk])
+        }
+        var rawCss = c.textContent || ''
+        var canonStyle = rawCss.indexOf('<') !== -1 ? null : checkAndCanonicalizeCss(rawCss, true)
+        if (canonStyle === null || canonStyle.indexOf('<') !== -1) {
+          node.removeChild(c)
+          continue
+        }
+        c.textContent = canonStyle
       }
       var attrs = Array.prototype.slice.call(c.attributes)
       for (var j = 0; j < attrs.length; j++) {
-        var an = attrs[j].name.toLowerCase()
+        var origName = attrs[j].name
+        var an = origName.toLowerCase()
         var av = attrs[j].value
         var drop = false
         if (an.indexOf('on') === 0 || BANNED_ATTRS[an]) drop = true
-        else if (URL_ATTRS[an]) drop = !urlOk(av)
-        else if (an === 'style') drop = !cssOk('x{' + av + '}')
-        if (drop) c.removeAttribute(attrs[j].name)
+        else if (an === 'style') {
+          var canonAttr = checkAndCanonicalizeCss(av, true)
+          if (canonAttr === null) drop = true
+          else if (canonAttr !== av) c.setAttribute(origName, canonAttr)
+        } else {
+          if (av.toLowerCase().indexOf('url(') !== -1 && !isFragmentUrlOnly(av)) {
+            drop = true
+          } else if (URL_ATTRS[an]) {
+            drop = !urlOk(av)
+          } else if (CSS_VALUE_ATTRS[an]) {
+            if (!isFragmentUrlOnly(av)) {
+              var canonPres = checkAndCanonicalizeCss(av, false)
+              if (canonPres === null) drop = true
+              else if (canonPres !== av) c.setAttribute(origName, canonPres)
+            }
+          }
+        }
+        if (drop) c.removeAttribute(origName)
       }
-      sanitize(c)
+      if (name !== 'style') sanitize(c, false)
     }
   }
 
@@ -184,18 +383,20 @@
     })
   }
   function substitute(node, map, budget, inStyle) {
+    if (inStyle) return
     for (var c = node.firstChild; c; c = c.nextSibling) {
       if (c.nodeType === 3) {
-        if (!inStyle) c.nodeValue = fillTokens(c.nodeValue || '', map, budget)
+        c.nodeValue = fillTokens(c.nodeValue || '', map, budget)
       } else if (c.nodeType === 1) {
         var name = (c.localName || '').toLowerCase()
+        if (name === 'style') continue
         var attrs = Array.prototype.slice.call(c.attributes)
         for (var j = 0; j < attrs.length; j++) {
           var an = attrs[j].name.toLowerCase()
           if (tokenAttrOk(an))
             c.setAttribute(attrs[j].name, fillTokens(attrs[j].value, map, budget))
         }
-        substitute(c, map, budget, name === 'style')
+        substitute(c, map, budget, false)
       }
     }
   }
@@ -231,10 +432,11 @@
       var sv = safeCssVal(fv)
       if (sv !== '') docStyle.setProperty('--field-' + k, sv)
     }
-    styleEl.textContent = cssOk(p.css) ? p.css : ''
+    var canonCss = checkAndCanonicalizeCss(p.css, true)
+    styleEl.textContent = canonCss !== null ? canonCss : ''
     // An inert document: nothing in it runs or loads until it is cleaned and adopted.
     var body = new DOMParser().parseFromString('<!doctype html><body>' + p.html, 'text/html').body
-    sanitize(body)
+    sanitize(body, true)
     substitute(body, map, { left: MAX_EXPANDED }, false)
     while (root.firstChild) root.removeChild(root.firstChild)
     while (body.firstChild) {

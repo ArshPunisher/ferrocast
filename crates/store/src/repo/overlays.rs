@@ -60,7 +60,7 @@ pub fn by_token(store: &Store, token: &str) -> Result<Option<Overlay>> {
 
 /// Creates an overlay from a preset with a fresh token.
 pub fn create(store: &Store, name: &str, preset: Preset) -> Result<Overlay> {
-    let o = Overlay {
+    let mut o = Overlay {
         id: new_id(),
         name: name.trim().to_string(),
         token: new_token(),
@@ -70,7 +70,7 @@ pub fn create(store: &Store, name: &str, preset: Preset) -> Result<Overlay> {
         updated_at: now_ms(),
         design: None,
     };
-    insert(store, &o)?;
+    insert(store, &mut o)?;
     Ok(o)
 }
 
@@ -80,12 +80,12 @@ pub fn create_from(store: &Store, mut o: Overlay) -> Result<Overlay> {
     o.token = new_token();
     o.name = o.name.trim().to_string();
     o.updated_at = now_ms();
-    insert(store, &o)?;
+    insert(store, &mut o)?;
     Ok(o)
 }
 
-fn insert(store: &Store, o: &Overlay) -> Result<()> {
-    o.validate().map_err(|e| StoreError::Conflict(e.to_string()))?;
+fn insert(store: &Store, o: &mut Overlay) -> Result<()> {
+    o.canonicalize().map_err(|e| StoreError::Conflict(e.to_string()))?;
     let widgets = serde_json::to_string(&o.widgets)?;
     let design = o.design.as_ref().map(serde_json::to_string).transpose()?;
     store.write(|tx| {
@@ -110,7 +110,7 @@ pub fn put_synced(store: &Store, mut o: Overlay) -> Result<Overlay> {
             o.token = new_token();
             o.name = o.name.trim().to_string();
             o.updated_at = now_ms();
-            insert(store, &o)?;
+            insert(store, &mut o)?;
             Ok(o)
         }
         Err(e) => Err(e),
@@ -120,20 +120,21 @@ pub fn put_synced(store: &Store, mut o: Overlay) -> Result<Overlay> {
 /// Saves name, size, widgets and the design link. The token can't be changed here, only
 /// regenerated.
 pub fn update(store: &Store, o: &Overlay) -> Result<Overlay> {
-    o.validate().map_err(|e| StoreError::Conflict(e.to_string()))?;
-    let widgets = serde_json::to_string(&o.widgets)?;
-    let design = o.design.as_ref().map(serde_json::to_string).transpose()?;
+    let mut canon = o.clone();
+    canon.canonicalize().map_err(|e| StoreError::Conflict(e.to_string()))?;
+    let widgets = serde_json::to_string(&canon.widgets)?;
+    let design = canon.design.as_ref().map(serde_json::to_string).transpose()?;
     let n = store.write(|tx| {
         Ok(tx.execute(
             "UPDATE overlays SET name = ?2, width = ?3, height = ?4, widgets = ?5, updated_at = ?6, design = ?7
              WHERE id = ?1",
-            params![o.id, o.name.trim(), o.width, o.height, widgets, now_ms(), design],
+            params![canon.id, canon.name.trim(), canon.width, canon.height, widgets, now_ms(), design],
         )?)
     })?;
     if n == 0 {
         return Err(StoreError::NotFound("overlay"));
     }
-    get(store, &o.id)
+    get(store, &canon.id)
 }
 
 pub fn regenerate_token(store: &Store, id: &str) -> Result<Overlay> {

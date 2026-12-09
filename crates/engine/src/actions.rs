@@ -693,9 +693,9 @@ impl Engine {
         self.state().rules.clone()
     }
 
-    pub async fn save_rule(&self, rule: AlertRule) -> Result<AlertRule, EngineError> {
+    pub async fn save_rule(&self, mut rule: AlertRule) -> Result<AlertRule, EngineError> {
         let _one_at_a_time = self.config_lock().await;
-        rule.validate().map_err(|e| EngineError::Invalid(e.to_string()))?;
+        rule.canonicalize().map_err(|e| EngineError::Invalid(e.to_string()))?;
         let saved = rule.clone();
         self.db(move |s| repo::rules::save(s, &saved)).await?;
         let rules = self.db(repo::rules::list).await?;

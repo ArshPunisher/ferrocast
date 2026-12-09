@@ -4,6 +4,7 @@
 //! [`event::Millis`], which keeps every rule a plain function that is cheap to test with
 //! hostile input and could run in the browser editor later.
 
+mod html_entities;
 mod macros;
 
 pub mod alert;
