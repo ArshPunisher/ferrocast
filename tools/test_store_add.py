@@ -286,8 +286,11 @@ class StoreAddBoundsTest(unittest.TestCase):
         m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', design_rs)
         if m_backup is None:
             m_backup = re.search(r'pub const STORE_CATALOG_BACKUP_KEY:\s*&str\s*=\s*"([^"]*)";', rs)
-        if m_backup is not None and m_backup.group(1).strip():
-            self.assertIn(m_backup.group(1).strip(), store_add.DEFAULT_PUBLIC_KEYS)
+        self.assertIsNotNone(m_backup)
+        self.assertTrue(m_backup.group(1).strip())
+        self.assertEqual(store_add.STORE_CATALOG_BACKUP_KEY, m_backup.group(1).strip())
+        self.assertIn(m_backup.group(1).strip(), store_add.DEFAULT_PUBLIC_KEYS)
+        self.assertNotEqual(store_add.STORE_CATALOG_KEY, store_add.STORE_CATALOG_BACKUP_KEY)
 
         self.assertEqual(store_add.WARN_CATALOG_BYTES, int(1.5 * 1024 * 1024))
         self.assertLess(store_add.WARN_CATALOG_BYTES, store_add.MAX_CATALOG_BYTES)
