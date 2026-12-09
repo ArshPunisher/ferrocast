@@ -3430,4 +3430,65 @@ pub(crate) mod tests {
         }
         assert_eq!(d_plat.required_schema(), 2);
     }
+
+    #[test]
+    fn scene_and_widget_design_validate_custom_code_without_schema_bump() {
+        let mut scene = alert_design("scene-custom");
+        scene.content = DesignContent::Scene(Scene {
+            key: "in_game".into(),
+            name: "In game".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![Widget::new(
+                "goal-1",
+                WidgetKind::Goal,
+                (40, 40, 400, 100),
+                json!({
+                    "goal_id": "",
+                    "theme": "molten",
+                    "custom": {
+                        "enabled": true,
+                        "html": "<div class=\"goal\">{title}: {current}/{target}</div>",
+                        "css": ".goal { color: #eef0f4; }",
+                        "fields": [{ "key": "bar_color", "label": "Bar", "type": "color", "default": "#33d4ff" }],
+                        "field_values": { "bar_color": "#ffa424" }
+                    }
+                }),
+            )],
+        });
+        assert_eq!(scene.required_schema(), 1);
+        scene.validate().unwrap();
+
+        if let DesignContent::Scene(ref mut s) = scene.content {
+            s.layers[0].config["custom"]["html"] = json!("<script>alert(1)</script>");
+        }
+        assert!(scene.validate().is_err());
+
+        let mut widget = alert_design("widget-custom");
+        widget.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Counter,
+            w: 320,
+            h: 96,
+            config: json!({
+                "preset": "followers",
+                "custom": {
+                    "enabled": true,
+                    "html": "<div>{label}: {count}</div>",
+                    "css": "",
+                    "fields": [],
+                    "field_values": {}
+                }
+            }),
+            style: json!({}),
+        });
+        assert_eq!(widget.required_schema(), 1);
+        widget.validate().unwrap();
+
+        if let DesignContent::Widget(ref mut w) = widget.content {
+            w.config["custom"]["field_values"] = json!({ "undeclared": 1 });
+        }
+        let err = widget.validate().unwrap_err().to_string();
+        assert!(err.starts_with("content.config.custom.field_values:"), "{err}");
+    }
 }

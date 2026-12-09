@@ -6,12 +6,102 @@
 //! Every check returns a whole sentence that names the field, because the dashboard shows
 //! it as is (API.md §1).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::template::{KNOWN_VARS, Vars};
 
 /// Longest custom CSS a design or layer may carry.
 pub const MAX_CSS: usize = 20_000;
 /// Longest text on a text layer.
 pub const MAX_LAYER_TEXT: usize = 500;
+/// Maximum characters in custom HTML for one alert variation or widget.
+pub const MAX_CUSTOM_HTML: usize = 20_000;
+/// Maximum UTF-8 bytes in custom HTML for one alert variation or widget.
+pub const MAX_CUSTOM_HTML_BYTES: usize = 80_000;
+/// Maximum custom schema fields per alert variation or widget.
+pub const MAX_CUSTOM_FIELDS: usize = 32;
+/// Longest viewer-supplied or state variable value sent to the custom frame (characters).
+pub const MAX_CUSTOM_VAR_CHARS: usize = 2_000;
+pub const MAX_FIELD_KEY_LEN: usize = 40;
+pub const MAX_FIELD_LABEL_LEN: usize = 80;
+pub const MAX_FIELD_TEXT_LEN: usize = 500;
+pub const MAX_SELECT_OPTIONS: usize = 20;
+
+/// Explicit static CDN hosts allowed in custom HTML/CSP (images/fonts only; no connect-src).
+pub const ALLOWED_ASSET_HOSTS: [&str; 6] = [
+    "https://static-cdn.jtvnw.net",
+    "https://yt3.ggpht.com",
+    "https://files.kick.com",
+    "https://cdn.ferrocast.com",
+    "https://cdn.discordapp.com",
+    "https://fonts.gstatic.com",
+];
+
+/// Custom field kind exposed by custom HTML/CSS alerts and widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomFieldKind {
+    Text,
+    Number,
+    Color,
+    Toggle,
+    Select,
+}
+
+/// One typed custom field in a custom HTML/CSS schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: CustomFieldKind,
+    #[serde(default)]
+    pub default: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// Optional `config.custom` block on a scene/overlay widget.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomCode {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub css: String,
+    #[serde(default)]
+    pub fields: Vec<CustomField>,
+    #[serde(default)]
+    pub field_values: BTreeMap<String, Value>,
+}
+
+/// Custom HTML/CSS payload rendered strictly inside a sandboxed overlay iframe (R25).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomRender {
+    pub html: String,
+    pub css: String,
+    pub fields: BTreeMap<String, Value>,
+    pub vars: Vars,
+}
+
+/// Shared custom-code validation failure mapped into `RuleError` (alerts) or config `Check` (widgets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomCodeError {
+    HtmlTooLong,
+    Css(String),
+    Schema(String),
+    FieldValue(String),
+    Html(String),
+    UnknownToken(String),
+}
 
 pub(crate) type Check = Result<(), String>;
 
@@ -380,7 +470,550 @@ pub fn validate(config: &Value) -> Check {
     if let Some(css) = opt_str(obj, path, "css")? {
         check_css("config.css", css)?;
     }
+    if let Some(custom) = opt(obj, "custom") {
+        validate_widget_custom(custom, crate::overlay::widget_builtin_vars(crate::overlay::WidgetKind::Layer))?;
+    }
     Ok(())
+}
+
+/// Tags custom HTML may not use: anything that runs code, navigates, loads a page or a
+/// sound, or whose text the browser parses differently (raw text).
+const BANNED_TAGS: [&str; 33] = [
+    "script",
+    "meta",
+    "base",
+    "form",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "link",
+    "applet",
+    "noscript",
+    "noembed",
+    "noframes",
+    "xmp",
+    "plaintext",
+    "textarea",
+    "title",
+    "template",
+    "math",
+    "foreignobject",
+    "use",
+    "animate",
+    "set",
+    "animatemotion",
+    "animatetransform",
+    "input",
+    "button",
+    "select",
+    "audio",
+    "video",
+    "source",
+    "track",
+];
+
+/// Attributes that take a URL: only `#anchors`, small `data:image/` pictures and the
+/// allowed picture hosts are fine in them.
+const URL_ATTRS: [&str; 11] =
+    ["href", "src", "xlink:href", "poster", "data", "background", "srcset", "cite", "longdesc", "manifest", "icon"];
+
+/// Attributes a viewer's words or widget state may be written into (never a URL, style or handler).
+fn token_attr_ok(name: &str) -> bool {
+    matches!(name, "alt" | "title" | "aria-label" | "aria-description" | "aria-valuetext") || name.starts_with("data-")
+}
+
+/// Validates a custom field schema key against identifier rules and built-in alert variables.
+pub fn is_valid_field_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_FIELD_KEY_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_') {
+        return false;
+    }
+    !matches!(key, "__proto__" | "constructor" | "prototype") && !KNOWN_VARS.contains(&key)
+}
+
+fn validate_field_value(f: &CustomField, val: &Value) -> Result<(), CustomCodeError> {
+    let key = &f.key;
+    match f.kind {
+        CustomFieldKind::Text => {
+            let s = val.as_str().ok_or_else(|| CustomCodeError::Schema(format!("field '{key}': expected text")))?;
+            if s.chars().count() > MAX_FIELD_TEXT_LEN {
+                return Err(CustomCodeError::Schema(format!(
+                    "field '{key}': text can be up to {MAX_FIELD_TEXT_LEN} characters"
+                )));
+            }
+        }
+        CustomFieldKind::Number => {
+            let n = val
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| CustomCodeError::Schema(format!("field '{key}': expected a finite number")))?;
+            if let Some(min) = f.min
+                && n < min
+            {
+                return Err(CustomCodeError::Schema(format!("field '{key}': value must be at least {min}")));
+            }
+            if let Some(max) = f.max
+                && n > max
+            {
+                return Err(CustomCodeError::Schema(format!("field '{key}': value must be at most {max}")));
+            }
+        }
+        CustomFieldKind::Color => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| CustomCodeError::Schema(format!("field '{key}': expected a colour string")))?;
+            if !is_color(s) {
+                return Err(CustomCodeError::Schema(format!("field '{key}': use #rrggbb or transparent")));
+            }
+        }
+        CustomFieldKind::Toggle => {
+            if !val.is_boolean() {
+                return Err(CustomCodeError::Schema(format!("field '{key}': expected true or false")));
+            }
+        }
+        CustomFieldKind::Select => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| CustomCodeError::Schema(format!("field '{key}': expected one of the select options")))?;
+            if !f.options.iter().any(|opt| opt == s) {
+                return Err(CustomCodeError::Schema(format!("field '{key}': '{s}' isn't one of its options")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates custom field definitions and override values, returning the declared field keys.
+pub fn validate_custom_fields(
+    fields: &[CustomField],
+    values: &BTreeMap<String, Value>,
+) -> Result<HashSet<String>, CustomCodeError> {
+    if fields.len() > MAX_CUSTOM_FIELDS {
+        return Err(CustomCodeError::Schema(format!("can have at most {MAX_CUSTOM_FIELDS} custom fields")));
+    }
+    let mut keys = HashSet::with_capacity(fields.len());
+    let mut by_key = HashMap::with_capacity(fields.len());
+    for f in fields {
+        if !is_valid_field_key(&f.key) {
+            return Err(CustomCodeError::Schema(format!(
+                "field key '{}' must start with a lowercase letter, use a-z/0-9/_ (up to {MAX_FIELD_KEY_LEN} chars), and not collide with built-in tokens",
+                f.key
+            )));
+        }
+        if !keys.insert(f.key.clone()) {
+            return Err(CustomCodeError::Schema(format!("duplicate custom field key '{}'", f.key)));
+        }
+        let label_len = f.label.trim().chars().count();
+        if label_len == 0 || label_len > MAX_FIELD_LABEL_LEN {
+            return Err(CustomCodeError::Schema(format!(
+                "field '{}': label must be 1 to {MAX_FIELD_LABEL_LEN} characters",
+                f.key
+            )));
+        }
+        if f.kind == CustomFieldKind::Number {
+            if f.min.is_some_and(|x| !x.is_finite()) || f.max.is_some_and(|x| !x.is_finite()) {
+                return Err(CustomCodeError::Schema(format!("field '{}': min and max must be finite numbers", f.key)));
+            }
+            if let (Some(min), Some(max)) = (f.min, f.max)
+                && min > max
+            {
+                return Err(CustomCodeError::Schema(format!("field '{}': min cannot exceed max", f.key)));
+            }
+        }
+        if f.kind == CustomFieldKind::Select {
+            if f.options.is_empty() || f.options.len() > MAX_SELECT_OPTIONS {
+                return Err(CustomCodeError::Schema(format!(
+                    "field '{}': select fields need 1 to {MAX_SELECT_OPTIONS} options",
+                    f.key
+                )));
+            }
+            let mut opt_seen = HashSet::with_capacity(f.options.len());
+            for opt in &f.options {
+                let n = opt.trim().chars().count();
+                if n == 0 || n > MAX_FIELD_LABEL_LEN || !opt_seen.insert(opt.as_str()) {
+                    return Err(CustomCodeError::Schema(format!(
+                        "field '{}': select options must be unique and 1 to {MAX_FIELD_LABEL_LEN} chars",
+                        f.key
+                    )));
+                }
+            }
+        }
+        validate_field_value(f, &f.default)?;
+        by_key.insert(f.key.as_str(), f);
+    }
+    for (k, val) in values {
+        let Some(field) = by_key.get(k.as_str()) else {
+            return Err(CustomCodeError::FieldValue(format!("unknown custom field value '{k}'")));
+        };
+        validate_field_value(field, val).map_err(|e| match e {
+            CustomCodeError::Schema(reason) => CustomCodeError::FieldValue(reason),
+            other => other,
+        })?;
+    }
+    Ok(keys)
+}
+
+/// Checks custom HTML length against the shared character and UTF-8 byte caps.
+pub fn check_custom_html_size(html: &str) -> Result<(), CustomCodeError> {
+    if html.len() > MAX_CUSTOM_HTML_BYTES || html.chars().count() > MAX_CUSTOM_HTML {
+        Err(CustomCodeError::HtmlTooLong)
+    } else {
+        Ok(())
+    }
+}
+
+/// `{token}` names in `text` (a `{{` is a literal brace).
+fn tokens_in(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if chars.get(i + 1) == Some(&'{') {
+                i += 2;
+                continue;
+            }
+            // No closing brace anywhere after this one: nothing later can close either.
+            let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') else { break };
+            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            // The overlay reads `{name}` exactly (no spaces), so this does too.
+            let raw = inner.split('|').next().unwrap_or("").to_string();
+            if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
+                out.push(raw);
+            }
+            i += rel_end + 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn url_attr_ok(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    if v.chars().any(|c| c.is_control() || c.is_whitespace()) || v.contains('\\') {
+        return false;
+    }
+    if v.starts_with('#') {
+        return true;
+    }
+    // Entities (`&#106;avascript:`) only matter where a scheme could hide; a picture host's
+    // signed links (`?ex=…&hm=…`) legitimately carry `&`.
+    if v.contains('&') && !v.starts_with("https://") {
+        return false;
+    }
+    if let Some(rest) = v.strip_prefix("data:image/") {
+        return ["png", "jpeg", "gif", "webp", "avif"].iter().any(|t| rest.starts_with(&format!("{t};")));
+    }
+    if let Some(rest) = v.strip_prefix("https://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return ALLOWED_ASSET_HOSTS.iter().any(|h| h.strip_prefix("https://") == Some(host));
+    }
+    false
+}
+
+/// Checks whether a `{token}` is allowed by built-in event vars, widget-specific vars, or custom fields.
+pub fn is_allowed_custom_token(token: &str, custom_keys: &HashSet<String>, extra_builtin_vars: &[&str]) -> bool {
+    KNOWN_VARS.contains(&token) || extra_builtin_vars.contains(&token) || custom_keys.contains(token)
+}
+
+/// Reads custom HTML the way a browser splits it into tags, text and `<style>` blocks, and
+/// refuses what could run code, navigate, fetch or break out of a token's context. The
+/// overlay's sandbox page enforces the same rules on the parsed document; this is the
+/// early, explained refusal at save time.
+pub fn check_custom_html(
+    html: &str,
+    custom_keys: &HashSet<String>,
+    extra_builtin_vars: &[&str],
+    css_prefix: &str,
+    subject: &str,
+) -> Result<(), CustomCodeError> {
+    let chars: Vec<char> = html.chars().collect();
+    let lower: Vec<char> = html.to_ascii_lowercase().chars().collect();
+    let mut i = 0;
+    let mut text = String::new();
+    let flush_text = |text: &mut String| -> Result<(), CustomCodeError> {
+        for tok in tokens_in(text) {
+            if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
+                return Err(CustomCodeError::UnknownToken(tok));
+            }
+        }
+        text.clear();
+        Ok(())
+    };
+    while i < chars.len() {
+        if chars[i] != '<' {
+            text.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let rest: String = lower[i..chars.len().min(i + 9)].iter().collect();
+        if rest.starts_with("<!--") {
+            let Some(end) = (i + 4..chars.len().saturating_sub(2)).find(|&j| lower[j..j + 3] == ['-', '-', '>']) else {
+                return Err(CustomCodeError::Html("has a comment that never closes".into()));
+            };
+            i = end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let Some(end) = (i..chars.len()).find(|&j| chars[j] == '>') else {
+                return Err(CustomCodeError::Html("has markup that never closes".into()));
+            };
+            i = end + 1;
+            continue;
+        }
+        let next = chars.get(i + 1).copied().unwrap_or(' ');
+        if !(next.is_ascii_alphabetic() || (next == '/' && chars.get(i + 2).is_some_and(char::is_ascii_alphabetic))) {
+            text.push('<');
+            i += 1;
+            continue;
+        }
+        flush_text(&mut text)?;
+        let closing = next == '/';
+        i += if closing { 2 } else { 1 };
+        let start = i;
+        while i < chars.len() && !(chars[i].is_whitespace() || chars[i] == '/' || chars[i] == '>') {
+            i += 1;
+        }
+        let tag: String = lower[start..i].iter().collect();
+        if tag.contains('{') {
+            return Err(CustomCodeError::Html("can't put a {token} in a tag name".into()));
+        }
+        if BANNED_TAGS.contains(&tag.as_str()) {
+            return Err(CustomCodeError::Html(format!("can't use <{tag}>: custom {subject} are HTML and CSS only")));
+        }
+        // Attributes.
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        loop {
+            while i < chars.len() && (chars[i].is_whitespace() || chars[i] == '/') {
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Err(CustomCodeError::Html("has a tag that never closes".into()));
+            }
+            if chars[i] == '>' {
+                i += 1;
+                break;
+            }
+            let astart = i;
+            while i < chars.len() && !(chars[i].is_whitespace() || matches!(chars[i], '=' | '>' | '/')) {
+                i += 1;
+            }
+            let aname: String = lower[astart..i].iter().collect();
+            if aname.contains('{') || aname.is_empty() {
+                return Err(CustomCodeError::Html("can't put a {token} where an attribute name goes".into()));
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            let mut value = String::new();
+            if chars.get(i) == Some(&'=') {
+                i += 1;
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                match chars.get(i) {
+                    Some(&q) if q == '"' || q == '\'' => {
+                        i += 1;
+                        let vstart = i;
+                        while i < chars.len() && chars[i] != q {
+                            i += 1;
+                        }
+                        if i >= chars.len() {
+                            return Err(CustomCodeError::Html("has an attribute that never closes".into()));
+                        }
+                        value = chars[vstart..i].iter().collect();
+                        i += 1;
+                    }
+                    _ => {
+                        let vstart = i;
+                        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '>' {
+                            i += 1;
+                        }
+                        value = chars[vstart..i].iter().collect();
+                    }
+                }
+            }
+            attrs.push((aname, value));
+        }
+        if closing {
+            continue;
+        }
+        for (aname, value) in &attrs {
+            if aname.starts_with("on")
+                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping")
+            {
+                return Err(CustomCodeError::Html(format!("can't use the \"{aname}\" attribute")));
+            }
+            if URL_ATTRS.contains(&aname.as_str()) {
+                if !tokens_in(value).is_empty() {
+                    return Err(CustomCodeError::Html(format!("can't put a {{token}} in \"{aname}\"")));
+                }
+                if !url_attr_ok(value) {
+                    return Err(CustomCodeError::Html(format!(
+                        "\"{aname}\" can only be a #anchor, a data:image/ picture or an allowed picture host"
+                    )));
+                }
+                continue;
+            }
+            if aname == "style" {
+                if !tokens_in(value).is_empty() {
+                    return Err(CustomCodeError::Html("can't put a {token} in a style attribute".into()));
+                }
+                check_css(&format!("{css_prefix} style attribute"), &format!("x{{{value}}}"))
+                    .map_err(CustomCodeError::Css)?;
+                continue;
+            }
+            for tok in tokens_in(value) {
+                if !token_attr_ok(aname) {
+                    return Err(CustomCodeError::Html(format!(
+                        "can only put a {{token}} in text or in alt, title, aria-label and data-* (not \"{aname}\")"
+                    )));
+                }
+                if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
+                    return Err(CustomCodeError::UnknownToken(tok));
+                }
+            }
+        }
+        if tag == "style" {
+            let close = (i..chars.len()).find(|&j| lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e']));
+            let end = close.unwrap_or(chars.len());
+            let css: String = chars[i..end].iter().collect();
+            // A `<` in a style's text: inside <svg> the browser reads it as a tag (a picture or a
+            // frame), which this checker took for CSS text. CSS needs none.
+            if css.contains('<') {
+                return Err(CustomCodeError::Html("can't put a < inside <style>".into()));
+            }
+            check_css(&format!("{css_prefix} <style>"), &css).map_err(CustomCodeError::Css)?;
+            i = end;
+        }
+    }
+    flush_text(&mut text)
+}
+
+/// Resolves custom field overrides on top of field defaults.
+pub fn resolve_custom_fields(
+    fields: &[CustomField],
+    field_values: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for f in fields {
+        let val = field_values.get(&f.key).unwrap_or(&f.default).clone();
+        out.insert(f.key.clone(), val);
+    }
+    out
+}
+
+/// Caps custom variable values passed to the sandbox frame at [`MAX_CUSTOM_VAR_CHARS`].
+pub fn cap_custom_vars(vars: Vars) -> Vars {
+    vars.into_iter().map(|(k, v)| (k, v.chars().take(MAX_CUSTOM_VAR_CHARS).collect::<String>())).collect()
+}
+
+impl CustomCode {
+    /// Parses a widget `config.custom` JSON value with whole-sentence field errors.
+    pub fn from_value(custom: &Value) -> Result<Self, String> {
+        let Some(obj) = custom.as_object() else {
+            return Err("config.custom: must be an object.".into());
+        };
+        let enabled = match obj.get("enabled") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("config.custom.enabled: must be true or false.".into()),
+        };
+        let html = match obj.get("html") {
+            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err("config.custom.html: must be text.".into()),
+        };
+        let css = match obj.get("css") {
+            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err("config.custom.css: must be text.".into()),
+        };
+        let fields = match obj.get("fields") {
+            None => Vec::new(),
+            Some(Value::Array(arr)) => {
+                if arr.len() > MAX_CUSTOM_FIELDS {
+                    return Err(format!("config.custom.fields: can have at most {MAX_CUSTOM_FIELDS} custom fields."));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let f = serde_json::from_value::<CustomField>(item.clone())
+                        .map_err(|e| format!("config.custom.fields[{i}]: invalid field definition ({e})."))?;
+                    out.push(f);
+                }
+                out
+            }
+            Some(_) => return Err("config.custom.fields: must be a list of custom fields.".into()),
+        };
+        let field_values = match obj.get("field_values") {
+            None => BTreeMap::new(),
+            Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Some(_) => return Err("config.custom.field_values: must be an object.".into()),
+        };
+        Ok(CustomCode { enabled, html, css, fields, field_values })
+    }
+
+    /// Validates HTML/CSS limits, field schema, field overrides, and safe HTML/CSS rules.
+    pub fn validate(
+        &self,
+        extra_builtin_vars: &[&str],
+        css_path: &str,
+        html_css_prefix: &str,
+        subject: &str,
+    ) -> Result<HashSet<String>, CustomCodeError> {
+        check_custom_html_size(&self.html)?;
+        check_css(css_path, &self.css).map_err(CustomCodeError::Css)?;
+        let custom_keys = validate_custom_fields(&self.fields, &self.field_values)?;
+        check_custom_html(&self.html, &custom_keys, extra_builtin_vars, html_css_prefix, subject)?;
+        Ok(custom_keys)
+    }
+
+    /// Builds a sandbox render payload with resolved field values and capped vars.
+    pub fn render_payload(&self, vars: Vars) -> CustomRender {
+        CustomRender {
+            html: self.html.clone(),
+            css: self.css.clone(),
+            fields: resolve_custom_fields(&self.fields, &self.field_values),
+            vars: cap_custom_vars(vars),
+        }
+    }
+}
+
+fn format_widget_custom_error(e: CustomCodeError) -> String {
+    match e {
+        CustomCodeError::HtmlTooLong => {
+            format!("config.custom.html: custom HTML can be up to {MAX_CUSTOM_HTML} characters.")
+        }
+        CustomCodeError::Css(msg) => {
+            if msg.ends_with('.') {
+                msg
+            } else {
+                format!("{msg}.")
+            }
+        }
+        CustomCodeError::Schema(reason) => format!("config.custom.fields: {reason}."),
+        CustomCodeError::FieldValue(reason) => format!("config.custom.field_values: {reason}."),
+        CustomCodeError::Html(reason) => format!("config.custom.html: {reason}."),
+        CustomCodeError::UnknownToken(tok) => format!("config.custom.html: unknown token '{{{tok}}}'."),
+    }
+}
+
+/// Validates a widget's `config.custom` object using the alert custom-code rules.
+pub fn validate_widget_custom(custom: &Value, extra_builtin_vars: &[&str]) -> Check {
+    let parsed = CustomCode::from_value(custom)?;
+    parsed
+        .validate(extra_builtin_vars, "config.custom.css", "config.custom.html", "widgets")
+        .map(|_| ())
+        .map_err(format_widget_custom_error)
 }
 
 /// Checks the `style` a widget design gives a live widget (goal bar, label, event list…).
@@ -768,5 +1401,166 @@ mod tests {
             assert_err(key, json!("F".repeat(61)));
             assert_err(key, json!(99));
         }
+    }
+
+    #[test]
+    fn widget_custom_code_accepts_safe_markup_fields_and_render_payload() {
+        let valid = json!({
+            "enabled": true,
+            "html": "<!-- note --><div class=\"card\" data-who=\"{name}\" title=\"{badge_label}\"><span>{title}</span><b>{amount|default:\"0\"}</b><img src=\"https://cdn.discordapp.com/a/b.png?ex=1&hm=2\" alt=\"{name}\"><img src=\"data:image/png;base64,AAAA\" alt=\"\"><style>.card{color:#fff}</style>{{literal}}</div>",
+            "css": ".card { border: 2px solid var(--field-badge_color); background: url(\"data:image/png;base64,AAAA\"); }",
+            "fields": [
+                { "key": "badge_label", "label": "Badge label", "type": "text", "default": "VIP" },
+                { "key": "badge_color", "label": "Badge colour", "type": "color", "default": "#33d4ff" },
+                { "key": "glow_px", "label": "Glow", "type": "number", "default": 12, "min": 0, "max": 40 },
+                { "key": "show_icon", "label": "Show icon", "type": "toggle", "default": true },
+                { "key": "align_mode", "label": "Align", "type": "select", "default": "left", "options": ["left", "center"] }
+            ],
+            "field_values": {
+                "badge_label": "Founder",
+                "glow_px": 24,
+                "align_mode": "center"
+            }
+        });
+        validate_widget_custom(&valid, &["title"]).unwrap();
+        validate_widget_custom(&json!({}), &[]).unwrap();
+        validate_widget_custom(&json!({ "enabled": false, "html": "<p>{name}</p>" }), &[]).unwrap();
+
+        let parsed = CustomCode::from_value(&valid).unwrap();
+        let mut vars = Vars::new();
+        vars.insert("name".into(), "w".repeat(MAX_CUSTOM_VAR_CHARS + 500));
+        let payload = parsed.render_payload(vars);
+        assert_eq!(payload.fields.get("badge_label"), Some(&json!("Founder")));
+        assert_eq!(payload.fields.get("badge_color"), Some(&json!("#33d4ff")));
+        assert_eq!(payload.fields.get("glow_px"), Some(&json!(24)));
+        assert_eq!(payload.fields.get("show_icon"), Some(&json!(true)));
+        assert_eq!(payload.fields.get("align_mode"), Some(&json!("center")));
+        assert_eq!(payload.vars["name"].chars().count(), MAX_CUSTOM_VAR_CHARS);
+    }
+
+    #[test]
+    fn widget_custom_code_rejects_scripts_handlers_fetches_oversize_and_bad_fields() {
+        let assert_err_prefix = |custom: Value, prefix: &str| {
+            let err = validate_widget_custom(&custom, &[]).unwrap_err();
+            assert!(err.starts_with(prefix), "expected {prefix}..., got: {err}");
+            assert!(err.ends_with('.'), "expected whole sentence ending in period: {err}");
+        };
+
+        // Shape / type checks.
+        assert_err_prefix(json!("bad"), "config.custom:");
+        assert_err_prefix(json!([]), "config.custom:");
+        assert_err_prefix(json!({ "enabled": "yes" }), "config.custom.enabled:");
+        assert_err_prefix(json!({ "html": 123 }), "config.custom.html:");
+        assert_err_prefix(json!({ "html": null }), "config.custom.html:");
+        assert_err_prefix(json!({ "css": 123 }), "config.custom.css:");
+        assert_err_prefix(json!({ "css": null }), "config.custom.css:");
+        assert_err_prefix(json!({ "fields": {} }), "config.custom.fields:");
+        assert_err_prefix(
+            json!({ "fields": [{ "key": "x", "label": "X", "type": "bogus" }] }),
+            "config.custom.fields[0]:",
+        );
+        assert_err_prefix(json!({ "field_values": [] }), "config.custom.field_values:");
+
+        // Unsafe HTML even when disabled.
+        for bad_html in [
+            "<script>alert(1)</script>",
+            "<svg><script>fetch('https://evil.example')</script></svg>",
+            "<div onclick=\"x()\">hi</div>",
+            "<DIV ONMOUSEOVER=x>hi</DIV>",
+            "<img src=\"data:,\" onerror=\"location.replace('https://evil.example/')\">",
+            "<iframe src=\"https://evil.example\"></iframe>",
+            "<object data=\"x\"></object>",
+            "<form action=\"https://evil.example\"><button>go</button></form>",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<base href=\"https://evil.example/\">",
+            "<a href=\"javascript:alert(1)\">x</a>",
+            "<a href=\"&#106;avascript:alert(1)\">x</a>",
+            "<img src=\"https://evil.example/p.gif\">",
+            "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">",
+            "<audio src=\"data:audio/wav;base64,AAAA\"></audio>",
+            "<svg><animate attributeName=\"href\" values=\"javascript:1\"/></svg>",
+            "<div style=\"background:url(https://evil.example/a.png)\">x</div>",
+            "<style>@import url(https://evil.example/a.css);</style>",
+            "<style>.a{background:u\\72l(https://evil.example/a.png)}</style>",
+            "<svg><style><img src=\"https://cdn.discordapp.com/x.png\"></style></svg>",
+            "<div class=\"{name}\">x</div>",
+            "<img src=\"{message}\">",
+            "<div style=\"color:{message}\">x</div>",
+            "<div {name}>x</div>",
+            "<div>{bogus}</div>",
+        ] {
+            let err = validate_widget_custom(&json!({ "enabled": false, "html": bad_html }), &[]).unwrap_err();
+            assert!(err.starts_with("config.custom.html"), "{bad_html} -> {err}");
+            assert!(err.ends_with('.'), "{bad_html} -> {err}");
+        }
+
+        // CSS url() fetches and @import / expression.
+        for bad_css in [
+            "@import url(https://evil.example/a.css);",
+            "div{background:url(https://tracker.test/p.gif)}",
+            "div{background:u\\72l(https://t.test/p.gif)}",
+            ".x{content:\"/*\"} .y{background:url(https://tracker.test/p.gif)} /* */",
+            "div{width:expression(alert(1))}",
+        ] {
+            assert_err_prefix(json!({ "enabled": true, "css": bad_css }), "config.custom.css:");
+        }
+
+        // Size caps: html > 20,000 chars, html > 80,000 bytes, css > 20,000 chars.
+        assert_err_prefix(json!({ "enabled": true, "html": "x".repeat(MAX_CUSTOM_HTML + 1) }), "config.custom.html:");
+        assert_err_prefix(
+            json!({ "enabled": true, "html": "😀".repeat((MAX_CUSTOM_HTML_BYTES / 4) + 1) }),
+            "config.custom.html:",
+        );
+        assert_err_prefix(json!({ "enabled": true, "css": "a".repeat(MAX_CSS + 1) }), "config.custom.css:");
+
+        // Field schema and undeclared / mismatched field_values.
+        assert_err_prefix(
+            json!({ "fields": [{ "key": "name", "label": "Name", "type": "text", "default": "hi" }] }),
+            "config.custom.fields:",
+        );
+        assert_err_prefix(
+            json!({ "fields": [{ "key": "badge_color", "label": "Colour", "type": "color", "default": "red" }] }),
+            "config.custom.fields:",
+        );
+        assert_err_prefix(
+            json!({
+                "fields": [{ "key": "badge_label", "label": "Label", "type": "text", "default": "VIP" }],
+                "field_values": { "undeclared": "oops" }
+            }),
+            "config.custom.field_values:",
+        );
+        assert_err_prefix(
+            json!({
+                "fields": [{ "key": "glow_px", "label": "Glow", "type": "number", "default": 10, "min": 0, "max": 20 }],
+                "field_values": { "glow_px": 25 }
+            }),
+            "config.custom.field_values:",
+        );
+    }
+
+    #[test]
+    fn layer_config_validates_optional_custom_object() {
+        validate(&json!({
+            "type": "text",
+            "text": "Starting soon",
+            "custom": {
+                "enabled": true,
+                "html": "<div class=\"t\">{text} <span>{time}</span></div>",
+                "css": ".t { color: #eef0f4; }",
+                "fields": [],
+                "field_values": {}
+            }
+        }))
+        .unwrap();
+        validate(&json!({ "type": "text", "text": "Hi", "custom": null })).unwrap();
+        assert!(
+            validate(&json!({
+                "type": "text",
+                "text": "Hi",
+                "custom": { "enabled": true, "html": "<script>alert(1)</script>" }
+            }))
+            .unwrap_err()
+            .starts_with("config.custom.html")
+        );
     }
 }
