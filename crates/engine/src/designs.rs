@@ -131,7 +131,7 @@ fn sanitize_builtins(list: Vec<Design>) -> Vec<Design> {
             tracing::warn!(id = %d.id, "skipped a built-in design with a bad or repeated id");
             continue;
         }
-        match d.validate() {
+        match d.canonicalize() {
             Ok(()) => ok.push(d),
             Err(e) => tracing::warn!(id = %d.id, error = %e, "skipped a broken built-in design"),
         }
@@ -215,14 +215,18 @@ impl Engine {
         let val: Option<serde_json::Value> =
             self.db(|s| repo::settings::get(s, PINNED_BUILTIN_ALERT_KEY)).await.ok().flatten();
         let val = val?;
-        let d: Design = match serde_json::from_value(val) {
+        let mut d: Design = match serde_json::from_value(val) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "ignoring unreadable pinned_builtin_alert");
                 return None;
             }
         };
-        if !d.built_in || !d.id.starts_with(BUILTIN_PREFIX) || d.kind() != DesignKind::Alert || d.validate().is_err() {
+        if !d.built_in
+            || !d.id.starts_with(BUILTIN_PREFIX)
+            || d.kind() != DesignKind::Alert
+            || d.canonicalize().is_err()
+        {
             return None;
         }
         Some(d)

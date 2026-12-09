@@ -24,6 +24,7 @@ import errno
 import functools
 import hashlib
 import html as html_lib
+import html.entities
 import http.server
 import io
 import ipaddress
@@ -776,21 +777,421 @@ def asset_matches_mime(mime: str, data: bytes) -> bool:
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
+_HTML5_C1_MAP = {
+    0x00: "\ufffd",
+    0x80: "\u20ac",
+    0x82: "\u201a",
+    0x83: "\u0192",
+    0x84: "\u201e",
+    0x85: "\u2026",
+    0x86: "\u2020",
+    0x87: "\u2021",
+    0x88: "\u02c6",
+    0x89: "\u2030",
+    0x8A: "\u0160",
+    0x8B: "\u2039",
+    0x8C: "\u0152",
+    0x8E: "\u017d",
+    0x91: "\u2018",
+    0x92: "\u2019",
+    0x93: "\u201c",
+    0x94: "\u201d",
+    0x95: "\u2022",
+    0x96: "\u2013",
+    0x97: "\u2014",
+    0x98: "\u02dc",
+    0x99: "\u2122",
+    0x9A: "\u0161",
+    0x9B: "\u203a",
+    0x9C: "\u0153",
+    0x9E: "\u017e",
+    0x9F: "\u0178",
+}
+
+_HTML5_ENTITIES = html.entities.html5
+
+_CSS_PRESENTATION_ATTRS = {
+    "mask",
+    "mask-image",
+    "filter",
+    "clip-path",
+    "fill",
+    "stroke",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "cursor",
+    "shape-outside",
+    "offset-path",
+}
+
+_VOID_HTML_TAGS = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "command",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "keygen",
+    "link",
+    "menuitem",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+
+_CLOSES_OPEN_P = {
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "details",
+    "dialog",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "ul",
+}
+
+
+def _html5_numeric_char(cp: int) -> str:
+    if cp in _HTML5_C1_MAP:
+        return _HTML5_C1_MAP[cp]
+    if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+        return "\ufffd"
+    return chr(cp)
+
+
+def _decode_html_attr_entities(s: str) -> str:
+    if "&" not in s:
+        return s
+    n = len(s)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if s[i] != "&":
+            out.append(s[i])
+            i += 1
+            continue
+        if i + 1 < n and s[i + 1] == "#":
+            j = i + 2
+            radix = 10
+            if j < n and s[j] in ("x", "X"):
+                radix = 16
+                j += 1
+            start = j
+            cp = 0
+            while j < n:
+                ch = s[j]
+                if radix == 16 and ch in "0123456789abcdefABCDEF":
+                    cp = min(0x110000, cp * 16 + int(ch, 16))
+                    j += 1
+                elif radix == 10 and "0" <= ch <= "9":
+                    cp = min(0x110000, cp * 10 + int(ch))
+                    j += 1
+                else:
+                    break
+            if j > start:
+                if j < n and s[j] == ";":
+                    j += 1
+                out.append(_html5_numeric_char(cp))
+                i = j
+                continue
+            out.append("&")
+            i += 1
+            continue
+        max_len = 0
+        while i + 1 + max_len < n and max_len < 32:
+            ch = s[i + 1 + max_len]
+            if ch.isascii() and ch.isalnum():
+                max_len += 1
+            else:
+                if ch == ";":
+                    max_len += 1
+                break
+        matched: tuple[int, str] | None = None
+        for k in range(max_len, 0, -1):
+            cand = s[i + 1 : i + 1 + k]
+            val = _HTML5_ENTITIES.get(cand)
+            if val is not None:
+                matched = (k, val)
+                break
+        if matched is not None:
+            k, val = matched
+            ends_semi = s[i + k] == ";"
+            nxt_idx = i + 1 + k
+            blocked = (
+                not ends_semi
+                and nxt_idx < n
+                and (s[nxt_idx] == "=" or (s[nxt_idx].isascii() and s[nxt_idx].isalnum()))
+            )
+            if not blocked:
+                out.append(val)
+                i = nxt_idx
+                continue
+        out.append("&")
+        i += 1
+    return "".join(out)
+
+
+def _escape_html_attr(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
 
 def _is_html5_whitespace(ch: str) -> bool:
     return ch in ("\t", "\n", "\x0c", "\r", " ")
 
 
-def check_css(path: str, css: str) -> None:
+def _is_css_non_ascii_ident(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp == 0x00B7
+        or 0x00C0 <= cp <= 0x00D6
+        or 0x00D8 <= cp <= 0x00F6
+        or 0x00F8 <= cp <= 0x037D
+        or 0x037F <= cp <= 0x1FFF
+        or cp in (0x200C, 0x200D, 0x203F, 0x2040)
+        or 0x2070 <= cp <= 0x218F
+        or 0x2C00 <= cp <= 0x2FEF
+        or 0x3001 <= cp <= 0xD7FF
+        or 0xF900 <= cp <= 0xFDCF
+        or 0xFDF0 <= cp <= 0xFFFD
+        or cp >= 0x10000
+    )
+
+
+def _is_css_ident_char(ch: str) -> bool:
+    return (ch.isascii() and (ch.isalnum() or ch in ("_", "-"))) or _is_css_non_ascii_ident(ch)
+
+
+def _starts_valid_css_escape(src: str, i: int) -> bool:
+    return i + 1 < len(src) and src[i] == "\\" and src[i + 1] != "\n"
+
+
+def _decode_css_hex(hex_str: str) -> str:
+    cp = int(hex_str, 16)
+    return chr(cp) if 1 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd"
+
+
+def _read_css_escape_raw(src: str, i: int, raw_out: list[str]) -> tuple[str | None, int]:
+    if not _starts_valid_css_escape(src, i):
+        return None, i
+    n = len(src)
+    raw_out.append("\\")
+    i += 1
+    hx: list[str] = []
+    while len(hx) < 6 and i < n and src[i] in "0123456789abcdefABCDEF":
+        raw_out.append(src[i])
+        hx.append(src[i])
+        i += 1
+    if not hx:
+        ch = src[i]
+        raw_out.append(ch)
+        return ch, i + 1
+    if i < n and src[i] in (" ", "\t", "\n"):
+        raw_out.append(src[i])
+        i += 1
+    return _decode_css_hex("".join(hx)), i
+
+
+def _consume_css_ident(src: str, i: int, raw_out: list[str]) -> tuple[str, int]:
+    n = len(src)
+    decoded: list[str] = []
+    while i < n:
+        esc, nxt = _read_css_escape_raw(src, i, raw_out)
+        if esc is not None:
+            decoded.append(esc.translate(_ASCII_LOWER))
+            i = nxt
+        elif _is_css_ident_char(src[i]):
+            raw_out.append(src[i])
+            decoded.append(src[i].translate(_ASCII_LOWER))
+            i += 1
+        else:
+            break
+    return "".join(decoded), i
+
+
+def _is_css_token_left_boundary(ch: str) -> bool:
+    return _is_css_ident_char(ch) or ("0" <= ch <= "9") or ch in ("%", ")", "#")
+
+
+def _is_css_token_right_boundary(ch: str) -> bool:
+    return _is_css_ident_char(ch) or ("0" <= ch <= "9") or ch in ("#", ".")
+
+
+def _strip_css_comments(preprocessed: str) -> str:
+    n = len(preprocessed)
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < n:
+        ch = preprocessed[i]
+        if quote is not None:
+            out.append(ch)
+            i += 1
+            if ch == "\\":
+                if i < n:
+                    if preprocessed[i] in "0123456789abcdefABCDEF":
+                        hex_len = 0
+                        while hex_len < 6 and i < n and preprocessed[i] in "0123456789abcdefABCDEF":
+                            out.append(preprocessed[i])
+                            i += 1
+                            hex_len += 1
+                        if i < n and preprocessed[i] in (" ", "\t", "\n"):
+                            out.append(preprocessed[i])
+                            i += 1
+                    else:
+                        out.append(preprocessed[i])
+                        i += 1
+            elif ch == quote or ch == "\n":
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and preprocessed[i + 1] == "*":
+            end = preprocessed.find("*/", i + 2)
+            if end != -1:
+                nxt = preprocessed[end + 2] if end + 2 < n else None
+                if out and nxt is not None and _is_css_token_left_boundary(out[-1][-1]) and _is_css_token_right_boundary(nxt):
+                    out.append(" ")
+                i = end + 2
+            else:
+                out.append("/*")
+                i += 2
+        elif preprocessed[i : i + 4] == "<!--":
+            out.append("<!--")
+            i += 4
+        elif ch in ("#", "@") or ("0" <= ch <= "9"):
+            if "0" <= ch <= "9":
+                while i < n and "0" <= preprocessed[i] <= "9":
+                    out.append(preprocessed[i])
+                    i += 1
+                if i + 1 < n and preprocessed[i] == "." and "0" <= preprocessed[i + 1] <= "9":
+                    out.append(".")
+                    i += 1
+                    while i < n and "0" <= preprocessed[i] <= "9":
+                        out.append(preprocessed[i])
+                        i += 1
+            else:
+                out.append(ch)
+                i += 1
+            _, i = _consume_css_ident(preprocessed, i, out)
+        elif _is_css_ident_char(ch) or _starts_valid_css_escape(preprocessed, i):
+            ident, i = _consume_css_ident(preprocessed, i, out)
+            if ident == "url" and i < n and preprocessed[i] == "(":
+                out.append("(")
+                i += 1
+                j = i
+                while j < n and preprocessed[j] in (" ", "\t", "\n"):
+                    j += 1
+                if not (j < n and preprocessed[j] in ('"', "'")):
+                    while i < n:
+                        u = preprocessed[i]
+                        out.append(u)
+                        i += 1
+                        if u == "\\":
+                            if i < n and preprocessed[i] != "\n":
+                                out.append(preprocessed[i])
+                                i += 1
+                        elif u == ")":
+                            break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _decode_css_escapes(text: str) -> str:
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if text[i] != "\\":
+            out.append(text[i])
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\")
+            i += 1
+            continue
+        if text[i + 1] == "\n":
+            i += 2
+            continue
+        if text[i + 1] in "0123456789abcdefABCDEF":
+            i += 1
+            hx: list[str] = []
+            while len(hx) < 6 and i < n and text[i] in "0123456789abcdefABCDEF":
+                hx.append(text[i])
+                i += 1
+            if i < n and text[i] in (" ", "\t", "\n"):
+                i += 1
+            out.append(_decode_css_hex("".join(hx)))
+        else:
+            out.append(text[i + 1])
+            i += 2
+    return "".join(out)
+
+
+def canonicalize_css(css: str) -> str:
+    cur = css
+    for _ in range(3):
+        preprocessed = cur.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n").replace("\x00", "\ufffd")
+        no_comments = _strip_css_comments(preprocessed)
+        nxt = _decode_css_escapes(no_comments)
+        if nxt == cur:
+            return nxt
+        cur = nxt
+    return cur
+
+
+def check_css_canonical(path: str, css: str) -> str:
     if not isinstance(css, str):
         raise ValidationError(f"{path}: must be text")
     if len(css) > MAX_CSS:
         raise ValidationError(f"{path}: custom CSS can be up to {MAX_CSS} characters")
-    if "/*" in css or "\\" in css:
+    canon = canonicalize_css(css)
+    if "/*" in canon or "\\" in canon:
         raise ValidationError(
             f"{path}: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."
         )
-    lower = css.translate(_ASCII_LOWER)
+    lower = canon.translate(_ASCII_LOWER)
     if "@import" in lower:
         raise ValidationError(f"{path}: @import isn't allowed; paste the CSS itself")
     for bad in ("expression(", "javascript:", "-moz-binding", "behavior:", "image-set(", "src("):
@@ -807,6 +1208,11 @@ def check_css(path: str, css: str) -> None:
                 f"{path}: url() can only use data:image/... pictures; files from the internet aren't allowed"
             )
         pos = at + 4
+    return canon
+
+
+def check_css(path: str, css: str) -> None:
+    check_css_canonical(path, css)
 
 
 def tokens_in(text: str) -> list[str]:
@@ -1045,18 +1451,47 @@ def _has_encoded_brace(s: str) -> bool:
     return False
 
 
-def check_custom_html(
+def _is_fragment_url_only(value: str) -> bool:
+    trimmed = value.strip(" \t\n\x0c\r")
+    lower = trimmed.translate(_ASCII_LOWER)
+    if not lower.startswith("url(") or not trimmed.endswith(")"):
+        return False
+    inner = trimmed[4:-1].strip(" \t\n\x0c\r")
+    if not inner.startswith("#"):
+        return False
+    ident = inner[1:]
+    return bool(ident) and all(c.isascii() and (c.isalnum() or c in ("_", "-")) for c in ident)
+
+
+def _check_presentation_attr_css(var_name: str, aname: str, decoded: str) -> str:
+    canon = canonicalize_css(decoded)
+    if "/*" in canon or "\\" in canon:
+        raise ValidationError(f'variation \'{var_name}\': custom HTML "{aname}" can\'t contain comments or backslashes')
+    lower = canon.translate(_ASCII_LOWER)
+    for bad in ("@import", "expression(", "javascript:", "-moz-binding", "behavior:", "image-set(", "src("):
+        if bad in lower:
+            raise ValidationError(f'variation \'{var_name}\': custom HTML "{bad}" isn\'t allowed in "{aname}"')
+    if ("url(" in lower or "url(" in decoded.translate(_ASCII_LOWER)) and not _is_fragment_url_only(canon):
+        raise ValidationError(f'variation \'{var_name}\': custom HTML "{aname}" can only use url(#id) references')
+    return canon
+
+
+def canonicalize_custom_html(
     var_name: str,
     html_src: str,
     custom_keys: set[str],
     extra_builtin_vars: tuple[str, ...] = (),
-) -> None:
+) -> str:
     if not isinstance(html_src, str):
         raise ValidationError(f"variation '{var_name}': custom HTML must be text")
-    lower = html_src.lower()
+    if "<!--" in html_src:
+        raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML comments (<!--)")
+    lower = html_src.translate(_ASCII_LOWER)
     n = len(html_src)
     i = 0
     text_buf: list[str] = []
+    out: list[str] = []
+    open_stack: list[str] = []
 
     def flush_text() -> None:
         if not text_buf:
@@ -1068,6 +1503,7 @@ def check_custom_html(
         for tok in tokens_in(chunk):
             if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
                 raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
+        out.append(chunk)
 
     while i < n:
         if html_src[i] != "<":
@@ -1075,25 +1511,10 @@ def check_custom_html(
             i += 1
             continue
         rest = lower[i : min(n, i + 9)]
-        if rest.startswith("<!--"):
-            if (i + 4 < n and html_src[i + 4] == ">") or (
-                i + 5 < n and html_src[i + 4] == "-" and html_src[i + 5] == ">"
-            ):
-                raise ValidationError(f"variation '{var_name}': custom HTML can't use '<!-->' or '<!--->' comments")
-            end = lower.find("-->", i + 4)
-            bang_end = lower.find("--!>", i + 4)
-            if bang_end != -1 and (end == -1 or bang_end < end):
-                raise ValidationError(f"variation '{var_name}': custom HTML can't use '--!>' to close a comment")
-            if end == -1:
-                raise ValidationError(f"variation '{var_name}': custom HTML has a comment that never closes")
-            i = end + 3
-            continue
         if rest.startswith("<!") or rest.startswith("<?"):
-            end = html_src.find(">", i)
-            if end == -1:
-                raise ValidationError(f"variation '{var_name}': custom HTML has markup that never closes")
-            i = end + 1
-            continue
+            raise ValidationError(
+                f"variation '{var_name}': custom HTML can't use <! or <? markup in custom HTML"
+            )
         nxt = html_src[i + 1] if i + 1 < n else " "
         if not (nxt.isascii() and nxt.isalpha()) and not (
             nxt == "/" and i + 2 < n and html_src[i + 2].isascii() and html_src[i + 2].isalpha()
@@ -1102,27 +1523,32 @@ def check_custom_html(
             i += 1
             continue
         flush_text()
+        tag_open_idx = i
         closing = nxt == "/"
         i += 2 if closing else 1
         start = i
         while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("/", ">")):
             i += 1
         tag = lower[start:i]
+        attrs_start = i
         if "{" in tag:
             raise ValidationError(f"variation '{var_name}': custom HTML can't put a {{token}} in a tag name")
         if tag in BANNED_HTML_TAGS:
             raise ValidationError(
                 f"variation '{var_name}': custom HTML can't use <{tag}>: custom alerts are HTML and CSS only"
             )
-        attrs: list[tuple[str, str]] = []
+        attrs: list[tuple[str, str, str, str, bool, str | None]] = []
         while True:
+            ws_start = i
             while i < n and (_is_html5_whitespace(html_src[i]) or html_src[i] == "/"):
                 i += 1
             if i >= n:
                 raise ValidationError(f"variation '{var_name}': custom HTML has a tag that never closes")
             if html_src[i] == ">":
+                tail_ws = html_src[ws_start:i]
                 i += 1
                 break
+            ws_before = html_src[ws_start:i]
             astart = i
             while i < n and not (_is_html5_whitespace(html_src[i]) or html_src[i] in ("=", ">", "/")):
                 i += 1
@@ -1134,12 +1560,16 @@ def check_custom_html(
             while i < n and _is_html5_whitespace(html_src[i]):
                 i += 1
             val = ""
+            had_equals = False
+            raw_quote: str | None = None
             if i < n and html_src[i] == "=":
+                had_equals = True
                 i += 1
                 while i < n and _is_html5_whitespace(html_src[i]):
                     i += 1
                 if i < n and html_src[i] in ('"', "'"):
                     q = html_src[i]
+                    raw_quote = q
                     i += 1
                     vstart = i
                     while i < n and html_src[i] != q:
@@ -1155,37 +1585,78 @@ def check_custom_html(
                     while i < n and not _is_html5_whitespace(html_src[i]) and html_src[i] != ">":
                         i += 1
                     val = html_src[vstart:i]
-            attrs.append((aname, val))
+            attrs.append((ws_before, html_src[astart:i], aname, val, had_equals, raw_quote))
         if closing:
+            for pos in range(len(open_stack) - 1, -1, -1):
+                if open_stack[pos] == tag:
+                    del open_stack[pos:]
+                    break
+            out.append(html_src[tag_open_idx:i])
             continue
-        for aname, val in attrs:
-            if aname.startswith("on") or aname in ("srcdoc", "formaction", "action", "http-equiv", "ping"):
+        in_svg = "svg" in open_stack
+        self_closing = tail_ws.endswith("/")
+        if tag == "style" and open_stack:
+            raise ValidationError(
+                f"variation '{var_name}': custom HTML can't put <style> inside another element; keep <style> at the top level"
+            )
+        rendered_tag: list[str] = [html_src[tag_open_idx:attrs_start]]
+        for ws_before, raw_slice, aname, val, had_equals, raw_quote in attrs:
+            rewritten: str | None = None
+            if aname.startswith("on") or aname in ("srcdoc", "formaction", "action", "http-equiv", "ping", "srcset"):
                 raise ValidationError(f'variation \'{var_name}\': custom HTML can\'t use "{aname}" attribute')
             if aname in URL_ATTRS:
-                if tokens_in(val):
+                decoded = _decode_html_attr_entities(val)
+                if tokens_in(val) or tokens_in(decoded) or _has_encoded_brace(val):
                     raise ValidationError(f'variation \'{var_name}\': custom HTML can\'t put {{token}} in "{aname}"')
-                decoded = html_lib.unescape(val)
-                if not _url_attr_ok(val) or not _url_attr_ok(decoded):
+                if (
+                    not _url_attr_ok(val)
+                    or not _url_attr_ok(decoded)
+                    or ("url(" in decoded.translate(_ASCII_LOWER) and not _is_fragment_url_only(decoded))
+                ):
                     raise ValidationError(
                         f'variation \'{var_name}\': custom HTML "{aname}" can only use #anchor, data:image/, or an allowed picture host'
                     )
-                continue
-            if aname == "style":
-                if _contains_html_char_ref(val):
-                    raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references in style")
-                if tokens_in(val):
+            elif aname == "style":
+                decoded = _decode_html_attr_entities(val)
+                if _has_encoded_brace(val) or tokens_in(val) or tokens_in(decoded):
                     raise ValidationError(f"variation '{var_name}': custom HTML can't put {{token}} in style attribute")
-                check_css(f"variation '{var_name}' style attribute", f"x{{{val}}}")
-                continue
-            if _has_encoded_brace(val):
-                raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references for '{{' or '}}'")
-            for tok in tokens_in(val):
-                if not _token_attr_ok(aname):
+                canon = check_css_canonical(f"variation '{var_name}' style attribute", decoded)
+                if had_equals and (canon != val or raw_quote is None or "&" in val):
+                    rewritten = canon
+            elif aname in _CSS_PRESENTATION_ATTRS:
+                decoded = _decode_html_attr_entities(val)
+                if _has_encoded_brace(val) or tokens_in(val) or tokens_in(decoded):
                     raise ValidationError(
-                        f'variation \'{var_name}\': custom HTML cannot put {{{tok}}} in attribute "{aname}"'
+                        f'variation \'{var_name}\': custom HTML cannot put {{token}} in attribute "{aname}"'
                     )
-                if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
-                    raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
+                canon = _check_presentation_attr_css(var_name, aname, decoded)
+                if had_equals and (canon != val or raw_quote is None or "&" in val):
+                    rewritten = canon
+            else:
+                decoded = _decode_html_attr_entities(val)
+                if "url(" in decoded.translate(_ASCII_LOWER) and not _is_fragment_url_only(decoded):
+                    raise ValidationError(
+                        f'variation \'{var_name}\': custom HTML "{aname}" can only use url(#id) references'
+                    )
+                if _has_encoded_brace(val):
+                    raise ValidationError(
+                        f"variation '{var_name}': custom HTML can't use HTML character references for '{{' or '}}'"
+                    )
+                for tok in [*tokens_in(val), *tokens_in(decoded)]:
+                    if not _token_attr_ok(aname):
+                        raise ValidationError(
+                            f'variation \'{var_name}\': custom HTML cannot put {{{tok}}} in attribute "{aname}"'
+                        )
+                    if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
+                        raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
+            rendered_tag.append(ws_before)
+            if rewritten is not None:
+                rendered_tag.append(f'{aname}="{_escape_html_attr(rewritten)}"')
+            else:
+                rendered_tag.append(raw_slice)
+        rendered_tag.append(tail_ws)
+        rendered_tag.append(">")
+        out.append("".join(rendered_tag))
         if tag == "style":
             search_from = i
             end = n
@@ -1201,10 +1672,34 @@ def check_custom_html(
             if "<" in css_block:
                 raise ValidationError(f"variation '{var_name}': custom HTML can't put < inside <style>")
             if _contains_html_char_ref(css_block):
-                raise ValidationError(f"variation '{var_name}': custom HTML can't use HTML character references inside <style>")
-            check_css(f"variation '{var_name}' <style>", css_block)
+                raise ValidationError(
+                    f"variation '{var_name}': custom HTML can't use HTML character references inside <style>"
+                )
+            canon_block = check_css_canonical(f"variation '{var_name}' <style>", css_block)
+            if "<" in canon_block:
+                raise ValidationError(f"variation '{var_name}': custom HTML can't put < inside <style>")
+            out.append(canon_block)
             i = end
+        elif tag not in _VOID_HTML_TAGS and not (self_closing and (tag == "svg" or in_svg)):
+            if open_stack and open_stack[-1] == "p" and tag in _CLOSES_OPEN_P:
+                open_stack.pop()
+            elif open_stack and open_stack[-1] == tag and tag in ("li", "dt", "dd"):
+                open_stack.pop()
+            open_stack.append(tag)
     flush_text()
+    result = "".join(out)
+    if len(result.encode("utf-8")) > MAX_CUSTOM_HTML_BYTES or len(result) > MAX_CUSTOM_HTML:
+        raise ValidationError(f"variation '{var_name}': custom HTML exceeds {MAX_CUSTOM_HTML} chars")
+    return result
+
+
+def check_custom_html(
+    var_name: str,
+    html_src: str,
+    custom_keys: set[str],
+    extra_builtin_vars: tuple[str, ...] = (),
+) -> None:
+    canonicalize_custom_html(var_name, html_src, custom_keys, extra_builtin_vars)
 
 
 def validate_variation(v: dict[str, Any]) -> None:
@@ -1243,13 +1738,17 @@ def validate_variation(v: dict[str, Any]) -> None:
     if len(html_src.encode("utf-8")) > MAX_CUSTOM_HTML_BYTES or len(html_src) > MAX_CUSTOM_HTML:
         raise ValidationError(f"variation '{name}': custom HTML exceeds {MAX_CUSTOM_HTML} chars")
     css = v.get("css", "")
-    check_css(f"variation '{name}'.css", css)
+    canon_css = check_css_canonical(f"variation '{name}'.css", css)
+    if "css" in v or canon_css:
+        v["css"] = canon_css
     custom_keys = validate_custom_fields(name, v.get("fields", []), v.get("field_values", {}))
     for field_name in ("title", "body"):
         if field_name not in v or not isinstance(v[field_name], str):
             raise ValidationError(f"variation '{name}': missing text field '{field_name}'")
         validate_template_tokens(name, v[field_name], custom_keys)
-    check_custom_html(name, html_src, custom_keys)
+    canon_html = canonicalize_custom_html(name, html_src, custom_keys)
+    if "html" in v or canon_html:
+        v["html"] = canon_html
 
 
 def inspect_alert_bundle(data: bytes) -> dict[str, Any]:
@@ -1437,7 +1936,9 @@ def _validate_widget_config_custom(widget_kind: Any, config: Any, path: str) -> 
     if len(html_src.encode("utf-8")) > MAX_CUSTOM_HTML_BYTES or len(html_src) > MAX_CUSTOM_HTML:
         raise ValidationError(f"{path}.custom.html: custom HTML exceeds {MAX_CUSTOM_HTML} chars")
     css = custom.get("css", "")
-    check_css(f"{path}.custom.css", css)
+    canon_css = check_css_canonical(f"{path}.custom.css", css)
+    if "css" in custom or canon_css:
+        custom["css"] = canon_css
     extra_vars = WIDGET_BUILTIN_VARS.get(widget_kind, ()) if isinstance(widget_kind, str) else ()
     custom_keys = validate_custom_fields(
         path,
@@ -1445,7 +1946,9 @@ def _validate_widget_config_custom(widget_kind: Any, config: Any, path: str) -> 
         custom.get("field_values", {}),
         extra_builtin_vars=extra_vars,
     )
-    check_custom_html(path, html_src, custom_keys, extra_builtin_vars=extra_vars)
+    canon_html = canonicalize_custom_html(path, html_src, custom_keys, extra_builtin_vars=extra_vars)
+    if "html" in custom or canon_html:
+        custom["html"] = canon_html
 
 
 def _validate_scene_custom_widgets(scene: dict[str, Any], path: str) -> None:
@@ -1475,7 +1978,7 @@ def _check_design_content_safety(obj: Any, path: str, *, allow_brand_layer: bool
             raise ValidationError(f"{path}: Ferrocast brand layer is forbidden in shared store designs")
     css = obj.get("css")
     if isinstance(css, str) and css:
-        check_css(f"{path}.css", css)
+        obj["css"] = check_css_canonical(f"{path}.css", css)
     for key, val in obj.items():
         if key == "type" and val == "iframe":
             raise ValidationError(f"{path}.type: iframe layers are not allowed")

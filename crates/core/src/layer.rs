@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::html_entities::{decode_html_attr_entities, escape_html_attr};
 use crate::template::{KNOWN_VARS, Vars};
 
 /// Longest custom CSS a design or layer may carry.
@@ -154,20 +155,268 @@ pub(crate) fn font_family(path: &str, s: &str) -> Check {
     }
 }
 
-/// Custom CSS stays inside the alert or widget it styles (Shadow DOM). It may not load
-/// anything from the internet (that would tell a stranger when the stream is on), and old
-/// browser hooks that run code are refused. Comments (`/* */`) and backslashes (`\`) are
-/// refused outright so CSS parsing cannot desync from the browser's tokenizer.
-pub fn check_css(path: &str, css: &str) -> Check {
+fn is_css_non_ascii_ident(c: char) -> bool {
+    c == '\u{00B7}'
+        || ('\u{00C0}'..='\u{00D6}').contains(&c)
+        || ('\u{00D8}'..='\u{00F6}').contains(&c)
+        || ('\u{00F8}'..='\u{037D}').contains(&c)
+        || ('\u{037F}'..='\u{1FFF}').contains(&c)
+        || matches!(c, '\u{200C}' | '\u{200D}' | '\u{203F}' | '\u{2040}')
+        || ('\u{2070}'..='\u{218F}').contains(&c)
+        || ('\u{2C00}'..='\u{2FEF}').contains(&c)
+        || ('\u{3001}'..='\u{D7FF}').contains(&c)
+        || ('\u{F900}'..='\u{FDCF}').contains(&c)
+        || ('\u{FDF0}'..='\u{FFFD}').contains(&c)
+        || c >= '\u{10000}'
+}
+
+fn is_css_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || is_css_non_ascii_ident(c)
+}
+
+fn starts_valid_css_escape(chars: &[char], i: usize) -> bool {
+    chars.get(i) == Some(&'\\') && chars.get(i + 1).is_some_and(|&n| n != '\n')
+}
+
+fn decode_css_hex(hex: &str) -> char {
+    u32::from_str_radix(hex, 16).ok().filter(|&n| n > 0).and_then(char::from_u32).unwrap_or('\u{FFFD}')
+}
+
+fn read_css_escape_raw(chars: &[char], i: &mut usize, raw_out: &mut String) -> Option<char> {
+    if !starts_valid_css_escape(chars, *i) {
+        return None;
+    }
+    raw_out.push('\\');
+    *i += 1;
+    let mut hex = String::new();
+    while hex.len() < 6 && *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+        raw_out.push(chars[*i]);
+        hex.push(chars[*i]);
+        *i += 1;
+    }
+    if hex.is_empty() {
+        let ch = chars[*i];
+        raw_out.push(ch);
+        *i += 1;
+        return Some(ch);
+    }
+    if *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n') {
+        raw_out.push(chars[*i]);
+        *i += 1;
+    }
+    Some(decode_css_hex(&hex))
+}
+
+fn consume_css_ident(chars: &[char], i: &mut usize, raw_out: &mut String) -> String {
+    let mut decoded = String::new();
+    while *i < chars.len() {
+        if let Some(ch) = read_css_escape_raw(chars, i, raw_out) {
+            decoded.push(ch.to_ascii_lowercase());
+        } else if is_css_ident_char(chars[*i]) {
+            raw_out.push(chars[*i]);
+            decoded.push(chars[*i].to_ascii_lowercase());
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    decoded
+}
+
+fn is_css_token_left_boundary(c: char) -> bool {
+    is_css_ident_char(c) || c.is_ascii_digit() || matches!(c, '%' | ')' | '#')
+}
+
+fn is_css_token_right_boundary(c: char) -> bool {
+    is_css_ident_char(c) || c.is_ascii_digit() || matches!(c, '#' | '.')
+}
+
+fn strip_css_comments(preprocessed: &str) -> String {
+    let chars: Vec<char> = preprocessed.chars().collect();
+    let mut out = String::with_capacity(preprocessed.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            i += 1;
+            if c == '\\' {
+                if i < chars.len() {
+                    if chars[i].is_ascii_hexdigit() {
+                        let mut hex_len = 0;
+                        while hex_len < 6 && i < chars.len() && chars[i].is_ascii_hexdigit() {
+                            out.push(chars[i]);
+                            i += 1;
+                            hex_len += 1;
+                        }
+                        if i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n') {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else if c == q || c == '\n' {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < chars.len() {
+                if chars[j] == '*' && chars[j + 1] == '/' {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                let prev = out.chars().last();
+                let next = chars.get(j).copied();
+                if prev.is_some_and(is_css_token_left_boundary) && next.is_some_and(is_css_token_right_boundary) {
+                    out.push(' ');
+                }
+                i = j;
+            } else {
+                // Keep unclosed `/*` so the canonical output check rejects it.
+                out.push('/');
+                out.push('*');
+                i += 2;
+            }
+        } else if chars.get(i..i + 4) == Some(&['<', '!', '-', '-']) {
+            for &ch in &chars[i..i + 4] {
+                out.push(ch);
+            }
+            i += 4;
+        } else if c == '#' || c == '@' || c.is_ascii_digit() {
+            if c.is_ascii_digit() {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
+                    out.push('.');
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                out.push(c);
+                i += 1;
+            }
+            consume_css_ident(&chars, &mut i, &mut out);
+        } else if is_css_ident_char(c) || starts_valid_css_escape(&chars, i) {
+            let ident = consume_css_ident(&chars, &mut i, &mut out);
+            if ident == "url" && chars.get(i) == Some(&'(') {
+                out.push('(');
+                i += 1;
+                let mut j = i;
+                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\n') {
+                    j += 1;
+                }
+                if !matches!(chars.get(j), Some(&'"' | &'\'')) {
+                    while i < chars.len() {
+                        let u = chars[i];
+                        out.push(u);
+                        i += 1;
+                        if u == '\\' {
+                            if i < chars.len() && chars[i] != '\n' {
+                                out.push(chars[i]);
+                                i += 1;
+                            }
+                        } else if u == ')' {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_css_escapes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            // Keep trailing lone backslash so step (b) rejects it.
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        if chars[i + 1] == '\n' {
+            i += 2;
+            continue;
+        }
+        if chars[i + 1].is_ascii_hexdigit() {
+            i += 1;
+            let mut hex = String::new();
+            while hex.len() < 6 && i < chars.len() && chars[i].is_ascii_hexdigit() {
+                hex.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n') {
+                i += 1;
+            }
+            out.push(decode_css_hex(&hex));
+        } else {
+            out.push(chars[i + 1]);
+            i += 2;
+        }
+    }
+    out
+}
+
+/// Canonicalizes untrusted CSS by normalizing line endings/NULs, removing CSS comments, and
+/// decoding CSS escapes until stable (up to 3 passes) so browsers render the exact text checked.
+pub fn canonicalize_css(css: &str) -> String {
+    let mut cur = css.to_string();
+    for _ in 0..3 {
+        let preprocessed = cur.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n").replace('\0', "\u{FFFD}");
+        let no_comments = strip_css_comments(&preprocessed);
+        let next = decode_css_escapes(&no_comments);
+        if next == cur {
+            return next;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Canonicalizes custom CSS and rejects any unsafe construct or residual comment/escape marker,
+/// returning the exact canonical CSS to store and render.
+pub fn check_css_canonical(path: &str, css: &str) -> Result<String, String> {
     if css.chars().count() > MAX_CSS {
         return Err(format!("{path}: custom CSS can be up to {MAX_CSS} characters."));
     }
-    if css.contains("/*") || css.contains('\\') {
+    let canon = canonicalize_css(css);
+    if canon.contains("/*") || canon.contains('\\') {
         return Err(format!(
             "{path}: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."
         ));
     }
-    let lower = css.to_ascii_lowercase();
+    let lower = canon.to_ascii_lowercase();
     if lower.contains("@import") {
         return Err(format!("{path}: @import isn't allowed; paste the CSS itself."));
     }
@@ -186,13 +435,20 @@ pub fn check_css(path: &str, css: &str) -> Check {
         }
         rest = &rest[at + 4..];
     }
-    Ok(())
+    Ok(canon)
 }
 
-/// Drops any custom CSS block that breaks [`check_css`] at render time so previously saved
-/// user designs load cleanly without rendering unsafe or disallowed CSS.
+/// Custom CSS stays inside the alert or widget it styles (Shadow DOM). It may not load
+/// anything from the internet (that would tell a stranger when the stream is on), and old
+/// browser hooks that run code are refused. CSS is canonicalized first and verified to leave no
+/// `/*` or `\` markers before the blocklist runs.
+pub fn check_css(path: &str, css: &str) -> Check {
+    check_css_canonical(path, css).map(|_| ())
+}
+
+/// Canonicalizes custom CSS at render time and drops any block that fails [`check_css_canonical`].
 pub fn render_safe_css(css: &str) -> String {
-    if check_css("css", css).is_ok() { css.to_string() } else { String::new() }
+    check_css_canonical("css", css).unwrap_or_default()
 }
 
 fn is_html5_whitespace(c: char) -> bool {
@@ -430,6 +686,35 @@ pub fn validate(config: &Value) -> Check {
         validate_widget_custom(custom, crate::overlay::widget_builtin_vars(crate::overlay::WidgetKind::Layer))?;
     }
     Ok(())
+}
+
+/// Validates and canonicalizes a `layer` widget's `config.css` and `config.custom` in place.
+pub fn canonicalize_layer_config(config: &mut Value) -> Check {
+    validate(config)?;
+    let Some(obj) = config.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(Value::String(css)) = obj.get_mut("css") {
+        *css = check_css_canonical("config.css", css)?;
+    }
+    if let Some(custom) = obj.get_mut("custom").filter(|v| !v.is_null()) {
+        canonicalize_widget_custom(custom, crate::overlay::widget_builtin_vars(crate::overlay::WidgetKind::Layer))?;
+    }
+    Ok(())
+}
+
+/// Re-canonicalizes a `layer` widget's `config.css` and `config.custom` at render time,
+/// dropping disallowed CSS/HTML fragments so previously saved layers stay safe.
+pub fn safe_render_layer_config(config: &mut Value) {
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(css)) = obj.get_mut("css") {
+        *css = render_safe_css(css);
+    }
+    if let Some(custom) = obj.get_mut("custom").filter(|v| !v.is_null()) {
+        safe_render_widget_custom(custom);
+    }
 }
 
 /// Tags custom HTML may not use: anything that runs code, navigates, loads a page or a
@@ -795,30 +1080,165 @@ pub fn is_allowed_custom_token(token: &str, custom_keys: &HashSet<String>, extra
     KNOWN_VARS.contains(&token) || extra_builtin_vars.contains(&token) || custom_keys.contains(token)
 }
 
-/// Reads custom HTML the way a browser splits it into tags, text and `<style>` blocks, and
-/// refuses what could run code, navigate, fetch or break out of a token's context. The
-/// overlay's sandbox page enforces the same rules on the parsed document; this is the
-/// early, explained refusal at save time.
-pub fn check_custom_html(
+/// Attributes that map directly to CSS values in SVG/HTML presentation parsing.
+const CSS_PRESENTATION_ATTRS: [&str; 13] = [
+    "mask",
+    "mask-image",
+    "filter",
+    "clip-path",
+    "fill",
+    "stroke",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "cursor",
+    "shape-outside",
+    "offset-path",
+];
+
+/// Void HTML elements that never have children or closing tags in HTML5.
+const VOID_HTML_TAGS: [&str; 17] = [
+    "area", "base", "br", "col", "command", "embed", "hr", "img", "input", "keygen", "link", "menuitem", "meta",
+    "param", "source", "track", "wbr",
+];
+
+fn closes_open_p(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
+fn is_fragment_url_only(value: &str) -> bool {
+    let trimmed = value.trim_matches(is_html5_whitespace);
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("url(") || !trimmed.ends_with(')') {
+        return false;
+    }
+    let inner = trimmed[4..trimmed.len() - 1].trim_matches(is_html5_whitespace);
+    let Some(id) = inner.strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn check_presentation_attr_css(aname: &str, decoded: &str) -> Result<String, CustomCodeError> {
+    let canon = canonicalize_css(decoded);
+    if canon.contains("/*") || canon.contains('\\') {
+        return Err(CustomCodeError::Html(format!("\"{aname}\" can't contain comments or backslashes")));
+    }
+    let lower = canon.to_ascii_lowercase();
+    for bad in ["@import", "expression(", "javascript:", "-moz-binding", "behavior:", "image-set(", "src("] {
+        if lower.contains(bad) {
+            return Err(CustomCodeError::Html(format!("\"{bad}\" isn't allowed in \"{aname}\"")));
+        }
+    }
+    if (lower.contains("url(") || decoded.to_ascii_lowercase().contains("url(")) && !is_fragment_url_only(&canon) {
+        return Err(CustomCodeError::Html(format!("\"{aname}\" can only use url(#id) references")));
+    }
+    Ok(canon)
+}
+
+fn find_style_close(chars: &[char], lower: &[char], from: usize) -> Option<usize> {
+    (from..chars.len()).find(|&j| {
+        lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e'])
+            && chars.get(j + 7).is_none_or(|&c| is_html5_whitespace(c) || matches!(c, '/' | '>'))
+    })
+}
+
+fn skip_tag_end(chars: &[char], from: usize) -> usize {
+    let mut j = from;
+    while j < chars.len() {
+        if chars[j] == '>' {
+            return j + 1;
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+struct ParsedAttr {
+    ws_before: String,
+    raw_slice: String,
+    aname: String,
+    value: String,
+    had_equals: bool,
+    raw_quote: Option<char>,
+}
+
+fn escape_dangling_lt(text: &mut String, out: &mut String) {
+    if text.ends_with('<') {
+        text.pop();
+        text.push_str("&lt;");
+    } else if text.is_empty() && out.ends_with('<') {
+        out.pop();
+        out.push_str("&lt;");
+    }
+}
+
+fn process_custom_html(
     html: &str,
     custom_keys: &HashSet<String>,
     extra_builtin_vars: &[&str],
     css_prefix: &str,
     subject: &str,
-) -> Result<(), CustomCodeError> {
+    strict: bool,
+) -> Result<String, CustomCodeError> {
+    if strict && html.contains("<!--") {
+        return Err(CustomCodeError::Html("can't use HTML comments (<!--)".into()));
+    }
     let chars: Vec<char> = html.chars().collect();
     let lower: Vec<char> = html.to_ascii_lowercase().chars().collect();
     let mut i = 0;
     let mut text = String::new();
-    let flush_text = |text: &mut String| -> Result<(), CustomCodeError> {
-        if has_encoded_brace(text) {
-            return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
-        }
-        for tok in tokens_in(text) {
-            if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
-                return Err(CustomCodeError::UnknownToken(tok));
+    let mut out = String::with_capacity(html.len());
+    let mut open_stack: Vec<String> = Vec::new();
+    let flush_text = |text: &mut String, out: &mut String| -> Result<(), CustomCodeError> {
+        if strict {
+            if has_encoded_brace(text) {
+                return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
+            }
+            for tok in tokens_in(text) {
+                if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
+                    return Err(CustomCodeError::UnknownToken(tok));
+                }
             }
         }
+        out.push_str(text);
         text.clear();
         Ok(())
     };
@@ -830,30 +1250,40 @@ pub fn check_custom_html(
         }
         let rest: String = lower[i..chars.len().min(i + 9)].iter().collect();
         if rest.starts_with("<!--") {
-            // HTML5 abruptly closes `<!-->` and `<!--->` and accepts `--!>` as a comment end.
-            // Refuse all three so comment boundaries cannot desync from the browser parser.
-            if chars.get(i + 4) == Some(&'>') || (chars.get(i + 4) == Some(&'-') && chars.get(i + 5) == Some(&'>')) {
-                return Err(CustomCodeError::Html("can't use '<!-->' or '<!--->' comments".into()));
+            if strict {
+                return Err(CustomCodeError::Html("can't use HTML comments (<!--)".into()));
+            }
+            escape_dangling_lt(&mut text, &mut out);
+            if chars.get(i + 4) == Some(&'>') {
+                i += 5;
+                continue;
+            }
+            if chars.get(i + 4) == Some(&'-') && chars.get(i + 5) == Some(&'>') {
+                i += 6;
+                continue;
             }
             let mut j = i + 4;
-            let end = loop {
+            while j < chars.len() {
                 if j + 3 <= chars.len() && chars[j..j + 3] == ['-', '-', '>'] {
-                    break j + 3;
+                    j += 3;
+                    break;
                 }
                 if j + 4 <= chars.len() && chars[j..j + 4] == ['-', '-', '!', '>'] {
-                    return Err(CustomCodeError::Html("can't use '--!>' to close a comment".into()));
-                }
-                if j >= chars.len() {
-                    return Err(CustomCodeError::Html("has a comment that never closes".into()));
+                    j += 4;
+                    break;
                 }
                 j += 1;
-            };
-            i = end;
+            }
+            i = j;
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
+            if strict {
+                return Err(CustomCodeError::Html("can't use <! or <? markup in custom HTML".into()));
+            }
+            escape_dangling_lt(&mut text, &mut out);
             let Some(end) = (i..chars.len()).find(|&j| chars[j] == '>') else {
-                return Err(CustomCodeError::Html("has markup that never closes".into()));
+                break;
             };
             i = end + 1;
             continue;
@@ -864,7 +1294,8 @@ pub fn check_custom_html(
             i += 1;
             continue;
         }
-        flush_text(&mut text)?;
+        flush_text(&mut text, &mut out)?;
+        let tag_open_idx = i;
         let closing = next == '/';
         i += if closing { 2 } else { 1 };
         let start = i;
@@ -872,54 +1303,75 @@ pub fn check_custom_html(
             i += 1;
         }
         let tag: String = lower[start..i].iter().collect();
-        if tag.contains('{') {
-            return Err(CustomCodeError::Html("can't put a {token} in a tag name".into()));
-        }
-        if BANNED_TAGS.contains(&tag.as_str()) {
-            return Err(CustomCodeError::Html(format!("can't use <{tag}>: custom {subject} are HTML and CSS only")));
+        let attrs_start = i;
+        if strict {
+            if tag.contains('{') {
+                return Err(CustomCodeError::Html("can't put a {token} in a tag name".into()));
+            }
+            if BANNED_TAGS.contains(&tag.as_str()) {
+                return Err(CustomCodeError::Html(format!(
+                    "can't use <{tag}>: custom {subject} are HTML and CSS only"
+                )));
+            }
         }
         // Attributes.
-        let mut attrs: Vec<(String, String)> = Vec::new();
+        let mut attrs: Vec<ParsedAttr> = Vec::new();
+        let tail_ws: String;
         loop {
+            let ws_start = i;
             while i < chars.len() && (is_html5_whitespace(chars[i]) || chars[i] == '/') {
                 i += 1;
             }
             if i >= chars.len() {
-                return Err(CustomCodeError::Html("has a tag that never closes".into()));
+                if strict {
+                    return Err(CustomCodeError::Html("has a tag that never closes".into()));
+                }
+                tail_ws = chars[ws_start..i].iter().collect();
+                break;
             }
             if chars[i] == '>' {
+                tail_ws = chars[ws_start..i].iter().collect();
                 i += 1;
                 break;
             }
+            let ws_before: String = chars[ws_start..i].iter().collect();
             let astart = i;
             while i < chars.len() && !(is_html5_whitespace(chars[i]) || matches!(chars[i], '=' | '>' | '/')) {
                 i += 1;
             }
             let aname: String = lower[astart..i].iter().collect();
-            if aname.contains('{') || aname.is_empty() {
+            if strict && (aname.contains('{') || aname.is_empty()) {
                 return Err(CustomCodeError::Html("can't put a {token} where an attribute name goes".into()));
             }
             while i < chars.len() && is_html5_whitespace(chars[i]) {
                 i += 1;
             }
             let mut value = String::new();
+            let mut had_equals = false;
+            let mut raw_quote = None;
             if chars.get(i) == Some(&'=') {
+                had_equals = true;
                 i += 1;
                 while i < chars.len() && is_html5_whitespace(chars[i]) {
                     i += 1;
                 }
                 match chars.get(i) {
                     Some(&q) if q == '"' || q == '\'' => {
+                        raw_quote = Some(q);
                         i += 1;
                         let vstart = i;
                         while i < chars.len() && chars[i] != q {
                             i += 1;
                         }
                         if i >= chars.len() {
-                            return Err(CustomCodeError::Html("has an attribute that never closes".into()));
+                            if strict {
+                                return Err(CustomCodeError::Html("has an attribute that never closes".into()));
+                            }
+                            value = chars[vstart..i].iter().collect();
+                        } else {
+                            value = chars[vstart..i].iter().collect();
+                            i += 1;
                         }
-                        value = chars[vstart..i].iter().collect();
-                        i += 1;
                     }
                     _ => {
                         let vstart = i;
@@ -930,75 +1382,279 @@ pub fn check_custom_html(
                     }
                 }
             }
-            attrs.push((aname, value));
+            let raw_slice: String = chars[astart..i].iter().collect();
+            attrs.push(ParsedAttr { ws_before, raw_slice, aname, value, had_equals, raw_quote });
         }
+
         if closing {
+            if let Some(pos) = open_stack.iter().rposition(|t| t == &tag) {
+                open_stack.truncate(pos);
+            }
+            if strict || (!tag.contains('{') && !BANNED_TAGS.contains(&tag.as_str())) {
+                for &ch in &chars[tag_open_idx..i] {
+                    out.push(ch);
+                }
+            } else {
+                escape_dangling_lt(&mut text, &mut out);
+            }
             continue;
         }
-        for (aname, value) in &attrs {
-            if aname.starts_with("on")
-                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping" | "srcset")
-            {
-                return Err(CustomCodeError::Html(format!("can't use the \"{aname}\" attribute")));
-            }
-            if URL_ATTRS.contains(&aname.as_str()) {
-                if !tokens_in(value).is_empty() {
-                    return Err(CustomCodeError::Html(format!("can't put a {{token}} in \"{aname}\"")));
+
+        if !strict && (tag.contains('{') || BANNED_TAGS.contains(&tag.as_str())) {
+            escape_dangling_lt(&mut text, &mut out);
+            // Render-time fallback: drop banned tags (and rawtext bodies if any).
+            if matches!(
+                tag.as_str(),
+                "script" | "xmp" | "plaintext" | "textarea" | "title" | "noscript" | "noembed" | "noframes"
+            ) {
+                let needle: Vec<char> = format!("</{tag}").chars().collect();
+                if let Some(rel) = (i..chars.len()).find(|&j| {
+                    lower[j..].starts_with(&needle)
+                        && chars.get(j + needle.len()).is_none_or(|&c| is_html5_whitespace(c) || matches!(c, '/' | '>'))
+                }) {
+                    i = skip_tag_end(&chars, rel + needle.len());
+                } else {
+                    i = chars.len();
                 }
-                if !url_attr_ok(value) {
-                    return Err(CustomCodeError::Html(format!(
-                        "\"{aname}\" can only be a #anchor, a data:image/ picture or an allowed picture host"
-                    )));
-                }
-                continue;
             }
-            if aname == "style" {
-                if contains_html_char_ref(value) {
+            continue;
+        }
+
+        let in_svg = open_stack.iter().any(|t| t == "svg");
+        let self_closing = tail_ws.ends_with('/');
+
+        if tag == "style" {
+            let root_level = open_stack.is_empty();
+            if !root_level {
+                if strict {
                     return Err(CustomCodeError::Html(
-                        "can't use HTML character references in a style attribute".into(),
+                        "can't put <style> inside another element; keep <style> at the top level".into(),
                     ));
                 }
-                if !tokens_in(value).is_empty() {
-                    return Err(CustomCodeError::Html("can't put a {token} in a style attribute".into()));
+                escape_dangling_lt(&mut text, &mut out);
+                let close = find_style_close(&chars, &lower, i);
+                let search_end = close.unwrap_or(chars.len());
+                if in_svg
+                    && let Some(svg_close) =
+                        (i..search_end).find(|&j| lower[j..].starts_with(&['<', '/', 's', 'v', 'g']))
+                {
+                    i = svg_close;
+                    continue;
                 }
-                check_css(&format!("{css_prefix} style attribute"), &format!("x{{{value}}}"))
-                    .map_err(CustomCodeError::Css)?;
+                i = close.map_or(chars.len(), |c| skip_tag_end(&chars, c + 7));
                 continue;
             }
-            if has_encoded_brace(value) {
-                return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
-            }
-            for tok in tokens_in(value) {
-                if !token_attr_ok(aname) {
-                    return Err(CustomCodeError::Html(format!(
-                        "can only put a {{token}} in text or in alt, title, aria-label and data-* (not \"{aname}\")"
-                    )));
+        }
+
+        let mut rendered_tag = String::new();
+        for &ch in &chars[tag_open_idx..attrs_start] {
+            rendered_tag.push(ch);
+        }
+        for attr in &attrs {
+            let aname = &attr.aname;
+            let value = &attr.value;
+            let mut drop_attr = false;
+            let mut rewritten: Option<String> = None;
+            if aname.is_empty()
+                || aname.contains('{')
+                || aname.starts_with("on")
+                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping" | "srcset")
+            {
+                if strict {
+                    return Err(CustomCodeError::Html(format!("can't use the \"{aname}\" attribute")));
                 }
-                if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
-                    return Err(CustomCodeError::UnknownToken(tok));
+                drop_attr = true;
+            } else if URL_ATTRS.contains(&aname.as_str()) {
+                let decoded = decode_html_attr_entities(value);
+                if !tokens_in(value).is_empty() || !tokens_in(&decoded).is_empty() || has_encoded_brace(value) {
+                    if strict {
+                        return Err(CustomCodeError::Html(format!("can't put a {{token}} in \"{aname}\"")));
+                    }
+                    drop_attr = true;
+                } else if !url_attr_ok(value)
+                    || !url_attr_ok(&decoded)
+                    || (decoded.to_ascii_lowercase().contains("url(") && !is_fragment_url_only(&decoded))
+                {
+                    if strict {
+                        return Err(CustomCodeError::Html(format!(
+                            "\"{aname}\" can only be a #anchor, a data:image/ picture or an allowed picture host"
+                        )));
+                    }
+                    drop_attr = true;
+                }
+            } else if aname == "style" {
+                let decoded = decode_html_attr_entities(value);
+                if has_encoded_brace(value) || !tokens_in(value).is_empty() || !tokens_in(&decoded).is_empty() {
+                    if strict {
+                        return Err(CustomCodeError::Html("can't put a {token} in a style attribute".into()));
+                    }
+                    drop_attr = true;
+                } else {
+                    match check_css_canonical(&format!("{css_prefix} style attribute"), &decoded) {
+                        Ok(canon) => {
+                            if attr.had_equals && (canon != *value || attr.raw_quote.is_none() || value.contains('&')) {
+                                rewritten = Some(canon);
+                            }
+                        }
+                        Err(e) => {
+                            if strict {
+                                return Err(CustomCodeError::Css(e));
+                            }
+                            drop_attr = true;
+                        }
+                    }
+                }
+            } else if CSS_PRESENTATION_ATTRS.contains(&aname.as_str()) {
+                let decoded = decode_html_attr_entities(value);
+                if has_encoded_brace(value) || !tokens_in(value).is_empty() || !tokens_in(&decoded).is_empty() {
+                    if strict {
+                        return Err(CustomCodeError::Html(format!(
+                            "can only put a {{token}} in text or in alt, title, aria-label and data-* (not \"{aname}\")"
+                        )));
+                    }
+                    drop_attr = true;
+                } else {
+                    match check_presentation_attr_css(aname, &decoded) {
+                        Ok(canon) => {
+                            if attr.had_equals && (canon != *value || attr.raw_quote.is_none() || value.contains('&')) {
+                                rewritten = Some(canon);
+                            }
+                        }
+                        Err(e) => {
+                            if strict {
+                                return Err(e);
+                            }
+                            drop_attr = true;
+                        }
+                    }
+                }
+            } else {
+                let decoded = decode_html_attr_entities(value);
+                if decoded.to_ascii_lowercase().contains("url(") && !is_fragment_url_only(&decoded) {
+                    if strict {
+                        return Err(CustomCodeError::Html(format!("\"{aname}\" can only use url(#id) references")));
+                    }
+                    drop_attr = true;
+                } else if has_encoded_brace(value) {
+                    if strict {
+                        return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
+                    }
+                    drop_attr = true;
+                } else {
+                    for tok in tokens_in(value).into_iter().chain(tokens_in(&decoded)) {
+                        if !token_attr_ok(aname) {
+                            if strict {
+                                return Err(CustomCodeError::Html(format!(
+                                    "can only put a {{token}} in text or in alt, title, aria-label and data-* (not \"{aname}\")"
+                                )));
+                            }
+                            drop_attr = true;
+                            break;
+                        }
+                        if strict && !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
+                            return Err(CustomCodeError::UnknownToken(tok));
+                        }
+                    }
+                }
+            }
+            if !drop_attr {
+                rendered_tag.push_str(&attr.ws_before);
+                if let Some(val) = rewritten {
+                    rendered_tag.push_str(aname);
+                    rendered_tag.push_str("=\"");
+                    rendered_tag.push_str(&escape_html_attr(&val));
+                    rendered_tag.push('"');
+                } else {
+                    rendered_tag.push_str(&attr.raw_slice);
                 }
             }
         }
+        rendered_tag.push_str(&tail_ws);
+        if i <= chars.len() && chars.get(i.saturating_sub(1)) == Some(&'>') {
+            rendered_tag.push('>');
+        }
+
         if tag == "style" {
-            let close = (i..chars.len()).find(|&j| {
-                lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e'])
-                    && chars.get(j + 7).is_none_or(|&c| is_html5_whitespace(c) || matches!(c, '/' | '>'))
-            });
+            let close = find_style_close(&chars, &lower, i);
             let end = close.unwrap_or(chars.len());
             let css: String = chars[i..end].iter().collect();
-            // A `<` in a style's text: inside <svg> the browser reads it as a tag (a picture or a
-            // frame), which this checker took for CSS text. CSS needs none.
-            if css.contains('<') {
-                return Err(CustomCodeError::Html("can't put a < inside <style>".into()));
+            let invalid = if css.contains('<') {
+                Some(CustomCodeError::Html("can't put a < inside <style>".into()))
+            } else if contains_html_char_ref(&css) {
+                Some(CustomCodeError::Html("can't use HTML character references inside <style>".into()))
+            } else {
+                match check_css_canonical(&format!("{css_prefix} <style>"), &css) {
+                    Ok(canon) if canon.contains('<') => {
+                        Some(CustomCodeError::Html("can't put a < inside <style>".into()))
+                    }
+                    Ok(canon) => {
+                        out.push_str(&rendered_tag);
+                        out.push_str(&canon);
+                        i = end;
+                        continue;
+                    }
+                    Err(e) => Some(CustomCodeError::Css(e)),
+                }
+            };
+            if let Some(err) = invalid {
+                if strict {
+                    return Err(err);
+                }
+                escape_dangling_lt(&mut text, &mut out);
+                i = match close {
+                    Some(c) => skip_tag_end(&chars, c + 7),
+                    None => chars.len(),
+                };
+                continue;
             }
-            if contains_html_char_ref(&css) {
-                return Err(CustomCodeError::Html("can't use HTML character references inside <style>".into()));
+        }
+
+        out.push_str(&rendered_tag);
+        if !VOID_HTML_TAGS.contains(&tag.as_str()) && !(self_closing && (tag == "svg" || in_svg)) {
+            if (open_stack.last().is_some_and(|top| top == "p") && closes_open_p(&tag))
+                || (open_stack.last().is_some_and(|top| top == &tag) && matches!(tag.as_str(), "li" | "dt" | "dd"))
+            {
+                open_stack.pop();
             }
-            check_css(&format!("{css_prefix} <style>"), &css).map_err(CustomCodeError::Css)?;
-            i = end;
+            open_stack.push(tag);
         }
     }
-    flush_text(&mut text)
+    flush_text(&mut text, &mut out)?;
+    Ok(out)
+}
+
+/// Checks custom HTML and returns the canonicalized HTML (with `<style>`, `style=""`, and
+/// SVG presentation attributes canonicalized to match what the sandbox browser renders).
+pub fn canonicalize_custom_html(
+    html: &str,
+    custom_keys: &HashSet<String>,
+    extra_builtin_vars: &[&str],
+    css_prefix: &str,
+    subject: &str,
+) -> Result<String, CustomCodeError> {
+    let out = process_custom_html(html, custom_keys, extra_builtin_vars, css_prefix, subject, true)?;
+    check_custom_html_size(&out)?;
+    Ok(out)
+}
+
+/// Reads custom HTML the way a browser splits it into tags, text and `<style>` blocks, and
+/// refuses what could run code, navigate, fetch or break out of a token's context. The
+/// overlay's sandbox page enforces the same rules on the parsed document; this is the
+/// early, explained refusal at save time.
+pub fn check_custom_html(
+    html: &str,
+    custom_keys: &HashSet<String>,
+    extra_builtin_vars: &[&str],
+    css_prefix: &str,
+    subject: &str,
+) -> Result<(), CustomCodeError> {
+    canonicalize_custom_html(html, custom_keys, extra_builtin_vars, css_prefix, subject).map(|_| ())
+}
+
+/// Re-canonicalizes custom HTML at render time and drops disallowed comments, nested `<style>`
+/// tags, and unsafe `style=""` or URL attributes so old saved code renders safely.
+pub fn render_safe_custom_html(html: &str) -> String {
+    process_custom_html(html, &HashSet::new(), &[], "css", "custom code", false).unwrap_or_default()
 }
 
 /// Resolves custom field overrides on top of field defaults.
@@ -1064,6 +1720,24 @@ impl CustomCode {
         Ok(CustomCode { enabled, html, css, fields, field_values })
     }
 
+    /// Validates and canonicalizes `css` and `html` in place so stored code matches rendered CSS.
+    pub fn canonicalize(
+        &mut self,
+        extra_builtin_vars: &[&str],
+        css_path: &str,
+        html_css_prefix: &str,
+        subject: &str,
+    ) -> Result<HashSet<String>, CustomCodeError> {
+        check_custom_html_size(&self.html)?;
+        let canon_css = check_css_canonical(css_path, &self.css).map_err(CustomCodeError::Css)?;
+        let custom_keys = validate_custom_fields(&self.fields, &self.field_values, extra_builtin_vars)?;
+        let canon_html =
+            canonicalize_custom_html(&self.html, &custom_keys, extra_builtin_vars, html_css_prefix, subject)?;
+        self.css = canon_css;
+        self.html = canon_html;
+        Ok(custom_keys)
+    }
+
     /// Validates HTML/CSS limits, field schema, field overrides, and safe HTML/CSS rules.
     pub fn validate(
         &self,
@@ -1082,7 +1756,7 @@ impl CustomCode {
     /// Builds a sandbox render payload with resolved field values and capped vars.
     pub fn render_payload(&self, vars: Vars) -> CustomRender {
         CustomRender {
-            html: self.html.clone(),
+            html: render_safe_custom_html(&self.html),
             css: render_safe_css(&self.css),
             fields: resolve_custom_fields(&self.fields, &self.field_values),
             vars: cap_custom_vars(vars),
@@ -1116,6 +1790,37 @@ pub fn validate_widget_custom(custom: &Value, extra_builtin_vars: &[&str]) -> Ch
         .validate(extra_builtin_vars, "config.custom.css", "config.custom.html", "widgets")
         .map(|_| ())
         .map_err(format_widget_custom_error)
+}
+
+/// Validates and canonicalizes a widget's `config.custom` JSON object in place.
+pub fn canonicalize_widget_custom(custom: &mut Value, extra_builtin_vars: &[&str]) -> Check {
+    let mut parsed = CustomCode::from_value(custom)?;
+    parsed
+        .canonicalize(extra_builtin_vars, "config.custom.css", "config.custom.html", "widgets")
+        .map_err(format_widget_custom_error)?;
+    if let Some(obj) = custom.as_object_mut() {
+        if obj.contains_key("css") || !parsed.css.is_empty() {
+            obj.insert("css".into(), Value::String(parsed.css));
+        }
+        if obj.contains_key("html") || !parsed.html.is_empty() {
+            obj.insert("html".into(), Value::String(parsed.html));
+        }
+    }
+    Ok(())
+}
+
+/// Re-canonicalizes `config.custom.css` and `config.custom.html` at render time, dropping any
+/// unsafe blocks so previously saved widgets render safely.
+pub fn safe_render_widget_custom(custom: &mut Value) {
+    let Some(obj) = custom.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(css)) = obj.get_mut("css") {
+        *css = render_safe_css(css);
+    }
+    if let Some(Value::String(html)) = obj.get_mut("html") {
+        *html = render_safe_custom_html(html);
+    }
 }
 
 /// Checks the `style` a widget design gives a live widget (goal bar, label, event list…).
@@ -1229,24 +1934,50 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_backslashes_are_refused_and_plain_css_passes() {
-        let want = "css: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.";
+    fn canonicalization_normalizes_comments_escapes_and_rejects_bad_urls() {
+        // Safe comments and escapes canonicalize cleanly and pass.
+        assert_eq!(check_css_canonical("css", "a{/* hi */color:red}").unwrap(), "a{color:red}");
+        assert_eq!(check_css_canonical("css", ".x{content:\"\\2022\"}").unwrap(), ".x{content:\"•\"}");
+        assert_eq!(check_css_canonical("css", ".x{content:\"•\"}").unwrap(), ".x{content:\"•\"}");
+        assert_eq!(
+            check_css_canonical("css", "div{background:url(\"data:image/png;base64,AAA\")}").unwrap(),
+            "div{background:url(\"data:image/png;base64,AAA\")}"
+        );
+        assert_eq!(
+            check_css_canonical("css", "div{background:URL(\n  'data:image/png;base64,AAA')}").unwrap(),
+            "div{background:URL(\n  'data:image/png;base64,AAA')}"
+        );
+        assert_eq!(
+            check_css_canonical("css", "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}").unwrap(),
+            "a{background:url(\"data:image/png;base64,AAA\" )}"
+        );
+        assert_eq!(
+            check_css_canonical("css", "a{background:u\\72l(\"data:image/png;base64,AAA\")}").unwrap(),
+            "a{background:url(\"data:image/png;base64,AAA\")}"
+        );
+        // 4.1 shipped alert designs canonicalize cleanly and render without dropping CSS.
+        let rewind = ".fa-text::before{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}";
+        assert_eq!(
+            check_css_canonical("css", rewind).unwrap(),
+            ".fa-text::before{content:\"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"}"
+        );
+        assert_eq!(render_safe_css(rewind), ".fa-text::before{content:\"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"}");
+        let kanban = ".fa-text::before{content:\"L\\A I\\A V\\A E\"}";
+        assert_eq!(check_css_canonical("css", kanban).unwrap(), ".fa-text::before{content:\"L\nI\nV\nE\"}");
+        assert_eq!(render_safe_css(kanban), ".fa-text::before{content:\"L\nI\nV\nE\"}");
+
+        // Escape-assembled or comment-smuggled dangerous patterns are rejected.
         for bad in [
+            "a{background:u\\72l(https://x)}",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
             ".x{content:\"/*\"} .y{background:url(https://tracker.test/p.gif)} /* */",
             ".x{content:'/*'} .y{background:url(//t.test/p.gif)}",
-            "a{/* hi */color:red}",
-            ".x{content:\"/* not a comment */\"}",
-            ".x{content:\"\\2022\"}",
-            ".x{content:\"a\\\"/*\"}",
-            "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}",
-            "a{background:u\\72l(\"data:image/png;base64,AAA\")}",
-            "a{x:\\\\}",
+            "a{x:\\",
+            "a{x:\\\\\\\\\\\\\\\\",
+            "/* unclosed",
         ] {
-            assert_eq!(check_css("css", bad).unwrap_err(), want, "expected comment/backslash refusal for {bad}");
+            assert!(check_css("css", bad).is_err(), "expected rejection for {bad}");
         }
-        assert!(check_css("css", ".x{content:\"•\"}").is_ok());
-        assert!(check_css("css", "div{background:url(\"data:image/png;base64,AAA\")}").is_ok());
-        assert!(check_css("css", "div{background:URL(\n  'data:image/png;base64,AAA')}").is_ok());
     }
 
     #[test]
@@ -1518,7 +2249,7 @@ mod tests {
     fn widget_custom_code_accepts_safe_markup_fields_and_render_payload() {
         let valid = json!({
             "enabled": true,
-            "html": "<!-- note --><div class=\"card\" data-who=\"{name}\" title=\"{badge_label}\"><span>{title}</span><b>{amount|default:\"0\"}</b><img src=\"https://cdn.discordapp.com/a/b.png?ex=1&hm=2\" alt=\"{name}\"><img src=\"data:image/png;base64,AAAA\" alt=\"\"><style>.card{color:#fff}</style>{{literal}}</div>",
+            "html": "<style>.card{color:#fff}</style><div class=\"card\" data-who=\"{name}\" title=\"{badge_label}\"><span>{title}</span><b>{amount|default:\"0\"}</b><img src=\"https://cdn.discordapp.com/a/b.png?ex=1&hm=2\" alt=\"{name}\"><img src=\"data:image/png;base64,AAAA\" alt=\"\">{{literal}}</div>",
             "css": ".card { border: 2px solid var(--field-badge_color); background: url(\"data:image/png;base64,AAAA\"); }",
             "fields": [
                 { "key": "badge_label", "label": "Badge label", "type": "text", "default": "VIP" },
@@ -1690,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn regression_html_comments_reject_abrupt_and_bang_closers() {
+    fn regression_html_comments_are_rejected_everywhere() {
         for bad in [
             "<!--><script>alert(1)</script><!-- -->",
             "<!---><script>alert(1)</script><!-- -->",
@@ -1698,13 +2429,17 @@ mod tests {
             "<!-->",
             "<!--->",
             "<!-- note --!>",
+            "<!----><div>{name}</div>",
+            "<!-- ---><div>{name}</div>",
+            "<!-- a note --><p>{name}</p>",
         ] {
             let err = validate_widget_custom(&json!({ "enabled": true, "html": bad }), &[]).unwrap_err();
             assert!(err.starts_with("config.custom.html:"), "{bad} -> {err}");
-        }
-        for ok in ["<!----><div>{name}</div>", "<!-- ---><div>{name}</div>"] {
-            validate_widget_custom(&json!({ "enabled": true, "html": ok }), &[])
-                .unwrap_or_else(|e| panic!("expected ok for {ok:?}: {e}"));
+            let rendered = render_safe_custom_html(bad);
+            assert!(
+                !rendered.contains("<!--") && !rendered.contains("-->") && !rendered.contains("<script"),
+                "render_safe_custom_html must strip comments and banned tags: {bad} -> {rendered}"
+            );
         }
     }
 
@@ -1837,24 +2572,38 @@ mod tests {
                 );
             }
         }
-        // Round-1 CSS comment/escape payloads must all be rejected.
+        // Round-1 CSS comment/escape payloads: external/unquoted `url(/*` cases remain rejected;
+        // escaped slashes before `/*` or comments inside quoted `url("data:image/...")` canonicalize
+        // cleanly without retaining any `url(https://...)` or backslash.
         for bad_css in [
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
             "a{background:u\\72l(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);/* */}",
             "a{background:\\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
             "a{background:u\\72 l(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
-            "a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}",
-            "a{x:10\\/*;background:url(https://evil.test/ping.png);y:*/}",
             "a{x:#url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
             "a{x:@url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
             "a{x:#\\75rl(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
-            "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}",
-            "a{background:u\\72l(\"data:image/png;base64,AAA\" /* comment */)}",
-            "a{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}",
         ] {
             assert!(check_css("css", bad_css).is_err(), "expected rejection for {bad_css}");
         }
+        assert_eq!(
+            check_css_canonical("css", "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}").unwrap(),
+            "a{background:url(\"data:image/png;base64,AAA\" )}"
+        );
+        assert_eq!(
+            check_css_canonical("css", "a{background:u\\72l(\"data:image/png;base64,AAA\" /* comment */)}").unwrap(),
+            "a{background:url(\"data:image/png;base64,AAA\" )}"
+        );
+        for stripped in [
+            "a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}",
+            "a{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}",
+        ] {
+            let out = check_css_canonical("css", stripped).unwrap();
+            assert!(!out.contains("evil.test") && !out.contains("url("), "{stripped} -> {out}");
+        }
+        let out10 = check_css_canonical("css", "a{x:10\\/*;background:url(https://evil.test/ping.png);y:*/}").unwrap();
+        assert_eq!(out10, "a{x:10}");
     }
 
     #[test]
@@ -1896,7 +2645,6 @@ mod tests {
         // Round-2 Payload 2: hex escape + trailing newline inside CSS quoted strings (and in `<style>`)
         for hex_nl in [
             "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
-            "body{content:\"\\a\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
             "body{content:\"\\61\r/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
             "body{content:\"\\61\r\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
             "body{content:\"\\61\x0c/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
@@ -1913,7 +2661,15 @@ mod tests {
                 "expected HTML style attribute rejection for {hex_nl:?}"
             );
         }
-        // Raw case-insensitive blocklist still catches all unsafe tokens without normalization.
+        // `\a\n/*...*/` canonicalizes to a bare `\n` string with any trailing `url(...)` stripped (never kept in output).
+        let nl_canon = check_css_canonical(
+            "css",
+            "body{content:\"\\a\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+        )
+        .unwrap();
+        assert!(!nl_canon.contains("evil.test") && !nl_canon.contains("url("), "{nl_canon}");
+        assert!(check_css("css", "body{content:\"\\a\n\";background:url(https://evil.test/ping.png)}").is_err());
+        // Raw case-insensitive blocklist catches all unsafe tokens.
         for raw_bad in [
             "@IMPORT 'x.css';",
             "div{background:URL(https://evil.test/p.png)}",
@@ -1927,7 +2683,7 @@ mod tests {
         ] {
             assert!(check_css("css", raw_bad).is_err(), "expected blocklist rejection for {raw_bad}");
         }
-        // Render-time fallback drops disallowed CSS while passing plain CSS intact.
+        // Render-time fallback canonicalizes safe comments/escapes while dropping disallowed CSS.
         let mut custom = CustomCode {
             enabled: true,
             html: "<p>{name}</p>".into(),
@@ -1935,8 +2691,124 @@ mod tests {
             fields: vec![],
             field_values: BTreeMap::new(),
         };
+        assert_eq!(custom.render_payload(Vars::new()).css, " .card { color: #fff; }");
+        custom.css = ".card { background: u\\72l(https://evil.test/x.png); }".into();
         assert_eq!(custom.render_payload(Vars::new()).css, "");
         custom.css = ".card { color: #fff; content: '•'; }".into();
         assert_eq!(custom.render_payload(Vars::new()).css, ".card { color: #fff; content: '•'; }");
+    }
+
+    #[test]
+    fn regression_security_review_and_canonical_html_rules() {
+        let keys = HashSet::new();
+        // Finding 1: <svg><style> TOCTOU, <style> not direct child of root, {tokens} inside <style>, \3c inside <style>.
+        for bad in [
+            "<!--><svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2)}body{font-family:a;background:ur<use>x</use>l(https://example.com/x.png)}</style></svg><!-- -->",
+            "<!--><svg><style><g>body{background:{a|default:ur}{b|default:l(https://example.com/x.png)}}</g></style></svg><!-- -->",
+            "<svg><style>@font-face{font-family:a;src:ur<use>x</use>l(https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2)}body{font-family:a;background:ur<use>x</use>l(https://example.com/x.png)}</style></svg>",
+            "<svg><style><g>body{background:{a|default:ur}{b|default:l(https://example.com/x.png)}}</g></style></svg>",
+            "<div><style>.a{color:red}</style></div>",
+            "<style>.a{content:\"\\3c/style><script>alert(1)</script>\"}</style>",
+        ] {
+            assert!(check_custom_html(bad, &keys, &[], "custom", "alerts").is_err(), "expected rejection: {bad}");
+            let sanitized = render_safe_custom_html(bad);
+            assert!(
+                !sanitized.contains("<style") && !sanitized.contains("example.com"),
+                "render_safe_custom_html must strip unsafe style: {bad} -> {sanitized}"
+            );
+        }
+        // Top-level `<style>` ignores `{tokens}` (runtime substitute never expands inside `<style>`), and void tags do not nest `<style>`.
+        assert!(
+            canonicalize_custom_html("<style>.a{content:'{bogus}'}</style>", &keys, &[], "custom", "alerts").is_ok()
+        );
+        assert!(
+            canonicalize_custom_html(
+                "<img src=\"data:image/png;base64,AA\" alt=\"\"><style>.a{color:red}</style>",
+                &keys,
+                &[],
+                "custom",
+                "alerts"
+            )
+            .is_ok()
+        );
+
+        // Finding 2: SVG presentation & url(#id) attributes.
+        for bad_svg in [
+            "<svg width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" mask=\"url(https://example.com/x.png)\" filter=\"url(https://example.com/x.svg#f)\" cursor=\"url(https://example.com/c.png), auto\"/></svg>",
+            "<svg><rect mask=\"image-set('https://example.com/x.png' 1x)\"/></svg>",
+            "<svg><rect fill=\"u\\72l(https://example.com/x.png)\"/></svg>",
+            "<svg><rect clip-path=\"&#117;rl(https://example.com/x.png)\"/></svg>",
+            "<div data-x=\"url(https://example.com/x.png)\"></div>",
+            "<svg><rect mask=\"{name}\"/></svg>",
+        ] {
+            assert!(
+                check_custom_html(bad_svg, &keys, &[], "custom", "alerts").is_err(),
+                "expected SVG rejection: {bad_svg}"
+            );
+            let sanitized = render_safe_custom_html(bad_svg);
+            assert!(
+                !sanitized.contains("example.com")
+                    && !sanitized.contains("url(")
+                    && !sanitized.contains("image-set(")
+                    && !sanitized.contains("{name}"),
+                "render sanitize must strip unsafe SVG/HTML attrs: {bad_svg} -> {sanitized}"
+            );
+        }
+        // Valid local SVG fragment url(#id) works on SVG elements.
+        let ok_svg =
+            "<svg width=\"10\" height=\"10\"><defs><clipPath id=\"c1\"/></defs><rect clip-path=\"url(#c1)\"/></svg>";
+        assert!(canonicalize_custom_html(ok_svg, &keys, &[], "custom", "alerts").is_ok());
+        assert_eq!(render_safe_custom_html(ok_svg), ok_svg);
+
+        // Finding 3 + (4): Entity-decoded style="" rejects dangerous URLs and rewrites canonical output.
+        for bad_style in [
+            "<div style=\"background:&#117;rl(https://example.com/x.png)\"></div>",
+            "<div style=\"background:&#117rl(https://example.com/x.png)\"></div>",
+        ] {
+            assert!(
+                check_custom_html(bad_style, &keys, &[], "custom", "alerts").is_err(),
+                "expected style entity rejection: {bad_style}"
+            );
+            let sanitized = render_safe_custom_html(bad_style);
+            assert!(!sanitized.contains("style="), "{bad_style} -> {sanitized}");
+        }
+        let rewritten = canonicalize_custom_html(
+            "<style>.a{/* c */content:\"PLAY \\25B6\"}</style><div style=\"/* x */content:&quot;L\\A I\\A V\\A E&quot;;color:red\">hi</div>",
+            &keys,
+            &[],
+            "custom",
+            "alerts",
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            "<style>.a{content:\"PLAY ▶\"}</style><div style=\"content:&quot;L\nI\nV\nE&quot;;color:red\">hi</div>"
+        );
+        assert_eq!(render_safe_custom_html(&rewritten), rewritten);
+
+        // CodeRabbit fixes: CSS comment token boundaries & removed markup never splicing `<` into a new tag.
+        assert_eq!(
+            check_css_canonical("css", ".card{font-family:Open/**/Sans}").unwrap(),
+            ".card{font-family:Open Sans}"
+        );
+        assert_eq!(check_css_canonical("css", "a{margin:1px/**/2px}").unwrap(), "a{margin:1px 2px}");
+        for splice in ["<<!x>img src=\"https://example.com/p.png\">", "<<!x>script>alert(1)</script>", "<?x><b>hi</b>"]
+        {
+            assert!(
+                check_custom_html(splice, &keys, &[], "custom", "alerts").is_err(),
+                "strict must reject <! / <?: {splice}"
+            );
+        }
+        for splice_render in [
+            "<<!x>img src=\"https://example.com/p.png\">",
+            "<<!--x-->img src=\"https://example.com/p.png\">",
+            "<<script>x</script>img src=\"https://example.com/p.png\">",
+            "<</script>img src=\"https://example.com/p.png\">",
+        ] {
+            let safe = render_safe_custom_html(splice_render);
+            assert!(safe.starts_with("&lt;img "), "{splice_render} -> {safe}");
+        }
+        assert_eq!(canonicalize_custom_html("a < b", &keys, &[], "custom", "alerts").unwrap(), "a < b");
+        assert_eq!(render_safe_custom_html("a < b"), "a < b");
     }
 }

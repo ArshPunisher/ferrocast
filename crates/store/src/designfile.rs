@@ -366,7 +366,7 @@ pub fn import_into(store: &Store, path: &Path, existing: &[Design]) -> Result<Im
         let mut check = d.clone();
         check.built_in = false;
         check.branded = false;
-        check.validate().map_err(|e| match e {
+        check.canonicalize().map_err(|e| match e {
             DesignError::TooNew(v) => Error::from(DesignFileError::TooNew(v)),
             DesignError::Invalid(m) => DesignFileError::Invalid(format!("{name}: {m}")).into(),
         })?;

@@ -492,6 +492,25 @@ impl Overlay {
         Ok(())
     }
 
+    /// Validates the overlay and canonicalizes every widget's CSS and custom HTML in place.
+    pub fn canonicalize(&mut self) -> Result<(), OverlayError> {
+        self.validate()?;
+        for w in &mut self.widgets {
+            if w.kind == WidgetKind::Layer {
+                crate::layer::canonicalize_layer_config(&mut w.config)
+                    .map_err(|message| OverlayError::Layer { id: w.id.clone(), message })?;
+            } else {
+                canonicalize_widget_config(w.kind, &mut w.config)
+                    .map_err(|message| OverlayError::Style { id: w.id.clone(), message })?;
+            }
+            let size = serde_json::to_string(&w.config).map(|s| s.len()).unwrap_or(usize::MAX);
+            if size > MAX_CONFIG_BYTES {
+                return Err(OverlayError::Config(w.id.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the overlay still shows the brand mark a built-in design carries.
     pub fn has_brand_layer(&self) -> bool {
         self.widgets.iter().any(|w| {
@@ -837,6 +856,34 @@ pub fn widget_builtin_vars(kind: WidgetKind) -> &'static [&'static str] {
         WidgetKind::Counter => &["label", "goal", "percent", "remaining", "twitch", "youtube", "kick"],
         WidgetKind::Layer => &["text", "label", "time", "title", "artist", "playing"],
     }
+}
+
+/// Re-canonicalizes widget `config.css` and `config.custom` at render time, dropping any
+/// unsafe blocks so previously saved overlays render safely.
+pub fn safe_render_widgets(widgets: &[Widget]) -> Vec<Widget> {
+    widgets
+        .iter()
+        .cloned()
+        .map(|mut w| {
+            if w.kind == WidgetKind::Layer {
+                crate::layer::safe_render_layer_config(&mut w.config);
+            } else if let Some(custom) =
+                w.config.as_object_mut().and_then(|o| o.get_mut("custom")).filter(|v| !v.is_null())
+            {
+                crate::layer::safe_render_widget_custom(custom);
+            }
+            w
+        })
+        .collect()
+}
+
+/// Validates and canonicalizes `config.custom` (if present) on a non-layer widget config.
+pub fn canonicalize_widget_config(kind: WidgetKind, config: &mut Value) -> Check {
+    validate_widget_config(kind, config)?;
+    if let Some(custom) = config.as_object_mut().and_then(|o| o.get_mut("custom")).filter(|v| !v.is_null()) {
+        crate::layer::canonicalize_widget_custom(custom, widget_builtin_vars(kind))?;
+    }
+    Ok(())
 }
 
 /// Validates widget `config` for custom code (`config.custom`, any kind) and interactive

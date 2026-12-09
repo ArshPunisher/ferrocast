@@ -370,11 +370,16 @@ fn clean_settings(cx: &mut Cx, name: &str, kind: &str, raw: Option<&Value>, left
             }
             out.insert("url".into(), Value::String(kept));
             if let Some(css) = o.get("css").and_then(Value::as_str) {
-                if ferrocast_core::layer::check_css("css", css).is_ok() {
-                    out.insert("css".into(), Value::String(css.to_string()));
-                } else {
-                    out.insert("css".into(), Value::String(String::new()));
-                    cx.note(format!("“{name}”: its custom CSS loads things from the internet, so it was left out."));
+                match ferrocast_core::layer::check_css_canonical("css", css) {
+                    Ok(canon) => {
+                        out.insert("css".into(), Value::String(canon));
+                    }
+                    Err(_) => {
+                        out.insert("css".into(), Value::String(String::new()));
+                        cx.note(format!(
+                            "“{name}”: its custom CSS loads things from the internet, so it was left out."
+                        ));
+                    }
                 }
             }
         }
