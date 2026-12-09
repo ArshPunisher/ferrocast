@@ -152,6 +152,9 @@ pub struct ObsTheme {
     pub alert_changed: bool,
     #[serde(default)]
     pub alert_before: Option<String>,
+    /// Effective alert look that applying this theme actually set (for Undo comparison).
+    #[serde(default)]
+    pub alert_set: Option<String>,
     /// The scene on air before, for Undo to go back to.
     #[serde(default)]
     pub scene_before: Option<String>,
@@ -479,6 +482,7 @@ impl Engine {
         plan: Option<ThemePlan>,
     ) -> Result<ThemeObsResult, EngineError> {
         let _one = BUSY.lock().await;
+        self.check_design_not_pulled(design_id).await?;
         let design = self.design(design_id).await?;
         let screens = self.theme_screens(&design)?;
         let previous = self.obs_theme_record().await?;
@@ -515,6 +519,7 @@ impl Engine {
             roles_set: RoleScenes::default(),
             alert_changed: false,
             alert_before: None,
+            alert_set: None,
             scene_before: obs.current.clone(),
             mic_items: Vec::new(),
             plan: None,
@@ -651,12 +656,18 @@ impl Engine {
             && let Some(a) = &t.alert_design
         {
             let before = self.active_alert_design().await?;
-            match self.set_active_alert_design(Some(a)).await {
+            let target = if self.is_design_pulled(a).await.is_some() {
+                ferrocast_core::design::DEFAULT_ALERT.to_string()
+            } else {
+                self.live_alert_id(a)
+            };
+            match self.set_active_alert_design(Some(&target)).await {
                 Ok(_) => {
                     if !rec.alert_changed {
                         rec.alert_changed = true;
                         rec.alert_before = before;
                     }
+                    rec.alert_set = Some(target);
                     steps.push(Step::new(
                         "alerts",
                         "Alert style",
@@ -1022,7 +1033,8 @@ impl Engine {
                 Ok(DesignContent::Theme(t)) => t.alert_design.clone(),
                 _ => None,
             };
-            if self.active_alert_design().await? == theme_alert {
+            let expected = rec.alert_set.clone().or(theme_alert);
+            if self.active_alert_design().await? == expected {
                 steps.push(match self.set_active_alert_design(before.as_deref()).await {
                     Ok(_) => Step::new("alerts", "Alert style", "done", "Back as it was."),
                     Err(e) => Step::new("alerts", "Alert style", "failed", e.to_string()),
@@ -1036,6 +1048,7 @@ impl Engine {
         // Start show and the alert look are back already: only OBS's leftovers are kept.
         left.roles_set = left.roles_before.clone();
         left.alert_changed = false;
+        left.alert_set = None;
         let saved = left.clone();
         self.db(move |s| repo::settings::set(s, KEY, &saved)).await?;
         let after = ferrocast_obs::control::scenes(&client).await.ok();

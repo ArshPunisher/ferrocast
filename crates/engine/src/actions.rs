@@ -84,6 +84,7 @@ impl Engine {
             set_amount(&mut event, amount)?;
         }
         if let Some(id) = opts.design_id.as_deref() {
+            self.check_design_not_pulled(id).await?;
             let d = self.design(id).await?;
             if d.kind() != ferrocast_core::design::DesignKind::Alert {
                 return Err(EngineError::Invalid("design_id: test alerts need an alert design.".into()));
@@ -126,15 +127,17 @@ impl Engine {
             let st = self.state();
             (st.rules.clone(), st.active_design.clone())
         };
-        let alert = e.may_alert().then(|| ferrocast_core::alert::select(&rules, &e)).flatten().map(|(rule, v)| {
-            let mut a = ferrocast_core::alert::render(&format!("preview-{n}"), rule, v, &e);
-            if let Some(d) = &design
-                && let Some((key, dv)) = ferrocast_core::design::pick(d, &e)
-            {
-                ferrocast_core::design::render_onto(&mut a, d, key, dv, &e);
-            }
-            a
-        });
+        let pulled = self.pulled_items();
+        let alert =
+            e.may_alert().then(|| crate::pipeline::select_unpulled(&rules, &e, &pulled)).flatten().map(|(rule, v)| {
+                let mut a = ferrocast_core::alert::render(&format!("preview-{n}"), &rule, &v, &e);
+                if let Some(d) = &design
+                    && let Some((key, dv)) = ferrocast_core::design::pick(d, &e)
+                {
+                    ferrocast_core::design::render_onto(&mut a, d, key, dv, &e);
+                }
+                a
+            });
         (e, alert)
     }
 

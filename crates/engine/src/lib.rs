@@ -205,8 +205,14 @@ struct Inner {
     obs_wake: Notify,
     /// Where OBS's own settings are looked for.
     obs_paths: RwLock<Vec<std::path::PathBuf>>,
-    /// The design catalogue that ships with the app.
+    /// The design catalogue shipped inside the embedded bundle (offline fallback seed).
+    shipped_builtins: RwLock<Arc<Vec<ferrocast_core::design::Design>>>,
+    /// Active built-in designs served by `GET /designs` (cloud catalog core items -> disk cache -> shipped).
     builtins: RwLock<Arc<Vec<ferrocast_core::design::Design>>>,
+    /// Items pulled from the signed Store catalog (`pulled` tombstones).
+    pulled_items: RwLock<Arc<Vec<store_catalog::PulledItem>>>,
+    /// Serializes alert design selection / cloud sync / catalog pin updates.
+    alert_design_lock: tokio::sync::Mutex<()>,
     /// Test alerts that asked for a particular design.
     test_designs: Mutex<designs::TestDesigns>,
     /// Studio: counters, quotes, modules, stream info, show, OBS helpers, moments.
@@ -408,7 +414,10 @@ impl Engine {
                 obs_wake: Notify::new(),
                 // Tests never read (or connect to) the developer's real OBS: `start` sets the real places.
                 obs_paths: RwLock::new(Vec::new()),
+                shipped_builtins: RwLock::new(Arc::new(Vec::new())),
                 builtins: RwLock::new(Arc::new(Vec::new())),
+                pulled_items: RwLock::new(Arc::new(Vec::new())),
+                alert_design_lock: tokio::sync::Mutex::new(()),
                 test_designs: Mutex::new(Default::default()),
                 studio: Default::default(),
                 history: Mutex::new(Default::default()),

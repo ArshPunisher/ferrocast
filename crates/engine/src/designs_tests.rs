@@ -596,3 +596,70 @@ async fn using_a_theme_whose_alert_design_was_removed_picks_sparky_peeks() {
     let used = e.use_design(&saved.id, UseRequest::default()).await.unwrap();
     assert_eq!(used.alert_design.as_deref(), Some("builtin.sparky-peeks"));
 }
+
+#[tokio::test]
+async fn duplicate_design_records_and_preserves_origin_source() {
+    let (e, _d) = with_catalogue().await;
+    let copy1 = e.duplicate_design("builtin.molten", None).await.unwrap();
+    assert_eq!(copy1.origin.source.as_deref(), Some("builtin.molten"));
+    assert_eq!(copy1.origin.from.as_deref(), Some("Molten"));
+
+    let copy2 = e.duplicate_design(&copy1.id, Some("Copy Two")).await.unwrap();
+    assert_eq!(copy2.origin.source.as_deref(), Some("builtin.molten"));
+    assert_eq!(copy2.origin.from.as_deref(), Some("Molten copy"));
+
+    let theme_copy = e.duplicate_design("builtin.forge", None).await.unwrap();
+    assert_eq!(theme_copy.origin.source.as_deref(), Some("builtin.forge"));
+    let DesignContent::Theme(t) = &theme_copy.content else { unreachable!() };
+    let nested_alert = e.design(t.alert_design.as_deref().unwrap()).await.unwrap();
+    assert_eq!(nested_alert.origin.source.as_deref(), Some("builtin.molten"));
+
+    let scratch = e.create_design(alert_fixture()).await.unwrap();
+    assert!(scratch.origin.source.is_none());
+    let scratch_copy = e.duplicate_design(&scratch.id, None).await.unwrap();
+    assert!(scratch_copy.origin.source.is_none());
+}
+
+#[tokio::test]
+async fn soft_removed_active_builtin_alert_stays_pinned_while_hidden_from_designs() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = || std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default());
+    let peeks = with_character("builtin.sparky-peeks", "sparky-peeks");
+    let burst = with_character("builtin.spark-burst", "spark-burst");
+
+    let e = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    e.set_builtin_designs(vec![peeks.clone(), burst.clone()]).await;
+    e.set_active_alert_design(Some("builtin.spark-burst")).await.unwrap();
+
+    // Soft-remove builtin.spark-burst (dropped from catalog items, not in pulled).
+    e.apply_catalog_snapshot(vec![peeks.clone()], Vec::new()).await;
+    let listed: Vec<String> = e.designs(None).await.unwrap().into_iter().map(|d| d.id).collect();
+    assert_eq!(listed, vec!["builtin.sparky-peeks"]);
+
+    // Pinned active alert keeps serving and playing unchanged.
+    assert_eq!(e.active_alert_design().await.unwrap().as_deref(), Some("builtin.spark-burst"));
+    assert_eq!(e.design("builtin.spark-burst").await.unwrap().id, "builtin.spark-burst");
+    assert_eq!(e.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.spark-burst"));
+
+    // Survives an engine restart even when only Sparky peeks is in the catalog.
+    e.shutdown();
+    drop(e);
+    let e2 = Engine::start_with_secrets(dir.path(), secrets()).await.unwrap();
+    e2.set_builtin_designs(vec![peeks.clone()]).await;
+    e2.apply_catalog_snapshot(vec![peeks.clone()], Vec::new()).await;
+    assert_eq!(e2.active_alert_design().await.unwrap().as_deref(), Some("builtin.spark-burst"));
+    assert_eq!(e2.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.spark-burst"));
+
+    // Selecting another alert clears the pinned snapshot.
+    e2.set_active_alert_design(Some("builtin.sparky-peeks")).await.unwrap();
+    assert!(matches!(e2.design("builtin.spark-burst").await, Err(EngineError::NotFound(_))));
+
+    // Pre-4.2 upgrade path: stored active alert in DB without pinned_builtin_alert yet is
+    // snapshotted from old_builtins before the new catalog drops it.
+    e2.set_builtin_designs(vec![peeks.clone(), burst.clone()]).await;
+    e2.db(|s| repo::designs::set_active_alert(s, Some("builtin.spark-burst"))).await.unwrap();
+    e2.apply_catalog_snapshot(vec![peeks], Vec::new()).await;
+    assert_eq!(e2.active_alert_design().await.unwrap().as_deref(), Some("builtin.spark-burst"));
+    assert_eq!(e2.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.spark-burst"));
+    e2.shutdown();
+}

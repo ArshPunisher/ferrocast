@@ -390,8 +390,12 @@ async fn serve_with_gate(engine: Engine, opts: ServeOptions, gate: LingerGate) -
         api_limiter: rate_limit::ApiKeyRateLimiter::default(),
     };
     engine.set_base_url(&format!("http://127.0.0.1:{}", addr.port()));
-    // The built-in designs ship inside the overlay bundle (API.md §4 Designs).
+    // Seed built-ins from the embedded bundle (`default-alert.json`, or `catalog.json` during
+    // transition), overlay any re-verified disk cache without blocking on the network, then
+    // refresh from the signed cloud catalog in the background.
     engine.set_builtin_designs(assets::builtin_designs()).await;
+    engine.load_cached_catalog_builtins().await;
+    engine.spawn_catalog_refresh();
     let app = router(state);
     // The dashboard from anywhere answers phones through this same router (Pro F2).
     engine.set_remote_handler(remote::handler(app.clone(), engine.clone(), addr.port()));

@@ -26,6 +26,56 @@ pub const SCHEMA: u32 = 1;
 /// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
 /// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs.
 pub const MAX_SCHEMA: u32 = 5;
+pub const MAX_ABILITIES: usize = 16;
+pub const MAX_ABILITY_LEN: usize = 40;
+/// Feature capabilities supported by this Ferrocast build. Catalog items or `.ferrodesign`
+/// manifests requiring any slug outside this list are hidden / refused as needing a newer app.
+pub const SUPPORTED_ABILITIES: &[&str] = &[
+    "design.v1",
+    "design.v2",
+    "design.v3",
+    "design.v4",
+    "design.v5",
+    "alert.sandbox.v1",
+    "plugin.wgsl.v1",
+    "plugin.wasm.v1",
+    "plugin.panel.v1",
+    "character.builtin.v1",
+];
+
+/// Returns `true` when `s` is a valid ability slug (`[a-z0-9_.-]{1,40}`).
+pub fn valid_ability_slug(s: &str) -> bool {
+    (1..=MAX_ABILITY_LEN).contains(&s.len())
+        && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Returns `true` when `s` is supported by this build.
+pub fn supported_ability(s: &str) -> bool {
+    SUPPORTED_ABILITIES.contains(&s)
+}
+
+/// Default signed Community Store catalog endpoint (companion `.sig` lives beside it).
+pub const STORE_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/ArshPunisher/ferrocast-store/main/store-catalog.json";
+/// File name the Store catalog is signed under (minisign trusted comment `file:<name>`).
+pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
+/// Primary public key baked into Ferrocast for Store catalog verification.
+pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
+/// Cold-storage backup public key (empty until generated offline and baked in before release).
+pub const STORE_CATALOG_BACKUP_KEY: &str = "";
+/// All baked Store catalog public keys (non-empty entries are tried).
+pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
+/// Hard byte caps for the signed Store catalog JSON and companion signature.
+pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SIG_BYTES: usize = 4 * 1024;
+pub const MAX_CREATORS: usize = 500;
+pub const MAX_ITEMS: usize = 1_000;
+
+/// Non-empty trimmed public keys baked into this build for Store catalog verification.
+pub fn baked_catalog_keys() -> Vec<String> {
+    STORE_CATALOG_KEYS.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+}
+
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -1799,6 +1849,20 @@ pub(crate) mod tests {
     use crate::money::{Money, PlatformValue};
     use crate::sample::{any_sample, sample};
     use serde_json::json;
+
+    #[test]
+    fn ability_slugs_and_supported_set_are_checked() {
+        for ok in SUPPORTED_ABILITIES {
+            assert!(valid_ability_slug(ok), "{ok}");
+            assert!(supported_ability(ok), "{ok}");
+        }
+        assert!(valid_ability_slug("character.data.v1"));
+        assert!(!supported_ability("character.data.v1"));
+        for bad in ["", "Bad.Cap", "has space", "a/b", &"x".repeat(41)] {
+            assert!(!valid_ability_slug(bad), "{bad}");
+            assert!(!supported_ability(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn a_removed_built_in_alert_plays_as_the_default_and_nothing_else_changes() {
@@ -3747,5 +3811,56 @@ pub(crate) mod tests {
                 assert!(d.required_schema() <= 4, "custom={custom} got {}", d.required_schema());
             }
         }
+    }
+
+    fn release_env_enabled() -> bool {
+        std::env::var("FERROCAST_RELEASE").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+    }
+
+    fn validate_backup_key_for_release(
+        require_backup: bool,
+        primary: &str,
+        backup: &str,
+        baked: &[String],
+    ) -> std::result::Result<(), &'static str> {
+        if primary.trim().is_empty() {
+            return Err("primary STORE_CATALOG_KEY must be baked");
+        }
+        if require_backup {
+            if backup.trim().is_empty() {
+                return Err("STORE_CATALOG_BACKUP_KEY must be baked before release");
+            }
+            if baked.len() < 2 {
+                return Err("release builds must bake both primary and backup Store catalog keys");
+            }
+            if primary.trim() == backup.trim() {
+                return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+            }
+        } else if !backup.trim().is_empty() && primary.trim() == backup.trim() {
+            return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_build_requires_baked_store_catalog_backup_key() {
+        assert!(validate_backup_key_for_release(false, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_ok());
+        assert!(validate_backup_key_for_release(true, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyA", &["keyA".into(), "keyA".into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyB", &["keyA".into(), "keyB".into()]).is_ok());
+
+        let require_backup = cfg!(not(debug_assertions)) || release_env_enabled();
+        assert_eq!(
+            validate_backup_key_for_release(
+                require_backup,
+                STORE_CATALOG_KEY,
+                STORE_CATALOG_BACKUP_KEY,
+                &baked_catalog_keys(),
+            ),
+            Ok(())
+        );
     }
 }

@@ -42,14 +42,17 @@ struct Catalog {
     designs: Vec<Value>,
 }
 
-/// Reads the overlay build's catalogue (`designs/catalog.json`); a missing or bad one means
-/// no built-ins, never a failed start.
-pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
-    let Ok(bytes) = std::fs::read(path) else {
-        tracing::warn!(path = %path.display(), "no built-in design catalogue for cloud mode");
-        return Vec::new();
-    };
-    let catalog: Catalog = match serde_json::from_slice(&bytes) {
+/// Reads `designs/default-alert.json`: accepts either a single `Design` object or a
+/// `{ format: "ferrocast-designs", version: 1, designs: [...] }` envelope.
+pub(crate) fn parse_default_alert(bytes: &[u8]) -> Vec<Design> {
+    if let Ok(d) = serde_json::from_slice::<Design>(bytes) {
+        return checked_builtins(vec![d]);
+    }
+    parse_catalog_bytes(bytes)
+}
+
+fn parse_catalog_bytes(bytes: &[u8]) -> Vec<Design> {
+    let catalog: Catalog = match serde_json::from_slice(bytes) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "the built-in design catalogue can't be read");
@@ -61,6 +64,28 @@ pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
         return Vec::new();
     }
     checked_builtins(catalog.designs.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+/// Reads the overlay build's fallback built-ins (`designs/default-alert.json`, falling back to
+/// `designs/catalog.json` during transition).
+pub(crate) fn load_overlays_builtins(overlays_dir: &Path) -> Vec<Design> {
+    if let Ok(bytes) = std::fs::read(overlays_dir.join("designs/default-alert.json")) {
+        let parsed = parse_default_alert(&bytes);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    load_catalog(&overlays_dir.join("designs/catalog.json"))
+}
+
+/// Reads the overlay build's catalogue (`designs/catalog.json`); a missing or bad one means
+/// no built-ins, never a failed start.
+pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
+    let Ok(bytes) = std::fs::read(path) else {
+        tracing::warn!(path = %path.display(), "no built-in design catalogue for cloud mode");
+        return Vec::new();
+    };
+    parse_catalog_bytes(&bytes)
 }
 
 /// Built-ins as the engine keeps them: marked built-in, the right prefix, each once, valid.
@@ -440,7 +465,8 @@ pub(crate) fn duplicate_design(st: &AppState, account: &str, id: &str, name: Opt
             Err(_) => None,
         };
     }
-    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: None };
+    let origin_source = if source.built_in { Some(source.id.clone()) } else { source.origin.source.clone() };
+    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: origin_source };
     let mine = copy.into_user(new_id(), origin, now_ms());
     store_design(st, account, &mine)?;
     Ok(mine)

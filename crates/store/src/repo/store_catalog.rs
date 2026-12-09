@@ -164,6 +164,26 @@ pub fn get_install(store: &Store, item_id: &str) -> Result<Option<StoreInstallRe
     })
 }
 
+/// Reads a non-built-in design and any owning Store item id from one consistent SQLite snapshot.
+pub fn design_and_item(store: &Store, id: &str) -> Result<(Design, Option<String>)> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT d.data,
+                        (SELECT s.item_id
+                         FROM store_installs s
+                         WHERE EXISTS (SELECT 1 FROM json_each(s.design_ids) WHERE value = d.id)
+                         LIMIT 1)
+                 FROM designs d
+                 WHERE d.id = ?1",
+                [id],
+                |r| Ok((super::from_json(0, r.get(0)?)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?
+        .ok_or(StoreError::NotFound("design"))
+}
+
 fn stamped(rec: &StoreInstallRecord) -> StoreInstallRecord {
     let mut saved = rec.clone();
     let now = now_ms();
@@ -563,5 +583,30 @@ mod tests {
         }
         assert!(peek_undo(&store, Some("first")).is_err(), "the oldest written is the one pruned");
         assert!(peek_undo(&store, Some("second")).is_err(), "and the next oldest");
+    }
+
+    #[test]
+    fn design_and_item_reads_design_and_owning_install_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let raw = include_str!("../../../core/fixtures/designs/alert-design.json");
+        let mk = |id: &str| {
+            let mut d: Design = serde_json::from_str(raw).unwrap();
+            d.id = id.into();
+            d
+        };
+        let owned = crate::repo::designs::insert(&store, &mk("d1")).unwrap();
+        let plain = crate::repo::designs::insert(&store, &mk("d-plain")).unwrap();
+        upsert_install(&store, &sample_install()).unwrap();
+
+        let (got_owned, owner) = design_and_item(&store, &owned.id).unwrap();
+        assert_eq!(got_owned.id, owned.id);
+        assert_eq!(owner.as_deref(), Some("aurora-pulse"));
+
+        let (got_plain, plain_owner) = design_and_item(&store, &plain.id).unwrap();
+        assert_eq!(got_plain.id, plain.id);
+        assert!(plain_owner.is_none());
+
+        assert!(matches!(design_and_item(&store, "missing"), Err(StoreError::NotFound("design"))));
     }
 }

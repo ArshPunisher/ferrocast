@@ -46,6 +46,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # Discord interactions (Pro F4): Ed25519 signature checks only, no signing in shipped code.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# Cloud mode built-ins: verify the signed Store catalog (already in Cargo.lock).
+minisign-verify = "0.3"
 
 [dev-dependencies]
 ferrocast-testkit.workspace = true

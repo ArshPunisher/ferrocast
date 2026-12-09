@@ -474,14 +474,43 @@ impl Engine {
             },
             (DESIGN, None) => self.db(move |s| repo::designs::delete(s, &id).or(Ok(()))).await,
             (SETTINGS, Some(b)) => {
+                let _guard = self.inner.alert_design_lock.lock().await;
                 let active = b["active_alert_design"].as_str().map(String::from);
-                self.db(move |s| {
-                    // Only a design this PC has (built-in or synced) can be the one in use.
-                    let ok =
-                        active.as_deref().is_none_or(|a| a.starts_with("builtin.") || repo::designs::get(s, a).is_ok());
-                    if ok { repo::designs::set_active_alert(s, active.as_deref()) } else { Ok(()) }
-                })
-                .await
+                let res = self
+                    .db({
+                        let active = active.clone();
+                        move |s| {
+                            // Only a design this PC has (built-in or synced) can be the one in use.
+                            let ok = active
+                                .as_deref()
+                                .is_none_or(|a| a.starts_with("builtin.") || repo::designs::get(s, a).is_ok());
+                            if ok {
+                                repo::designs::set_active_alert(s, active.as_deref())?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    })
+                    .await;
+                match res {
+                    Ok(true) => {
+                        match active.as_deref() {
+                            Some(a) if a.starts_with(crate::designs::BUILTIN_PREFIX) => {
+                                if self.pulled_reason(a).is_some() {
+                                    self.pin_builtin_alert_setting(None).await;
+                                } else if let Some(d) = self.builtin_designs().iter().find(|d| d.id == a) {
+                                    self.pin_builtin_alert_setting(Some(d)).await;
+                                }
+                            }
+                            _ => self.pin_builtin_alert_setting(None).await,
+                        }
+                        self.refresh_active_design().await;
+                        Ok(())
+                    }
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                }
             }
             _ => Ok(()),
         };
@@ -493,7 +522,7 @@ impl Engine {
         {
             self.state_mut().rules = rules;
         }
-        if kind == SETTINGS || kind == DESIGN {
+        if kind == DESIGN {
             self.refresh_active_design().await;
         }
     }

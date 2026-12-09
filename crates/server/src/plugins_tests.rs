@@ -209,7 +209,7 @@ async fn the_catalog_is_closed_without_its_key() {
     // A build without the catalog key (nothing is fetched: the key is checked first).
     ferrocast_engine::plugin_catalog::set_source(ferrocast_engine::plugin_catalog::Source {
         url: "http://127.0.0.1:9/catalog.json".into(),
-        key: String::new(),
+        keys: Vec::new(),
         local: true,
     });
     let s = start().await;
