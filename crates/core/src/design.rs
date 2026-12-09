@@ -23,8 +23,9 @@ use crate::template::{Template, TextPart, event_vars, with_plurals};
 pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
 /// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
-/// lets a streamer's own alert keep one of the app's characters.
-pub const MAX_SCHEMA: u32 = 4;
+/// lets a streamer's own alert keep one of the app's characters; format 5 adds `config.custom` on
+/// scene, theme, and widget designs.
+pub const MAX_SCHEMA: u32 = 5;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -1041,6 +1042,18 @@ impl Design {
         }
     }
 
+    /// True if this design uses any format-5 feature (`config.custom` enabled or carrying non-empty
+    /// `html`/`css` on a scene, theme, or widget design), so older engines say "made by a newer
+    /// Ferrocast" instead of reading it without custom widget rendering.
+    pub fn uses_v5_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(_) => false,
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| s.layers.iter().any(|w| config_uses_custom(&w.config))),
+            DesignContent::Scene(s) => s.layers.iter().any(|w| config_uses_custom(&w.config)),
+            DesignContent::Widget(w) => config_uses_custom(&w.config),
+        }
+    }
+
     /// True if a streamer's own alert draws one of the app's characters (`MediaKind::Graphic`):
     /// 4.1.x and older can't read that media kind, so they say "made by a newer Ferrocast". A
     /// built-in never leaves the app's own catalogue, so it stays at its old number.
@@ -1067,9 +1080,12 @@ impl Design {
     }
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
-    /// `3` when 4.1-only fields are used, or `4` when a streamer's alert draws a character.
+    /// `3` when 4.1-only fields are used, `4` when a streamer's alert draws a character, or `5`
+    /// when a scene, theme, or widget design carries active/non-empty `config.custom`.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v4_features() {
+        if self.uses_v5_features() {
+            5
+        } else if self.uses_v4_features() {
             4
         } else if self.uses_v3_features() {
             3
@@ -1279,6 +1295,17 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
         w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
             || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
     })
+}
+
+/// True when a widget config carries `config.custom` that is enabled or has non-empty `html`/`css`.
+fn config_uses_custom(config: &serde_json::Value) -> bool {
+    let Some(custom) = config.get("custom").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let enabled = custom.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let has_html = custom.get("html").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_css = custom.get("css").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    enabled || has_html || has_css
 }
 
 /// True when a widget config names a 4.1-only text entrance or a `text_loop`.
@@ -3376,7 +3403,7 @@ pub(crate) mod tests {
         let mut d = alert_design("d");
         d.schema = MAX_SCHEMA + 1;
         assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
-        assert_eq!(MAX_SCHEMA, 4);
+        assert_eq!(MAX_SCHEMA, 5);
     }
 
     #[test]
@@ -3432,7 +3459,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn scene_and_widget_design_validate_custom_code_without_schema_bump() {
+    fn scene_and_widget_design_validate_custom_code_with_schema_bump() {
         let mut scene = alert_design("scene-custom");
         scene.content = DesignContent::Scene(Scene {
             key: "in_game".into(),
@@ -3457,7 +3484,7 @@ pub(crate) mod tests {
                 }),
             )],
         });
-        assert_eq!(scene.required_schema(), 1);
+        assert_eq!(scene.required_schema(), 5);
         scene.validate().unwrap();
 
         if let DesignContent::Scene(ref mut s) = scene.content {
@@ -3482,7 +3509,7 @@ pub(crate) mod tests {
             }),
             style: json!({}),
         });
-        assert_eq!(widget.required_schema(), 1);
+        assert_eq!(widget.required_schema(), 5);
         widget.validate().unwrap();
 
         if let DesignContent::Widget(ref mut w) = widget.content {
@@ -3490,5 +3517,71 @@ pub(crate) mod tests {
         }
         let err = widget.validate().unwrap_err().to_string();
         assert!(err.starts_with("content.config.custom.field_values:"), "{err}");
+    }
+
+    #[test]
+    fn custom_code_requires_schema_5_across_scene_theme_and_widget_designs() {
+        assert_eq!(MAX_SCHEMA, 5);
+        let mk_scene = |custom: serde_json::Value| {
+            let mut d = alert_design("sc");
+            d.content = DesignContent::Scene(Scene {
+                key: "in_game".into(),
+                name: "In game".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("g", WidgetKind::Goal, (0, 0, 400, 100), json!({ "custom": custom }))],
+            });
+            d
+        };
+        let mk_theme = |custom: serde_json::Value| {
+            let mut d = alert_design("th");
+            d.content = DesignContent::Theme(ThemeContent {
+                scenes: vec![Scene {
+                    key: "in_game".into(),
+                    name: "In game".into(),
+                    width: 1920,
+                    height: 1080,
+                    background: None,
+                    layers: vec![Widget::new(
+                        "l",
+                        WidgetKind::Label,
+                        (0, 0, 300, 80),
+                        json!({ "source": "latest_follower", "custom": custom }),
+                    )],
+                }],
+                alert_design: None,
+            });
+            d
+        };
+        let mk_widget = |custom: serde_json::Value| {
+            let mut d = alert_design("wg");
+            d.content = DesignContent::Widget(WidgetContent {
+                widget: WidgetKind::Goal,
+                w: 400,
+                h: 100,
+                config: json!({ "custom": custom }),
+                style: json!({}),
+            });
+            d
+        };
+
+        for custom in [
+            json!({ "enabled": true }),
+            json!({ "enabled": false, "html": "<p>{title}</p>" }),
+            json!({ "enabled": false, "css": ".w{color:#fff}" }),
+        ] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert_eq!(d.required_schema(), 5, "custom={custom}");
+                let u = d.into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+                assert_eq!(u.schema, 5);
+            }
+        }
+
+        for custom in [json!(null), json!({}), json!({ "enabled": false, "html": "", "css": "" })] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert!(d.required_schema() <= 4, "custom={custom} got {}", d.required_schema());
+            }
+        }
     }
 }

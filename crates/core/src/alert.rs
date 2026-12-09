@@ -397,7 +397,7 @@ pub fn validate_variation(v: &Variation) -> Result<(), RuleError> {
     check_custom_html_size(&v.html).map_err(|e| map_custom_error(&v.name, e))?;
     check_css(&format!("variation '{}'.css", v.name), &v.css).map_err(RuleError::CustomCss)?;
     let custom_keys =
-        validate_custom_fields_shared(&v.fields, &v.field_values).map_err(|e| map_custom_error(&v.name, e))?;
+        validate_custom_fields_shared(&v.fields, &v.field_values, &[]).map_err(|e| map_custom_error(&v.name, e))?;
     for src in [&v.title, &v.body] {
         validate_template_tokens(&v.name, src, &custom_keys)?;
     }
@@ -1144,6 +1144,26 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
         // The overlay does not read `{ name }`, so it is not a token here either.
         assert!(custom_rule("<p>{ bogus }</p>").validate().is_ok());
+
+        // Shared custom-code fixes also apply to alert rules.
+        assert!(matches!(
+            custom_rule("<p>{ {bogus}</p>").validate(),
+            Err(RuleError::UnknownToken { ref token, .. }) if token == "bogus"
+        ));
+        for bad in [
+            "<!--><script>alert(1)</script><!-- -->",
+            "<!-- x --!><script>alert(1)</script><!-- -->",
+            "<style></stylex>.a{background:url(https://evil.example/a.png)}</style>",
+            "<svg><style>.a{background:&#x75;rl(https://evil.example/a.png)}</style></svg>",
+            "<img srcset=\"https://cdn.discordapp.com/a.png\">",
+            "<p>&#123;bogus&#125;</p>",
+        ] {
+            assert!(custom_rule(bad).validate().is_err(), "alert rule should reject: {bad}");
+        }
+        let mut css_rule = sub_rule();
+        css_rule.variations[0].custom_enabled = true;
+        css_rule.variations[0].css = "div{background:u\\72\r\nl(https://t.test/p.gif)}".into();
+        assert!(matches!(css_rule.validate(), Err(RuleError::CustomCss(_))));
     }
 
     #[test]

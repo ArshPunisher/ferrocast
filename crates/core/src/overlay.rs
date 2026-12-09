@@ -1718,5 +1718,31 @@ mod tests {
                 "layer should reject: {bad_custom}"
             );
         }
+
+        // Custom field keys cannot collide with the widget kind's live-state tokens, while non-colliding
+        // keys (including keys that are live tokens on *other* kinds) pass.
+        let goal_collision = Widget::new(
+            "g-col",
+            WidgetKind::Goal,
+            (0, 0, 400, 100),
+            json!({ "custom": { "fields": [{ "key": "current", "label": "Cur", "type": "text", "default": "0" }] } }),
+        );
+        assert!(matches!(overlay(vec![goal_collision]).validate(), Err(OverlayError::Style { .. })));
+
+        let counter_collision = Widget::new(
+            "c-col",
+            WidgetKind::Counter,
+            (0, 0, 300, 100),
+            json!({ "custom": { "fields": [{ "key": "twitch", "label": "Tw", "type": "text", "default": "0" }] } }),
+        );
+        assert!(matches!(overlay(vec![counter_collision]).validate(), Err(OverlayError::Style { .. })));
+
+        let chat_non_collision = Widget::new(
+            "ch-ok",
+            WidgetKind::Chat,
+            (0, 0, 400, 300),
+            json!({ "custom": { "fields": [{ "key": "title", "label": "Title", "type": "text", "default": "Chat" }] } }),
+        );
+        overlay(vec![chat_non_collision]).validate().unwrap();
     }
 }

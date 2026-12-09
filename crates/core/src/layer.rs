@@ -187,10 +187,12 @@ pub fn check_css(path: &str, css: &str) -> Check {
 /// Lowercase CSS with comments removed and backslash escapes decoded, the way a browser
 /// tokenises it, so `u\72l(`, `@\69mport` or `ur\l(` can't sneak past the checks.
 pub fn normalize_css(css: &str) -> String {
+    // CSS Syntax 3 §3.3: normalize CRLF, CR, and FF to LF before comment stripping and escapes.
+    let preprocessed = css.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
     // Comments are removed the way a browser reads them: a `/*` inside a quoted string is
     // text, not a comment, so `content:"/*"` can't hide a later `url(...)` from the check.
-    let mut no_comments = String::with_capacity(css.len());
-    let mut it = css.chars().peekable();
+    let mut no_comments = String::with_capacity(preprocessed.len());
+    let mut it = preprocessed.chars().peekable();
     let mut quote: Option<char> = None;
     while let Some(c) = it.next() {
         if let Some(q) = quote {
@@ -471,6 +473,9 @@ pub fn validate(config: &Value) -> Check {
         check_css("config.css", css)?;
     }
     if let Some(custom) = opt(obj, "custom") {
+        if kind == "brand" {
+            return Err("config.custom: the Ferrocast mark layer doesn't take custom code.".into());
+        }
         validate_widget_custom(custom, crate::overlay::widget_builtin_vars(crate::overlay::WidgetKind::Layer))?;
     }
     Ok(())
@@ -515,9 +520,9 @@ const BANNED_TAGS: [&str; 33] = [
 ];
 
 /// Attributes that take a URL: only `#anchors`, small `data:image/` pictures and the
-/// allowed picture hosts are fine in them.
-const URL_ATTRS: [&str; 11] =
-    ["href", "src", "xlink:href", "poster", "data", "background", "srcset", "cite", "longdesc", "manifest", "icon"];
+/// allowed picture hosts are fine in them (`srcset` is banned separately).
+const URL_ATTRS: [&str; 10] =
+    ["href", "src", "xlink:href", "poster", "data", "background", "cite", "longdesc", "manifest", "icon"];
 
 /// Attributes a viewer's words or widget state may be written into (never a URL, style or handler).
 fn token_attr_ok(name: &str) -> bool {
@@ -595,6 +600,7 @@ fn validate_field_value(f: &CustomField, val: &Value) -> Result<(), CustomCodeEr
 pub fn validate_custom_fields(
     fields: &[CustomField],
     values: &BTreeMap<String, Value>,
+    extra_builtin_vars: &[&str],
 ) -> Result<HashSet<String>, CustomCodeError> {
     if fields.len() > MAX_CUSTOM_FIELDS {
         return Err(CustomCodeError::Schema(format!("can have at most {MAX_CUSTOM_FIELDS} custom fields")));
@@ -602,7 +608,7 @@ pub fn validate_custom_fields(
     let mut keys = HashSet::with_capacity(fields.len());
     let mut by_key = HashMap::with_capacity(fields.len());
     for f in fields {
-        if !is_valid_field_key(&f.key) {
+        if !is_valid_field_key(&f.key) || extra_builtin_vars.contains(&f.key.as_str()) {
             return Err(CustomCodeError::Schema(format!(
                 "field key '{}' must start with a lowercase letter, use a-z/0-9/_ (up to {MAX_FIELD_KEY_LEN} chars), and not collide with built-in tokens",
                 f.key
@@ -676,30 +682,143 @@ fn tokens_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '{' {
-            if chars.get(i + 1) == Some(&'{') {
-                i += 2;
-                continue;
-            }
-            // No closing brace anywhere after this one: nothing later can close either.
-            let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') else { break };
-            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-            // The overlay reads `{name}` exactly (no spaces), so this does too.
-            let raw = inner.split('|').next().unwrap_or("").to_string();
-            if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':') {
-                out.push(raw);
-            }
-            i += rel_end + 2;
+        if chars[i] != '{' {
+            i += 1;
             continue;
+        }
+        if chars.get(i + 1) == Some(&'{') {
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == ':') {
+            j += 1;
+        }
+        if j > i + 1 {
+            match chars.get(j) {
+                Some(&'}') => {
+                    out.push(chars[i + 1..j].iter().collect());
+                    i = j + 1;
+                    continue;
+                }
+                Some(&'|') => {
+                    // No closing brace after `|` means no later `{token}` in `text` can close either.
+                    let Some(rel_end) = chars[j + 1..].iter().position(|&c| c == '}') else { break };
+                    out.push(chars[i + 1..j].iter().collect());
+                    i = j + 1 + rel_end + 1;
+                    continue;
+                }
+                _ => {}
+            }
         }
         i += 1;
     }
     out
 }
 
+fn contains_html_char_ref(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.windows(2).any(|w| w[0] == b'&' && (w[1] == b'#' || w[1].is_ascii_alphabetic()))
+}
+
+fn contains_url_char_ref(s: &str) -> bool {
+    // Before `?` (or outside an https URL) and in `#fragment`, any `&` followed by `#` or a
+    // letter is refused. Inside `?query` of an https URL, signed links (`?ex=65&is=64&hm=abc`)
+    // carry `&key=` parameters, which are not HTML5 attribute character references (HTML5
+    // §13.2.5.73: without `;`, `&name=` is never decoded), whereas `&#...` and `&name;` / `&name`
+    // without `=` are character references and refused.
+    let b = s.as_bytes();
+    let mut in_query = false;
+    let mut in_frag = false;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'#' {
+            in_frag = true;
+            in_query = false;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'?' && !in_frag {
+            in_query = true;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'&' {
+            if !in_query {
+                if b.get(i + 1).is_some_and(|&c| c == b'#' || c.is_ascii_alphabetic()) {
+                    return true;
+                }
+            } else {
+                match b.get(i + 1) {
+                    Some(&b'#') => return true,
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        let mut j = i + 2;
+                        while j < b.len() && b[j].is_ascii_alphanumeric() {
+                            j += 1;
+                        }
+                        if b.get(j) != Some(&b'=') {
+                            return true;
+                        }
+                        i = j;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_encoded_brace(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'#') {
+            let (radix, mut j) = match b.get(i + 2) {
+                Some(b'x' | b'X') => (16u32, i + 3),
+                _ => (10u32, i + 2),
+            };
+            let start = j;
+            let mut val: u32 = 0;
+            while j < b.len() {
+                let d = match radix {
+                    16 => (b[j] as char).to_digit(16),
+                    _ => (b[j] as char).to_digit(10),
+                };
+                let Some(d) = d else { break };
+                val = val.saturating_mul(radix).saturating_add(d);
+                j += 1;
+            }
+            if j > start && matches!(val, 123 | 125) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        let rest = &b[i + 1..];
+        if ["lbrace;", "rbrace;", "lcub;", "rcub;"]
+            .iter()
+            .any(|name| rest.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name.as_bytes())))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn url_attr_ok(value: &str) -> bool {
     let v = value.trim().to_ascii_lowercase();
     if v.chars().any(|c| c.is_control() || c.is_whitespace()) || v.contains('\\') {
+        return false;
+    }
+    if contains_url_char_ref(&v) {
         return false;
     }
     if v.starts_with('#') {
@@ -741,6 +860,9 @@ pub fn check_custom_html(
     let mut i = 0;
     let mut text = String::new();
     let flush_text = |text: &mut String| -> Result<(), CustomCodeError> {
+        if has_encoded_brace(text) {
+            return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
+        }
         for tok in tokens_in(text) {
             if !is_allowed_custom_token(&tok, custom_keys, extra_builtin_vars) {
                 return Err(CustomCodeError::UnknownToken(tok));
@@ -757,10 +879,25 @@ pub fn check_custom_html(
         }
         let rest: String = lower[i..chars.len().min(i + 9)].iter().collect();
         if rest.starts_with("<!--") {
-            let Some(end) = (i + 4..chars.len().saturating_sub(2)).find(|&j| lower[j..j + 3] == ['-', '-', '>']) else {
-                return Err(CustomCodeError::Html("has a comment that never closes".into()));
+            // HTML5 abruptly closes `<!-->` and `<!--->` and accepts `--!>` as a comment end.
+            // Refuse all three so comment boundaries cannot desync from the browser parser.
+            if chars.get(i + 4) == Some(&'>') || (chars.get(i + 4) == Some(&'-') && chars.get(i + 5) == Some(&'>')) {
+                return Err(CustomCodeError::Html("can't use '<!-->' or '<!--->' comments".into()));
+            }
+            let mut j = i + 4;
+            let end = loop {
+                if j + 3 <= chars.len() && chars[j..j + 3] == ['-', '-', '>'] {
+                    break j + 3;
+                }
+                if j + 4 <= chars.len() && chars[j..j + 4] == ['-', '-', '!', '>'] {
+                    return Err(CustomCodeError::Html("can't use '--!>' to close a comment".into()));
+                }
+                if j >= chars.len() {
+                    return Err(CustomCodeError::Html("has a comment that never closes".into()));
+                }
+                j += 1;
             };
-            i = end + 3;
+            i = end;
             continue;
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
@@ -849,7 +986,7 @@ pub fn check_custom_html(
         }
         for (aname, value) in &attrs {
             if aname.starts_with("on")
-                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping")
+                || matches!(aname.as_str(), "srcdoc" | "formaction" | "action" | "http-equiv" | "ping" | "srcset")
             {
                 return Err(CustomCodeError::Html(format!("can't use the \"{aname}\" attribute")));
             }
@@ -865,12 +1002,20 @@ pub fn check_custom_html(
                 continue;
             }
             if aname == "style" {
+                if contains_html_char_ref(value) {
+                    return Err(CustomCodeError::Html(
+                        "can't use HTML character references in a style attribute".into(),
+                    ));
+                }
                 if !tokens_in(value).is_empty() {
                     return Err(CustomCodeError::Html("can't put a {token} in a style attribute".into()));
                 }
                 check_css(&format!("{css_prefix} style attribute"), &format!("x{{{value}}}"))
                     .map_err(CustomCodeError::Css)?;
                 continue;
+            }
+            if has_encoded_brace(value) {
+                return Err(CustomCodeError::Html("can't use HTML character references for '{' or '}'".into()));
             }
             for tok in tokens_in(value) {
                 if !token_attr_ok(aname) {
@@ -884,13 +1029,19 @@ pub fn check_custom_html(
             }
         }
         if tag == "style" {
-            let close = (i..chars.len()).find(|&j| lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e']));
+            let close = (i..chars.len()).find(|&j| {
+                lower[j..].starts_with(&['<', '/', 's', 't', 'y', 'l', 'e'])
+                    && chars.get(j + 7).is_none_or(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ' | '/' | '>'))
+            });
             let end = close.unwrap_or(chars.len());
             let css: String = chars[i..end].iter().collect();
             // A `<` in a style's text: inside <svg> the browser reads it as a tag (a picture or a
             // frame), which this checker took for CSS text. CSS needs none.
             if css.contains('<') {
                 return Err(CustomCodeError::Html("can't put a < inside <style>".into()));
+            }
+            if contains_html_char_ref(&css) {
+                return Err(CustomCodeError::Html("can't use HTML character references inside <style>".into()));
             }
             check_css(&format!("{css_prefix} <style>"), &css).map_err(CustomCodeError::Css)?;
             i = end;
@@ -972,7 +1123,7 @@ impl CustomCode {
     ) -> Result<HashSet<String>, CustomCodeError> {
         check_custom_html_size(&self.html)?;
         check_css(css_path, &self.css).map_err(CustomCodeError::Css)?;
-        let custom_keys = validate_custom_fields(&self.fields, &self.field_values)?;
+        let custom_keys = validate_custom_fields(&self.fields, &self.field_values, extra_builtin_vars)?;
         check_custom_html(&self.html, &custom_keys, extra_builtin_vars, html_css_prefix, subject)?;
         Ok(custom_keys)
     }
@@ -1562,5 +1713,144 @@ mod tests {
             .unwrap_err()
             .starts_with("config.custom.html")
         );
+    }
+
+    #[test]
+    fn regression_css_newline_preprocessing_and_desync() {
+        for sneaky in [
+            "div{background:u\\72\r\nl(https://t.test/p.gif)}",
+            "div{background:u\\72\rl(https://t.test/p.gif)}",
+            "div{background:u\\72\x0cl(https://t.test/p.gif)}",
+            ".x{content:\"a\\\r\n/*\"} .y{background:url(https://t.test/p.gif)} /* */",
+            ".x{content:\"a\r\"/*\"} .y{background:url(https://t.test/p.gif)} /* */",
+            ".x{content:\"a\x0c\"/*\"} .y{background:url(https://t.test/p.gif)} /* */",
+        ] {
+            assert!(check_css("css", sneaky).is_err(), "expected css rejection for {sneaky:?}");
+        }
+    }
+
+    #[test]
+    fn regression_html_comments_reject_abrupt_and_bang_closers() {
+        for bad in [
+            "<!--><script>alert(1)</script><!-- -->",
+            "<!---><script>alert(1)</script><!-- -->",
+            "<!-- ok --!><script>alert(1)</script><!-- -->",
+            "<!-->",
+            "<!--->",
+            "<!-- note --!>",
+        ] {
+            let err = validate_widget_custom(&json!({ "enabled": true, "html": bad }), &[]).unwrap_err();
+            assert!(err.starts_with("config.custom.html:"), "{bad} -> {err}");
+        }
+        for ok in ["<!----><div>{name}</div>", "<!-- ---><div>{name}</div>"] {
+            validate_widget_custom(&json!({ "enabled": true, "html": ok }), &[])
+                .unwrap_or_else(|e| panic!("expected ok for {ok:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn regression_style_close_requires_html5_boundary_char() {
+        for bad in [
+            "<style></stylex>.a{background:url(https://evil.example/a.png)}</style>",
+            "<style>/*</stylefoo*/</style><script>alert(1)</script>",
+            "<style>.a{color:#fff}</style",
+        ] {
+            let err = validate_widget_custom(&json!({ "enabled": true, "html": bad }), &[]).unwrap_err();
+            assert!(err.starts_with("config.custom."), "{bad} -> {err}");
+        }
+        for ok in [
+            "<style>.a{color:#fff}</style >",
+            "<style>.a{color:#fff}</style\n>",
+            "<style>.a{color:#fff}</style\t>",
+            "<style>.a{color:#fff}</style\x0c>",
+            "<style>.a{color:#fff}</style\r>",
+            "<style>.a{color:#fff}</style/>",
+        ] {
+            validate_widget_custom(&json!({ "enabled": true, "html": ok }), &[])
+                .unwrap_or_else(|e| panic!("expected ok for {ok:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn regression_char_refs_srcset_and_encoded_braces() {
+        for bad in [
+            "<div style=\"background:&#x75;rl(https://evil.example/a.png)\">x</div>",
+            "<div style=\"background:&NewLine;url(https://evil.example/a.png)\">x</div>",
+            "<style>.a{background:&#x75;rl(https://evil.example/a.png)}</style>",
+            "<svg><style>.a{background:&#x75;rl(https://evil.example/a.png)}</style></svg>",
+            "<svg><style>.a{background:&NewLine;url(https://evil.example/a.png)}</style></svg>",
+            "<a href=\"#&#10;\">x</a>",
+            "<a href=\"#&colon;\">x</a>",
+            "<img src=\"https://cdn.discordapp.com/a&#10;b.png\">",
+            "<img src=\"https://cdn.discordapp.com/a&NewLine;b.png\">",
+            "<img src=\"https://cdn.discordapp.com/a.png?ex=1&#10;hm=2\">",
+            "<img src=\"https://cdn.discordapp.com/a.png?ex=1&NewLine;hm=2\">",
+            "<img srcset=\"https://cdn.discordapp.com/a.png\">",
+            "<img srcset=\"https://cdn.discordapp.com/a.png,https://evil.example/b.png\">",
+            "<p>&#123;bogus&#125;</p>",
+            "<p>&#0123;bogus&#0125;</p>",
+            "<p>&#x7b;bogus&#x7d;</p>",
+            "<p>&lbrace;bogus&rbrace;</p>",
+            "<p>&lcub;bogus&rcub;</p>",
+            "<div title=\"&#123;bogus&#125;\">x</div>",
+            "<div class=\"&#123;name&#125;\">x</div>",
+            "<div data-x=\"&lbrace;bogus&rbrace;\">x</div>",
+        ] {
+            let err = validate_widget_custom(&json!({ "enabled": true, "html": bad }), &[]).unwrap_err();
+            assert!(err.starts_with("config.custom."), "{bad} -> {err}");
+        }
+    }
+
+    #[test]
+    fn regression_tokens_in_does_not_skip_and_is_linear() {
+        let err = validate_widget_custom(&json!({ "enabled": true, "html": "<p>{ {bogus}</p>" }), &[]).unwrap_err();
+        assert_eq!(err, "config.custom.html: unknown token '{bogus}'.");
+        for bad in [
+            "<p>{foo {bogus}</p>",
+            "<p>{ {name} {bogus}</p>",
+            "<div title=\"{ {bogus}\">x</div>",
+            "<div class=\"{ {name}\">x</div>",
+        ] {
+            assert!(
+                validate_widget_custom(&json!({ "enabled": true, "html": bad }), &[]).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        let t = std::time::Instant::now();
+        let _ = validate_widget_custom(&json!({ "enabled": true, "html": "{a|".repeat(6_000) }), &[]);
+        let _ = validate_widget_custom(&json!({ "enabled": true, "html": "{a ".repeat(6_000) }), &[]);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn regression_custom_fields_reject_widget_live_token_collisions() {
+        let err = validate_widget_custom(
+            &json!({
+                "fields": [{ "key": "title", "label": "Title", "type": "text", "default": "hi" }]
+            }),
+            &["title", "current"],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("config.custom.fields:"), "{err}");
+    }
+
+    #[test]
+    fn regression_brand_layer_rejects_custom_code() {
+        let brand_err = validate(&json!({
+            "type": "brand",
+            "variant": "mark",
+            "custom": { "enabled": true, "html": "<p>{name}</p>" }
+        }))
+        .unwrap_err();
+        assert_eq!(brand_err, "config.custom: the Ferrocast mark layer doesn't take custom code.");
+
+        let brand_disabled_err = validate(&json!({
+            "type": "brand",
+            "custom": {}
+        }))
+        .unwrap_err();
+        assert_eq!(brand_disabled_err, "config.custom: the Ferrocast mark layer doesn't take custom code.");
+
+        validate(&json!({ "type": "brand", "variant": "mark", "custom": null })).unwrap();
     }
 }

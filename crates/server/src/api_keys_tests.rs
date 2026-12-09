@@ -793,6 +793,8 @@ async fn an_alerts_key_cannot_add_or_change_widget_custom_code() {
         .await
         .unwrap();
     assert_eq!(pc_scene.status(), StatusCode::CREATED);
+    let pc_scene_json: Value = pc_scene.json().await.unwrap();
+    assert_eq!(pc_scene_json["schema"], 5);
 
     let mut pc_ov = ok_edit;
     pc_ov["widgets"][0]["config"]["custom"]["html"] = json!("<div>PC Updated</div>");

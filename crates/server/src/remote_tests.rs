@@ -558,6 +558,7 @@ async fn a_phone_cannot_add_or_change_widget_custom_code() {
     let saved_scene = engine.create_design(scene_design).await.unwrap();
     let saved_theme = engine.create_design(theme_design).await.unwrap();
     let saved_widget = engine.create_design(widget_design).await.unwrap();
+    assert_eq!((saved_scene.schema, saved_theme.schema, saved_widget.schema), (5, 5, 5));
 
     let mut scene_ok = json!(saved_scene);
     scene_ok["name"] = json!("Scene Renamed");
