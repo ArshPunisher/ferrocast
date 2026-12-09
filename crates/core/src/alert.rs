@@ -18,7 +18,8 @@ pub use crate::layer::{
 };
 use crate::layer::{
     CustomCodeError, cap_custom_vars, check_css, check_custom_html as check_custom_html_shared, check_custom_html_size,
-    is_allowed_custom_token, resolve_custom_fields, validate_custom_fields as validate_custom_fields_shared,
+    is_allowed_custom_token, render_safe_css, resolve_custom_fields,
+    validate_custom_fields as validate_custom_fields_shared,
 };
 use crate::template::{Template, TemplateError, Vars, event_vars, with_plurals};
 
@@ -542,9 +543,10 @@ pub fn render(alert_id: &str, rule: &AlertRule, v: &Variation, event: &Event) ->
         Template::parse(&with_plurals(src)).map(|t| t.render(&template_vars)).unwrap_or_else(|_| src.to_string())
     };
     let body = fill(&v.body);
+    let css = render_safe_css(&v.css);
     let custom = v.custom_enabled.then(|| CustomAlertRender {
         html: v.html.clone(),
-        css: v.css.clone(),
+        css: css.clone(),
         fields: resolved_fields,
         vars: cap_custom_vars(base_vars),
     });
@@ -564,7 +566,7 @@ pub fn render(alert_id: &str, rule: &AlertRule, v: &Variation, event: &Event) ->
         volume: v.volume.min(100),
         duration_ms: v.duration_ms.clamp(MIN_DURATION_MS, MAX_DURATION_MS),
         layout: v.layout.clone(),
-        css: v.css.clone(),
+        css,
         test: event.origin == crate::event::Origin::Test,
         anim: Some(v.anim.clone()),
         custom,
@@ -1164,6 +1166,33 @@ mod tests {
         css_rule.variations[0].custom_enabled = true;
         css_rule.variations[0].css = "div{background:u\\72\r\nl(https://t.test/p.gif)}".into();
         assert!(matches!(css_rule.validate(), Err(RuleError::CustomCss(_))));
+
+        // Round-2 CSS bypass payloads are rejected in alert rule CSS, <style>, and style="".
+        for bad in [
+            "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "/* comment */ .card { color: #fff; }",
+            ".card { content: \"\\2022\"; }",
+        ] {
+            let mut r_css = sub_rule();
+            r_css.variations[0].css = bad.into();
+            assert!(matches!(r_css.validate(), Err(RuleError::CustomCss(_))), "{bad}");
+            assert!(custom_rule(&format!("<style>{bad}</style>")).validate().is_err(), "<style>{bad}");
+        }
+        assert!(
+            custom_rule("<div style=\"x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)\"></div>")
+                .validate()
+                .is_err()
+        );
+
+        // Saved alert variation with disallowed CSS still renders without crashing and drops the CSS.
+        let mut legacy_rule = sub_rule();
+        legacy_rule.variations[0].custom_enabled = true;
+        legacy_rule.variations[0].html = "<p>{name}</p>".into();
+        legacy_rule.variations[0].css = "/* old */ .card { color: red; }".into();
+        let rendered = render("a-legacy", &legacy_rule, &legacy_rule.variations[0], &sub_with_months(3));
+        assert_eq!(rendered.css, "");
+        assert_eq!(rendered.custom.unwrap().css, "");
     }
 
     #[test]

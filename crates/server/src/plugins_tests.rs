@@ -230,9 +230,9 @@ async fn the_catalog_is_closed_without_its_key() {
     assert!(s.get("/plugins").await.json::<Value>().await.unwrap().as_array().is_some_and(|a| a.is_empty()));
 }
 
-/// Custom alert sandbox CSS normalization strips comments quote- and url()-aware, matching `normalize_css`.
+/// Custom alert sandbox CSS rejects comments, backslashes, and unsafe rules/fetches and drops bad blocks at render time.
 #[test]
-fn alert_sandbox_bootstrap_css_stripping_is_quote_and_url_aware() {
+fn alert_sandbox_bootstrap_css_checks_and_drops_disallowed_blocks() {
     if std::process::Command::new("node").arg("--version").output().is_err() {
         return;
     }
@@ -240,14 +240,21 @@ fn alert_sandbox_bootstrap_css_stripping_is_quote_and_url_aware() {
     let probe = r#"
 const fs = require('node:fs');
 const src = fs.readFileSync(0, 'utf8');
-const start = src.indexOf('/** Lowercase CSS');
-const end = src.indexOf('function urlOk');
+const start = src.indexOf('/** Rejects custom CSS');
+const end = src.indexOf('function fillTokens');
 if (start === -1 || end === -1) throw new Error('missing CSS sanitizer block');
 const MAX_CSS = 80000;
-const fnBody = src.slice(start, end) + '\nreturn { normCss, cssOk };';
-const { normCss, cssOk } = new Function('MAX_CSS', fnBody)(MAX_CSS);
+const BANNED_TAGS = { script: 1 };
+const BANNED_ATTRS = { srcdoc: 1 };
+const URL_ATTRS = { href: 1, src: 1 };
+const HOSTS = ['cdn.discordapp.com'];
+const fnBody = src.slice(start, end) + '\nreturn { cssOk, sanitize };';
+const { cssOk, sanitize } = new Function(
+  'MAX_CSS', 'BANNED_TAGS', 'BANNED_ATTRS', 'URL_ATTRS', 'HOSTS', fnBody
+)(MAX_CSS, BANNED_TAGS, BANNED_ATTRS, URL_ATTRS, HOSTS);
 
 const badCases = [
+  // Round-1 payloads
   "body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}",
   'body{content:"/*";background:url("https://evil.test/ping.png");content:"*/"}',
   'body{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}',
@@ -258,23 +265,71 @@ const badCases = [
   'body{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
   'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
   'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+  // Round-2 payloads
+  'body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  '<!--url(data:image/png;base64,AAA/*){}body{background:url(https://evil.test/ping.png)}a{x:*/}',
+  'body{x:\u00a0url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  'body{x:\u00a9url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  'body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\a\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\x0c/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  // Direct comment/backslash rejections (even without dangerous URLs)
+  'a{/* hi */color:red}',
+  '.x{content:"/* not a comment */"}',
+  '.x{content:"\\2022"}',
+  'a{background:url("data:image/png;base64,AAA" /* comment */)}',
+  'body{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}',
+  // Case-insensitive raw blocklist checks
+  '@IMPORT "x.css";',
+  'div{background:URL(https://evil.test/ping.png)}',
+  'div{background:ImAgE-sEt("https://evil.test/a.png" 1x)}',
+  'div{src:SrC("https://evil.test/a.woff2")}',
+  'div{width:ExPrEsSiOn(alert(1))}',
+  'div{background:url(JaVaScRiPt:alert(1))}',
+  'div{-MoZ-bInDiNg:url(data:image/png;base64,AAA)}',
+  'div{BeHaViOr:url(data:image/png;base64,AAA)}',
 ];
 for (const c of badCases) {
   if (cssOk(c)) throw new Error('expected cssOk to reject: ' + c);
 }
-if (!cssOk('a{background:url("data:image/png;base64,AAA" /* comment */)}')) {
-  throw new Error('expected valid quoted data:image url + comment to pass');
+if (!cssOk('.card { color: #eef0f4; content: "•"; }')) {
+  throw new Error('expected plain CSS with real bullet char to pass');
 }
-if (!cssOk('body{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}')) {
-  throw new Error('expected valid double-backslash + real comment to pass');
+if (!cssOk('a{background:url("data:image/png;base64,AAA")}')) {
+  throw new Error('expected valid quoted data:image url to pass');
 }
-if (normCss('a{/* hi */color:red}') !== 'a{color:red}') throw new Error('real comment mismatch');
-if (normCss('.x{content:"/* not a comment */"}') !== '.x{content:"/* not a comment */"}') {
-  throw new Error('quoted comment mismatch');
+if (!src.includes("styleEl.textContent = cssOk(p.css) ? p.css : ''")) {
+  throw new Error('render must drop disallowed top-level CSS block');
 }
-if (normCss('.x{content:"a\\"/*"}') !== '.x{content:"a"/*"}') {
-  throw new Error('escaped quote mismatch');
+
+// Verify sanitize drops disallowed <style> elements and style attributes while preserving safe ones.
+function makeEl(name, attrs, text, children) {
+  const el = {
+    nodeType: 1,
+    localName: name,
+    textContent: text || '',
+    attributes: attrs.map(([k, v]) => ({ name: k, value: v })),
+    childNodes: children || [],
+    removeChild(c) { this.childNodes = this.childNodes.filter(x => x !== c); },
+    removeAttribute(k) { this.attributes = this.attributes.filter(a => a.name !== k); },
+  };
+  return el;
 }
+const badStyleEl = makeEl('style', [], '/* bad */ .a{color:red}', []);
+const goodStyleEl = makeEl('style', [], '.a{color:#fff}', []);
+const badStyleAttrDiv = makeEl('div', [['style', 'x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)'], ['class', 'ok']], '', []);
+const badHexStyleAttrDiv = makeEl('div', [['style', 'content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"']], '', []);
+const goodStyleAttrDiv = makeEl('div', [['style', 'color:#33d4ff']], '', []);
+const root = makeEl('body', [], '', [badStyleEl, goodStyleEl, badStyleAttrDiv, badHexStyleAttrDiv, goodStyleAttrDiv]);
+sanitize(root);
+if (root.childNodes.includes(badStyleEl)) throw new Error('expected bad <style> to be dropped');
+if (!root.childNodes.includes(goodStyleEl)) throw new Error('expected good <style> to stay');
+if (badStyleAttrDiv.attributes.some(a => a.name === 'style')) throw new Error('expected bad CDO style attr to be dropped');
+if (!badStyleAttrDiv.attributes.some(a => a.name === 'class')) throw new Error('expected safe class attr to stay');
+if (badHexStyleAttrDiv.attributes.some(a => a.name === 'style')) throw new Error('expected bad hex-nl style attr to be dropped');
+if (!goodStyleAttrDiv.attributes.some(a => a.name === 'style')) throw new Error('expected safe style attr to stay');
 "#;
     let mut child = std::process::Command::new("node")
         .args(["-e", probe])

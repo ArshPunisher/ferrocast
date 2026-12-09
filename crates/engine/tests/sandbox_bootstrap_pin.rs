@@ -9,7 +9,7 @@
 use sha2::{Digest, Sha256};
 
 /// Keep identical to `BOOTSTRAP_SHA256` in `apps/overlays/test/alert-sandbox-bootstrap.test.ts`.
-const BOOTSTRAP_SHA256: &str = "75c3a088880c1813c18d98ce65ee4c751da18eaf3b1d00bc57ef2a0296fd46df";
+const BOOTSTRAP_SHA256: &str = "c54bb1920ac8965a455b58c9743320ccd6d05939fcad6203c21123cc4a3e5d19";
 
 #[test]
 fn the_sandbox_bootstrap_matches_the_pinned_hash() {

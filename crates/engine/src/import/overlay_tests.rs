@@ -749,13 +749,18 @@ fn a_browser_sources_css_cannot_load_anything() {
         vec![
             json!({ "name": "Bad", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "@import url(http://evil.test/x.css); body{}" } }),
             json!({ "name": "Bad2", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body{background:url(http://evil.test/p.png)}" } }),
-            json!({ "name": "Fine", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body { margin: 0; }" } }),
+            json!({ "name": "BadComment", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "/* comment */ body { margin: 0; }" } }),
+            json!({ "name": "BadBackslash", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body { content: \"\\2022\"; }" } }),
+            json!({ "name": "BadCdo", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}" } }),
+            json!({ "name": "BadHexNl", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}" } }),
+            json!({ "name": "Fine", "id": "browser_source", "settings": { "url": "https://example.com/", "css": "body { margin: 0; content: \"•\"; }" } }),
         ],
         vec![],
     );
-    assert_eq!(setting(&p, "Bad", "css"), Some(&json!("")));
-    assert_eq!(setting(&p, "Bad2", "css"), Some(&json!("")));
-    assert_eq!(setting(&p, "Fine", "css"), Some(&json!("body { margin: 0; }")));
+    for bad in ["Bad", "Bad2", "BadComment", "BadBackslash", "BadCdo", "BadHexNl"] {
+        assert_eq!(setting(&p, bad, "css"), Some(&json!("")), "{bad}");
+    }
+    assert_eq!(setting(&p, "Fine", "css"), Some(&json!("body { margin: 0; content: \"•\"; }")));
 }
 
 #[test]

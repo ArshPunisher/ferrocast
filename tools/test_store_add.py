@@ -923,7 +923,7 @@ class StoreAddValidationRefusalsTest(unittest.TestCase):
                 "css_escape",
                 "<div>{name}</div>",
                 r"div{background:u\72l(https://evil.test/p.gif)}",
-                "url() can only use data:image/",
+                "Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.",
             ),
             ("unknown_token", "<div>{secret_token}</div>", "", "unknown template token '{secret_token}'"),
         ]:
@@ -2740,11 +2740,15 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             "<div title=\u000b\"><script>alert(1)</script><span a=\">",
             "<div title=\u00a0x onclick=alert(1)></div>",
             "<script\x0c>alert(1)</script>",
+            "<style></stylex>.a{background:url(https://evil.example/a.png)}</style>",
+            '<div style="x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)"></div>',
+            '<style>body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}</style>',
         ):
             with self.assertRaises(store_add.ValidationError, msg=repr(bad_html)):
                 store_add.check_custom_html("Default", bad_html, set())
 
         for bad_css in (
+            # Round-1 payloads
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
             "a{content:'x\r';/*';background:url(https://evil.test/ping.png);content:'*/'}",
@@ -2753,12 +2757,48 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             r"a{x:\/*;background:url(https://evil.test/ping.png);y:*/}",
             r'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
             r'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+            'a{background:url("data:image/png;base64,AAA" /* comment */)}',
+            r'a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
+            # Round-2 payloads
+            "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            "<!--url(data:image/png;base64,AAA/*){}body{background:url(https://evil.test/ping.png)}a{x:*/}",
+            "body{x:\u00a0url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            "body{x:\u00a9url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            'body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+            'body{content:"\\a\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+            'body{content:"\\61\r/*";background:url(https://evil.test/ping.png);content:"*/"}',
+            'body{content:"\\61\r\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+            'body{content:"\\61\x0c/*";background:url(https://evil.test/ping.png);content:"*/"}',
+            # Direct comment/backslash refusals
+            "a{/* hi */color:red}",
+            r'a{content:"\2022"}',
+            # Case-insensitive raw blocklist checks
+            "@IMPORT 'x.css';",
+            "div{background:URL(https://evil.test/p.png)}",
+            "div{background:ImAgE-sEt('https://evil.test/a.png' 1x)}",
+            "div{src:SrC('https://evil.test/a.woff2')}",
+            "div{width:ExPrEsSiOn(alert(1))}",
+            "div{background:url(JaVaScRiPt:alert(1))}",
+            "div{-MoZ-bInDiNg:url(data:image/png;base64,AAA)}",
+            "div{BeHaViOr:url(data:image/png;base64,AAA)}",
         ):
             with self.assertRaises(store_add.ValidationError, msg=bad_css):
                 store_add.check_css("style", bad_css)
 
-        store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA" /* comment */)}')
-        store_add.check_css("style", r'a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}')
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.check_css("style", "a{/* comment */color:red}")
+        self.assertIn("Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.", str(ctx.exception))
+
+        store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA");content:"•"}')
+        # Built-in design with plain CSS passes validate_design_object.
+        plain_zip = _make_ferrodesign_bytes(
+            design_id="builtin.plain-css",
+            built_in=True,
+            css=".card { color: #eef0f4; content: '•'; }",
+        )
+        with zipfile.ZipFile(io.BytesIO(plain_zip), "r") as zf:
+            plain_builtin = json.loads(zf.read("designs/1.json").decode("utf-8"))
+        store_add.validate_design_object(plain_builtin, allow_builtin=True)
 
     def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)

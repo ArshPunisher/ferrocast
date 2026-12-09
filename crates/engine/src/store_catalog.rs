@@ -3570,6 +3570,47 @@ mod tests {
         .to_string();
         let blocked = check_alert_bundle(evil_alert.as_bytes());
         assert!(matches!(blocked, Err(EngineError::Refused { code: "store_unsafe_package", .. })), "{blocked:?}");
+
+        for bad_css in [
+            "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "/* comment */ .card { color: #fff; }",
+            ".card { content: \"\\2022\"; }",
+        ] {
+            let bad_css_alert = serde_json::json!({
+                "schema": 1,
+                "id": "evil.css",
+                "name": "Evil CSS Alert",
+                "events": ["follow"],
+                "variations": [{
+                    "id": "v1",
+                    "name": "v1",
+                    "condition": null,
+                    "priority": 0,
+                    "weight": 1,
+                    "title": "{name}",
+                    "body": "{message}",
+                    "image": null,
+                    "sound": null,
+                    "volume": 70,
+                    "duration_ms": 5000,
+                    "tts": false,
+                    "layout": "stack",
+                    "css": bad_css,
+                    "anim": { "in": "fade", "out": "fade", "text": "none", "in_ms": 300, "out_ms": 300, "text_delay_ms": 100 },
+                    "custom_enabled": true,
+                    "html": "<div class=\"card\">{name}</div>",
+                    "fields": [],
+                    "field_values": {}
+                }]
+            })
+            .to_string();
+            let blocked_css = check_alert_bundle(bad_css_alert.as_bytes());
+            assert!(
+                matches!(blocked_css, Err(EngineError::Refused { code: "store_unsafe_package", .. })),
+                "expected refusal for {bad_css}: {blocked_css:?}"
+            );
+        }
     }
 
     #[tokio::test]
