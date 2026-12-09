@@ -97,7 +97,6 @@
     )
   }
 
-  /** Rejects custom CSS containing comments, backslashes, or unsafe rules/fetches. */
   function cssOk(css) {
     if (typeof css !== 'string' || css.length > MAX_CSS) return false
     if (css.indexOf('/*') !== -1 || css.indexOf('\\') !== -1) return false
@@ -114,10 +113,8 @@
     for (var i = 0; i < bad.length; i++) if (l.indexOf(bad[i]) !== -1) return false
     var at = l.indexOf('url(')
     while (at !== -1) {
-      var inner = l
-        .slice(at + 4)
-        .replace(/^[ \t\n\r\f]+/, '')
-        .replace(/^["']+/, '')
+      var afterOpen = l.slice(at + 4)
+      var inner = afterOpen.replace(/^[ \t\n\r\f]+/, '').replace(/^["']+/, '')
       if (inner.indexOf('data:image/') !== 0) return false
       at = l.indexOf('url(', at + 4)
     }
@@ -154,7 +151,8 @@
         continue
       }
       if (name === 'style') {
-        if (!cssOk(c.textContent || '')) {
+        var rawCss = c.textContent || ''
+        if (rawCss.indexOf('<') !== -1 || !cssOk(rawCss)) {
           node.removeChild(c)
           continue
         }
