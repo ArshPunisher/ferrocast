@@ -7,22 +7,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ferrocast_core::alert::{ALERT_KINDS, Variation, default_rules, validate_variation};
-use ferrocast_core::design::{
-    DEFAULT_ALERT, Design, DesignKind, EventKey, MAX_ABILITIES, MAX_SCHEMA, MotionTag, StyleTag, supported_ability,
-    valid_ability_slug,
+pub use ferrocast_core::design::{
+    DEFAULT_ALERT, Design, DesignKind, EventKey, MAX_ABILITIES, MAX_CATALOG_BYTES, MAX_CREATORS, MAX_ITEMS, MAX_SCHEMA,
+    MAX_SIG_BYTES, MotionTag, STORE_CATALOG_BACKUP_KEY, STORE_CATALOG_FILE, STORE_CATALOG_KEY, STORE_CATALOG_KEYS,
+    STORE_CATALOG_URL, StyleTag, baked_catalog_keys, supported_ability, valid_ability_slug,
 };
 use ferrocast_core::layer::is_color;
 use ferrocast_store::repo::store_catalog::{
     DisplacedDefault, PluginSnapshot, RuleChange, StoreInstallRecord, StoreUndoEntry, StoreUndoSnapshot,
     StoreUndoSummary,
 };
-use ferrocast_store::{designfile, repo};
+use ferrocast_store::{Store, designfile, durable, repo};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
@@ -33,21 +34,16 @@ use crate::plugin_catalog::{
 use crate::plugins::{ACTIONS as PLUGIN_ACTIONS, MAX_ZIP as MAX_PLUGIN_ZIP, read_zip as read_plugin_zip};
 use crate::{Engine, EngineError, now};
 
-/// Default signed Community Store catalog endpoint (companion `.sig` lives beside it).
-pub const STORE_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/ArshPunisher/ferrocast-store/main/store-catalog.json";
-
-/// The file name the Store catalog is signed under (the signature's trusted comment says it): a
-/// plugin catalog signature made with the same key can't pass as a Store catalog.
-pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
-
 /// The catalog's highest accepted signing time and `generated_at` (settings key): an older
 /// catalog than this is a replay and is refused.
 const FLOOR_KEY: &str = "store_catalog_floor";
 /// Revoked catalog public key SHA-256 digests (`settings` key), populated only from signed catalogs.
 const REVOKED_KEYS_SETTING: &str = "store_revoked_keys";
+const DISK_CACHE_DIR: &str = "cache";
+const DISK_CACHE_FILE: &str = "store-catalog.signed";
+const MAX_DISK_CACHE_BYTES: usize = MAX_CATALOG_BYTES + MAX_SIG_BYTES + 1024;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CatalogFloor {
     signed_at: i64,
     generated_at: i64,
@@ -69,24 +65,12 @@ pub fn verify_store(list: &[u8], sig: &str, key: &str) -> Result<crate::plugin_c
     Ok(crate::plugin_catalog::SignedFor { timestamp: s.timestamp, file: s.file })
 }
 
-/// Public key baked into the app for Community Store catalog verification. Distinct from any test
-/// fixture public key or app updater key. Empty closes the catalog cleanly (`503 catalog_not_open`).
-pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
-/// Cold-storage backup public key (empty until generated offline and baked in before release).
-pub const STORE_CATALOG_BACKUP_KEY: &str = "";
-/// All baked Store catalog public keys (non-empty entries are tried).
-pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
-
 #[cfg_attr(feature = "test-catalog", allow(dead_code))]
 pub(crate) fn baked_keys() -> Vec<String> {
-    STORE_CATALOG_KEYS.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+    baked_catalog_keys()
 }
 
 /// Hard security bounds on catalog and package reads.
-pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_SIG_BYTES: usize = 4 * 1024;
-pub const MAX_CREATORS: usize = 500;
-pub const MAX_ITEMS: usize = 1_000;
 pub const MAX_DESIGN_PACKAGE_BYTES: usize = designfile::MAX_FILE as usize;
 pub const MAX_ALERT_PACKAGE_BYTES: usize = 512 * 1024;
 pub const MAX_PLUGIN_PACKAGE_BYTES: usize = MAX_PLUGIN_ZIP as usize;
@@ -104,6 +88,9 @@ static STORE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Accepting a catalog (floor check, floor update, cache) takes turns too.
 static STORE_PUBLISH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serializes read/remove vs atomic write on `cache/store-catalog.signed`.
+static DISK_CACHE_IO: Mutex<()> = Mutex::new(());
 
 struct SignedAt {
     timestamp: i64,
@@ -146,9 +133,166 @@ struct CachedCatalog {
     /// The source (URL and keys) this catalog was fetched and verified from. It is served only to a
     /// caller that asks for that same source.
     from: SourceId,
-    at: Instant,
+    /// `Some(t)` for a fresh cloud fetch until `CACHE_TTL`; `None` once expired or hydrated from
+    /// disk cache so the next `fresh=false` call still tries the network first.
+    at: Option<Instant>,
     fetched_at: i64,
+    signed_at: i64,
+    signed_key_hash: String,
     catalog: VerifiedCatalog,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskCacheHeader {
+    v: u32,
+    source_url: String,
+    fetched_at: i64,
+    sig: String,
+    len: usize,
+}
+
+fn disk_cache_path(store: &Store) -> PathBuf {
+    store.dir().join(DISK_CACHE_DIR).join(DISK_CACHE_FILE)
+}
+
+fn write_disk_cache_sync(
+    path: &Path,
+    source_url: &str,
+    fetched_at: i64,
+    sig: &str,
+    list: &[u8],
+) -> std::io::Result<()> {
+    let header = DiskCacheHeader {
+        v: 1,
+        source_url: source_url.to_string(),
+        fetched_at,
+        sig: sig.trim().to_string(),
+        len: list.len(),
+    };
+    let mut header_bytes = serde_json::to_vec(&header).map_err(std::io::Error::other)?;
+    header_bytes.reserve(1 + list.len());
+    header_bytes.push(b'\n');
+    header_bytes.extend_from_slice(list);
+    let _io = DISK_CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    durable::write_atomic_raw(path, &header_bytes)
+}
+
+fn read_and_verify_disk_cache_sync(
+    path: &Path,
+    src: &Source,
+    preview_only: bool,
+    floor: CatalogFloor,
+    revoked: &[String],
+) -> Option<(VerifiedCatalog, i64, String, i64)> {
+    if preview_only {
+        return None;
+    }
+    let _io = DISK_CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let file = match durable::retry_on_sharing(|| std::fs::File::open(path)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "couldn't open Store catalog disk cache");
+            return None;
+        }
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file.take((MAX_DISK_CACHE_BYTES + 1) as u64).read_to_end(&mut buf) {
+        tracing::warn!(error = %e, path = %path.display(), "couldn't read Store catalog disk cache");
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    if buf.len() > MAX_DISK_CACHE_BYTES {
+        tracing::warn!(path = %path.display(), "Store catalog disk cache exceeds size bound; removing");
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
+        tracing::warn!(path = %path.display(), "Store catalog disk cache is missing header; removing");
+        let _ = durable::remove_patiently(path);
+        return None;
+    };
+    let hdr: DiskCacheHeader = match serde_json::from_slice(&buf[..nl]) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "Store catalog disk cache header invalid; removing");
+            let _ = durable::remove_patiently(path);
+            return None;
+        }
+    };
+    let body = &buf[nl + 1..];
+    if hdr.v != 1
+        || hdr.source_url != src.url
+        || hdr.sig.trim().is_empty()
+        || hdr.sig.len() > MAX_SIG_BYTES
+        || hdr.len > MAX_CATALOG_BYTES
+        || body.len() != hdr.len
+    {
+        tracing::warn!(path = %path.display(), "Store catalog disk cache metadata mismatch; removing");
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    let keys = active_keys(src, revoked);
+    if keys.is_empty() {
+        tracing::warn!(path = %path.display(), "no active keys to verify Store catalog disk cache; removing");
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    let signed = match verify_store_any(body, &hdr.sig, &keys) {
+        Ok(s) => s,
+        Err(why) => {
+            tracing::warn!(%why, path = %path.display(), "Store catalog disk cache failed signature check; removing");
+            let _ = durable::remove_patiently(path);
+            return None;
+        }
+    };
+    let signer_hash = key_hash(&signed.key);
+    if signed.timestamp < floor.signed_at {
+        tracing::warn!(
+            signed = signed.timestamp,
+            floor = floor.signed_at,
+            "Store catalog disk cache below signed floor; removing"
+        );
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    let verified = match parse_and_validate_catalog(body, src) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "Store catalog disk cache failed validation; removing");
+            let _ = durable::remove_patiently(path);
+            return None;
+        }
+    };
+    if verified.generated_at < floor.generated_at {
+        tracing::warn!(
+            generated = verified.generated_at,
+            floor = floor.generated_at,
+            "Store catalog disk cache below generated floor; removing"
+        );
+        let _ = durable::remove_patiently(path);
+        return None;
+    }
+    if !verified.revoked_key_hashes.is_empty() {
+        if verified.revoked_key_hashes.iter().any(|h| h.eq_ignore_ascii_case(&signer_hash)) {
+            tracing::warn!(path = %path.display(), "Store catalog disk cache attempted self-revocation; removing");
+            let _ = durable::remove_patiently(path);
+            return None;
+        }
+        let mut combined = revoked.to_vec();
+        for h in &verified.revoked_key_hashes {
+            let lower = h.to_ascii_lowercase();
+            if !combined.contains(&lower) {
+                combined.push(lower);
+            }
+        }
+        if active_keys(src, &combined).is_empty() {
+            tracing::warn!(path = %path.display(), "Store catalog disk cache revokes all keys; removing");
+            let _ = durable::remove_patiently(path);
+            return None;
+        }
+    }
+    Some((verified, hdr.fetched_at, signer_hash, signed.timestamp))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,8 +421,13 @@ fn refuse_if_app_too_old(item: &StoreItemRaw) -> Result<(), EngineError> {
     Err(incompatible_error(&item.title, item.min_app_version.as_deref()))
 }
 
-fn pulled_error(reason: &str) -> EngineError {
-    let detail = if reason.trim().is_empty() {
+pub(crate) fn pulled_reason_text(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() { "This item was removed from the Community Store.".to_string() } else { trimmed.to_string() }
+}
+
+pub(crate) fn pulled_error(reason: &str) -> EngineError {
+    let detail = if reason.trim().is_empty() || reason.trim() == "This item was removed from the Community Store." {
         "This item was removed from the Community Store.".to_string()
     } else {
         format!("This item was removed from the Community Store: {}", reason.trim())
@@ -510,6 +659,31 @@ pub struct StoreInstalledItem {
     pub undo_token: Option<String>,
     pub latest_version: Option<String>,
     pub update_available: bool,
+    pub pulled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreCatalogSource {
+    Cloud,
+    Cache,
+    Bundled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRefreshError {
+    pub code: String,
+    pub message: String,
+}
+
+impl StoreRefreshError {
+    fn from_engine_error(err: &EngineError) -> Self {
+        match err {
+            EngineError::Refused { code, message, .. } => Self { code: (*code).to_string(), message: message.clone() },
+            EngineError::Unavailable(message) => Self { code: "store_unreachable".into(), message: message.clone() },
+            other => Self { code: "store_unreachable".into(), message: other.to_string() },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -518,6 +692,8 @@ pub struct StoreCatalogView {
     pub generated_at: i64,
     pub fetched_at: i64,
     pub stale: bool,
+    pub source: StoreCatalogSource,
+    pub refresh_error: Option<StoreRefreshError>,
     pub creators: Vec<StoreCreator>,
     pub items: Vec<StoreItem>,
     pub installed: Vec<StoreInstalledItem>,
@@ -1242,9 +1418,15 @@ fn item_view(r: &StoreItemRaw, installed_version: Option<&str>) -> StoreItem {
 fn installed_view(
     rec: &StoreInstallRecord,
     raw_items: Option<&[StoreItemRaw]>,
+    pulled: &[PulledItem],
     undo: Option<&StoreUndoSummary>,
 ) -> StoreInstalledItem {
-    let catalog_item = raw_items.and_then(|items| items.iter().find(|i| i.id == rec.item_id));
+    let pulled_reason = pulled.iter().find(|p| p.id == rec.item_id).map(|p| pulled_reason_text(&p.reason));
+    let catalog_item = if pulled_reason.is_some() {
+        None
+    } else {
+        raw_items.and_then(|items| items.iter().find(|i| i.id == rec.item_id))
+    };
     let latest_version = catalog_item.map(|i| i.version.clone());
     let update_available = latest_version.as_deref().is_some_and(|v| newer(v, &rec.version));
     let undo_token = undo.filter(|u| u.item_id == rec.item_id).map(|u| u.token.clone());
@@ -1266,6 +1448,7 @@ fn installed_view(
         undo_token,
         latest_version,
         update_available,
+        pulled_reason,
     }
 }
 
@@ -1417,16 +1600,116 @@ fn plugin_identity_problem(expected: &str, manifest_id: &str) -> Option<String> 
 
 // ------------------------------------------------------------------------------- Engine API
 
+fn valid_mem_cache(
+    src: &Source,
+    revoked: &[String],
+    floor: CatalogFloor,
+    allow_expired: bool,
+) -> Option<CachedCatalog> {
+    let c = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if c.from != source_id(src) {
+        return None;
+    }
+    if !allow_expired && !c.at.is_some_and(|at| at.elapsed() < CACHE_TTL) {
+        return None;
+    }
+    if !is_debug_override(src)
+        && (revoked.iter().any(|h| h.eq_ignore_ascii_case(&c.signed_key_hash))
+            || c.signed_at < floor.signed_at
+            || c.catalog.generated_at < floor.generated_at)
+    {
+        return None;
+    }
+    Some(c)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_cache() {
+    *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 impl Engine {
-    async fn fetch_verified_catalog(&self, fresh: bool) -> Result<(VerifiedCatalog, i64, Source), EngineError> {
-        let src = current_source();
-        if !fresh
-            && let Some(c) = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone()
-            && c.from == source_id(&src)
-            && c.at.elapsed() < CACHE_TTL
-        {
-            return Ok((c.catalog, c.fetched_at, src));
+    async fn floor_and_revoked(&self, src: &Source) -> Result<(CatalogFloor, Vec<String>), EngineError> {
+        if is_debug_override(src) {
+            return Ok((CatalogFloor::default(), Vec::new()));
         }
+        self.db(|s| {
+            Ok((
+                repo::settings::get_or_default(s, FLOOR_KEY)?,
+                repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)?,
+            ))
+        })
+        .await
+    }
+
+    async fn apply_catalog_builtins(&self, verified: &VerifiedCatalog) {
+        let mut core_designs: Vec<Design> =
+            verified.items.iter().filter(|i| i.core).filter_map(|i| i.preview.design.clone()).collect();
+        if core_designs.is_empty() {
+            let mut shipped = (*self.shipped_builtin_designs()).clone();
+            shipped.retain(|d| d.id == DEFAULT_ALERT || !verified.pulled.iter().any(|p| p.id == d.id));
+            self.apply_catalog_snapshot(shipped, verified.pulled.clone()).await;
+            return;
+        }
+        if !core_designs.iter().any(|d| d.id == DEFAULT_ALERT)
+            && let Some(default_alert) = self.shipped_builtin_designs().iter().find(|d| d.id == DEFAULT_ALERT)
+        {
+            core_designs.push(default_alert.clone());
+        }
+        self.apply_catalog_snapshot(core_designs, verified.pulled.clone()).await;
+    }
+
+    async fn load_verified_disk_cache_locked(
+        &self,
+        src: &Source,
+        floor: CatalogFloor,
+        revoked: &[String],
+    ) -> Option<(VerifiedCatalog, i64, String, i64)> {
+        if is_debug_override(src) || normalized_keys(&src.keys).is_empty() {
+            return None;
+        }
+        let path = disk_cache_path(&self.store());
+        let src = src.clone();
+        let revoked = revoked.to_vec();
+        tokio::task::spawn_blocking(move || read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Loads any re-verified disk-cached Store catalog's `core` built-in designs into memory at
+    /// startup without blocking on the network. Invalid/missing cache falls back silently to the
+    /// shipped seed (`builtin.sparky-peeks`).
+    pub async fn load_cached_catalog_builtins(&self) {
+        let src = current_source();
+        if is_debug_override(&src) || normalized_keys(&src.keys).is_empty() {
+            return;
+        }
+        let _in_turn = STORE_PUBLISH.lock().await;
+        let Ok((floor, revoked)) = self.floor_and_revoked(&src).await else {
+            return;
+        };
+        if let Some((verified, _, _, _)) = self.load_verified_disk_cache_locked(&src, floor, &revoked).await {
+            self.apply_catalog_builtins(&verified).await;
+        }
+    }
+
+    /// Spawns a non-blocking background refresh from the signed cloud catalog when keys are
+    /// configured. Failures leave the cached or shipped built-ins untouched.
+    pub fn spawn_catalog_refresh(&self) {
+        let src = current_source();
+        if normalized_keys(&src.keys).is_empty() {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = engine.fetch_cloud_catalog(&src).await {
+                tracing::debug!(error = %e, "startup Store catalog refresh failed; keeping cached or bundled designs");
+            }
+        });
+    }
+
+    async fn fetch_cloud_catalog(&self, src: &Source) -> Result<(VerifiedCatalog, i64), EngineError> {
         if normalized_keys(&src.keys).is_empty() {
             return Err(refused(
                 503,
@@ -1435,12 +1718,12 @@ impl Engine {
                 "Installed designs and plugins keep working.",
             ));
         }
-        let revoked: Vec<String> = if is_debug_override(&src) {
+        let revoked: Vec<String> = if is_debug_override(src) {
             Vec::new()
         } else {
             self.db(|s| repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)).await?
         };
-        let keys = active_keys(&src, &revoked);
+        let keys = active_keys(src, &revoked);
         if keys.is_empty() {
             return Err(refused(
                 502,
@@ -1452,7 +1735,7 @@ impl Engine {
         let url = reqwest::Url::parse(&src.url).map_err(|e| EngineError::Internal(e.to_string()))?;
         let mut sig_url = url.clone();
         sig_url.set_path(&format!("{}.sig", url.path()));
-        let http = http_client(&src)?;
+        let http = http_client(src)?;
         let list = fetch_capped(&http, url, MAX_CATALOG_BYTES)
             .await
             .map_err(|e| verified_error_map(e, "store_catalog_too_large"))?;
@@ -1472,8 +1755,71 @@ impl Engine {
                 ));
             }
         };
-        let verified = parse_and_validate_catalog(&list, &src)?;
-        let (verified, fetched_at) = self.publish_catalog(&src, signed.timestamp, &signed.key, verified).await?;
+        let verified = parse_and_validate_catalog(&list, src)?;
+        self.publish_catalog_signed(src, signed.timestamp, &signed.key, verified, Some((&list, &sig))).await
+    }
+
+    async fn fetch_verified_catalog_with_fallback(
+        &self,
+        fresh: bool,
+    ) -> Result<(VerifiedCatalog, i64, StoreCatalogSource, Option<StoreRefreshError>, Source), EngineError> {
+        let src = current_source();
+        if normalized_keys(&src.keys).is_empty() {
+            return Err(refused(
+                503,
+                "catalog_not_open",
+                "The Community Store catalog isn't open yet.",
+                "Installed designs and plugins keep working.",
+            ));
+        }
+        if !fresh {
+            let _in_turn = STORE_PUBLISH.lock().await;
+            let (floor, revoked) = self.floor_and_revoked(&src).await?;
+            if let Some(c) = valid_mem_cache(&src, &revoked, floor, false) {
+                self.apply_catalog_builtins(&c.catalog).await;
+                return Ok((c.catalog, c.fetched_at, StoreCatalogSource::Cloud, None, src));
+            }
+        }
+        match self.fetch_cloud_catalog(&src).await {
+            Ok((verified, fetched_at)) => Ok((verified, fetched_at, StoreCatalogSource::Cloud, None, src)),
+            Err(cloud_err) => {
+                if fresh {
+                    return Err(cloud_err);
+                }
+                let _in_turn = STORE_PUBLISH.lock().await;
+                let (floor, revoked) = self.floor_and_revoked(&src).await?;
+                if let Some(c) = valid_mem_cache(&src, &revoked, floor, false) {
+                    self.apply_catalog_builtins(&c.catalog).await;
+                    return Ok((c.catalog, c.fetched_at, StoreCatalogSource::Cloud, None, src));
+                }
+                let refresh_err = StoreRefreshError::from_engine_error(&cloud_err);
+                if let Some(c) = valid_mem_cache(&src, &revoked, floor, true) {
+                    self.apply_catalog_builtins(&c.catalog).await;
+                    return Ok((c.catalog, c.fetched_at, StoreCatalogSource::Cache, Some(refresh_err), src));
+                }
+                if let Some((verified, fetched_at, signer_hash, signed_at)) =
+                    self.load_verified_disk_cache_locked(&src, floor, &revoked).await
+                {
+                    if source_id(&current_source()) == source_id(&src) {
+                        *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCatalog {
+                            from: source_id(&src),
+                            at: None,
+                            fetched_at,
+                            signed_at,
+                            signed_key_hash: signer_hash,
+                            catalog: verified.clone(),
+                        });
+                    }
+                    self.apply_catalog_builtins(&verified).await;
+                    return Ok((verified, fetched_at, StoreCatalogSource::Cache, Some(refresh_err), src));
+                }
+                Err(cloud_err)
+            }
+        }
+    }
+
+    async fn fetch_verified_catalog(&self, fresh: bool) -> Result<(VerifiedCatalog, i64, Source), EngineError> {
+        let (verified, fetched_at, _, _, src) = self.fetch_verified_catalog_with_fallback(fresh).await?;
         Ok((verified, fetched_at, src))
     }
 
@@ -1482,6 +1828,7 @@ impl Engine {
     /// a time, so that two refreshes finishing in the other order than they started can't leave
     /// the older one's catalog in the cache, or let it pass a floor the newer one is about to
     /// raise.
+    #[cfg(test)]
     async fn publish_catalog(
         &self,
         src: &Source,
@@ -1489,21 +1836,22 @@ impl Engine {
         signed_key: &str,
         verified: VerifiedCatalog,
     ) -> Result<(VerifiedCatalog, i64), EngineError> {
+        self.publish_catalog_signed(src, signed_at, signed_key, verified, None).await
+    }
+
+    async fn publish_catalog_signed(
+        &self,
+        src: &Source,
+        signed_at: i64,
+        signed_key: &str,
+        verified: VerifiedCatalog,
+        raw_signed: Option<(&[u8], &str)>,
+    ) -> Result<(VerifiedCatalog, i64), EngineError> {
         let _in_turn = STORE_PUBLISH.lock().await;
         // Nothing older than what was accepted before: a replayed old (signed) catalog would bring
         // back an item that was taken down.
         let preview_only = is_debug_override(src);
-        let (floor, revoked): (CatalogFloor, Vec<String>) = if preview_only {
-            (CatalogFloor::default(), Vec::new())
-        } else {
-            self.db(|s| {
-                Ok((
-                    repo::settings::get_or_default(s, FLOOR_KEY)?,
-                    repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)?,
-                ))
-            })
-            .await?
-        };
+        let (floor, revoked) = self.floor_and_revoked(src).await?;
         #[cfg(test)]
         test_pause_in_publish().await;
         let signer_hash = key_hash(signed_key);
@@ -1577,8 +1925,30 @@ impl Engine {
         // Only while the source it came from is still the current one: a fetch that began under
         // another source and finished after a switch answers its own caller but is not kept.
         if source_id(&current_source()) == source_id(src) {
-            *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(CachedCatalog { from: source_id(src), at: Instant::now(), fetched_at, catalog: verified.clone() });
+            if !preview_only && let Some((raw_list, raw_sig)) = raw_signed {
+                let cache_path = disk_cache_path(&self.store());
+                let url = src.url.clone();
+                let sig = raw_sig.to_string();
+                let list = raw_list.to_vec();
+                if let Err(e) = tokio::task::spawn_blocking(move || {
+                    write_disk_cache_sync(&cache_path, &url, fetched_at, &sig, &list)
+                })
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|r| r)
+                {
+                    tracing::warn!(error = %e, "couldn't write Store catalog disk cache");
+                }
+            }
+            *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedCatalog {
+                from: source_id(src),
+                at: Some(Instant::now()),
+                fetched_at,
+                signed_at: signed.timestamp,
+                signed_key_hash: signer_hash,
+                catalog: verified.clone(),
+            });
+            self.apply_catalog_builtins(&verified).await;
         }
         Ok((verified, fetched_at))
     }
@@ -1612,14 +1982,39 @@ impl Engine {
 
     /// `GET /api/v1/store/catalog?fresh=...`
     pub async fn store_catalog(&self, fresh: bool) -> Result<StoreCatalogView, EngineError> {
-        let (verified, fetched_at, _) = self.fetch_verified_catalog(fresh).await?;
-        self.build_catalog_view(verified, fetched_at).await
+        match self.fetch_verified_catalog_with_fallback(fresh).await {
+            Ok((verified, fetched_at, source, refresh_error, _)) => {
+                self.build_catalog_view(verified, fetched_at, source, refresh_error).await
+            }
+            Err(err) if !fresh && !matches!(err, EngineError::Refused { code: "catalog_not_open", .. }) => {
+                let recs = self.db(repo::store_catalog::list_installs).await?;
+                let last_undo = self.db(repo::store_catalog::latest_undo).await?;
+                let pulled = self.pulled_items();
+                let installed = recs.iter().map(|r| installed_view(r, None, &pulled, last_undo.as_ref())).collect();
+                Ok(StoreCatalogView {
+                    version: 1,
+                    generated_at: 0,
+                    fetched_at: 0,
+                    stale: true,
+                    source: StoreCatalogSource::Bundled,
+                    refresh_error: Some(StoreRefreshError::from_engine_error(&err)),
+                    creators: Vec::new(),
+                    items: Vec::new(),
+                    installed,
+                    last_undo,
+                    warnings: Vec::new(),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn build_catalog_view(
         &self,
         verified: VerifiedCatalog,
         fetched_at: i64,
+        source: StoreCatalogSource,
+        refresh_error: Option<StoreRefreshError>,
     ) -> Result<StoreCatalogView, EngineError> {
         let recs = self.db(repo::store_catalog::list_installs).await?;
         let last_undo = self.db(repo::store_catalog::latest_undo).await?;
@@ -1629,13 +2024,18 @@ impl Engine {
         }
         let items: Vec<StoreItem> =
             verified.items.iter().map(|r| item_view(r, by_id.get(&r.id).map(|i| i.version.as_str()))).collect();
-        let installed = recs.iter().map(|r| installed_view(r, Some(&verified.items), last_undo.as_ref())).collect();
+        let installed = recs
+            .iter()
+            .map(|r| installed_view(r, Some(&verified.items), &verified.pulled, last_undo.as_ref()))
+            .collect();
         let stale = now().0.saturating_sub(verified.generated_at) > STALE_AFTER_MS;
         Ok(StoreCatalogView {
             version: 1,
             generated_at: verified.generated_at,
             fetched_at,
             stale,
+            source,
+            refresh_error,
             creators: verified.creators,
             items,
             installed,
@@ -1649,13 +2049,11 @@ impl Engine {
         let recs = self.db(repo::store_catalog::list_installs).await?;
         let last_undo = self.db(repo::store_catalog::latest_undo).await?;
         let here = source_id(&current_source());
-        let cached = STORE_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|c| c.from == here)
-            .map(|c| c.catalog.items.clone());
-        let installed = recs.iter().map(|r| installed_view(r, cached.as_deref(), last_undo.as_ref())).collect();
+        let cached = STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|c| c.from == here).cloned();
+        let cached_items = cached.as_ref().map(|c| c.catalog.items.as_slice());
+        let engine_pulled = self.pulled_items();
+        let pulled: &[PulledItem] = cached.as_ref().map_or(engine_pulled.as_slice(), |c| c.catalog.pulled.as_slice());
+        let installed = recs.iter().map(|r| installed_view(r, cached_items, pulled, last_undo.as_ref())).collect();
         Ok(StoreInstalledView { installed, last_undo })
     }
 
@@ -1688,14 +2086,14 @@ impl Engine {
     /// `POST /api/v1/store/resolve-link` `{ uri }` — validates link and returns item preview without installing.
     pub async fn resolve_store_link(&self, uri: &str) -> Result<StoreLinkPreview, EngineError> {
         let parsed = parse_ferrocast_link(uri)?;
-        let (verified, fetched_at, _) = self.fetch_verified_catalog(false).await?;
+        let (verified, fetched_at, source, refresh_error, _) = self.fetch_verified_catalog_with_fallback(false).await?;
         if let Some(p) = verified.pulled.iter().find(|p| p.id == parsed.item_id) {
             return Err(pulled_error(&p.reason));
         }
         if let Some(inc) = verified.incompatible.get(&parsed.item_id) {
             return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
         }
-        let cat = self.build_catalog_view(verified, fetched_at).await?;
+        let cat = self.build_catalog_view(verified, fetched_at, source, refresh_error).await?;
         let item = cat.items.iter().find(|i| i.id == parsed.item_id).cloned().ok_or_else(|| {
             refused(
                 404,
@@ -2200,7 +2598,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        let installed = Some(installed_view(&saved, Some(std::slice::from_ref(item)), Some(&undo)));
+        let installed = Some(installed_view(&saved, Some(std::slice::from_ref(item)), &[], Some(&undo)));
         Ok(StoreMutationResult { action: action.into(), installed, designs: applied.designs, undo })
     }
 
@@ -2216,18 +2614,31 @@ impl Engine {
                 move |s| repo::store_catalog::get_install(s, &id)
             })
             .await?;
+        let (verified, _, src) = match self.fetch_verified_catalog(false).await {
+            Ok(found) => found,
+            Err(err) => {
+                if let Some(reason) = self.pulled_reason(id) {
+                    return Err(pulled_error(&reason));
+                }
+                if existing.is_some() {
+                    return Err(EngineError::Conflict(
+                        "This store item is already installed. Use Update if a newer version is available.".into(),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
+            return Err(pulled_error(&p.reason));
+        }
         if existing.is_some() {
             return Err(EngineError::Conflict(
                 "This store item is already installed. Use Update if a newer version is available.".into(),
             ));
         }
-        let (verified, _, src) = self.fetch_verified_catalog(false).await?;
         let item = match verified.items.iter().find(|i| i.id == id) {
             Some(i) => i,
             None => {
-                if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
-                    return Err(pulled_error(&p.reason));
-                }
                 if let Some(inc) = verified.incompatible.get(id) {
                     return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
                 }
@@ -2239,6 +2650,14 @@ impl Engine {
                 ));
             }
         };
+        if item.core {
+            return Err(refused(
+                409,
+                "store_core_builtin",
+                format!("{} is a built-in Ferrocast design and is already in Designs.", item.title),
+                "Use or duplicate it from Designs; no Store install is needed.",
+            ));
+        }
         let creator = verified
             .creators
             .iter()
@@ -2263,12 +2682,12 @@ impl Engine {
                 refused(404, "store_item_not_found", "That store item isn't installed.", "Install it first.")
             })?;
         let (verified, _, src) = self.fetch_verified_catalog(false).await?;
+        if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
+            return Err(pulled_error(&p.reason));
+        }
         let item = match verified.items.iter().find(|i| i.id == id) {
             Some(i) => i,
             None => {
-                if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
-                    return Err(pulled_error(&p.reason));
-                }
                 if let Some(inc) = verified.incompatible.get(id) {
                     return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
                 }
@@ -2280,6 +2699,14 @@ impl Engine {
                 ));
             }
         };
+        if item.core {
+            return Err(refused(
+                409,
+                "store_core_builtin",
+                format!("{} is a built-in Ferrocast design and is already in Designs.", item.title),
+                "Use or duplicate it from Designs; no Store update is needed.",
+            ));
+        }
         if !newer(&item.version, &existing.version) {
             return Err(refused(
                 409,
@@ -2877,8 +3304,14 @@ mod tests {
 
         // A cache entry that is somehow A's is not served to a caller on B (B is closed here, so
         // the only way to answer would be A's cache).
-        *STORE_CACHE.lock().unwrap() =
-            Some(CachedCatalog { from: source_id(&a), at: Instant::now(), fetched_at: 0, catalog: verified.clone() });
+        *STORE_CACHE.lock().unwrap() = Some(CachedCatalog {
+            from: source_id(&a),
+            at: Some(Instant::now()),
+            fetched_at: 0,
+            signed_at: ts,
+            signed_key_hash: key_hash(TEST_KEY),
+            catalog: verified.clone(),
+        });
         let r = engine.store_catalog(false).await;
         assert!(matches!(r, Err(EngineError::Refused { code: "catalog_not_open", .. })), "{r:?}");
         assert!(engine.store_installed().await.unwrap().installed.is_empty());
@@ -3775,6 +4208,448 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+        clear_source();
+    }
+
+    fn sparky_peeks_alert() -> ferrocast_core::design::Design {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../core/fixtures/designs/alert-design.json")).unwrap();
+        v["id"] = serde_json::json!(ferrocast_core::design::DEFAULT_ALERT);
+        v["name"] = serde_json::json!("Sparky peeks");
+        v["built_in"] = serde_json::json!(true);
+        v["branded"] = serde_json::json!(true);
+        v["origin"] = serde_json::json!({ "type": "built_in" });
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn offline_cold_start_and_disk_cache_fallback_order() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState {
+            catalog: CATALOG_COMPAT.to_vec(),
+            sig: CATALOG_COMPAT_SIG.into(),
+            fail_catalog: Some(StatusCode::SERVICE_UNAVAILABLE),
+            ..MockFixtureState::default()
+        }));
+        let port = spawn_fixture_server(state.clone()).await;
+        let url = format!("http://127.0.0.1:{port}/catalog.json");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start_with_secrets(dir.path(), Arc::new(ferrocast_secrets::MemorySecrets::default()))
+            .await
+            .unwrap();
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = Source { url: url.clone(), keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()], local: true };
+        set_source(src.clone());
+
+        // 1. Offline cold start: no mem or disk cache -> Bundled fallback + Sparky peeks seed stays live.
+        let cold_designs = engine.designs(None).await.unwrap();
+        assert_eq!(cold_designs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["builtin.sparky-peeks"]);
+        let cold_cat = engine.store_catalog(false).await.unwrap();
+        assert_eq!(cold_cat.source, StoreCatalogSource::Bundled);
+        assert!(cold_cat.refresh_error.is_some());
+        assert!(cold_cat.items.is_empty());
+        assert!(engine.store_catalog(true).await.is_err());
+
+        // 2. Cloud comes up -> fetch writes tear-proof disk cache and materializes core built-ins.
+        state.lock().unwrap().fail_catalog = None;
+        clear_cache();
+        let cloud_cat = engine.store_catalog(false).await.unwrap();
+        assert_eq!(cloud_cat.source, StoreCatalogSource::Cloud);
+        assert!(cloud_cat.refresh_error.is_none());
+        let cache_file = disk_cache_path(&engine.store());
+        assert!(cache_file.exists(), "signed catalog must be cached at {}", cache_file.display());
+        let live_ids: Vec<String> = engine.designs(None).await.unwrap().into_iter().map(|d| d.id).collect();
+        assert!(live_ids.contains(&"builtin.aurora-core".to_string()), "{live_ids:?}");
+        assert!(live_ids.contains(&"builtin.sparky-peeks".to_string()), "{live_ids:?}");
+
+        // 3. Offline restart: fresh Engine loads re-verified disk cache into builtins with no network.
+        engine.shutdown();
+        drop(engine);
+        state.lock().unwrap().fail_catalog = Some(StatusCode::SERVICE_UNAVAILABLE);
+        clear_cache();
+        let engine2 = Engine::start_with_secrets(dir.path(), Arc::new(ferrocast_secrets::MemorySecrets::default()))
+            .await
+            .unwrap();
+        engine2.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        engine2.load_cached_catalog_builtins().await;
+        let restarted_ids: Vec<String> = engine2.designs(None).await.unwrap().into_iter().map(|d| d.id).collect();
+        assert!(restarted_ids.contains(&"builtin.aurora-core".to_string()), "{restarted_ids:?}");
+        assert!(restarted_ids.contains(&"builtin.sparky-peeks".to_string()), "{restarted_ids:?}");
+
+        // With empty memory cache & offline server, store_catalog(false) falls back to disk cache.
+        let disk_cat = engine2.store_catalog(false).await.unwrap();
+        assert_eq!(disk_cat.source, StoreCatalogSource::Cache);
+        assert!(disk_cat.refresh_error.is_some());
+        assert!(disk_cat.items.iter().any(|i| i.id == "aurora-pulse"));
+
+        // Explicit refresh (fresh=true) fails cleanly without clobbering disk cache or builtins.
+        assert!(engine2.store_catalog(true).await.is_err());
+        assert!(disk_cache_path(&engine2.store()).exists());
+        assert!(engine2.design("builtin.aurora-core").await.is_ok());
+
+        // 4. Expired memory cache beats disk cache / bundled even if disk cache file is gone.
+        state.lock().unwrap().fail_catalog = None;
+        let cloud_again = engine2.store_catalog(false).await.unwrap();
+        assert_eq!(cloud_again.source, StoreCatalogSource::Cloud);
+        state.lock().unwrap().fail_catalog = Some(StatusCode::SERVICE_UNAVAILABLE);
+        {
+            let mut guard = STORE_CACHE.lock().unwrap();
+            let entry = guard.as_mut().expect("mem cache populated");
+            entry.at = None;
+        }
+        std::fs::remove_file(disk_cache_path(&engine2.store())).unwrap();
+        let mem_fallback = engine2.store_catalog(false).await.unwrap();
+        assert_eq!(mem_fallback.source, StoreCatalogSource::Cache);
+        assert!(mem_fallback.refresh_error.is_some());
+        assert!(mem_fallback.items.iter().any(|i| i.id == "builtin.aurora-core"));
+
+        engine2.shutdown();
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn corrupt_and_below_floor_disk_cache_is_removed_and_falls_back_cleanly() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState {
+            catalog: CATALOG_COMPAT.to_vec(),
+            sig: CATALOG_COMPAT_SIG.into(),
+            ..MockFixtureState::default()
+        }));
+        let port = spawn_fixture_server(state.clone()).await;
+        let url = format!("http://127.0.0.1:{port}/catalog.json");
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        let src = Source { url: url.clone(), keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()], local: true };
+        set_source(src.clone());
+
+        // Populate disk cache cleanly via signed cloud fetch.
+        engine.store_catalog(true).await.unwrap();
+        let path = disk_cache_path(&engine.store());
+        let valid_bytes = std::fs::read(&path).unwrap();
+        let (floor, revoked) = engine.floor_and_revoked(&src).await.unwrap();
+
+        // preview_only=true skips disk cache without deleting it.
+        assert!(read_and_verify_disk_cache_sync(&path, &src, true, floor, &revoked).is_none());
+        assert!(path.exists());
+
+        // Tampered body -> deleted on verify, engine startup falls back to Sparky peeks.
+        let mut tampered = valid_bytes.clone();
+        let last = tampered.len() - 5;
+        tampered[last] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked).is_none());
+        assert!(!path.exists());
+
+        // Missing newline / truncated header -> deleted.
+        std::fs::write(&path, b"not a valid cache header").unwrap();
+        assert!(read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked).is_none());
+        assert!(!path.exists());
+
+        // Wrong source URL -> deleted.
+        write_disk_cache_sync(&path, "http://127.0.0.1:9/other.json", 1, CATALOG_COMPAT_SIG, CATALOG_COMPAT).unwrap();
+        assert!(read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked).is_none());
+        assert!(!path.exists());
+
+        // Oversized (> MAX_DISK_CACHE_BYTES) -> deleted.
+        std::fs::write(&path, vec![b'x'; MAX_DISK_CACHE_BYTES + 8]).unwrap();
+        assert!(read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked).is_none());
+        assert!(!path.exists());
+
+        // Below rollback floor (CATALOG_V1 is older than CATALOG_COMPAT) -> deleted + falls back to bundled.
+        write_disk_cache_sync(&path, &url, 1, CATALOG_V1_SIG, CATALOG_V1).unwrap();
+        assert!(read_and_verify_disk_cache_sync(&path, &src, false, floor, &revoked).is_none());
+        assert!(!path.exists());
+
+        state.lock().unwrap().fail_catalog = Some(StatusCode::BAD_GATEWAY);
+        clear_cache();
+        engine.set_builtin_designs(vec![sparky_peeks_alert()]).await;
+        engine.load_cached_catalog_builtins().await;
+        assert_eq!(
+            engine.designs(None).await.unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["builtin.sparky-peeks"]
+        );
+        let fallback_view = engine.store_catalog(false).await.unwrap();
+        assert_eq!(fallback_view.source, StoreCatalogSource::Bundled);
+        assert!(fallback_view.refresh_error.is_some());
+
+        // Bad cloud download when a good disk cache + memory cache already exist leaves them intact.
+        state.lock().unwrap().fail_catalog = None;
+        let ok = engine.store_catalog(true).await.unwrap();
+        assert_eq!(ok.source, StoreCatalogSource::Cloud);
+        let floor_before = engine.floor_and_revoked(&src).await.unwrap().0;
+        let cached_before = std::fs::read(&path).unwrap();
+
+        state.lock().unwrap().catalog[25] ^= 1; // corrupt signature
+        let bad = engine.store_catalog(true).await;
+        assert!(matches!(bad, Err(EngineError::Refused { status: 502, code: "store_bad_signature", .. })), "{bad:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), cached_before);
+        assert_eq!(engine.floor_and_revoked(&src).await.unwrap().0, floor_before);
+        assert!(engine.design("builtin.aurora-core").await.is_ok());
+
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn install_refuses_core_items_without_downloading_and_refuses_pulled_410() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState {
+            catalog: CATALOG_COMPAT.to_vec(),
+            sig: CATALOG_COMPAT_SIG.into(),
+            ..MockFixtureState::default()
+        }));
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+            local: true,
+        });
+
+        // Remove package files from mock server so any package fetch would fail/differ; core check
+        // refuses cleanly before downloading anything.
+        state.lock().unwrap().files.clear();
+        let core_err = engine.install_store_item("builtin.aurora-core").await;
+        assert!(
+            matches!(core_err, Err(EngineError::Refused { status: 409, code: "store_core_builtin", .. })),
+            "{core_err:?}"
+        );
+        assert!(engine.store_installed().await.unwrap().installed.is_empty());
+
+        let pulled_err = engine.install_store_item("arcade-ticker-alert").await;
+        assert!(
+            matches!(pulled_err, Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })),
+            "{pulled_err:?}"
+        );
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn pulled_swaps_active_alerts_skips_ferroalert_variations_and_refuses_use_and_follow() {
+        use ferrocast_core::design::{DesignContent, MediaKind, MediaSlot};
+        use ferrocast_core::event::Origin;
+
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+
+        let make_char = |id: &str, graphic: &str| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../core/fixtures/designs/alert-design.json")).unwrap();
+            v["id"] = serde_json::json!(id);
+            v["name"] = serde_json::json!(graphic);
+            v["built_in"] = serde_json::json!(true);
+            v["branded"] = serde_json::json!(true);
+            v["origin"] = serde_json::json!({ "type": "built_in" });
+            let mut d: Design = serde_json::from_value(v).unwrap();
+            if let DesignContent::Alert(a) = &mut d.content {
+                for looks in a.events.values_mut() {
+                    for var in &mut looks.variations {
+                        var.look.media = MediaSlot {
+                            kind: MediaKind::Graphic,
+                            media_ref: None,
+                            alt_ref: None,
+                            graphic: Some(graphic.into()),
+                        };
+                    }
+                }
+            }
+            d
+        };
+        let peeks = make_char("builtin.sparky-peeks", "sparky-peeks");
+        let burst = make_char("builtin.spark-burst", "spark-burst");
+        let glow = make_char("builtin.spark-glow", "spark-glow");
+        engine.set_builtin_designs(vec![peeks.clone(), burst.clone(), glow.clone()]).await;
+
+        let src = Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+            local: true,
+        };
+        set_source(src.clone());
+
+        // Install a Store theme+alert (.ferrodesign) and a Store alert pack (.ferroalert).
+        let inst_theme = engine.install_store_item("aurora-pulse").await.unwrap();
+        let theme_id = inst_theme.designs.iter().find(|d| d.kind() == DesignKind::Theme).unwrap().id.clone();
+        let alert_id = inst_theme.designs.iter().find(|d| d.kind() == DesignKind::Alert).unwrap().id.clone();
+        let used = engine
+            .use_design(&theme_id, crate::designs::UseRequest { alert_style: Some(false), ..Default::default() })
+            .await
+            .unwrap();
+        let overlay_id = used.overlays[0].id.clone();
+        assert!(!engine.overlay(&overlay_id).await.unwrap().widgets.is_empty());
+
+        engine.install_store_item("arcade-ticker-alert").await.unwrap();
+        let rule_before = follow_rule(&engine);
+        assert!(rule_before.variations.iter().any(|v| v.id.starts_with("store:arcade-ticker-alert:")));
+
+        // 1. Pin builtin.spark-burst as active alert, then pull builtin.spark-burst -> swaps to Sparky peeks.
+        engine.set_active_alert_design(Some("builtin.spark-burst")).await.unwrap();
+        assert!(
+            engine
+                .db(|s| repo::settings::get::<serde_json::Value>(s, crate::designs::PINNED_BUILTIN_ALERT_KEY))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let mut base = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+        base.generated_at += 1;
+        base.pulled = vec![PulledItem {
+            id: "builtin.spark-burst".into(),
+            reason: "Critical rendering bug".into(),
+            pulled_at: 1_794_100_000_000,
+        }];
+        engine.publish_catalog(&src, ts1 + 1, TEST_KEY, base.clone()).await.unwrap();
+
+        assert!(
+            engine
+                .db(|s| repo::settings::get::<serde_json::Value>(s, crate::designs::PINNED_BUILTIN_ALERT_KEY))
+                .await
+                .unwrap()
+                .is_none(),
+            "pinned_builtin_alert must be deleted when pulled"
+        );
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+        assert!(matches!(
+            engine.use_design("builtin.spark-burst", Default::default()).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert!(matches!(
+            engine.set_active_alert_design(Some("builtin.spark-burst")).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+
+        // 2. Duplicate builtin.spark-glow (sets origin.source), make it active, then pull builtin.spark-glow.
+        let glow_copy = engine.duplicate_design("builtin.spark-glow", None).await.unwrap();
+        assert_eq!(glow_copy.origin.source.as_deref(), Some("builtin.spark-glow"));
+        engine.set_active_alert_design(Some(&glow_copy.id)).await.unwrap();
+        base.generated_at += 1;
+        base.pulled.push(PulledItem {
+            id: "builtin.spark-glow".into(),
+            reason: "Replaced".into(),
+            pulled_at: 1_794_100_001_000,
+        });
+        engine.publish_catalog(&src, ts1 + 2, TEST_KEY, base.clone()).await.unwrap();
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+        assert!(matches!(
+            engine.use_design(&glow_copy.id, Default::default()).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        engine.delete_design(&glow_copy.id).await.unwrap();
+
+        // 3. Make Store-installed alert active, then pull both Store items -> active alert swaps,
+        //    live overlays stay intact, follow_design & use_design refuse 410, installed exposes
+        //    pulled_reason, and .ferroalert variations are skipped in pipeline + preview.
+        engine.set_active_alert_design(Some(&alert_id)).await.unwrap();
+        base.generated_at += 1;
+        base.items.retain(|i| i.id != "aurora-pulse" && i.id != "arcade-ticker-alert");
+        base.pulled.push(PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Broken theme assets".into(),
+            pulled_at: 1_794_100_002_000,
+        });
+        base.pulled.push(PulledItem {
+            id: "arcade-ticker-alert".into(),
+            reason: "Unsafe alert markup".into(),
+            pulled_at: 1_794_100_002_000,
+        });
+        engine.publish_catalog(&src, ts1 + 3, TEST_KEY, base).await.unwrap();
+
+        assert_eq!(engine.active_alert_design().await.unwrap().as_deref(), Some("builtin.sparky-peeks"));
+        assert_eq!(engine.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.sparky-peeks"));
+        assert!(!engine.overlay(&overlay_id).await.unwrap().widgets.is_empty(), "live overlay stays intact");
+        assert!(matches!(
+            engine.follow_design(&overlay_id).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+        assert!(matches!(
+            engine.use_design(&theme_id, Default::default()).await,
+            Err(EngineError::Refused { status: 410, code: "store_item_pulled", .. })
+        ));
+
+        let inst_view = engine.store_installed().await.unwrap();
+        let aurora_inst = inst_view.installed.iter().find(|i| i.item_id == "aurora-pulse").unwrap();
+        assert_eq!(aurora_inst.pulled_reason.as_deref(), Some("Broken theme assets"));
+        assert!(!aurora_inst.update_available);
+        assert!(aurora_inst.latest_version.is_none());
+
+        // Pipeline and preview skip store:arcade-ticker-alert:* variations and fall back cleanly.
+        let mut ev = ferrocast_core::sample::any_sample("follow", now()).unwrap();
+        ev.origin = Origin::Test;
+        let (picked_rule, picked_var) =
+            crate::pipeline::select_unpulled(&engine.rules(), &ev, &engine.pulled_items()).unwrap();
+        assert_eq!(picked_rule.id, rule_before.id);
+        assert!(!picked_var.id.starts_with("store:arcade-ticker-alert:"));
+
+        let mut rx = engine.subscribe_overlays();
+        engine.test("follow", None).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let alert_frame = loop {
+            let f = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&f.text).unwrap();
+            if v["type"] == "alert" {
+                break v["data"].clone();
+            }
+        };
+        assert!(!alert_frame["variation_id"].as_str().unwrap_or("").starts_with("store:arcade-ticker-alert:"));
+        assert_eq!(alert_frame["design"]["design_id"], "builtin.sparky-peeks");
+        engine.ack(alert_frame["alert_id"].as_str().unwrap(), ferrocast_core::queue::AckPhase::Finished).await;
+
+        // Uninstall still succeeds cleanly for pulled items.
+        engine.uninstall_store_item("aurora-pulse").await.unwrap();
+        engine.uninstall_store_item("arcade-ticker-alert").await.unwrap();
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn relisted_item_installs_after_refresh_and_installed_offline_returns_409() {
+        let _lock = TEST_GUARD.lock().await;
+        clear_source();
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        let src =
+            Source { url: format!("http://127.0.0.1:{port}/catalog.json"), keys: vec![TEST_KEY.into()], local: true };
+        set_source(src.clone());
+
+        // Start with aurora-pulse pulled in engine memory from an earlier catalog.
+        let mut pulled_cat = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
+        let ts1 = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
+        pulled_cat.items.retain(|i| i.id != "aurora-pulse");
+        pulled_cat.pulled = vec![PulledItem {
+            id: "aurora-pulse".into(),
+            reason: "Temporarily pulled".into(),
+            pulled_at: 1_794_050_000_000,
+        }];
+        engine.publish_catalog(&src, ts1 - 10, TEST_KEY, pulled_cat).await.unwrap();
+        assert!(engine.pulled_reason("aurora-pulse").is_some());
+
+        // Relist aurora-pulse in CATALOG_V2 on the server and expire memory cache: install refreshes
+        // the catalog first, clears the in-memory pulled marker, and installs cleanly.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_V2.to_vec();
+            st.sig = CATALOG_V2_SIG.into();
+        }
+        clear_cache();
+        let res = engine.install_store_item("aurora-pulse").await.unwrap();
+        assert_eq!(res.action, "install");
+        assert!(engine.pulled_reason("aurora-pulse").is_none());
+
+        // Go offline and wipe memory/disk caches: installing an already-installed item still fails 409.
+        state.lock().unwrap().fail_catalog = Some(StatusCode::SERVICE_UNAVAILABLE);
+        clear_cache();
+        let _ = std::fs::remove_file(disk_cache_path(&engine.store()));
+        let offline_dup = engine.install_store_item("aurora-pulse").await;
+        assert!(matches!(offline_dup, Err(EngineError::Conflict(_))), "{offline_dup:?}");
         clear_source();
     }
 }

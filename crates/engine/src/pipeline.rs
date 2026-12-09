@@ -3,7 +3,7 @@
 //! One task runs this for every event in arrival order, so alerts never overtake each
 //! other. Anything slow (talking to a platform) is spawned off, never awaited inline.
 
-use ferrocast_core::alert::{render, select};
+use ferrocast_core::alert::{AlertRule, Variation, default_rules, render, select};
 use ferrocast_core::command::{self, Skip};
 use ferrocast_core::event::{Event, EventKind, Origin, Platform};
 use ferrocast_core::filter::{self, Action};
@@ -541,8 +541,8 @@ impl Engine {
             });
         } else if e.origin == Origin::Test && !test_alerts {
             reasons.push("Test alerts are turned off in settings.".into());
-        } else if let Some((rule, variation)) = select(&rules, e) {
-            let mut alert = render(&ferrocast_store::new_id(), rule, variation, e);
+        } else if let Some((rule, variation)) = select_unpulled(&rules, e, &self.pulled_items()) {
+            let mut alert = render(&ferrocast_store::new_id(), &rule, &variation, e);
             // The alert design in use (or the one a designer test asked for) dresses it,
             // and its TTS switch and minimum come on top of the TTS policy.
             let design = self.take_test_design(e).or_else(|| self.state().active_design.clone());
@@ -706,6 +706,42 @@ impl Engine {
             })
             .collect())
     }
+}
+
+pub(crate) fn select_unpulled(
+    rules: &[AlertRule],
+    event: &Event,
+    pulled: &[crate::store_catalog::PulledItem],
+) -> Option<(AlertRule, Variation)> {
+    if pulled.is_empty() {
+        return select(rules, event).map(|(r, v)| (r.clone(), v.clone()));
+    }
+    let has_pulled = rules
+        .iter()
+        .any(|r| r.variations.iter().any(|v| pulled.iter().any(|p| v.id.starts_with(&format!("store:{}:", p.id)))));
+    if !has_pulled {
+        return select(rules, event).map(|(r, v)| (r.clone(), v.clone()));
+    }
+    let defaults = default_rules();
+    let filtered: Vec<AlertRule> = rules
+        .iter()
+        .map(|r| {
+            let mut next = r.clone();
+            next.variations.retain(|v| !pulled.iter().any(|p| v.id.starts_with(&format!("store:{}:", p.id))));
+            if !next.variations.iter().any(|v| v.condition.is_none()) {
+                let kind = next.kinds.first().map_or("follow", String::as_str);
+                let fallback = defaults
+                    .iter()
+                    .find(|d| d.kinds.iter().any(|k| k == kind))
+                    .and_then(|d| d.variations.first())
+                    .cloned()
+                    .unwrap_or_else(|| Variation::new("default", "{name}"));
+                next.variations.insert(0, fallback);
+            }
+            next
+        })
+        .collect();
+    select(&filtered, event).map(|(r, v)| (r.clone(), v.clone()))
 }
 
 fn platform_label(p: Platform) -> &'static str {
