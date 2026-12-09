@@ -1,0 +1,70 @@
+# Catalog verification CI workflow for ferrocast-store (copy to .github/workflows/catalog.yml).
+# Verifies minisign signature, 2 MiB size cap (with 1.5 MiB warning), SHA-256 of every
+# package and asset on disk, design schema 1..5 bounds, core items' inline preview.design,
+# and preview pictures (when tools/check_previews.py is present).
+name: Store Catalog CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-catalog:
+    name: Verify catalog, signature, hashes, schema bounds, and previews
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check catalog size cap and warn at 1.5 MiB
+        shell: bash
+        run: |
+          set -euo pipefail
+          size_bytes=$(wc -c < store-catalog.json)
+          if [ "$size_bytes" -gt 2097152 ]; then
+            echo "::error file=store-catalog.json::store-catalog.json is ${size_bytes} bytes, over the 2097152-byte (2.0 MiB) cap"
+            exit 1
+          fi
+          if [ "$size_bytes" -ge 1572864 ]; then
+            echo "::warning file=store-catalog.json::store-catalog.json is ${size_bytes} bytes (>= 1572864 bytes / 1.5 MiB warning threshold)"
+          fi
+
+      - name: Verify signature, SHA-256 hashes, schema bounds, and core built-ins
+        shell: bash
+        env:
+          PRIMARY_PUBKEY: ${{ vars.STORE_CATALOG_PUBLIC_KEY }}
+          BACKUP_PUBKEY: ${{ vars.STORE_BACKUP_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          cmd=(python3 tools/store-add.py verify --repo .)
+          if [ -n "${PRIMARY_PUBKEY:-}" ]; then
+            cmd+=(--pubkey "$PRIMARY_PUBKEY")
+          fi
+          if [ -n "${BACKUP_PUBKEY:-}" ]; then
+            if [ -z "${PRIMARY_PUBKEY:-}" ]; then
+              baked="$(python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("m", "tools/store-add.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print("\n".join(m.DEFAULT_PUBLIC_KEYS))')"
+              while IFS= read -r key; do
+                [ -n "$key" ] && cmd+=(--pubkey "$key")
+              done <<< "$baked"
+            fi
+            cmd+=(--pubkey "$BACKUP_PUBKEY")
+          fi
+          "${cmd[@]}"
+
+      - name: Run store-add unit tests
+        if: ${{ hashFiles('tools/test_store_add.py') != '' }}
+        run: python3 -m unittest tools.test_store_add
+
+      - name: Install ffmpeg for preview checks
+        if: ${{ hashFiles('tools/check_previews.py') != '' }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Check preview pictures
+        if: ${{ hashFiles('tools/check_previews.py') != '' }}
+        run: |
+          python3 tools/check_previews.py
+          if [ -f tools/test_check_previews.py ]; then
+            python3 -m unittest tools.test_check_previews
+          fi
