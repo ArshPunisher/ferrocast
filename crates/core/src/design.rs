@@ -61,8 +61,9 @@ pub const STORE_CATALOG_URL: &str =
 pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
 /// Primary public key baked into Ferrocast for Store catalog verification.
 pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
-/// Cold-storage backup public key (empty until generated offline and baked in before release).
-pub const STORE_CATALOG_BACKUP_KEY: &str = "";
+/// Cold-storage backup public key (minisign 145B2C06B221DF74). Its private half is kept offline;
+/// it signs the catalog only if the primary key is lost or must be revoked.
+pub const STORE_CATALOG_BACKUP_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NUIyQzA2QjIyMURGNzQKUldSMDN5R3lCaXhiRk9vMVk0MWhwNEJ6S29sVFdFNVp5WFpBakNKeG5iVlZoVFNIUm5QMlBDMFAK";
 /// All baked Store catalog public keys (non-empty entries are tried).
 pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
 /// Hard byte caps for the signed Store catalog JSON and companion signature.
