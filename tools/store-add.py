@@ -17,6 +17,7 @@ and print the exact git commands to run. Python standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import errno
 import hashlib
@@ -50,22 +51,45 @@ SIGNATURE_FILENAME = "store-catalog.json.sig"
 
 # Hard bounds mirrored from `crates/engine/src/store_catalog.rs` and dependencies.
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+WARN_CATALOG_BYTES = 3 * 512 * 1024
 MAX_SIG_BYTES = 4 * 1024
 MAX_CREATORS = 500
 MAX_ITEMS = 1_000
+MAX_PULLED = 1_000
+MAX_REVOKED_KEYS = 32
 MAX_DESIGN_PACKAGE_BYTES = 100 * 1024 * 1024
 MAX_ALERT_PACKAGE_BYTES = 512 * 1024
 MAX_PLUGIN_PACKAGE_BYTES = 2 * 1024 * 1024
 MAX_ASSET_BYTES = 10 * 1024 * 1024
 MAX_TAGS_PER_ITEM = 8
+MAX_ABILITIES_PER_ITEM = 16
 MAX_ASSETS_PER_ITEM = 16
 
-# `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`).
+DEFAULT_ALERT_ID = "builtin.sparky-peeks"
+STORE_CATALOG_KEY = (
+    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkK"
+    "UldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK"
+)
+DEFAULT_PUBLIC_KEYS = (STORE_CATALOG_KEY,)
+
+# `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`, `crates/core/src/design.rs`).
+MAX_DESIGN_SCHEMA = 5
 MAX_DESIGN_ENTRIES = 300
 MAX_DESIGN_UNPACKED_BYTES = 400 * 1024 * 1024
 MAX_DESIGN_JSON_BYTES = 2 * 1024 * 1024
 MAX_DESIGNS_PER_PACK = 10
 MAX_DESIGN_MEDIA_BYTES = 50 * 1024 * 1024
+MEDIA_KINDS = ("none", "emblem", "image", "video", "graphic")
+GRAPHIC_IDS = (
+    "spark-buddy",
+    "spark-burst",
+    "spark-glow",
+    "spark-snap",
+    "sparky-cheers",
+    "sparky-reacts",
+    "sparky-peeks",
+    "sparky-presents",
+)
 
 # `.ferroalert` / variation / CSS sandbox limits (`crates/core/src/{alert,layer,template}.rs`).
 MAX_ALERT_VARIATIONS = 20
@@ -259,6 +283,7 @@ ALLOWED_HTML_ASSET_HOSTS = {
 RE_STORE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{2,79}")
 RE_PLUGIN_ID = re.compile(r"[a-z][a-z0-9._-]{2,63}")
 RE_TAG = re.compile(r"[a-z0-9-]{1,24}")
+RE_ABILITY = re.compile(r"[a-z0-9_.-]{1,40}")
 RE_SHA256 = re.compile(r"[0-9a-f]{64}")
 RE_FIELD_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
 RE_DESIGN_ENTRY = re.compile(r"designs/[0-9A-Za-z]{1,8}\.json")
@@ -303,12 +328,219 @@ def loads_strict(data: bytes | str) -> Any:
 
 
 def catalog_bytes(cat: Any) -> bytes:
-    """The catalog as it is written to disk (and signed). Non-finite numbers can't be written."""
+    """The catalog as compact JSON written to disk (and signed). Non-finite numbers can't be written."""
     try:
-        text = json.dumps(cat, indent=2, ensure_ascii=False, allow_nan=False)
+        text = json.dumps(cat, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except ValueError as err:
         raise ValidationError(f"catalog can't be written as JSON: {err}") from err
     return (text + "\n").encode("utf-8")
+
+
+def warn_if_catalog_large(size_bytes: int) -> None:
+    if size_bytes >= WARN_CATALOG_BYTES:
+        mb = size_bytes / (1024 * 1024)
+        warn_mb = WARN_CATALOG_BYTES / (1024 * 1024)
+        max_mb = MAX_CATALOG_BYTES / (1024 * 1024)
+        print(
+            f"WARNING: {CATALOG_FILENAME} is {size_bytes} bytes ({mb:.2f} MiB), "
+            f"above the {warn_mb:.1f} MiB warning threshold (limit is {max_mb:.1f} MiB).",
+            file=sys.stderr,
+        )
+
+
+# Minimal pure-stdlib RFC 8032 Ed25519 + minisign verification (zero external deps).
+_ED25519_Q = 2**255 - 19
+_ED25519_L = 2**252 + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_Q - 2, _ED25519_Q)) % _ED25519_Q
+_ED25519_I = pow(2, (_ED25519_Q - 1) // 4, _ED25519_Q)
+
+
+def _ed_xrecover(y: int) -> int:
+    q = _ED25519_Q
+    xx = (y * y - 1) * pow(_ED25519_D * y * y + 1, q - 2, q) % q
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * _ED25519_I) % q
+    if (x * x - xx) % q != 0:
+        raise ValidationError("invalid Ed25519 curve point")
+    if x % 2 != 0:
+        x = q - x
+    return x
+
+
+_ED25519_BY = (4 * pow(5, _ED25519_Q - 2, _ED25519_Q)) % _ED25519_Q
+_ED25519_BX = _ed_xrecover(_ED25519_BY)
+_ED25519_B = (_ED25519_BX % _ED25519_Q, _ED25519_BY % _ED25519_Q, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_Q)
+
+
+def _ed_add(p: tuple[int, int, int, int], qp: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = _ED25519_Q
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = qp
+    a = ((y1 - x1) * (y2 - x2)) % q
+    b = ((y1 + x1) * (y2 + x2)) % q
+    c = (2 * t1 * t2 * _ED25519_D) % q
+    d = (2 * z1 * z2) % q
+    e = b - a
+    f = d - c
+    g = d + c
+    h = b + a
+    return ((e * f) % q, (g * h) % q, (f * g) % q, (e * h) % q)
+
+
+def _ed_scalarmult(p: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    res = (0, 1, 1, 0)
+    add = p
+    while e > 0:
+        if e & 1:
+            res = _ed_add(res, add)
+        add = _ed_add(add, add)
+        e >>= 1
+    return res
+
+
+def _ed_decodepoint(b: bytes) -> tuple[int, int, int, int] | None:
+    if len(b) != 32:
+        return None
+    q = _ED25519_Q
+    y = int.from_bytes(b, "little") & ((1 << 255) - 1)
+    if y >= q:
+        return None
+    try:
+        x = _ed_xrecover(y)
+    except ValidationError:
+        return None
+    if (x & 1) != (b[31] >> 7):
+        x = q - x
+    if (x == 0) and (b[31] >> 7):
+        return None
+    if (-x * x + y * y - 1 - _ED25519_D * x * x * y * y) % q != 0:
+        return None
+    return (x, y, 1, (x * y) % q)
+
+
+def _ed_encodepoint(p: tuple[int, int, int, int]) -> bytes:
+    q = _ED25519_Q
+    x, y, z, _ = p
+    zi = pow(z, q - 2, q)
+    xp = (x * zi) % q
+    yp = (y * zi) % q
+    b = bytearray(yp.to_bytes(32, "little"))
+    b[31] |= (xp & 1) << 7
+    return bytes(b)
+
+
+def _ed25519_verify(pub: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_decodepoint(pub)
+    r_bytes = sig[:32]
+    r_pt = _ed_decodepoint(r_bytes)
+    if a_pt is None or r_pt is None:
+        return False
+    s_val = int.from_bytes(sig[32:], "little")
+    if s_val >= _ED25519_L:
+        return False
+    h = int.from_bytes(hashlib.sha512(r_bytes + pub + msg).digest(), "little") % _ED25519_L
+    lhs = _ed_encodepoint(_ed_scalarmult(_ED25519_B, s_val))
+    rhs = _ed_encodepoint(_ed_add(r_pt, _ed_scalarmult(a_pt, h)))
+    return lhs == rhs
+
+
+def _b64_utf8(raw: str, label: str) -> str:
+    try:
+        decoded = base64.b64decode(raw.strip(), validate=True)
+        return decoded.decode("utf-8")
+    except Exception as err:
+        raise ValidationError(f"{label}: invalid base64 UTF-8 ({err})") from err
+
+
+def _parse_minisign_pubkey(key_b64: str) -> tuple[bytes, bytes]:
+    text = _b64_utf8(key_b64, "public key")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) != 2 or not lines[0].startswith("untrusted comment:"):
+        raise ValidationError("public key: expected minisign public key format")
+    try:
+        raw = base64.b64decode(lines[1].strip(), validate=True)
+    except Exception as err:
+        raise ValidationError(f"public key: invalid key payload ({err})") from err
+    if len(raw) != 42 or raw[:2] != b"Ed":
+        raise ValidationError("public key: unsupported key algorithm or length")
+    return raw[2:10], raw[10:42]
+
+
+def _parse_minisign_sig(sig_b64: str) -> tuple[bytes, bytes, bytes, str, bytes]:
+    text = _b64_utf8(sig_b64, "signature")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) != 4 or not lines[0].startswith("untrusted comment:") or not lines[2].startswith("trusted comment: "):
+        raise ValidationError("signature: expected minisign signature format")
+    try:
+        sig_bin = base64.b64decode(lines[1].strip(), validate=True)
+        gsig = base64.b64decode(lines[3].strip(), validate=True)
+    except Exception as err:
+        raise ValidationError(f"signature: invalid base64 payload ({err})") from err
+    if len(sig_bin) != 74 or sig_bin[:2] not in (b"ED", b"Ed") or len(gsig) != 64:
+        raise ValidationError("signature: unsupported signature algorithm or length")
+    trusted_body = lines[2][len("trusted comment: ") :]
+    return sig_bin[:2], sig_bin[2:10], sig_bin[10:74], trusted_body, gsig
+
+
+def _parse_trusted_comment(trusted_body: str) -> tuple[int, str]:
+    ts: int | None = None
+    fname: str | None = None
+    for part in trusted_body.split("\t"):
+        if part.startswith("timestamp:"):
+            raw_ts = part[len("timestamp:") :].strip()
+            if raw_ts.isdigit():
+                ts = int(raw_ts)
+        elif part.startswith("file:"):
+            fname = part[len("file:") :].strip()
+    if ts is None or not fname:
+        raise ValidationError("signature: trusted comment missing timestamp or file name")
+    return ts, fname
+
+
+def verify_store_signature(
+    catalog_raw: bytes,
+    sig_text: str,
+    pubkeys: list[str] | tuple[str, ...],
+    revoked_hashes: list[str] | None = None,
+) -> tuple[int, str, str]:
+    """Verifies `catalog_raw` against minisign `sig_text` and `pubkeys` -> (timestamp, file, key_hash)."""
+    keys_clean = [k.strip() for k in pubkeys if isinstance(k, str) and k.strip()]
+    if not keys_clean:
+        raise ValidationError("no trusted public keys configured for signature verification")
+    alg, sig_key_id, sig_bytes, trusted_body, gsig = _parse_minisign_sig(sig_text)
+    ts, fname = _parse_trusted_comment(trusted_body)
+    if fname != CATALOG_FILENAME:
+        raise ValidationError(f"signature is for '{fname}', not '{CATALOG_FILENAME}'")
+    msg = hashlib.blake2b(catalog_raw, digest_size=64).digest() if alg == b"ED" else catalog_raw
+    revoked = set(revoked_hashes or [])
+
+    saw_revoked_match = False
+    for key_b64 in keys_clean:
+        key_id, pub_bytes = _parse_minisign_pubkey(key_b64)
+        if key_id != sig_key_id:
+            continue
+        if not _ed25519_verify(pub_bytes, msg, sig_bytes):
+            continue
+        if not _ed25519_verify(pub_bytes, sig_bytes + trusted_body.encode("utf-8"), gsig):
+            continue
+        key_hash = sha256_bytes(key_b64.encode("utf-8"))
+        if key_hash in revoked:
+            saw_revoked_match = True
+            continue
+        return ts, fname, key_hash
+
+    if saw_revoked_match:
+        raise ValidationError("catalog signature uses a key listed in revoked_key_hashes")
+    raise ValidationError("catalog signature failed minisign verification")
+
+
+def _load_pubkey_arg(spec: str) -> str:
+    if os.path.isfile(spec):
+        return _read_bytes(spec, MAX_SIG_BYTES, f'public key "{spec}"').decode("utf-8").strip()
+    return spec.strip()
 
 
 def good_store_id(value: Any) -> bool:
@@ -989,12 +1221,82 @@ def inspect_alert_bundle(data: bytes) -> dict[str, Any]:
     return bundle
 
 
-def validate_design_object(design: Any, prefix: str = "design") -> dict[str, Any]:
+def _design_has_brand_layer(design: dict[str, Any]) -> bool:
+    kind = design.get("kind")
+    content = design.get("content")
+    if not isinstance(content, dict):
+        return False
+    scenes: list[Any] = []
+    if kind == "theme" and isinstance(content.get("scenes"), list):
+        scenes = content["scenes"]
+    elif kind == "scene":
+        scenes = [content]
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        for layer in sc.get("layers") or []:
+            if not isinstance(layer, dict):
+                continue
+            if layer.get("kind") == "brand":
+                return True
+            if layer.get("kind") == "layer" and isinstance(layer.get("config"), dict):
+                if layer["config"].get("type") == "brand":
+                    return True
+    return False
+
+
+def _validate_alert_design_media(content: dict[str, Any], prefix: str) -> None:
+    groups: list[tuple[str, Any]] = []
+    events = content.get("events")
+    if isinstance(events, dict):
+        for ek, grp in events.items():
+            groups.append((f"{prefix}.content.events.{ek}", grp))
+    plat_events = content.get("platform_events")
+    if isinstance(plat_events, dict):
+        for plat, pmap in plat_events.items():
+            if isinstance(pmap, dict):
+                for ek, grp in pmap.items():
+                    groups.append((f"{prefix}.content.platform_events.{plat}.{ek}", grp))
+    for gpath, grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        variations = grp.get("variations")
+        if not isinstance(variations, list):
+            continue
+        for idx, var in enumerate(variations):
+            if not isinstance(var, dict):
+                continue
+            look = var.get("look")
+            if not isinstance(look, dict):
+                continue
+            media = look.get("media")
+            if not isinstance(media, dict):
+                continue
+            mpath = f"{gpath}.variations[{idx}].look.media"
+            mkind = media.get("kind")
+            if mkind not in MEDIA_KINDS:
+                raise ValidationError(f"{mpath}.kind: unsupported media kind '{mkind}'")
+            graphic = media.get("graphic")
+            if mkind == "graphic":
+                if not isinstance(graphic, str) or graphic not in GRAPHIC_IDS:
+                    raise ValidationError(
+                        f"{mpath}.graphic: '{graphic}' is not a supported character ({', '.join(GRAPHIC_IDS)})"
+                    )
+            elif graphic is not None:
+                raise ValidationError(f"{mpath}.graphic: only media.kind 'graphic' can set a character")
+
+
+def validate_design_object(
+    design: Any,
+    prefix: str = "design",
+    *,
+    allow_builtin: bool = False,
+) -> dict[str, Any]:
     if not isinstance(design, dict):
         raise ValidationError(f"{prefix}: must be a JSON object")
     schema = design.get("schema")
-    if not _is_int(schema) or schema != 1:
-        raise ValidationError(f"{prefix}.schema: must be 1 (got {schema!r})")
+    if not _is_int(schema) or not (1 <= schema <= MAX_DESIGN_SCHEMA):
+        raise ValidationError(f"{prefix}.schema: must be 1..={MAX_DESIGN_SCHEMA} (got {schema!r})")
     did = design.get("id")
     if not isinstance(did, str) or not did or len(did) > 80 or not all(
         c.isascii() and (c.isalnum() or c in "._-") for c in did
@@ -1007,11 +1309,30 @@ def validate_design_object(design: Any, prefix: str = "design") -> dict[str, Any
     if not isinstance(desc, str) or len(desc) > 200:
         raise ValidationError(f"{prefix}.description: can be up to 200 characters")
     origin = design.get("origin")
-    if isinstance(origin, dict) and origin.get("from") is not None:
-        if not isinstance(origin["from"], str) or len(origin["from"]) > 120:
-            raise ValidationError(f"{prefix}.origin.from: can be up to 120 characters")
-    if design.get("built_in") or design.get("branded"):
-        raise ValidationError(f"{prefix}: store items cannot set built_in or branded")
+    if isinstance(origin, dict):
+        if origin.get("from") is not None:
+            if not isinstance(origin["from"], str) or len(origin["from"]) > 120:
+                raise ValidationError(f"{prefix}.origin.from: can be up to 120 characters")
+        if origin.get("source") is not None:
+            src = origin["source"]
+            if not isinstance(src, str) or not src or len(src) > 80:
+                raise ValidationError(f"{prefix}.origin.source: invalid slug")
+
+    is_built_in = design.get("built_in", False)
+    is_branded = design.get("branded", False)
+    if not isinstance(is_built_in, bool) or not isinstance(is_branded, bool):
+        raise ValidationError(f"{prefix}: built_in and branded must be booleans")
+    if not allow_builtin:
+        if is_built_in or is_branded:
+            raise ValidationError(f"{prefix}: store items cannot set built_in or branded")
+    else:
+        if not is_built_in:
+            raise ValidationError(f"{prefix}: core items must set built_in=true")
+        if is_branded and not is_built_in:
+            raise ValidationError(f"{prefix}: branded designs must be built_in")
+        if not is_branded and _design_has_brand_layer(design):
+            raise ValidationError(f"{prefix}: Ferrocast brand layer requires branded=true")
+
     tags = design.get("tags")
     if not isinstance(tags, dict):
         raise ValidationError(f"{prefix}.tags: must be an object")
@@ -1023,20 +1344,25 @@ def validate_design_object(design: Any, prefix: str = "design") -> dict[str, Any
     content = design.get("content")
     if not isinstance(content, dict):
         raise ValidationError(f"{prefix}.content: must be an object")
+    if kind == "alert":
+        _validate_alert_design_media(content, prefix)
     # Walk layers recursively for custom CSS / brand mark / URL hygiene.
-    _check_design_content_safety(content, prefix)
+    _check_design_content_safety(content, prefix, allow_brand_layer=allow_builtin)
     return design
 
 
-def _check_design_content_safety(obj: Any, path: str) -> None:
+def _check_design_content_safety(obj: Any, path: str, *, allow_brand_layer: bool = False) -> None:
     if isinstance(obj, list):
         for idx, item in enumerate(obj):
-            _check_design_content_safety(item, f"{path}[{idx}]")
+            _check_design_content_safety(item, f"{path}[{idx}]", allow_brand_layer=allow_brand_layer)
         return
     if not isinstance(obj, dict):
         return
-    if obj.get("kind") == "brand":
-        raise ValidationError(f"{path}: Ferrocast brand layer is forbidden in shared store designs")
+    if not allow_brand_layer:
+        if obj.get("kind") == "brand":
+            raise ValidationError(f"{path}: Ferrocast brand layer is forbidden in shared store designs")
+        if obj.get("kind") == "layer" and isinstance(obj.get("config"), dict) and obj["config"].get("type") == "brand":
+            raise ValidationError(f"{path}: Ferrocast brand layer is forbidden in shared store designs")
     css = obj.get("css")
     if isinstance(css, str) and css:
         check_css(f"{path}.css", css)
@@ -1044,7 +1370,7 @@ def _check_design_content_safety(obj: Any, path: str) -> None:
         if key == "type" and val == "iframe":
             raise ValidationError(f"{path}.type: iframe layers are not allowed")
         if isinstance(val, (dict, list)):
-            _check_design_content_safety(val, f"{path}.{key}")
+            _check_design_content_safety(val, f"{path}.{key}", allow_brand_layer=allow_brand_layer)
 
 
 def inspect_design_archive(path_or_bytes: str | bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1154,6 +1480,13 @@ def inspect_design_archive(path_or_bytes: str | bytes) -> tuple[dict[str, Any], 
                 raise ValidationError(f".ferrodesign format version {ver} is newer than supported (1)")
             if not (1 <= len(designs) <= MAX_DESIGNS_PER_PACK):
                 raise ValidationError(f".ferrodesign must hold 1 to {MAX_DESIGNS_PER_PACK} designs (found {len(designs)})")
+            max_design_schema = max(int(d["schema"]) for _, d in designs)
+            if manifest.get("schema_version") is not None:
+                sv = manifest.get("schema_version")
+                if not _is_int(sv) or not (1 <= sv <= MAX_DESIGN_SCHEMA) or sv < max_design_schema:
+                    raise ValidationError(f".ferrodesign manifest.schema_version {sv!r} is invalid")
+            if manifest.get("abilities") is not None:
+                _validate_abilities_list(manifest.get("abilities"), ".ferrodesign manifest.abilities")
             files_map = manifest.get("files") or {}
             if isinstance(files_map, dict):
                 for fname, entry in files_map.items():
@@ -1199,6 +1532,23 @@ def max_package_size_for_format(fmt: str) -> int:
     raise ValidationError(f'package.format "{fmt}": unknown format')
 
 
+def _validate_abilities_list(raw: Any, field: str = "abilities") -> list[str]:
+    if not isinstance(raw, list):
+        raise ValidationError(f"{field}: must be a list")
+    if len(raw) > MAX_ABILITIES_PER_ITEM:
+        raise ValidationError(f"{field}: at most {MAX_ABILITIES_PER_ITEM} abilities")
+    seen: set[str] = set()
+    out: list[str] = []
+    for ab in raw:
+        if not isinstance(ab, str) or not RE_ABILITY.fullmatch(ab) or ".." in ab:
+            raise ValidationError(f'{field}: invalid ability slug "{ab}"')
+        if ab in seen:
+            raise ValidationError(f'{field}: duplicate ability "{ab}"')
+        seen.add(ab)
+        out.append(ab)
+    return out
+
+
 def validate_item(
     item: Any,
     creators: set[str],
@@ -1213,6 +1563,14 @@ def validate_item(
     creator_id = item.get("creator_id")
     if not isinstance(creator_id, str) or creator_id not in creators:
         raise ValidationError(f'creator_id "{creator_id}": unknown creator')
+    is_core = item.get("core", False)
+    if not isinstance(is_core, bool):
+        raise ValidationError("core: must be true or false")
+    if is_core:
+        if not item_id.startswith("builtin."):
+            raise ValidationError(f'core item "{item_id}": id must start with "builtin."')
+        if creator_id != "ferrocast":
+            raise ValidationError(f'core item "{item_id}": creator_id must be "ferrocast"')
     check_plain_text("title", item.get("title"), 60, False)
     check_plain_text("summary", item.get("summary"), 200, False)
     check_version("version", item.get("version"))
@@ -1220,6 +1578,13 @@ def validate_item(
 
     if item.get("min_app_version") is not None:
         check_version("min_app_version", item.get("min_app_version"))
+
+    schema_version = item.get("schema_version", 1)
+    if not _is_int(schema_version) or not (1 <= schema_version <= MAX_DESIGN_SCHEMA):
+        raise ValidationError(f"schema_version: must be 1..={MAX_DESIGN_SCHEMA} (got {schema_version!r})")
+
+    if item.get("abilities") is not None:
+        _validate_abilities_list(item.get("abilities"), "abilities")
 
     tags = item.get("tags", [])
     if not isinstance(tags, list):
@@ -1242,6 +1607,8 @@ def validate_item(
         raise ValidationError(f'package.format "{pkg_fmt}": must be ferrodesign, ferroalert, or ferroplugin')
     if (kind, pkg_fmt) not in ALLOWED_CATEGORY_FORMAT:
         raise ValidationError(f'kind "{kind}" cannot use package format "{pkg_fmt}"')
+    if is_core and pkg_fmt != "ferrodesign":
+        raise ValidationError(f'core item "{item_id}": package format must be ferrodesign')
 
     if kind == "plugin":
         pk = item.get("plugin_kind") or ""
@@ -1284,7 +1651,12 @@ def validate_item(
         if sha256_bytes(pkg_bytes) != pkg_sha:
             raise ValidationError(f'package.sha256 mismatch for "{pkg_url}"')
         if pkg_fmt == "ferrodesign":
-            inspect_design_archive(pkg_bytes)
+            _, designs = inspect_design_archive(pkg_bytes)
+            max_archive_schema = max(int(d["schema"]) for d in designs)
+            if "schema_version" in item and schema_version < max_archive_schema:
+                raise ValidationError(
+                    f'schema_version ({schema_version}) is below package design schema ({max_archive_schema})'
+                )
         elif pkg_fmt == "ferroalert":
             inspect_alert_bundle(pkg_bytes)
 
@@ -1354,8 +1726,26 @@ def validate_item(
         check_plain_text("preview.headline", preview.get("headline"), 80, True)
     if preview.get("subline") is not None:
         check_plain_text("preview.subline", preview.get("subline"), 120, True)
+    if preview.get("layers_hint") is not None:
+        lh = preview.get("layers_hint")
+        if not _is_int(lh) or lh < 0:
+            raise ValidationError("preview.layers_hint: must be a non-negative integer")
+    if preview.get("scenes_hint") is not None:
+        sh = preview.get("scenes_hint")
+        if not _is_int(sh) or sh < 0:
+            raise ValidationError("preview.scenes_hint: must be a non-negative integer")
+    if preview.get("has_alerts") is not None and not isinstance(preview.get("has_alerts"), bool):
+        raise ValidationError("preview.has_alerts: must be true or false")
+    if is_core and preview.get("design") is None:
+        raise ValidationError(f'core item "{item_id}": preview.design is required')
     if preview.get("design") is not None:
-        validate_design_object(preview["design"], prefix="preview.design")
+        pd = validate_design_object(preview["design"], prefix="preview.design", allow_builtin=is_core)
+        if is_core and pd.get("id") != item_id:
+            raise ValidationError(f'core item "{item_id}": preview.design.id must match item id')
+        if "schema_version" in item and schema_version < int(pd["schema"]):
+            raise ValidationError(
+                f'schema_version ({schema_version}) is below preview.design.schema ({pd["schema"]})'
+            )
     if preview.get("custom_alert") is not None:
         ca = preview["custom_alert"]
         if not isinstance(ca, dict):
@@ -1416,6 +1806,38 @@ def validate_catalog(
         if iid in item_ids:
             raise ValidationError(f"duplicate item '{iid}'")
         item_ids.add(iid)
+
+    pulled = cat.get("pulled", [])
+    if not isinstance(pulled, list):
+        raise ValidationError("catalog 'pulled' must be an array")
+    if len(pulled) > MAX_PULLED:
+        raise ValidationError(f"catalog has {len(pulled)} pulled entries; max is {MAX_PULLED}")
+    pulled_ids: set[str] = set()
+    for entry in pulled:
+        if not isinstance(entry, dict):
+            raise ValidationError("pulled entry must be an object")
+        pid = entry.get("id")
+        if not good_store_id(pid):
+            raise ValidationError(f'pulled id "{pid}": invalid format')
+        if pid == DEFAULT_ALERT_ID:
+            raise ValidationError(f"cannot pull {DEFAULT_ALERT_ID}: it is the built-in default alert")
+        if pid in pulled_ids:
+            raise ValidationError(f"duplicate pulled entry '{pid}'")
+        if pid in item_ids:
+            raise ValidationError(f"pulled item '{pid}' cannot also appear in 'items'")
+        pulled_ids.add(pid)
+        check_plain_text("pulled.reason", entry.get("reason"), 200, False)
+        pat = entry.get("pulled_at")
+        if not _is_int(pat) or pat < 0:
+            raise ValidationError(f"pulled '{pid}': pulled_at must be a non-negative integer timestamp in ms")
+
+    revoked = cat.get("revoked_key_hashes", [])
+    if not isinstance(revoked, list):
+        raise ValidationError("catalog 'revoked_key_hashes' must be an array")
+    if len(revoked) > MAX_REVOKED_KEYS:
+        raise ValidationError(f"catalog has {len(revoked)} revoked_key_hashes; max is {MAX_REVOKED_KEYS}")
+    for h in revoked:
+        check_sha256("revoked_key_hashes", h)
 
     serialized = catalog_bytes(cat)
     if len(serialized) > MAX_CATALOG_BYTES:
@@ -1610,6 +2032,7 @@ def _publish_change(
     """
     result = PublishResult()
     new_catalog = catalog_bytes(next_cat)
+    warn_if_catalog_large(len(new_catalog))
     staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
     rollback_failed = False
     try:
@@ -1834,13 +2257,17 @@ def _parse_tags(raw_tags: list[str] | None) -> list[str]:
 def cmd_list(args: argparse.Namespace) -> None:
     _, cat = _load_catalog(args.repo)
     validate_catalog(cat, store_dir=args.repo, verify_disk_files=True)
+    warn_if_catalog_large(os.path.getsize(os.path.join(args.repo, CATALOG_FILENAME)))
     creators = cat["creators"]
     items = cat["items"]
+    pulled = cat.get("pulled", [])
     print(f"Store catalog v{cat['version']} (generated_at={cat['generated_at']})")
     print(f"Creators ({len(creators)}): {', '.join(c['id'] for c in creators) or '(none)'}")
     print(f"Items ({len(items)}):")
     for it in items:
         flags = []
+        if it.get("core"):
+            flags.append("core")
         if it.get("featured"):
             flags.append("featured")
         if it.get("sandboxed"):
@@ -1853,6 +2280,10 @@ def cmd_list(args: argparse.Namespace) -> None:
             f"  - {it['id']} v{it['version']} ({it['kind']}/{it['package']['format']}, "
             f"{it['package']['size']} B, creator={it['creator_id']}){flag_str}{tags_str}: {it['title']}"
         )
+    if pulled:
+        print(f"Pulled ({len(pulled)}):")
+        for entry in pulled:
+            print(f"  - {entry['id']} (pulled_at={entry['pulled_at']}): {entry['reason']}")
 
 
 def cmd_add(args: argparse.Namespace) -> None:
@@ -1875,12 +2306,16 @@ def cmd_add(args: argparse.Namespace) -> None:
     inferred_design: dict[str, Any] | None = None
     inferred_alert_events: list[str] = []
     inferred_layers_hint: int | None = None
+    inferred_scenes_hint: int | None = None
+    inferred_has_alerts: bool | None = None
+    inferred_schema_version = 1
     inferred_style = "minimal"
     inferred_motion = "smooth"
     inferred_kind = args.kind
 
     if pkg_format == "ferrodesign":
         manifest, designs = inspect_design_archive(pack_bytes)
+        inferred_schema_version = max(int(d["schema"]) for d in designs)
         m_kind = manifest.get("kind")
         if inferred_kind is None:
             if m_kind == "scene":
@@ -1901,8 +2336,13 @@ def cmd_add(args: argparse.Namespace) -> None:
         if first_design.get("kind") == "alert":
             inferred_layers_hint = len((first_design.get("content") or {}).get("variations") or []) or None
         elif first_design.get("kind") == "theme":
-            scenes = (first_design.get("content") or {}).get("scenes") or []
+            content = first_design.get("content") or {}
+            scenes = content.get("scenes") or []
             inferred_layers_hint = sum(len(s.get("layers") or []) for s in scenes if isinstance(s, dict)) or None
+            inferred_scenes_hint = len(scenes) or None
+            inferred_has_alerts = bool(content.get("alert_design")) or any(
+                d.get("kind") == "alert" for d in designs
+            )
         elif first_design.get("kind") == "scene":
             inferred_layers_hint = len((first_design.get("content") or {}).get("layers") or []) or None
         elif first_design.get("kind") == "widget":
@@ -1919,7 +2359,12 @@ def cmd_add(args: argparse.Namespace) -> None:
     if not good_store_id(args.id):
         raise ValidationError(f'item id "{args.id}": invalid format (3-80 lowercase letters, digits, ., _, -)')
 
+    if any(p.get("id") == args.id for p in cat.get("pulled", [])):
+        raise ValidationError(f'item "{args.id}" is in pulled; cannot add a pulled item')
+
     existing = next((it for it in cat["items"] if it.get("id") == args.id), None)
+    if existing and existing.get("core"):
+        raise ValidationError(f'item "{args.id}" is a core item; use sync-builtins or edit instead')
 
     title = args.title if args.title is not None else (existing.get("title") if existing else None)
     summary = args.summary if args.summary is not None else (existing.get("summary") if existing else None)
@@ -2008,6 +2453,20 @@ def cmd_add(args: argparse.Namespace) -> None:
     layers_hint = existing_preview.get("layers_hint") if inferred_layers_hint is None else inferred_layers_hint
     if layers_hint is not None:
         preview_obj["layers_hint"] = layers_hint
+    scenes_hint = (
+        args.scenes_hint
+        if args.scenes_hint is not None
+        else (inferred_scenes_hint if inferred_scenes_hint is not None else existing_preview.get("scenes_hint"))
+    )
+    if scenes_hint is not None:
+        preview_obj["scenes_hint"] = scenes_hint
+    has_alerts = (
+        args.has_alerts
+        if args.has_alerts is not None
+        else (inferred_has_alerts if inferred_has_alerts is not None else existing_preview.get("has_alerts"))
+    )
+    if has_alerts is not None:
+        preview_obj["has_alerts"] = has_alerts
     if inferred_design is not None:
         preview_obj["design"] = inferred_design
     elif pkg_format == "ferrodesign" and existing_preview.get("design") is not None:
@@ -2017,6 +2476,17 @@ def cmd_add(args: argparse.Namespace) -> None:
         dict(existing.get("stats"))
         if existing and isinstance(existing.get("stats"), dict)
         else {"installs": 0, "rating_avg": 0.0, "rating_count": 0}
+    )
+
+    schema_version = (
+        args.schema_version
+        if args.schema_version is not None
+        else (inferred_schema_version if pkg_format == "ferrodesign" else existing.get("schema_version") if existing else None)
+    )
+    abilities = (
+        _parse_tags(args.abilities)
+        if args.abilities is not None
+        else (list(existing.get("abilities", [])) if existing and "abilities" in existing else None)
     )
 
     new_item: dict[str, Any] = {
@@ -2042,6 +2512,10 @@ def cmd_add(args: argparse.Namespace) -> None:
         "stats": stats,
         "preview": preview_obj,
     }
+    if schema_version is not None:
+        new_item["schema_version"] = schema_version
+    if abilities is not None:
+        new_item["abilities"] = abilities
     if inferred_alert_events:
         new_item["alert_events"] = inferred_alert_events
     elif inferred_kind == "alert" and existing and existing.get("alert_events"):
@@ -2222,6 +2696,7 @@ def cmd_sign(args: argparse.Namespace) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         raise ValidationError(f"{CATALOG_FILENAME} isn't readable UTF-8 JSON: {err}") from err
     validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    warn_if_catalog_large(len(raw))
     staging = tempfile.mkdtemp(prefix=".store-add-", dir=store_dir)
     try:
         with open(os.path.join(staging, CATALOG_FILENAME), "wb") as f:
@@ -2238,6 +2713,44 @@ def cmd_sign(args: argparse.Namespace) -> None:
     print("\nNext steps (never pushed automatically; review and run manually):")
     print("  commit the files of the earlier add or remove together with the signature:")
     print(f"  {shlex.join(git + ['add', '--', SIGNATURE_FILENAME])}")
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    """Verifies store-catalog.json, disk files, schema/size bounds, and minisign signature."""
+    store_dir = args.repo
+    cat_path = os.path.join(store_dir, CATALOG_FILENAME)
+    if not os.path.isfile(cat_path):
+        raise ValidationError(f"no {CATALOG_FILENAME} found in {store_dir}")
+    raw = _read_bytes(cat_path, MAX_CATALOG_BYTES, CATALOG_FILENAME)
+    try:
+        cat = loads_strict(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValidationError(f"{CATALOG_FILENAME} isn't readable UTF-8 JSON: {err}") from err
+    validate_catalog(cat, store_dir=store_dir, verify_disk_files=True)
+    warn_if_catalog_large(len(raw))
+
+    sig_info = "unsigned (--no-sig)"
+    if not args.no_sig:
+        sig_path = os.path.join(store_dir, SIGNATURE_FILENAME)
+        if not os.path.isfile(sig_path):
+            raise ValidationError(f"no {SIGNATURE_FILENAME} found in {store_dir}")
+        sig_text = _read_bytes(sig_path, MAX_SIG_BYTES, SIGNATURE_FILENAME).decode("utf-8", errors="strict")
+        raw_keys = [_load_pubkey_arg(k) for k in args.pubkey] if args.pubkey else list(DEFAULT_PUBLIC_KEYS)
+        ts, _, key_hash = verify_store_signature(
+            raw,
+            sig_text,
+            raw_keys,
+            revoked_hashes=cat.get("revoked_key_hashes"),
+        )
+        sig_info = f"signed ts={ts} key={key_hash[:12]}"
+
+    items = cat["items"]
+    core_count = sum(1 for it in items if it.get("core"))
+    pulled_count = len(cat.get("pulled", []))
+    print(
+        f"verified {CATALOG_FILENAME} ({len(raw)} bytes, {len(items)} items "
+        f"[{core_count} core], {pulled_count} pulled, {sig_info})"
+    )
 
 
 def _add_common_flags(parser: argparse.ArgumentParser, use_suppress: bool = False) -> None:
@@ -2295,6 +2808,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mark item sandboxed (defaults true for .ferroalert)",
     )
     p_add.add_argument("--min-app-version", help="Minimum compatible Ferrocast version (e.g. 4.0.0)")
+    p_add.add_argument("--schema-version", type=int, help="Minimum design schema_version (1..5)")
+    p_add.add_argument("--abilities", nargs="*", help="Up to 16 required ability slugs")
+    p_add.add_argument("--scenes-hint", type=int, help="Number of scenes for theme preview badge")
+    p_add.add_argument("--has-alerts", action=argparse.BooleanOptionalAction, default=None, help="Theme preview badge has alerts")
 
     p_rm = sub.add_parser("remove", help="Remove a pack by id and delete its local files")
     _add_common_flags(p_rm, use_suppress=True)
@@ -2313,6 +2830,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls = sub.add_parser("list", help="Validate store-catalog.json and list packs")
     _add_common_flags(p_ls, use_suppress=True)
     _ = p_ls
+
+    p_vf = sub.add_parser("verify", help="Verify catalog signature, bounds, disk SHA-256s, and core design rules")
+    p_vf.add_argument(
+        "--repo",
+        default=argparse.SUPPRESS,
+        help=f"path to ferrocast-store clone (default: {DEFAULT_STORE_DIR})",
+    )
+    p_vf.add_argument(
+        "--pubkey",
+        action="append",
+        help="Minisign base64 public key string or path to .pub file (repeatable)",
+    )
+    p_vf.add_argument(
+        "--no-sig",
+        action="store_true",
+        help="Skip minisign signature check (for local unsigned testing only)",
+    )
     return ap
 
 
@@ -2334,6 +2868,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd_sign(args)
         elif args.command == "list":
             cmd_list(args)
+        elif args.command == "verify":
+            cmd_verify(args)
         else:
             raise ValidationError(f"unknown command: {args.command}")
     except (ValidationError, OSError) as err:

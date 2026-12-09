@@ -240,6 +240,29 @@ class StoreAddBoundsTest(unittest.TestCase):
         self.assertEqual(store_add.MAX_PLUGIN_PACKAGE_BYTES, max_zip)
         self.assertGreater(max_file, max_zip)
 
+    def test_design_schema_graphic_ids_and_keys_match_rust(self) -> None:
+        design_rs = (REPO_ROOT / "crates" / "core" / "src" / "design.rs").read_text("utf-8")
+        max_schema = _rust_const(REPO_ROOT / "crates" / "core" / "src" / "design.rs", "MAX_SCHEMA")
+        self.assertEqual(store_add.MAX_DESIGN_SCHEMA, max_schema)
+        self.assertEqual(store_add.MAX_DESIGN_SCHEMA, 5)
+
+        m_gfx = re.search(r"pub const GRAPHIC_IDS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", design_rs)
+        self.assertIsNotNone(m_gfx)
+        rust_graphics = tuple(re.findall(r'"([^"]+)"', m_gfx.group(1)))
+        self.assertEqual(store_add.GRAPHIC_IDS, rust_graphics)
+
+        m_def = re.search(r'pub const DEFAULT_ALERT:\s*&str\s*=\s*"([^"]+)";', design_rs)
+        self.assertIsNotNone(m_def)
+        self.assertEqual(store_add.DEFAULT_ALERT_ID, m_def.group(1))
+
+        rs = STORE_CATALOG_RS.read_text("utf-8")
+        m_key = re.search(r'pub const STORE_CATALOG_KEY:\s*&str\s*=\s*"([^"]+)";', rs)
+        self.assertIsNotNone(m_key)
+        self.assertIn(m_key.group(1), store_add.DEFAULT_PUBLIC_KEYS)
+
+        self.assertEqual(store_add.WARN_CATALOG_BYTES, int(1.5 * 1024 * 1024))
+        self.assertLess(store_add.WARN_CATALOG_BYTES, store_add.MAX_CATALOG_BYTES)
+
 
 class StoreAddWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1622,6 +1645,397 @@ class StoreAddInputShapeTest(StoreBase):
         self.assertEqual(rc, 1)
         self.assertIn("unsupported event key", err)
         self.assertNotIn("Traceback", err)
+
+
+def _make_alert_design_bytes(
+    *,
+    design_id: str = "sparky-test",
+    schema: int = 4,
+    media_kind: str = "graphic",
+    graphic: str | None = "sparky-peeks",
+    built_in: bool = False,
+    branded: bool = False,
+) -> bytes:
+    media_slot: dict = {"kind": media_kind, "ref": None}
+    if graphic is not None:
+        media_slot["graphic"] = graphic
+    design = {
+        "schema": schema,
+        "id": design_id,
+        "name": "Sparky Test",
+        "description": "Character alert design",
+        "tags": {"style": "playful", "motion": "bouncy"},
+        "pro": False,
+        "built_in": built_in,
+        "branded": branded,
+        "origin": {"type": "built_in", "from": None},
+        "kind": "alert",
+        "content": {
+            "events": {
+                "follow": {
+                    "variations": [
+                        {
+                            "id": "follow-0",
+                            "name": "Every follow",
+                            "condition": None,
+                            "priority": 0,
+                            "look": {
+                                "frame": "none",
+                                "layout": "above",
+                                "media": media_slot,
+                                "media_size": 240,
+                                "title": "{name} followed!",
+                                "body": "",
+                                "css": "",
+                            },
+                        }
+                    ]
+                }
+            }
+        },
+    }
+    manifest = {
+        "format": "ferrodesign",
+        "version": 1,
+        "app_version": "4.2.0",
+        "created_at": 0,
+        "name": "Sparky Test",
+        "kind": "alert",
+        "designs": 1,
+        "files": {},
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr("designs/1.json", json.dumps(design))
+    return buf.getvalue()
+
+
+def _cargo_tauri_available() -> bool:
+    env = os.environ.copy()
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
+    env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
+    try:
+        proc = subprocess.run(["cargo", "tauri", "signer", "--help"], env=env, capture_output=True)
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+class StoreSchemaCompactAndVerifyTest(StoreBase):
+    def test_accepts_design_schema_1_to_5_and_graphic_media_and_refuses_schema_6_or_bad_graphic(self) -> None:
+        for schema in range(1, 6):
+            pack = _make_alert_design_bytes(
+                design_id=f"schema-{schema}",
+                schema=schema,
+                media_kind="graphic",
+                graphic="sparky-peeks",
+            )
+            rc, _, err = self.add(f"s{schema}.ferrodesign", f"schema-{schema}", "1.0.0", pack=pack)
+            self.assertEqual(rc, 0, f"schema {schema} failed: {err}")
+            item = next(i for i in self.catalog()["items"] if i["id"] == f"schema-{schema}")
+            self.assertEqual(item["schema_version"], schema)
+
+        for bad_schema in (0, 6, True):
+            pack = _patch_zip_entry(
+                _make_ferrodesign_bytes(design_id="bad-schema"),
+                "designs/1.json",
+                lambda d, s=bad_schema: json.dumps({**json.loads(d), "schema": s}).encode("utf-8"),
+            )
+            rc, _, err = self.add("bad-schema.ferrodesign", "bad-schema", "1.0.0", pack=pack)
+            self.assertEqual(rc, 1)
+            self.assertIn("schema", err.lower())
+
+        # Invalid graphic character or graphic on non-graphic media are refused.
+        bad_gfx = _make_alert_design_bytes(design_id="bad-gfx", schema=4, media_kind="graphic", graphic="not-a-char")
+        rc, _, err = self.add("bad-gfx.ferrodesign", "bad-gfx", "1.0.0", pack=bad_gfx)
+        self.assertEqual(rc, 1)
+        self.assertIn("graphic", err.lower())
+
+        missing_gfx = _make_alert_design_bytes(design_id="no-gfx", schema=4, media_kind="graphic", graphic=None)
+        rc, _, err = self.add("no-gfx.ferrodesign", "no-gfx", "1.0.0", pack=missing_gfx)
+        self.assertEqual(rc, 1)
+        self.assertIn("graphic", err.lower())
+
+        wrong_kind = _make_alert_design_bytes(design_id="wrong-k", schema=4, media_kind="emblem", graphic="sparky-peeks")
+        rc, _, err = self.add("wrong-k.ferrodesign", "wrong-k", "1.0.0", pack=wrong_kind)
+        self.assertEqual(rc, 1)
+        self.assertIn("graphic", err.lower())
+
+        # Brand layer (`config.type: "brand"`) is forbidden on non-core store designs.
+        brand_layer_pack = _patch_zip_entry(
+            _make_ferrodesign_bytes(design_id="brand-pack"),
+            "designs/1.json",
+            lambda raw: json.dumps(
+                {
+                    **json.loads(raw),
+                    "content": {
+                        "scenes": [
+                            {
+                                "key": "in_game",
+                                "name": "In game",
+                                "width": 1920,
+                                "height": 1080,
+                                "background": "#0a0b0d",
+                                "layers": [
+                                    {
+                                        "id": "mark",
+                                        "kind": "layer",
+                                        "x": 10,
+                                        "y": 10,
+                                        "w": 24,
+                                        "h": 24,
+                                        "config": {"type": "brand", "variant": "mark"},
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ).encode("utf-8"),
+        )
+        rc, _, err = self.add("brand.ferrodesign", "brand-pack", "1.0.0", pack=brand_layer_pack)
+        self.assertEqual(rc, 1)
+        self.assertIn("brand", err.lower())
+
+    def test_writes_compact_json_and_warns_at_1_5_mb_and_refuses_over_2_mb(self) -> None:
+        rc, _, err = self.add("a.ferrodesign", "compact-pack", "1.0.0")
+        self.assertEqual(rc, 0, err)
+        raw = (self.repo / "store-catalog.json").read_text("utf-8")
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(raw.count("\n"), 1, "catalog must be single-line compact JSON")
+        self.assertNotIn(": ", raw.split('"description"')[0])
+
+        with mock.patch.object(store_add, "WARN_CATALOG_BYTES", 200), \
+             mock.patch.object(store_add, "MAX_CATALOG_BYTES", 500_000):
+            rc_warn, _, err_warn = self.add("b.ferrodesign", "warn-pack", "1.0.0")
+            self.assertEqual(rc_warn, 0, err_warn)
+            self.assertIn("warning", err_warn.lower())
+            self.assertIn("limit", err_warn.lower())
+
+        before_bytes = (self.repo / "store-catalog.json").read_bytes()
+        limit = len(before_bytes) + 50
+        with mock.patch.object(store_add, "WARN_CATALOG_BYTES", limit), \
+             mock.patch.object(store_add, "MAX_CATALOG_BYTES", limit):
+            rc_big, _, err_big = self.add("c.ferrodesign", "too-big-pack", "1.0.0")
+            self.assertEqual(rc_big, 1)
+            self.assertIn(f"max is {limit} bytes", err_big.lower())
+            self.assertEqual((self.repo / "store-catalog.json").read_bytes(), before_bytes)
+
+    def test_validates_core_abilities_pulled_and_revoked_key_hashes(self) -> None:
+        item, _ = StoreAddValidationRefusalsTest._valid_item(self)
+        cat = _base_catalog()
+        cat["pulled"] = [{"id": "old-bad-pack", "reason": "Display crash", "pulled_at": 1_796_218_426_784}]
+        cat["revoked_key_hashes"] = ["a" * 64]
+        valid = {**copy.deepcopy(item), "schema_version": 5, "abilities": ["design.v5", "alert.sandbox.v1"]}
+        cat["items"].append(valid)
+        store_add.validate_catalog(cat, store_dir=str(self.repo), verify_disk_files=False)
+
+        # Cannot have pulled item still in items, or pull builtin.sparky-peeks.
+        both = copy.deepcopy(cat)
+        both["pulled"].append({"id": valid["id"], "reason": "Overlap", "pulled_at": 1_796_218_426_785})
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.validate_catalog(both, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("pulled", str(ctx.exception).lower())
+
+        sparky = copy.deepcopy(cat)
+        sparky["pulled"].append({"id": store_add.DEFAULT_ALERT_ID, "reason": "No", "pulled_at": 1_796_218_426_785})
+        with self.assertRaises(store_add.ValidationError) as ctx:
+            store_add.validate_catalog(sparky, store_dir=str(self.repo), verify_disk_files=False)
+        self.assertIn("sparky-peeks", str(ctx.exception).lower())
+
+        # Core item validation: requires builtin.* id, ferrocast creator, preview.design with built_in=True.
+        core_item = {
+            **copy.deepcopy(item),
+            "id": "builtin.test-core",
+            "package": {**item["package"], "format": "ferrodesign"},
+            "core": True,
+            "preview": {
+                **item["preview"],
+                "design": {
+                    "schema": 4,
+                    "id": "builtin.test-core",
+                    "name": "Core Test",
+                    "description": "Core",
+                    "tags": {"style": "tech", "motion": "smooth"},
+                    "built_in": True,
+                    "branded": True,
+                    "origin": {"type": "built_in", "from": None},
+                    "kind": "alert",
+                    "content": {"events": {"follow": {"variations": [{"id": "f0", "name": "Every follow", "condition": None, "priority": 0, "look": {"media": {"kind": "graphic", "ref": None, "graphic": "sparky-peeks"}, "css": ""}}]}}},
+                },
+            },
+        }
+        core_cat = _base_catalog()
+        core_cat["items"].append(core_item)
+        store_add.validate_catalog(core_cat, store_dir=str(self.repo), verify_disk_files=False)
+
+        bad_core_no_design = copy.deepcopy(core_cat)
+        bad_core_no_design["items"][0]["preview"].pop("design")
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(bad_core_no_design, store_dir=str(self.repo), verify_disk_files=False)
+
+        bad_core_id = copy.deepcopy(core_cat)
+        bad_core_id["items"][0]["id"] = "community.not-builtin"
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(bad_core_id, store_dir=str(self.repo), verify_disk_files=False)
+
+        # Invalid schema_version (>5) or invalid ability slug refused.
+        bad_sv = copy.deepcopy(cat)
+        bad_sv["items"][0]["schema_version"] = 6
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(bad_sv, store_dir=str(self.repo), verify_disk_files=False)
+
+        bad_ab = copy.deepcopy(cat)
+        bad_ab["items"][0]["abilities"] = ["Bad Ability!"]
+        with self.assertRaises(store_add.ValidationError):
+            store_add.validate_catalog(bad_ab, store_dir=str(self.repo), verify_disk_files=False)
+
+    def test_add_updates_inferred_scenes_hint_and_has_alerts_on_theme_update(self) -> None:
+        pack1 = _make_ferrodesign_bytes(design_id="theme-hints")
+        rc1, _, err1 = self.add("h1.ferrodesign", "theme-hints", "1.0.0", pack=pack1)
+        self.assertEqual(rc1, 0, err1)
+        item1 = self.catalog()["items"][0]
+        self.assertEqual(item1["preview"]["scenes_hint"], 1)
+        self.assertFalse(item1["preview"]["has_alerts"])
+
+        pack2 = _patch_zip_entry(
+            pack1,
+            "designs/1.json",
+            lambda raw: json.dumps(
+                {
+                    **json.loads(raw),
+                    "content": {
+                        "alert_design": "builtin.sparky-peeks",
+                        "scenes": [
+                            json.loads(raw)["content"]["scenes"][0],
+                            {**json.loads(raw)["content"]["scenes"][0], "key": "brb", "name": "BRB"},
+                        ],
+                    },
+                }
+            ).encode("utf-8"),
+        )
+        rc2, _, err2 = self.add("h2.ferrodesign", "theme-hints", "1.1.0", pack=pack2)
+        self.assertEqual(rc2, 0, err2)
+        item2 = self.catalog()["items"][0]
+        self.assertEqual(item2["preview"]["scenes_hint"], 2)
+        self.assertTrue(item2["preview"]["has_alerts"])
+
+        # Explicit flags override inferred hints.
+        rc3, _, err3 = self.add(
+            "h3.ferrodesign", "theme-hints", "1.2.0", "--scenes-hint", "7", "--no-has-alerts", pack=pack2
+        )
+        self.assertEqual(rc3, 0, err3)
+        item3 = self.catalog()["items"][0]
+        self.assertEqual(item3["preview"]["scenes_hint"], 7)
+        self.assertFalse(item3["preview"]["has_alerts"])
+
+    def test_verify_opens_committed_rust_fixture_and_rejects_tampering(self) -> None:
+        fixture_dir = REPO_ROOT / "crates" / "engine" / "testdata" / "store_catalog"
+        pub_key = (fixture_dir / "test-key.pub").read_text("utf-8").strip()
+        # Copy fixture files into self.repo so verify checks disk sha256 + sig cleanly.
+        shutil_dir = self.root / "fixture_repo"
+        shutil_dir.mkdir()
+        (shutil_dir / "packages").mkdir()
+        (shutil_dir / "assets").mkdir()
+        (shutil_dir / "store-catalog.json").write_bytes((fixture_dir / "catalog.json").read_bytes())
+        (shutil_dir / "store-catalog.json.sig").write_bytes((fixture_dir / "catalog.json.sig").read_bytes())
+        for sub in ("packages", "assets"):
+            for p in (fixture_dir / sub).iterdir():
+                if p.is_file():
+                    (shutil_dir / sub / p.name).write_bytes(p.read_bytes())
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = store_add.main(["verify", "--repo", str(shutil_dir), "--pubkey", pub_key])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("verified", out.getvalue().lower())
+
+        # Wrong pubkey fails.
+        wrong_pub = (REPO_ROOT / "crates" / "engine" / "testdata" / "catalog" / "test-key.pub").read_text("utf-8").strip()
+        out2, err2 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            rc2 = store_add.main(["verify", "--repo", str(shutil_dir), "--pubkey", wrong_pub])
+        self.assertEqual(rc2, 1)
+        self.assertIn("signature", err2.getvalue().lower())
+
+        # Tampered catalog fails signature.
+        raw = (shutil_dir / "store-catalog.json").read_bytes()
+        (shutil_dir / "store-catalog.json").write_bytes(raw.replace(b"Aurora Pulse", b"Aurora Tampr"))
+        out3, err3 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out3), redirect_stderr(err3):
+            rc3 = store_add.main(["verify", "--repo", str(shutil_dir), "--pubkey", pub_key])
+        self.assertEqual(rc3, 1)
+        self.assertIn("signature", err3.getvalue().lower())
+
+    @unittest.skipUnless(_cargo_tauri_available(), "cargo tauri signer not installed")
+    def test_real_generated_temp_key_signs_and_verifies_without_reading_secret_key(self) -> None:
+        key_dir = self.root / "keys"
+        key_dir.mkdir()
+        key_path = key_dir / "test-catalog.key"
+        env = os.environ.copy()
+        cargo_bin = os.path.expanduser("~/.cargo/bin")
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["CI"] = "true"
+        env["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = "ephemeral-test-pw"
+        gen = subprocess.run(
+            ["cargo", "tauri", "signer", "generate", "-p", "ephemeral-test-pw", "-w", str(key_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        pub_path = key_dir / "test-catalog.key.pub"
+        self.assertTrue(pub_path.is_file())
+
+        pack = self.src / "real-sign.ferrodesign"
+        pack.write_bytes(_make_alert_design_bytes(design_id="real-sign", schema=4))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "ephemeral-test-pw"}):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = store_add.main(
+                    [
+                        "add",
+                        str(pack),
+                        "--repo",
+                        str(self.repo),
+                        "--key",
+                        str(key_path),
+                        "--id",
+                        "real-sign",
+                        "--title",
+                        "Real Sign",
+                        "--summary",
+                        "Signed with generated temp key",
+                        "--version",
+                        "1.0.0",
+                    ]
+                )
+        self.assertEqual(rc, 0, err.getvalue())
+
+        v_out, v_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(v_out), redirect_stderr(v_err):
+            v_rc = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", str(pub_path)])
+        self.assertEqual(v_rc, 0, v_err.getvalue())
+        self.assertIn("verified", v_out.getvalue().lower())
+
+        # Revoking the signing key hash makes verify reject signatures from that key.
+        pub_b64 = pub_path.read_text("utf-8").strip()
+        revoked_hash = hashlib.sha256(pub_b64.encode("utf-8")).hexdigest()
+        cat = self.catalog()
+        cat["revoked_key_hashes"] = [revoked_hash]
+        (self.repo / "store-catalog.json").write_bytes(store_add.catalog_bytes(cat))
+        with mock.patch.dict(os.environ, {"TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "ephemeral-test-pw"}):
+            out_s, err_s = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_s), redirect_stderr(err_s):
+                rc_s = store_add.main(["sign", "--repo", str(self.repo), "--key", str(key_path)])
+            self.assertEqual(rc_s, 0, err_s.getvalue())
+
+        rv_out, rv_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(rv_out), redirect_stderr(rv_err):
+            rv_rc = store_add.main(["verify", "--repo", str(self.repo), "--pubkey", str(pub_path)])
+        self.assertEqual(rv_rc, 1)
+        self.assertIn("revoked", rv_err.getvalue().lower())
 
 
 if __name__ == "__main__":
