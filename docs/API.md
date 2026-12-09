@@ -242,6 +242,8 @@ type AlertLook = {
            graphic?: "spark-buddy" | "spark-burst" | "spark-glow" | "spark-snap" | "sparky-cheers" | "sparky-reacts" | "sparky-peeks" | "sparky-presents" /* 4.2, additive: with kind "graphic", one of Ferrocast's own drawn, looping characters; the overlay draws it as SVG and changes what it does per event (no file, no `ref`). Built-in designs use it, and so does a streamer's own copy of one (Duplicate & customise keeps the character and its look; a save, create or import of your own design may name one too; a made-up character id is still 422 `invalid_design` with `look.media.graphic: … isn't one of Ferrocast's characters`). Absent from every file written before 4.2 and from every look that doesn't use one, so those read and write exactly as before. A streamer's design that uses a character is design format 4 (`schema: 4`), so 4.1.x and older say "made by a newer Ferrocast" instead of failing to read it; a built-in never leaves the app's own catalogue, so it keeps its number */ }; media_size: number /* 24–480, on an 800×450 alert canvas */;
   offsets: { text_x, text_y, media_x, media_y } /* -400…400, used by layout "custom" */;
   title: string /* template, ≤300 */; body: string /* template, ≤500 */;
+  text_width?: "narrow" | "normal" | "wide" /* default "normal", omitted at default; 4.2 schema 5 when changed */;
+  text_lines?: 1 | 2 | 3 /* default 2, omitted at default; 4.2 schema 5 when changed */;
   font: { family: FontFamily; source: "bundled" | "google" | "system"; size: 10–160; weight: 100–900; uppercase: boolean; italic: boolean; letter_spacing: -0.2…0.5 };
   colors: { text; highlight /* name and amount */; plate; accent; outline };
   plate: boolean; shadow: "none" | "soft" | "hard" | "glow"; outline: 0–12;
@@ -269,8 +271,9 @@ type TextAnim = "none" | "wave" | "wiggle" | "bounce" | "pop" | "type" /* Typewr
 type TextLoop = "none" | "wave" | "wiggle" | "bounce" | "jello" | "rubberband" | "swing" | "tada" | "heartbeat" | "pulse" | "wobble" | "shake" | "float" | "halo"
 // Design schema: 1 = readable by 3.x; 2 = uses a 4.0-only field (platform_events, jewels, tier_is, slice/flow/liquid on an alert,
 // roll/drift on a layer); 3 = uses a 4.1-only field: a quick entrance (fade_up … word_rise) on an alert look or a scene layer's text,
-// or any text_loop on an alert look, a scene layer's text, a live label, or a label widget design. `required_schema()` returns the lowest that fits; a build refuses a design newer than MAX_SCHEMA
-// (3) with "made by a newer Ferrocast". Fonts need no schema: any font name is allowed and an app that lacks the file falls back.
+// or any text_loop on an alert look, a scene layer's text, a live label, or a label widget design; 4 = streamer's alert draws a character;
+// 5 = non-default text_width or text_lines on an alert look. `required_schema()` returns the lowest that fits; a build refuses a design newer than MAX_SCHEMA
+// (5) with "made by a newer Ferrocast". Fonts need no schema: any font name is allowed and an app that lacks the file falls back.
 // Every 1.0 id keeps its meaning (they map to themselves); in_ms/out_ms are the motion's real lengths for the 1.1 ids.
 type Motion = { idle: "none" | "breathe" | "float" | "shimmer" | "glow" | "jelly" | "heartbeat" /* none */;
   particles: "auto" | "none" | "confetti" | "sparks" | "petals" | "coins" | "embers" | "stars" /* auto: the entrance's own; the 1.0 ones have none */;

@@ -789,9 +789,10 @@ mod tests {
         let newer = zip_of(&[("manifest.json", &manifest(2)), ("designs/1.json", &design)]);
         assert_eq!(file_err(&s, newer.path()), DesignFileError::TooNew(2));
         let mut v: serde_json::Value = serde_json::from_slice(&design).unwrap();
-        v["schema"] = serde_json::json!(5);
+        let too_new = ferrocast_core::design::MAX_SCHEMA + 1;
+        v["schema"] = serde_json::json!(too_new);
         let newer_design = zip_of(&[("manifest.json", &m), ("designs/1.json", &serde_json::to_vec(&v).unwrap())]);
-        assert_eq!(file_err(&s, newer_design.path()), DesignFileError::TooNew(5));
+        assert_eq!(file_err(&s, newer_design.path()), DesignFileError::TooNew(too_new));
         let mut bad = fixture();
         bad.name = String::new();
         let invalid = zip_of(&[("manifest.json", &m), ("designs/1.json", &serde_json::to_vec(&bad).unwrap())]);
