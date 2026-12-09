@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ferrocast_core::alert::{ALERT_KINDS, Variation, default_rules, validate_variation};
-use ferrocast_core::design::{Design, EventKey, MotionTag, StyleTag};
+use ferrocast_core::design::{
+    DEFAULT_ALERT, Design, DesignKind, EventKey, MAX_ABILITIES, MAX_SCHEMA, MotionTag, StyleTag, supported_ability,
+    valid_ability_slug,
+};
 use ferrocast_core::layer::is_color;
 use ferrocast_store::repo::store_catalog::{
     DisplacedDefault, PluginSnapshot, RuleChange, StoreInstallRecord, StoreUndoEntry, StoreUndoSnapshot,
@@ -23,7 +26,10 @@ use ferrocast_store::{designfile, repo};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-use crate::plugin_catalog::{Source, client as http_client, fetch_capped, file_url, hex_bytes, newer};
+use crate::plugin_catalog::{
+    Source, VerifiedSignature, client as http_client, fetch_capped, file_url, hex_bytes, key_hash, newer,
+    verify_signed_any,
+};
 use crate::plugins::{ACTIONS as PLUGIN_ACTIONS, MAX_ZIP as MAX_PLUGIN_ZIP, read_zip as read_plugin_zip};
 use crate::{Engine, EngineError, now};
 
@@ -38,6 +44,8 @@ pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
 /// The catalog's highest accepted signing time and `generated_at` (settings key): an older
 /// catalog than this is a replay and is refused.
 const FLOOR_KEY: &str = "store_catalog_floor";
+/// Revoked catalog public key SHA-256 digests (`settings` key), populated only from signed catalogs.
+const REVOKED_KEYS_SETTING: &str = "store_revoked_keys";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct CatalogFloor {
@@ -45,18 +53,34 @@ struct CatalogFloor {
     generated_at: i64,
 }
 
-/// Checks the Store catalog: signature, and that it was signed as the Store catalog.
-pub fn verify_store(list: &[u8], sig: &str, key: &str) -> Result<crate::plugin_catalog::SignedFor, String> {
-    let s = crate::plugin_catalog::verify_signed(list, sig, key)?;
+/// Checks the Store catalog against a set of keys: signature, and that it was signed as the Store
+/// catalog.
+pub fn verify_store_any(list: &[u8], sig: &str, keys: &[String]) -> Result<VerifiedSignature, String> {
+    let s = verify_signed_any(list, sig, keys)?;
     if s.file != STORE_CATALOG_FILE {
         return Err("the signature is for another catalog".into());
     }
     Ok(s)
 }
 
+/// Checks the Store catalog: signature, and that it was signed as the Store catalog.
+pub fn verify_store(list: &[u8], sig: &str, key: &str) -> Result<crate::plugin_catalog::SignedFor, String> {
+    let s = verify_store_any(list, sig, &[key.to_string()])?;
+    Ok(crate::plugin_catalog::SignedFor { timestamp: s.timestamp, file: s.file })
+}
+
 /// Public key baked into the app for Community Store catalog verification. Distinct from any test
 /// fixture public key or app updater key. Empty closes the catalog cleanly (`503 catalog_not_open`).
 pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
+/// Cold-storage backup public key (empty until generated offline and baked in before release).
+pub const STORE_CATALOG_BACKUP_KEY: &str = "";
+/// All baked Store catalog public keys (non-empty entries are tried).
+pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
+
+#[cfg_attr(feature = "test-catalog", allow(dead_code))]
+pub(crate) fn baked_keys() -> Vec<String> {
+    STORE_CATALOG_KEYS.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+}
 
 /// Hard security bounds on catalog and package reads.
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
@@ -97,15 +121,29 @@ async fn test_pause_in_publish() {
     }
 }
 
-type SourceId = (String, String);
+type SourceId = (String, Vec<String>);
+
+fn normalized_keys(keys: &[String]) -> Vec<String> {
+    keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+}
 
 fn source_id(src: &Source) -> SourceId {
-    (src.url.clone(), src.key.clone())
+    (src.url.clone(), normalized_keys(&src.keys))
+}
+
+fn active_keys(src: &Source, revoked: &[String]) -> Vec<String> {
+    normalized_keys(&src.keys)
+        .into_iter()
+        .filter(|k| {
+            let h = key_hash(k);
+            !revoked.iter().any(|r| r.eq_ignore_ascii_case(&h))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
 struct CachedCatalog {
-    /// The source (URL and key) this catalog was fetched and verified from. It is served only to a
+    /// The source (URL and keys) this catalog was fetched and verified from. It is served only to a
     /// caller that asks for that same source.
     from: SourceId,
     at: Instant,
@@ -113,11 +151,29 @@ struct CachedCatalog {
     catalog: VerifiedCatalog,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PulledItem {
+    pub id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub pulled_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct IncompatibleItem {
+    title: String,
+    min_app_version: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct VerifiedCatalog {
     generated_at: i64,
+    revoked_key_hashes: Vec<String>,
+    pulled: Vec<PulledItem>,
     creators: Vec<StoreCreator>,
     items: Vec<StoreItemRaw>,
+    incompatible: HashMap<String, IncompatibleItem>,
     warnings: Vec<String>,
 }
 
@@ -151,14 +207,14 @@ fn debug_source(value: Option<&str>) -> Option<Source> {
         && url.password().is_none()
         && url.query().is_none()
         && url.path().ends_with("/store-catalog.json");
-    ok.then(|| Source { url: url.to_string(), key: STORE_CATALOG_KEY.into(), local: true })
+    ok.then(|| Source { url: url.to_string(), keys: baked_keys(), local: true })
 }
 
 /// True while the catalog comes from `FERROCAST_STORE_URL`: such a look at an unpushed catalog must
 /// not move the rollback floor, or the real (older) catalog would be refused afterwards.
 #[cfg(not(any(test, feature = "test-catalog")))]
 fn is_debug_override(src: &Source) -> bool {
-    cfg!(debug_assertions) && src.local && src.key == STORE_CATALOG_KEY
+    cfg!(debug_assertions) && src.local && normalized_keys(&src.keys) == baked_keys()
 }
 #[cfg(any(test, feature = "test-catalog"))]
 fn is_debug_override(_src: &Source) -> bool {
@@ -174,7 +230,7 @@ fn current_source() -> Source {
         tracing::warn!(url = %s.url, "FERROCAST_STORE_URL: reading the Community Store catalog from a local copy (debug build)");
         return s;
     }
-    Source { url: STORE_CATALOG_URL.into(), key: STORE_CATALOG_KEY.into(), local: false }
+    Source { url: STORE_CATALOG_URL.into(), keys: baked_keys(), local: false }
 }
 
 /// In tests a source chosen with `set_source`, else a closed one (`503 catalog_not_open`): a test
@@ -184,7 +240,7 @@ fn current_source() -> Source {
 fn current_source() -> Source {
     STORE_SOURCE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Source {
         url: STORE_CATALOG_URL.into(),
-        key: String::new(),
+        keys: Vec::new(),
         local: false,
     })
 }
@@ -198,21 +254,36 @@ fn needs_newer_app(min: Option<&str>) -> bool {
     crate::plugin_catalog::newer(min, running)
 }
 
-fn refuse_if_app_too_old(item: &StoreItemRaw) -> Result<(), EngineError> {
-    if !needs_newer_app(item.min_app_version.as_deref()) {
-        return Ok(());
-    }
-    Err(refused(
-        409,
-        "store_needs_newer_app",
-        format!(
-            "{} needs Ferrocast {} or later. This is Ferrocast {}.",
-            item.title,
-            item.min_app_version.as_deref().unwrap_or_default(),
+fn incompatible_error(title: &str, min_app_version: Option<&str>) -> EngineError {
+    let msg = match min_app_version {
+        Some(min) if needs_newer_app(Some(min)) => {
+            format!("{title} needs Ferrocast {min} or later. This is Ferrocast {}.", crate::updates::CURRENT_VERSION)
+        }
+        _ => format!(
+            "{title} needs a newer version of Ferrocast. This is Ferrocast {}.",
             crate::updates::CURRENT_VERSION
         ),
-        "Update Ferrocast in Settings > Updates, then try again.",
-    ))
+    };
+    refused(409, "store_needs_newer_app", msg, "Update Ferrocast in Settings > Updates, then try again.")
+}
+
+fn refuse_if_app_too_old(item: &StoreItemRaw) -> Result<(), EngineError> {
+    if !needs_newer_app(item.min_app_version.as_deref())
+        && item.schema_version <= MAX_SCHEMA
+        && item.abilities.iter().all(|a| supported_ability(a))
+    {
+        return Ok(());
+    }
+    Err(incompatible_error(&item.title, item.min_app_version.as_deref()))
+}
+
+fn pulled_error(reason: &str) -> EngineError {
+    let detail = if reason.trim().is_empty() {
+        "This item was removed from the Community Store.".to_string()
+    } else {
+        format!("This item was removed from the Community Store: {}", reason.trim())
+    };
+    refused(410, "store_item_pulled", detail, "Pick another item from the Store or Designs.")
 }
 
 fn refused(status: u16, code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> EngineError {
@@ -308,6 +379,10 @@ pub struct StoreStats {
     pub rating_count: u64,
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StorePreviewSpec {
     pub palette: [String; 3],
@@ -319,6 +394,10 @@ pub struct StorePreviewSpec {
     pub subline: Option<String>,
     #[serde(default)]
     pub layers_hint: Option<u32>,
+    #[serde(default)]
+    pub scenes_hint: Option<u32>,
+    #[serde(default)]
+    pub has_alerts: Option<bool>,
     #[serde(default)]
     pub design: Option<Design>,
     #[serde(default)]
@@ -343,6 +422,12 @@ struct StoreItemRaw {
     pub summary: String,
     pub version: String,
     pub creator_id: String,
+    #[serde(default)]
+    pub core: bool,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub abilities: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub license: String,
@@ -381,6 +466,9 @@ pub struct StoreItem {
     pub summary: String,
     pub version: String,
     pub creator_id: String,
+    pub core: bool,
+    pub schema_version: u32,
+    pub abilities: Vec<String>,
     pub tags: Vec<String>,
     pub license: String,
     pub sandboxed: bool,
@@ -390,8 +478,8 @@ pub struct StoreItem {
     pub featured: bool,
     /// The oldest Ferrocast that can use the item; none means any.
     pub min_app_version: Option<String>,
-    /// This Ferrocast is older than `min_app_version`: the item is listed, but install and update
-    /// are refused (409 `store_needs_newer_app`) until Ferrocast is updated.
+    /// Kept on the JSON shape for API compatibility; incompatible items are hidden from catalog
+    /// listings (and refused with 409 `store_needs_newer_app` on deep link or direct install).
     pub needs_newer_app: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -706,8 +794,55 @@ fn validate_item_raw(
     if let Some(s) = &item.preview.subline {
         check_plain_text("preview.subline", s, 120, true)?;
     }
+    if item.schema_version == 0 || item.schema_version > MAX_SCHEMA {
+        return Err(format!("schema_version {}: not supported", item.schema_version));
+    }
+    if item.abilities.len() > MAX_ABILITIES {
+        return Err(format!("abilities: at most {MAX_ABILITIES} allowed"));
+    }
+    for ability in &item.abilities {
+        if !valid_ability_slug(ability) {
+            return Err(format!("abilities: invalid slug \"{ability}\""));
+        }
+        if !supported_ability(ability) {
+            return Err(format!("abilities: \"{ability}\" isn't supported"));
+        }
+    }
+    if item.core {
+        if item.creator_id != "ferrocast" {
+            return Err(format!("core item must use creator_id \"ferrocast\", got \"{}\"", item.creator_id));
+        }
+        if !item.id.starts_with("builtin.") {
+            return Err(format!("core item id \"{}\" must start with builtin.", item.id));
+        }
+        if item.kind == StoreCategory::Plugin {
+            return Err("core item cannot be a plugin".into());
+        }
+        if item.preview.design.is_none() {
+            return Err("core item must carry preview.design".into());
+        }
+    } else if item.id.starts_with("builtin.") {
+        return Err(format!("item id \"{}\": builtin.* is reserved for core items", item.id));
+    }
     if let Some(d) = &item.preview.design {
-        if d.built_in || d.branded {
+        if item.core {
+            if !d.built_in {
+                return Err("preview.design: core item design must set built_in".into());
+            }
+            if d.id != item.id {
+                return Err(format!("preview.design.id \"{}\" must match item id \"{}\"", d.id, item.id));
+            }
+            let kind_matches = matches!(
+                (item.kind, d.kind()),
+                (StoreCategory::Theme, DesignKind::Theme)
+                    | (StoreCategory::Alert, DesignKind::Alert)
+                    | (StoreCategory::Widget, DesignKind::Widget)
+                    | (StoreCategory::Overlay, DesignKind::Scene)
+            );
+            if !kind_matches {
+                return Err("preview.design: kind doesn't match item kind".into());
+            }
+        } else if d.built_in || d.branded {
             return Err("preview.design: cannot set built_in or branded".into());
         }
         d.validate().map_err(|e| format!("preview.design: {e}"))?;
@@ -736,8 +871,24 @@ fn parse_and_validate_catalog(bytes: &[u8], src: &Source) -> Result<VerifiedCata
     struct RawCatalog {
         version: u32,
         generated_at: i64,
+        #[serde(default)]
+        revoked_key_hashes: Vec<String>,
+        #[serde(default)]
+        pulled: Vec<serde_json::Value>,
         creators: Vec<serde_json::Value>,
         items: Vec<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct ItemCompatHeader {
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default = "default_schema_version")]
+        schema_version: u32,
+        #[serde(default)]
+        min_app_version: Option<String>,
+        #[serde(default)]
+        abilities: Vec<String>,
     }
     let raw: RawCatalog = serde_json::from_slice(bytes).map_err(|e| {
         refused(
@@ -755,7 +906,7 @@ fn parse_and_validate_catalog(bytes: &[u8], src: &Source) -> Result<VerifiedCata
             "Update Ferrocast to browse newer catalogs; installed items still work.",
         ));
     }
-    if raw.creators.len() > MAX_CREATORS || raw.items.len() > MAX_ITEMS {
+    if raw.creators.len() > MAX_CREATORS || raw.items.len() > MAX_ITEMS || raw.pulled.len() > MAX_ITEMS {
         return Err(refused(
             413,
             "store_catalog_too_large",
@@ -764,6 +915,41 @@ fn parse_and_validate_catalog(bytes: &[u8], src: &Source) -> Result<VerifiedCata
         ));
     }
     let mut warnings = Vec::new();
+    let mut revoked_key_hashes = Vec::new();
+    for h in raw.revoked_key_hashes.into_iter().take(64) {
+        let lower = h.to_ascii_lowercase();
+        if check_sha256("revoked_key_hashes", &lower).is_ok() {
+            if !revoked_key_hashes.contains(&lower) {
+                revoked_key_hashes.push(lower);
+            }
+        } else {
+            warnings.push(format!("Skipped invalid revoked_key_hashes entry '{h}'."));
+        }
+    }
+    let mut pulled = Vec::new();
+    let mut pulled_ids = HashSet::new();
+    for val in raw.pulled {
+        match serde_json::from_value::<PulledItem>(val) {
+            Ok(p) => {
+                if !good_store_id(&p.id) {
+                    warnings.push(format!("Skipped invalid pulled entry '{}'.", p.id));
+                    continue;
+                }
+                if p.id == DEFAULT_ALERT {
+                    warnings.push("Ignored attempt to pull default alert design.".into());
+                    continue;
+                }
+                if let Err(why) = check_plain_text("pulled.reason", &p.reason, 200, true) {
+                    warnings.push(format!("Skipped invalid pulled entry '{}': {why}", p.id));
+                    continue;
+                }
+                if pulled_ids.insert(p.id.clone()) {
+                    pulled.push(p);
+                }
+            }
+            Err(why) => warnings.push(format!("Skipped unreadable pulled entry: {why}")),
+        }
+    }
     let mut creators_map: HashMap<String, StoreCreator> = HashMap::new();
     let mut creators = Vec::new();
     for val in raw.creators {
@@ -781,23 +967,70 @@ fn parse_and_validate_catalog(bytes: &[u8], src: &Source) -> Result<VerifiedCata
     }
     let mut seen_ids = HashSet::new();
     let mut items = Vec::new();
+    let mut incompatible = HashMap::new();
     for val in raw.items {
         let label = val.get("id").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        match serde_json::from_value::<StoreItemRaw>(val) {
-            Ok(item) => {
-                if !seen_ids.insert(item.id.clone()) {
-                    warnings.push(format!("Skipped duplicate item '{}'.", item.id));
-                    continue;
-                }
-                match validate_item_raw(&item, &creators_map, src) {
-                    Ok(()) => items.push(item),
-                    Err(why) => warnings.push(format!("Skipped unsafe item '{}': {why}", item.id)),
-                }
+        let hdr: ItemCompatHeader = match serde_json::from_value(val.clone()) {
+            Ok(h) => h,
+            Err(why) => {
+                warnings.push(format!("Skipped unreadable item '{label}': {why}"));
+                continue;
             }
+        };
+        if !good_store_id(&hdr.id) {
+            warnings.push(format!("Skipped unsafe item '{}': invalid id format", hdr.id));
+            continue;
+        }
+        if !seen_ids.insert(hdr.id.clone()) {
+            warnings.push(format!("Skipped duplicate item '{}'.", hdr.id));
+            continue;
+        }
+        if pulled_ids.contains(&hdr.id) {
+            warnings.push(format!("Skipped pulled item '{}'.", hdr.id));
+            continue;
+        }
+        if let Some(v) = hdr.min_app_version.as_deref()
+            && crate::plugin_catalog::parse_version(v).is_none()
+        {
+            warnings.push(format!("Skipped unsafe item '{}': min_app_version \"{v}\": not a version", hdr.id));
+            continue;
+        }
+        if hdr.schema_version == 0 {
+            warnings.push(format!("Skipped unsafe item '{}': schema_version 0: not supported", hdr.id));
+            continue;
+        }
+        if hdr.abilities.len() > MAX_ABILITIES || hdr.abilities.iter().any(|a| !valid_ability_slug(a)) {
+            warnings.push(format!("Skipped unsafe item '{}': invalid abilities", hdr.id));
+            continue;
+        }
+        // Check compatibility BEFORE deserializing `preview.design` so newer-version enum variants
+        // or fields in `preview.design` never fail catalog parsing and are hidden cleanly instead.
+        let needs_app = needs_newer_app(hdr.min_app_version.as_deref());
+        let needs_schema = hdr.schema_version > MAX_SCHEMA;
+        let needs_ability = hdr.abilities.iter().any(|a| !supported_ability(a));
+        if needs_app || needs_schema || needs_ability {
+            let title =
+                if check_plain_text("title", &hdr.title, 60, false).is_ok() { hdr.title } else { hdr.id.clone() };
+            incompatible.insert(hdr.id, IncompatibleItem { title, min_app_version: hdr.min_app_version });
+            continue;
+        }
+        match serde_json::from_value::<StoreItemRaw>(val) {
+            Ok(item) => match validate_item_raw(&item, &creators_map, src) {
+                Ok(()) => items.push(item),
+                Err(why) => warnings.push(format!("Skipped unsafe item '{}': {why}", item.id)),
+            },
             Err(why) => warnings.push(format!("Skipped unreadable item '{label}': {why}")),
         }
     }
-    Ok(VerifiedCatalog { generated_at: raw.generated_at, creators, items, warnings })
+    Ok(VerifiedCatalog {
+        generated_at: raw.generated_at,
+        revoked_key_hashes,
+        pulled,
+        creators,
+        items,
+        incompatible,
+        warnings,
+    })
 }
 
 // ------------------------------------------------------------------------------- deep link parsing
@@ -971,6 +1204,39 @@ fn snapshot_plugin_zip(dir: &Path, id: &str) -> Result<Option<String>, EngineErr
         zw.finish().map_err(|e| EngineError::Internal(e.to_string()))?;
     }
     Ok(Some(base64::engine::general_purpose::STANDARD.encode(buf.into_inner())))
+}
+
+fn item_view(r: &StoreItemRaw, installed_version: Option<&str>) -> StoreItem {
+    let installed_version = installed_version.map(str::to_string);
+    let update_available = installed_version.as_deref().is_some_and(|v| newer(&r.version, v));
+    StoreItem {
+        id: r.id.clone(),
+        kind: r.kind,
+        title: r.title.clone(),
+        summary: r.summary.clone(),
+        version: r.version.clone(),
+        creator_id: r.creator_id.clone(),
+        core: r.core,
+        schema_version: r.schema_version,
+        abilities: r.abilities.clone(),
+        tags: r.tags.clone(),
+        license: r.license.clone(),
+        sandboxed: r.sandboxed,
+        plugin_kind: r.plugin_kind.clone(),
+        plugin_actions: r.plugin_actions.clone(),
+        alert_events: r.alert_events.clone(),
+        featured: r.featured,
+        min_app_version: r.min_app_version.clone(),
+        needs_newer_app: needs_newer_app(r.min_app_version.as_deref()),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        package: r.package.clone(),
+        assets: r.assets.clone(),
+        stats: r.stats.clone(),
+        preview: r.preview.clone(),
+        installed_version,
+        update_available,
+    }
 }
 
 fn installed_view(
@@ -1161,12 +1427,26 @@ impl Engine {
         {
             return Ok((c.catalog, c.fetched_at, src));
         }
-        if src.key.trim().is_empty() {
+        if normalized_keys(&src.keys).is_empty() {
             return Err(refused(
                 503,
                 "catalog_not_open",
                 "The Community Store catalog isn't open yet.",
                 "Installed designs and plugins keep working.",
+            ));
+        }
+        let revoked: Vec<String> = if is_debug_override(&src) {
+            Vec::new()
+        } else {
+            self.db(|s| repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)).await?
+        };
+        let keys = active_keys(&src, &revoked);
+        if keys.is_empty() {
+            return Err(refused(
+                502,
+                "store_bad_signature",
+                "All configured Community Store signing keys have been revoked.",
+                "Update Ferrocast to receive the current Store catalog key.",
             ));
         }
         let url = reqwest::Url::parse(&src.url).map_err(|e| EngineError::Internal(e.to_string()))?;
@@ -1180,7 +1460,7 @@ impl Engine {
             .await
             .map_err(|e| verified_error_map(e, "store_catalog_too_large"))?;
         let sig = String::from_utf8(sig_bytes).unwrap_or_default();
-        let signed = match verify_store(&list, &sig, &src.key) {
+        let signed = match verify_store_any(&list, &sig, &keys) {
             Ok(s) => s,
             Err(why) => {
                 tracing::warn!(%why, "community store catalog failed minisign check");
@@ -1193,28 +1473,49 @@ impl Engine {
             }
         };
         let verified = parse_and_validate_catalog(&list, &src)?;
-        let (verified, fetched_at) = self.publish_catalog(&src, signed.timestamp, verified).await?;
+        let (verified, fetched_at) = self.publish_catalog(&src, signed.timestamp, &signed.key, verified).await?;
         Ok((verified, fetched_at, src))
     }
 
     /// Accepts a verified catalog: checks it against the floor (nothing older than what was
-    /// accepted before), raises the floor and puts it in the cache. One at a time, so that two
-    /// refreshes finishing in the other order than they started can't leave the older one's
-    /// catalog in the cache, or let it pass a floor the newer one is about to raise.
+    /// accepted before) and key revocations, raises the floor and puts it in the cache. One at
+    /// a time, so that two refreshes finishing in the other order than they started can't leave
+    /// the older one's catalog in the cache, or let it pass a floor the newer one is about to
+    /// raise.
     async fn publish_catalog(
         &self,
         src: &Source,
         signed_at: i64,
+        signed_key: &str,
         verified: VerifiedCatalog,
     ) -> Result<(VerifiedCatalog, i64), EngineError> {
         let _in_turn = STORE_PUBLISH.lock().await;
         // Nothing older than what was accepted before: a replayed old (signed) catalog would bring
         // back an item that was taken down.
-        let floor: CatalogFloor = self.db(|s| repo::settings::get_or_default(s, FLOOR_KEY)).await?;
+        let preview_only = is_debug_override(src);
+        let (floor, revoked): (CatalogFloor, Vec<String>) = if preview_only {
+            (CatalogFloor::default(), Vec::new())
+        } else {
+            self.db(|s| {
+                Ok((
+                    repo::settings::get_or_default(s, FLOOR_KEY)?,
+                    repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)?,
+                ))
+            })
+            .await?
+        };
         #[cfg(test)]
         test_pause_in_publish().await;
+        let signer_hash = key_hash(signed_key);
+        if !preview_only && revoked.iter().any(|h| h.eq_ignore_ascii_case(&signer_hash)) {
+            return Err(refused(
+                502,
+                "store_bad_signature",
+                "This catalog was signed with a revoked key.",
+                "Update Ferrocast to get the new Store catalog signing key.",
+            ));
+        }
         let signed = SignedAt { timestamp: signed_at };
-        let preview_only = is_debug_override(src);
         if !preview_only && (signed.timestamp < floor.signed_at || verified.generated_at < floor.generated_at) {
             tracing::warn!(
                 signed = signed.timestamp,
@@ -1228,12 +1529,49 @@ impl Engine {
                 "This can be an old copy served by mistake or on purpose. Try again later.",
             ));
         }
+        let mut next_revoked = revoked.clone();
+        if !preview_only && !verified.revoked_key_hashes.is_empty() {
+            if verified.revoked_key_hashes.iter().any(|h| h.eq_ignore_ascii_case(&signer_hash)) {
+                return Err(refused(
+                    422,
+                    "store_catalog_invalid",
+                    "The Community Store catalog attempted to revoke its own signing key.",
+                    "Wait for the catalog maintainers to repair it.",
+                ));
+            }
+            for h in &verified.revoked_key_hashes {
+                let lower = h.to_ascii_lowercase();
+                if !next_revoked.contains(&lower) {
+                    next_revoked.push(lower);
+                }
+            }
+            if active_keys(src, &next_revoked).is_empty() {
+                return Err(refused(
+                    422,
+                    "store_catalog_invalid",
+                    "The Community Store catalog attempted to revoke all configured signing keys.",
+                    "Wait for the catalog maintainers to repair it.",
+                ));
+            }
+        }
         let next = CatalogFloor {
             signed_at: signed.timestamp.max(floor.signed_at),
             generated_at: verified.generated_at.max(floor.generated_at),
         };
-        if !preview_only && (next.signed_at != floor.signed_at || next.generated_at != floor.generated_at) {
-            self.db(move |s| repo::settings::set(s, FLOOR_KEY, &next)).await?;
+        let revoked_changed = !preview_only && next_revoked != revoked;
+        let floor_changed =
+            !preview_only && (next.signed_at != floor.signed_at || next.generated_at != floor.generated_at);
+        if revoked_changed || floor_changed {
+            self.db(move |s| {
+                if revoked_changed {
+                    repo::settings::set(s, REVOKED_KEYS_SETTING, &next_revoked)?;
+                }
+                if floor_changed {
+                    repo::settings::set(s, FLOOR_KEY, &next)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         let fetched_at = now().0;
         // Only while the source it came from is still the current one: a fetch that began under
@@ -1275,45 +1613,22 @@ impl Engine {
     /// `GET /api/v1/store/catalog?fresh=...`
     pub async fn store_catalog(&self, fresh: bool) -> Result<StoreCatalogView, EngineError> {
         let (verified, fetched_at, _) = self.fetch_verified_catalog(fresh).await?;
+        self.build_catalog_view(verified, fetched_at).await
+    }
+
+    async fn build_catalog_view(
+        &self,
+        verified: VerifiedCatalog,
+        fetched_at: i64,
+    ) -> Result<StoreCatalogView, EngineError> {
         let recs = self.db(repo::store_catalog::list_installs).await?;
         let last_undo = self.db(repo::store_catalog::latest_undo).await?;
         let mut by_id: HashMap<String, StoreInstallRecord> = HashMap::new();
         for r in &recs {
             by_id.insert(r.item_id.clone(), r.clone());
         }
-        let items: Vec<StoreItem> = verified
-            .items
-            .iter()
-            .map(|r| {
-                let installed_version = by_id.get(&r.id).map(|i| i.version.clone());
-                let update_available = installed_version.as_deref().is_some_and(|v| newer(&r.version, v));
-                StoreItem {
-                    id: r.id.clone(),
-                    kind: r.kind,
-                    title: r.title.clone(),
-                    summary: r.summary.clone(),
-                    version: r.version.clone(),
-                    creator_id: r.creator_id.clone(),
-                    tags: r.tags.clone(),
-                    license: r.license.clone(),
-                    sandboxed: r.sandboxed,
-                    plugin_kind: r.plugin_kind.clone(),
-                    plugin_actions: r.plugin_actions.clone(),
-                    alert_events: r.alert_events.clone(),
-                    featured: r.featured,
-                    min_app_version: r.min_app_version.clone(),
-                    needs_newer_app: needs_newer_app(r.min_app_version.as_deref()),
-                    created_at: r.created_at,
-                    updated_at: r.updated_at,
-                    package: r.package.clone(),
-                    assets: r.assets.clone(),
-                    stats: r.stats.clone(),
-                    preview: r.preview.clone(),
-                    installed_version,
-                    update_available,
-                }
-            })
-            .collect();
+        let items: Vec<StoreItem> =
+            verified.items.iter().map(|r| item_view(r, by_id.get(&r.id).map(|i| i.version.as_str()))).collect();
         let installed = recs.iter().map(|r| installed_view(r, Some(&verified.items), last_undo.as_ref())).collect();
         let stale = now().0.saturating_sub(verified.generated_at) > STALE_AFTER_MS;
         Ok(StoreCatalogView {
@@ -1373,7 +1688,14 @@ impl Engine {
     /// `POST /api/v1/store/resolve-link` `{ uri }` — validates link and returns item preview without installing.
     pub async fn resolve_store_link(&self, uri: &str) -> Result<StoreLinkPreview, EngineError> {
         let parsed = parse_ferrocast_link(uri)?;
-        let cat = self.store_catalog(false).await?;
+        let (verified, fetched_at, _) = self.fetch_verified_catalog(false).await?;
+        if let Some(p) = verified.pulled.iter().find(|p| p.id == parsed.item_id) {
+            return Err(pulled_error(&p.reason));
+        }
+        if let Some(inc) = verified.incompatible.get(&parsed.item_id) {
+            return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
+        }
+        let cat = self.build_catalog_view(verified, fetched_at).await?;
         let item = cat.items.iter().find(|i| i.id == parsed.item_id).cloned().ok_or_else(|| {
             refused(
                 404,
@@ -1900,14 +2222,23 @@ impl Engine {
             ));
         }
         let (verified, _, src) = self.fetch_verified_catalog(false).await?;
-        let item = verified.items.iter().find(|i| i.id == id).ok_or_else(|| {
-            refused(
-                404,
-                "store_item_not_found",
-                format!("The catalog has no item called \"{id}\"."),
-                "Refresh the Store and try again.",
-            )
-        })?;
+        let item = match verified.items.iter().find(|i| i.id == id) {
+            Some(i) => i,
+            None => {
+                if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
+                    return Err(pulled_error(&p.reason));
+                }
+                if let Some(inc) = verified.incompatible.get(id) {
+                    return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
+                }
+                return Err(refused(
+                    404,
+                    "store_item_not_found",
+                    format!("The catalog has no item called \"{id}\"."),
+                    "Refresh the Store and try again.",
+                ));
+            }
+        };
         let creator = verified
             .creators
             .iter()
@@ -1932,14 +2263,23 @@ impl Engine {
                 refused(404, "store_item_not_found", "That store item isn't installed.", "Install it first.")
             })?;
         let (verified, _, src) = self.fetch_verified_catalog(false).await?;
-        let item = verified.items.iter().find(|i| i.id == id).ok_or_else(|| {
-            refused(
-                404,
-                "store_item_not_found",
-                format!("The catalog no longer lists \"{id}\"."),
-                "Check the catalog again.",
-            )
-        })?;
+        let item = match verified.items.iter().find(|i| i.id == id) {
+            Some(i) => i,
+            None => {
+                if let Some(p) = verified.pulled.iter().find(|p| p.id == id) {
+                    return Err(pulled_error(&p.reason));
+                }
+                if let Some(inc) = verified.incompatible.get(id) {
+                    return Err(incompatible_error(&inc.title, inc.min_app_version.as_deref()));
+                }
+                return Err(refused(
+                    404,
+                    "store_item_not_found",
+                    format!("The catalog no longer lists \"{id}\"."),
+                    "Check the catalog again.",
+                ));
+            }
+        };
         if !newer(&item.version, &existing.version) {
             return Err(refused(
                 409,
@@ -2187,7 +2527,7 @@ mod tests {
     fn a_debug_build_reads_only_a_local_copy_with_the_pinned_key() {
         let ok = debug_source(Some("http://127.0.0.1:8765/store-catalog.json")).unwrap();
         assert_eq!(ok.url, "http://127.0.0.1:8765/store-catalog.json");
-        assert_eq!(ok.key, STORE_CATALOG_KEY, "the signature must still verify with the real key");
+        assert_eq!(ok.keys, baked_keys(), "the signature must still verify with the real key");
         assert!(ok.local);
         for bad in [
             None,
@@ -2300,7 +2640,11 @@ mod tests {
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
 
         assert_ne!(STORE_CATALOG_KEY.trim(), TEST_KEY.trim());
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
 
         // 1. Valid signature succeeds.
         let cat = engine.store_catalog(true).await.unwrap();
@@ -2375,7 +2719,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_item_for_a_newer_app_is_listed_but_its_install_is_refused() {
+    async fn an_item_for_a_newer_app_is_hidden_and_its_install_and_link_are_refused() {
         const CATALOG: &[u8] = include_bytes!("../testdata/store_catalog/catalog-min-app.json");
         const CATALOG_SIG: &str = include_str!("../testdata/store_catalog/catalog-min-app.json.sig");
         const KEY: &str = include_str!("../testdata/store_catalog/test-key-min-app.pub");
@@ -2385,26 +2729,33 @@ mod tests {
         state.lock().unwrap().sig = CATALOG_SIG.into();
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![KEY.into()],
+            local: true,
+        });
 
         let view = engine.store_catalog(true).await.unwrap();
         let item = |id: &str| view.items.iter().find(|i| i.id == id).unwrap();
-        // Listed with what it needs, and marked.
-        assert_eq!(item("aurora-pulse").min_app_version.as_deref(), Some("99.0.0"));
-        assert!(item("aurora-pulse").needs_newer_app);
+        // Incompatible items are hidden from catalog listings rather than greyed-out cards.
+        assert!(view.items.iter().all(|i| i.id != "aurora-pulse"));
         assert_eq!(item("arcade-ticker-alert").min_app_version.as_deref(), Some("0.0.1"));
         assert!(!item("arcade-ticker-alert").needs_newer_app);
         assert!(!item("intermission-slate").needs_newer_app);
         assert_eq!(item("intermission-slate").min_app_version, None);
 
-        // Install is refused with the version it needs, and nothing was installed.
-        let r = engine.install_store_item("aurora-pulse").await;
-        match r {
-            Err(EngineError::Refused { status: 409, code: "store_needs_newer_app", message, hint, .. }) => {
-                assert!(message.contains("Aurora Pulse needs Ferrocast 99.0.0 or later"), "{message}");
-                assert!(hint.contains("Update Ferrocast"), "{hint}");
+        // Deep link and direct install are still refused with 409 `store_needs_newer_app`.
+        for res in [
+            engine.resolve_store_link("ferrocast://store/install/aurora-pulse").await.err(),
+            engine.install_store_item("aurora-pulse").await.err(),
+        ] {
+            match res {
+                Some(EngineError::Refused { status: 409, code: "store_needs_newer_app", message, hint, .. }) => {
+                    assert!(message.contains("Aurora Pulse needs Ferrocast 99.0.0 or later"), "{message}");
+                    assert!(hint.contains("Update Ferrocast"), "{hint}");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
         assert!(engine.store_installed().await.unwrap().installed.is_empty());
         // The ones this app can use still install.
@@ -2428,7 +2779,7 @@ mod tests {
                 .map(|c| (c.id.clone(), c))
                 .collect()
         };
-        let src = Source { url: "http://127.0.0.1:1/catalog.json".into(), key: TEST_KEY.into(), local: true };
+        let src = Source { url: "http://127.0.0.1:1/catalog.json".into(), keys: vec![TEST_KEY.into()], local: true };
         let err = validate_item_raw(&item, &creators, &src).unwrap_err();
         assert!(err.contains("min_app_version"), "{err}");
     }
@@ -2439,7 +2790,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         {
             let mut st = state.lock().unwrap();
             st.catalog = CATALOG_V2.to_vec();
@@ -2471,7 +2826,7 @@ mod tests {
     async fn overlapping_refreshes_publish_in_the_order_they_were_accepted() {
         let _lock = TEST_GUARD.lock().await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        let src = Source { url: "http://127.0.0.1:1/catalog.json".into(), key: TEST_KEY.into(), local: true };
+        let src = Source { url: "http://127.0.0.1:1/catalog.json".into(), keys: vec![TEST_KEY.into()], local: true };
         set_source(src.clone());
         let older = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
         let newer = parse_and_validate_catalog(CATALOG_V2, &src).unwrap();
@@ -2485,11 +2840,13 @@ mod tests {
         *PUBLISH_PAUSE.lock().unwrap() = Some(hold.clone());
         let (e1, e2) = (engine.clone(), engine.clone());
         let (src1, src2) = (src.clone(), src.clone());
-        let a =
-            tokio::spawn(async move { e1.publish_catalog(&src1, older_ts, older).await.map(|(c, _)| c.generated_at) });
+        let a = tokio::spawn(async move {
+            e1.publish_catalog(&src1, older_ts, TEST_KEY, older).await.map(|(c, _)| c.generated_at)
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let b =
-            tokio::spawn(async move { e2.publish_catalog(&src2, newer_ts, newer).await.map(|(c, _)| c.generated_at) });
+        let b = tokio::spawn(async move {
+            e2.publish_catalog(&src2, newer_ts, TEST_KEY, newer).await.map(|(c, _)| c.generated_at)
+        });
         tokio::time::sleep(Duration::from_millis(100)).await;
         hold.notify_one();
         let (a, b) = (a.await.unwrap(), b.await.unwrap());
@@ -2498,7 +2855,7 @@ mod tests {
         assert_eq!(cached.catalog.generated_at, b.unwrap(), "the newer catalog is the one that stays");
         // And the older one can't come back afterwards.
         let again = parse_and_validate_catalog(CATALOG_V1, &src).unwrap();
-        let late = engine.publish_catalog(&src, older_ts, again).await;
+        let late = engine.publish_catalog(&src, older_ts, TEST_KEY, again).await;
         assert!(matches!(late, Err(EngineError::Refused { code: "store_catalog_rollback", .. })), "{late:?}");
     }
 
@@ -2508,14 +2865,14 @@ mod tests {
     async fn a_catalog_from_another_source_is_neither_kept_nor_served() {
         let _lock = TEST_GUARD.lock().await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        let a = Source { url: "http://127.0.0.1:1/a/catalog.json".into(), key: TEST_KEY.into(), local: true };
-        let b = Source { url: "http://127.0.0.1:1/b/catalog.json".into(), key: String::new(), local: true };
+        let a = Source { url: "http://127.0.0.1:1/a/catalog.json".into(), keys: vec![TEST_KEY.into()], local: true };
+        let b = Source { url: "http://127.0.0.1:1/b/catalog.json".into(), keys: Vec::new(), local: true };
         let ts = verify_store(CATALOG_V1, CATALOG_V1_SIG, TEST_KEY).unwrap().timestamp;
         let verified = parse_and_validate_catalog(CATALOG_V1, &a).unwrap();
 
         // A fetch that began under A finishes after the switch to B: it is not published.
         set_source(b.clone());
-        engine.publish_catalog(&a, ts, verified.clone()).await.unwrap();
+        engine.publish_catalog(&a, ts, TEST_KEY, verified.clone()).await.unwrap();
         assert!(STORE_CACHE.lock().unwrap().is_none(), "a catalog from A was cached under B");
 
         // A cache entry that is somehow A's is not served to a caller on B (B is closed here, so
@@ -2528,7 +2885,7 @@ mod tests {
 
         // Under its own source the same catalog is kept and served.
         set_source(a.clone());
-        engine.publish_catalog(&a, ts, verified).await.unwrap();
+        engine.publish_catalog(&a, ts, TEST_KEY, verified).await.unwrap();
         assert_eq!(engine.store_catalog(false).await.unwrap().items.len(), 5);
         clear_source();
     }
@@ -2551,7 +2908,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         // The user's own install of the same plugin id (the package is the catalog's, but it came
         // from outside the Store).
         let zip = dir.path().join("mine.zip");
@@ -2667,7 +3028,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         let (a, b) = tokio::join!(engine.install_store_item("aurora-pulse"), engine.install_store_item("aurora-pulse"));
         assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1, "{a:?} {b:?}");
         let designs = engine.designs(None).await.unwrap();
@@ -2680,7 +3045,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
 
         // Validly signed catalog containing traversal, SSRF localhost URL, HTML XSS title, and malicious creator.
         {
@@ -2732,7 +3101,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
 
         // Swap one byte of preview asset -> store_asset & install both reject!
         {
@@ -2767,7 +3140,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
 
         // Install .ferrodesign theme -> creates designs & records install.
         let installed = engine.install_store_item("aurora-pulse").await.unwrap();
@@ -2842,7 +3219,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         let installed = engine.install_store_item("aurora-pulse").await.unwrap();
         let mut ids: Vec<String> = installed.designs.iter().map(|d| d.id.clone()).collect();
         ids.sort();
@@ -2912,7 +3293,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         let installed = engine.install_store_item("aurora-pulse").await.unwrap();
         let theme = installed.designs.iter().find(|d| d.kind() == ferrocast_core::design::DesignKind::Theme).unwrap();
         engine
@@ -2943,7 +3328,11 @@ mod tests {
         let state = Arc::new(StdMutex::new(MockFixtureState::default()));
         let port = spawn_fixture_server(state.clone()).await;
         let (engine, dir, _studio, _chat) = crate::automation::tests::engine().await;
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into()],
+            local: true,
+        });
         (engine, state, dir)
     }
 
@@ -3234,5 +3623,158 @@ mod tests {
         assert!(again.displaced.is_none(), "the user's look stays recorded from the first install");
         assert_eq!(again.removed.len(), 1, "the pack's own earlier variation is what comes out");
         assert_eq!(again.variations.iter().filter(|v| v.condition.is_none()).count(), 1);
+    }
+
+    const TEST_KEY_BACKUP: &str = include_str!("../testdata/store_catalog/test-key-backup.pub");
+    const CATALOG_COMPAT: &[u8] = include_bytes!("../testdata/store_catalog/catalog-compat.json");
+    const CATALOG_COMPAT_SIG: &str = include_str!("../testdata/store_catalog/catalog-compat.json.sig");
+    const CATALOG_REVOKED: &[u8] = include_bytes!("../testdata/store_catalog/catalog-revoked.json");
+    const CATALOG_REVOKED_SIG: &str = include_str!("../testdata/store_catalog/catalog-revoked.json.sig");
+    const CATALOG_SELF_REVOKE: &[u8] = include_bytes!("../testdata/store_catalog/catalog-self-revoke.json");
+    const CATALOG_SELF_REVOKE_SIG: &str = include_str!("../testdata/store_catalog/catalog-self-revoke.json.sig");
+
+    #[test]
+    fn baked_keys_decode_and_backup_slot_is_empty_safe() {
+        let baked = baked_keys();
+        assert!(!baked.is_empty(), "primary STORE_CATALOG_KEY must be baked");
+        assert!(baked.iter().all(|k| k != TEST_KEY.trim() && k != TEST_KEY_BACKUP.trim()));
+        for raw in &baked {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(raw.trim()).expect("base64 key");
+            let text = String::from_utf8(decoded).expect("utf-8 minisign key");
+            minisign_verify::PublicKey::decode(&text).expect("valid minisign public key");
+        }
+        if !STORE_CATALOG_BACKUP_KEY.trim().is_empty() {
+            assert_ne!(STORE_CATALOG_KEY.trim(), STORE_CATALOG_BACKUP_KEY.trim());
+        }
+        // Two-key verification succeeds when backup slot contains a second key alongside empty slots.
+        let keys = vec![String::new(), TEST_KEY.into(), TEST_KEY_BACKUP.into()];
+        assert_eq!(verify_store_any(CATALOG_V1, CATALOG_V1_SIG, &keys).unwrap().key, TEST_KEY);
+        assert_eq!(verify_store_any(CATALOG_COMPAT, CATALOG_COMPAT_SIG, &keys).unwrap().key, TEST_KEY_BACKUP);
+    }
+
+    #[tokio::test]
+    async fn two_keys_verify_and_backup_revocation_rejects_primary() {
+        let _lock = TEST_GUARD.lock().await;
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+            local: true,
+        });
+
+        // 1. Primary test key opens CATALOG_V1.
+        let v1 = engine.store_catalog(true).await.unwrap();
+        assert_eq!(v1.items.len(), 5);
+
+        // 2. Self-revocation attempt by backup key is refused cleanly without locking out backup key.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_SELF_REVOKE.to_vec();
+            st.sig = CATALOG_SELF_REVOKE_SIG.into();
+        }
+        let self_rev = engine.store_catalog(true).await;
+        assert!(
+            matches!(self_rev, Err(EngineError::Refused { status: 422, code: "store_catalog_invalid", .. })),
+            "{self_rev:?}"
+        );
+
+        // 3. Backup-signed catalog revoking primary test key succeeds and persists revocation.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_REVOKED.to_vec();
+            st.sig = CATALOG_REVOKED_SIG.into();
+        }
+        let revoked_view = engine.store_catalog(true).await.unwrap();
+        assert_eq!(revoked_view.items.len(), 1);
+        let stored_revoked: Vec<String> =
+            engine.db(|s| repo::settings::get_or_default(s, REVOKED_KEYS_SETTING)).await.unwrap();
+        assert_eq!(stored_revoked, vec![key_hash(TEST_KEY)]);
+
+        // 4. Replayed/new catalog signed by the revoked primary key is rejected (502 store_bad_signature).
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_V2.to_vec();
+            st.sig = CATALOG_V2_SIG.into();
+        }
+        let rejected = engine.store_catalog(true).await;
+        assert!(
+            matches!(rejected, Err(EngineError::Refused { status: 502, code: "store_bad_signature", .. })),
+            "{rejected:?}"
+        );
+
+        // 5. Backup key continues to verify and open.
+        {
+            let mut st = state.lock().unwrap();
+            st.catalog = CATALOG_REVOKED.to_vec();
+            st.sig = CATALOG_REVOKED_SIG.into();
+        }
+        engine.store_catalog(true).await.unwrap();
+        clear_source();
+    }
+
+    #[tokio::test]
+    async fn compat_catalog_hides_incompatible_and_pulled_while_allowing_core_items() {
+        let _lock = TEST_GUARD.lock().await;
+        let state = Arc::new(StdMutex::new(MockFixtureState::default()));
+        state.lock().unwrap().catalog = CATALOG_COMPAT.to_vec();
+        state.lock().unwrap().sig = CATALOG_COMPAT_SIG.into();
+        let port = spawn_fixture_server(state.clone()).await;
+        let (engine, _dir, _studio, _chat) = crate::automation::tests::engine().await;
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![TEST_KEY.into(), TEST_KEY_BACKUP.into()],
+            local: true,
+        });
+
+        let view = engine.store_catalog(true).await.unwrap();
+        let ids: Vec<&str> = view.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["builtin.aurora-core", "aurora-pulse"]);
+
+        let core_item = &view.items[0];
+        assert!(core_item.core);
+        assert_eq!(core_item.schema_version, 5);
+        assert_eq!(core_item.abilities, vec!["design.v5", "character.builtin.v1"]);
+        assert!(core_item.preview.design.as_ref().unwrap().built_in);
+
+        let comm_item = &view.items[1];
+        assert!(!comm_item.core);
+        assert_eq!(comm_item.preview.scenes_hint, Some(2));
+        assert_eq!(comm_item.preview.has_alerts, Some(true));
+        assert!(comm_item.preview.design.is_none());
+
+        // Community spoofs attempting `builtin.*` or `built_in: true` are still skipped with warnings.
+        assert!(view.warnings.iter().any(|w| w.contains("builtin.spoof-pack")), "{:?}", view.warnings);
+        assert!(view.warnings.iter().any(|w| w.contains("community-claiming-builtin")), "{:?}", view.warnings);
+
+        // Future schema / ability / min_app_version items are hidden from browse grids but still return
+        // 409 `store_needs_newer_app` on deep link and direct install without failing on unparseable design JSON.
+        for bad_id in ["future-schema-theme", "future-ability-alert", "future-app-pack"] {
+            let link_err = engine.resolve_store_link(&format!("ferrocast://store/install/{bad_id}")).await;
+            assert!(
+                matches!(link_err, Err(EngineError::Refused { status: 409, code: "store_needs_newer_app", .. })),
+                "{bad_id}: {link_err:?}"
+            );
+            let inst_err = engine.install_store_item(bad_id).await;
+            assert!(
+                matches!(inst_err, Err(EngineError::Refused { status: 409, code: "store_needs_newer_app", .. })),
+                "{bad_id}: {inst_err:?}"
+            );
+        }
+
+        // Pulled item is hidden and returns 410 `store_item_pulled` on deep link and install.
+        for res in [
+            engine.resolve_store_link("ferrocast://store/install/arcade-ticker-alert").await.err(),
+            engine.install_store_item("arcade-ticker-alert").await.err(),
+        ] {
+            match res {
+                Some(EngineError::Refused { status: 410, code: "store_item_pulled", message, .. }) => {
+                    assert!(message.contains("Removed due to a display bug"), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        clear_source();
     }
 }

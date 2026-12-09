@@ -77,7 +77,11 @@ async fn start() -> (String, String, reqwest::Client, Engine, tempfile::TempDir,
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await });
-    set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: TEST_KEY.into(), local: true });
+    set_source(Source {
+        url: format!("http://127.0.0.1:{port}/catalog.json"),
+        keys: vec![TEST_KEY.into()],
+        local: true,
+    });
 
     let dir = tempfile::tempdir().unwrap();
     let engine =

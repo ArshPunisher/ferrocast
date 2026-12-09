@@ -38,11 +38,11 @@ const MAX_LIST: usize = 1 << 20;
 /// How long a read catalog is kept.
 const KEEP: Duration = Duration::from_secs(600);
 
-/// Where the catalog comes from and the key it's checked with (the tests' own, in tests).
+/// Where the catalog comes from and the keys it's checked with (the tests' own, in tests).
 #[derive(Debug, Clone)]
 pub struct Source {
     pub url: String,
-    pub key: String,
+    pub keys: Vec<String>,
     /// Plain http to this machine allowed (tests' local server only).
     pub local: bool,
 }
@@ -63,7 +63,7 @@ fn source() -> Source {
     if let Some(s) = SOURCE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return s;
     }
-    Source { url: CATALOG_URL.into(), key: CATALOG_KEY.into(), local: false }
+    Source { url: CATALOG_URL.into(), keys: vec![CATALOG_KEY.into()], local: false }
 }
 
 /// A plugin in the catalog.
@@ -98,18 +98,63 @@ pub struct SignedFor {
     pub file: String,
 }
 
+/// Result of verifying a minisign signature against a set of trusted public keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSignature {
+    pub timestamp: i64,
+    pub file: String,
+    /// Trimmed base64 public key from `keys` that verified the signature.
+    pub key: String,
+}
+
+/// Canonical SHA-256 hex digest of a trimmed base64 minisign public key, used for key revocation.
+pub fn key_hash(key_b64: &str) -> String {
+    hex_bytes(&sha2::Sha256::digest(key_b64.trim().as_bytes()))
+}
+
+fn decode_b64_utf8(s: &str) -> Option<String> {
+    base64::engine::general_purpose::STANDARD.decode(s.trim()).ok().and_then(|b| String::from_utf8(b).ok())
+}
+
 /// Checks `list` against its minisign signature (`sig`, base64 as `cargo tauri signer sign`
-/// writes it) and the key (base64 too), and reads the signed trusted comment
+/// writes it) and any non-empty key in `keys` (base64 too), and reads the signed trusted comment
 /// (`timestamp:<epoch>\tfile:<name>`). The comment is required.
-pub fn verify_signed(list: &[u8], sig: &str, key: &str) -> Result<SignedFor, String> {
-    let b64 = |s: &str| {
-        base64::engine::general_purpose::STANDARD.decode(s.trim()).ok().and_then(|b| String::from_utf8(b).ok())
+pub fn verify_signed_any(list: &[u8], sig: &str, keys: &[String]) -> Result<VerifiedSignature, String> {
+    let sig_text = decode_b64_utf8(sig).ok_or("the catalog's signature isn't readable")?;
+    let sig = minisign_verify::Signature::decode(&sig_text).map_err(|e| format!("the catalog's signature: {e}"))?;
+    let non_empty: Vec<&str> = keys.iter().map(String::as_str).map(str::trim).filter(|k| !k.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Err("the catalog key isn't readable".into());
+    }
+    let mut matched_key: Option<String> = None;
+    let mut saw_valid_key = false;
+    let mut last_err = "the catalog's signature doesn't match".to_string();
+    for raw_key in non_empty {
+        let Some(key_text) = decode_b64_utf8(raw_key) else {
+            if !saw_valid_key {
+                last_err = "the catalog key isn't readable".into();
+            }
+            continue;
+        };
+        let pk = match minisign_verify::PublicKey::decode(&key_text) {
+            Ok(pk) => pk,
+            Err(e) => {
+                if !saw_valid_key {
+                    last_err = format!("the catalog key: {e}");
+                }
+                continue;
+            }
+        };
+        saw_valid_key = true;
+        if pk.verify(list, &sig, false).is_ok() {
+            matched_key = Some(raw_key.to_string());
+            break;
+        }
+        last_err = "the catalog's signature doesn't match".to_string();
+    }
+    let Some(key) = matched_key else {
+        return Err(last_err);
     };
-    let key = b64(key).ok_or("the catalog key isn't readable")?;
-    let key = minisign_verify::PublicKey::decode(&key).map_err(|e| format!("the catalog key: {e}"))?;
-    let sig = b64(sig).ok_or("the catalog's signature isn't readable")?;
-    let sig = minisign_verify::Signature::decode(&sig).map_err(|e| format!("the catalog's signature: {e}"))?;
-    key.verify(list, &sig, false).map_err(|_| "the catalog's signature doesn't match".to_string())?;
     let mut timestamp = None;
     let mut file = None;
     for part in sig.trusted_comment().split('\t') {
@@ -120,22 +165,36 @@ pub fn verify_signed(list: &[u8], sig: &str, key: &str) -> Result<SignedFor, Str
         }
     }
     match (timestamp, file) {
-        (Some(timestamp), Some(file)) => Ok(SignedFor { timestamp, file }),
+        (Some(timestamp), Some(file)) => Ok(VerifiedSignature { timestamp, file, key }),
         _ => Err("the catalog's signature has no readable timestamp and file name".into()),
     }
+}
+
+/// Checks `list` against its minisign signature (`sig`, base64 as `cargo tauri signer sign`
+/// writes it) and the key (base64 too), and reads the signed trusted comment
+/// (`timestamp:<epoch>\tfile:<name>`). The comment is required.
+pub fn verify_signed(list: &[u8], sig: &str, key: &str) -> Result<SignedFor, String> {
+    let v = verify_signed_any(list, sig, &[key.to_string()])?;
+    Ok(SignedFor { timestamp: v.timestamp, file: v.file })
 }
 
 /// The file name the plugin catalog is signed under.
 pub const PLUGIN_CATALOG_FILE: &str = "catalog.json";
 
-/// Checks the plugin catalog: its signature, and that it was signed as the plugin catalog (a
-/// Store catalog's signature, made with the same key, is refused here).
-pub fn verify(list: &[u8], sig: &str, key: &str) -> Result<(), String> {
-    let s = verify_signed(list, sig, key)?;
+/// Checks the plugin catalog against a set of keys: its signature, and that it was signed as the
+/// plugin catalog.
+pub fn verify_any(list: &[u8], sig: &str, keys: &[String]) -> Result<VerifiedSignature, String> {
+    let s = verify_signed_any(list, sig, keys)?;
     if s.file != PLUGIN_CATALOG_FILE {
         return Err("the signature is for another catalog".into());
     }
-    Ok(())
+    Ok(s)
+}
+
+/// Checks the plugin catalog: its signature, and that it was signed as the plugin catalog (a
+/// Store catalog's signature, made with the same key, is refused here).
+pub fn verify(list: &[u8], sig: &str, key: &str) -> Result<(), String> {
+    verify_any(list, sig, &[key.to_string()]).map(|_| ())
 }
 
 /// The address of an entry's file: an https one on GitHub, or a plain path beside the catalog
@@ -298,7 +357,7 @@ pub(crate) fn client(src: &Source) -> Result<reqwest::Client, EngineError> {
     let base_url = src.url.clone();
     let local = src.local;
     let policy = reqwest::redirect::Policy::custom(move |a| {
-        let s = Source { url: base_url.clone(), key: String::new(), local };
+        let s = Source { url: base_url.clone(), keys: Vec::new(), local };
         if a.previous().len() >= 5 || !allowed(a.url(), &s) { a.stop() } else { a.follow() }
     });
     reqwest::Client::builder()
@@ -363,7 +422,7 @@ impl Engine {
             return Ok(l.clone());
         }
         let src = source();
-        if src.key.trim().is_empty() {
+        if src.keys.iter().all(|k| k.trim().is_empty()) {
             return Err(refused(
                 503,
                 "catalog_not_open",
@@ -378,7 +437,7 @@ impl Engine {
         let list = fetch(&http, url, MAX_LIST).await?;
         let sig = fetch(&http, sig_url, 4096).await?;
         let sig = String::from_utf8(sig).unwrap_or_default();
-        if let Err(why) = verify(&list, &sig, &src.key) {
+        if let Err(why) = verify_any(&list, &sig, &src.keys) {
             tracing::warn!(%why, "the plugin catalog was refused");
             return Err(refused(
                 502,
@@ -489,13 +548,13 @@ mod tests {
         let list = std::fs::read(dir.join("catalog.json")).unwrap_or_else(|e| panic!("catalog.json: {e}"));
         let sig = std::fs::read_to_string(dir.join("catalog.json.sig")).unwrap_or_else(|e| panic!("sig: {e}"));
         assert_eq!(verify(&list, &sig, CATALOG_KEY), Ok(()));
-        let entries = entries(&list, &Source { url: CATALOG_URL.into(), key: CATALOG_KEY.into(), local: false });
+        let entries = entries(&list, &Source { url: CATALOG_URL.into(), keys: vec![CATALOG_KEY.into()], local: false });
         assert!(entries.as_ref().is_ok_and(|e| !e.is_empty()), "{entries:?}");
     }
 
     #[test]
     fn a_file_comes_from_github_or_beside_the_list() {
-        let real = Source { url: CATALOG_URL.into(), key: String::new(), local: false };
+        let real = Source { url: CATALOG_URL.into(), keys: Vec::new(), local: false };
         let ok = |u: &str| file_url(u, &real).map(|u| u.to_string());
         assert_eq!(
             ok("plugins/invert-1.2.0.zip").as_deref(),
@@ -518,7 +577,7 @@ mod tests {
 
     #[test]
     fn entries_that_make_no_sense_are_left_out() {
-        let src = Source { url: CATALOG_URL.into(), key: String::new(), local: false };
+        let src = Source { url: CATALOG_URL.into(), keys: Vec::new(), local: false };
         let good = json!({ "id": "com.a.b", "name": "B", "version": "1", "kind": "effect", "url": "b.zip", "sha256": "a".repeat(64), "size": 10 });
         let mut list = vec![good.clone()];
         for (k, v) in [
@@ -541,7 +600,7 @@ mod tests {
 
     #[test]
     fn an_empty_source_address_allows_no_local_redirect() {
-        let src = Source { url: String::new(), key: String::new(), local: true };
+        let src = Source { url: String::new(), keys: Vec::new(), local: true };
         let u = reqwest::Url::parse("http://127.0.0.1:9999/x").unwrap();
         assert!(!allowed(&u, &src), "an empty source let any local port through");
     }
@@ -597,7 +656,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|e| panic!("{e}"));
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         tokio::spawn(async move { axum::serve(listener, app).await });
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: KEY.into(), local: true });
+        set_source(Source {
+            url: format!("http://127.0.0.1:{port}/catalog.json"),
+            keys: vec![KEY.into()],
+            local: true,
+        });
         let (e, _tmp, _studio, _chat) = crate::automation::tests::engine().await;
         let got = e.plugin_catalog(true).await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(got["plugins"][0]["id"], "com.ferrocast.invert");
@@ -624,7 +687,7 @@ mod tests {
             Err(EngineError::Refused { code: "catalog_no_plugin", .. })
         ));
         // No key: closed, and said so.
-        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), key: String::new(), local: true });
+        set_source(Source { url: format!("http://127.0.0.1:{port}/catalog.json"), keys: Vec::new(), local: true });
         assert!(matches!(e.plugin_catalog(true).await, Err(EngineError::Refused { code: "catalog_not_open", .. })));
     }
 }

@@ -26,6 +26,34 @@ pub const SCHEMA: u32 = 1;
 /// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
 /// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs.
 pub const MAX_SCHEMA: u32 = 5;
+pub const MAX_ABILITIES: usize = 16;
+pub const MAX_ABILITY_LEN: usize = 40;
+/// Feature capabilities supported by this Ferrocast build. Catalog items or `.ferrodesign`
+/// manifests requiring any slug outside this list are hidden / refused as needing a newer app.
+pub const SUPPORTED_ABILITIES: &[&str] = &[
+    "design.v1",
+    "design.v2",
+    "design.v3",
+    "design.v4",
+    "design.v5",
+    "alert.sandbox.v1",
+    "plugin.wgsl.v1",
+    "plugin.wasm.v1",
+    "plugin.panel.v1",
+    "character.builtin.v1",
+];
+
+/// Returns `true` when `s` is a valid ability slug (`[a-z0-9_.-]{1,40}`).
+pub fn valid_ability_slug(s: &str) -> bool {
+    (1..=MAX_ABILITY_LEN).contains(&s.len())
+        && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Returns `true` when `s` is supported by this build.
+pub fn supported_ability(s: &str) -> bool {
+    SUPPORTED_ABILITIES.contains(&s)
+}
+
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -1799,6 +1827,20 @@ pub(crate) mod tests {
     use crate::money::{Money, PlatformValue};
     use crate::sample::{any_sample, sample};
     use serde_json::json;
+
+    #[test]
+    fn ability_slugs_and_supported_set_are_checked() {
+        for ok in SUPPORTED_ABILITIES {
+            assert!(valid_ability_slug(ok), "{ok}");
+            assert!(supported_ability(ok), "{ok}");
+        }
+        assert!(valid_ability_slug("character.data.v1"));
+        assert!(!supported_ability("character.data.v1"));
+        for bad in ["", "Bad.Cap", "has space", "a/b", &"x".repeat(41)] {
+            assert!(!valid_ability_slug(bad), "{bad}");
+            assert!(!supported_ability(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn a_removed_built_in_alert_plays_as_the_default_and_nothing_else_changes() {
