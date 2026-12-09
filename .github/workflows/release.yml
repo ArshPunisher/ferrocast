@@ -61,6 +61,14 @@ jobs:
             v="$(awk '/^\[workspace.package\]/{s=1;next} /^\[/{s=0} s&&$1=="version"{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)"
             packaging/check-version.sh "v$v" | tee -a "$GITHUB_OUTPUT"
           fi
+      - name: The catalog backup key is baked in (tagged releases only)
+        if: github.ref_type == 'tag'
+        run: |
+          # A lost catalog key must never force an app release (CLOUD-DESIGNS plan step 9).
+          if grep -qE '^pub const STORE_CATALOG_BACKUP_KEY: &str = "";' crates/core/src/design.rs; then
+            echo "::error::STORE_CATALOG_BACKUP_KEY is empty in crates/core/src/design.rs. Bake the backup public key before tagging a release."
+            exit 1
+          fi
 
   build:
     name: Build (${{ matrix.name }})
