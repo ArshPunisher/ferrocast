@@ -253,12 +253,20 @@ const badCases = [
   'body{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}',
   'body{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}',
   "body{content:'a\r';/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{background:\\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{background:u\\72l(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
+  'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+  'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
 ];
 for (const c of badCases) {
   if (cssOk(c)) throw new Error('expected cssOk to reject: ' + c);
 }
 if (!cssOk('a{background:url("data:image/png;base64,AAA" /* comment */)}')) {
   throw new Error('expected valid quoted data:image url + comment to pass');
+}
+if (!cssOk('body{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}')) {
+  throw new Error('expected valid double-backslash + real comment to pass');
 }
 if (normCss('a{/* hi */color:red}') !== 'a{color:red}') throw new Error('real comment mismatch');
 if (normCss('.x{content:"/* not a comment */"}') !== '.x{content:"/* not a comment */"}') {

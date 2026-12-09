@@ -106,27 +106,75 @@
         (c >= '0' && c <= '9') ||
         c === '_' ||
         c === '-' ||
-        c === '\\' ||
         c.charCodeAt(0) >= 0x80
       )
     }
     function isWs(c) {
       return c === ' ' || c === '\t' || c === '\n'
     }
+    function isDigit(c) {
+      return c >= '0' && c <= '9'
+    }
+    function startsValidEscape(src, idx) {
+      return idx + 1 < src.length && src.charAt(idx) === '\\' && src.charAt(idx + 1) !== '\n'
+    }
+    function readEscape(src, state, rawOut) {
+      if (!startsValidEscape(src, state.i)) return null
+      rawOut.push('\\')
+      state.i++
+      var hex = ''
+      while (hex.length < 6 && state.i < src.length && /[0-9a-fA-F]/.test(src.charAt(state.i))) {
+        var h = src.charAt(state.i)
+        rawOut.push(h)
+        hex += h
+        state.i++
+      }
+      if (!hex) {
+        var ch = src.charAt(state.i)
+        rawOut.push(ch)
+        state.i++
+        return ch
+      }
+      if (state.i < src.length && isWs(src.charAt(state.i))) {
+        rawOut.push(src.charAt(state.i))
+        state.i++
+      }
+      var cp = parseInt(hex, 16)
+      return cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+        ? String.fromCodePoint(cp)
+        : '\ufffd'
+    }
+    function consumeIdent(src, state, rawOut) {
+      var decoded = ''
+      while (state.i < src.length) {
+        var esc = readEscape(src, state, rawOut)
+        if (esc !== null) {
+          decoded += esc.toLowerCase()
+        } else if (isIdentChar(src.charAt(state.i))) {
+          var ch = src.charAt(state.i)
+          rawOut.push(ch)
+          decoded += ch.toLowerCase()
+          state.i++
+        } else {
+          break
+        }
+      }
+      return decoded
+    }
     var pre = css.replace(/\r\n/g, '\n').replace(/[\r\x0c]/g, '\n')
-    var noComments = ''
-    var i = 0
+    var rawOut = []
+    var state = { i: 0 }
     var n = pre.length
     var quote = ''
-    while (i < n) {
-      var c = pre.charAt(i)
+    while (state.i < n) {
+      var c = pre.charAt(state.i)
       if (quote) {
-        noComments += c
-        i++
+        rawOut.push(c)
+        state.i++
         if (c === '\\') {
-          if (i < n) {
-            noComments += pre.charAt(i)
-            i++
+          if (state.i < n) {
+            rawOut.push(pre.charAt(state.i))
+            state.i++
           }
         } else if (c === quote || c === '\n') {
           quote = ''
@@ -135,46 +183,66 @@
       }
       if (c === '"' || c === "'") {
         quote = c
-        noComments += c
-        i++
-      } else if (c === '/' && i + 1 < n && pre.charAt(i + 1) === '*') {
-        i += 2
-        while (i < n) {
-          if (pre.charAt(i) === '*' && i + 1 < n && pre.charAt(i + 1) === '/') {
-            i += 2
+        rawOut.push(c)
+        state.i++
+      } else if (c === '/' && state.i + 1 < n && pre.charAt(state.i + 1) === '*') {
+        state.i += 2
+        while (state.i < n) {
+          if (pre.charAt(state.i) === '*' && state.i + 1 < n && pre.charAt(state.i + 1) === '/') {
+            state.i += 2
             break
           }
-          i++
+          state.i++
         }
-      } else if (
-        (i === 0 || !isIdentChar(pre.charAt(i - 1))) &&
-        pre.slice(i, i + 4).toLowerCase() === 'url('
-      ) {
-        noComments += pre.slice(i, i + 4)
-        i += 4
-        var j = i
-        while (j < n && isWs(pre.charAt(j))) j++
-        var next = j < n ? pre.charAt(j) : ''
-        if (next !== '"' && next !== "'") {
-          while (i < n) {
-            var u = pre.charAt(i)
-            noComments += u
-            i++
-            if (u === '\\') {
-              if (i < n && pre.charAt(i) !== '\n') {
-                noComments += pre.charAt(i)
-                i++
+      } else if (c === '#' || c === '@' || isDigit(c)) {
+        if (isDigit(c)) {
+          while (state.i < n && isDigit(pre.charAt(state.i))) {
+            rawOut.push(pre.charAt(state.i))
+            state.i++
+          }
+          if (state.i + 1 < n && pre.charAt(state.i) === '.' && isDigit(pre.charAt(state.i + 1))) {
+            rawOut.push('.')
+            state.i++
+            while (state.i < n && isDigit(pre.charAt(state.i))) {
+              rawOut.push(pre.charAt(state.i))
+              state.i++
+            }
+          }
+        } else {
+          rawOut.push(c)
+          state.i++
+        }
+        consumeIdent(pre, state, rawOut)
+      } else if (isIdentChar(c) || startsValidEscape(pre, state.i)) {
+        var ident = consumeIdent(pre, state, rawOut)
+        if (ident === 'url' && state.i < n && pre.charAt(state.i) === '(') {
+          rawOut.push('(')
+          state.i++
+          var j = state.i
+          while (j < n && isWs(pre.charAt(j))) j++
+          var next = j < n ? pre.charAt(j) : ''
+          if (next !== '"' && next !== "'") {
+            while (state.i < n) {
+              var u = pre.charAt(state.i)
+              rawOut.push(u)
+              state.i++
+              if (u === '\\') {
+                if (state.i < n && pre.charAt(state.i) !== '\n') {
+                  rawOut.push(pre.charAt(state.i))
+                  state.i++
+                }
+              } else if (u === ')') {
+                break
               }
-            } else if (u === ')') {
-              break
             }
           }
         }
       } else {
-        noComments += c
-        i++
+        rawOut.push(c)
+        state.i++
       }
     }
+    var noComments = rawOut.join('')
     var out = ''
     var m = noComments.length
     var k = 0

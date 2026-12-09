@@ -775,7 +775,51 @@ def asset_matches_mime(mime: str, data: bytes) -> bool:
 
 
 def _is_css_ident_char(ch: str) -> bool:
-    return ch.isascii() and (ch.isalnum() or ch in ("_", "-", "\\")) or not ch.isascii()
+    return (ch.isascii() and (ch.isalnum() or ch in ("_", "-"))) or not ch.isascii()
+
+
+def _starts_valid_css_escape(src: str, i: int) -> bool:
+    return i + 1 < len(src) and src[i] == "\\" and src[i + 1] != "\n"
+
+
+def _read_css_escape(src: str, i: int, raw_out: list[str]) -> tuple[str | None, int]:
+    if not _starts_valid_css_escape(src, i):
+        return None, i
+    n = len(src)
+    raw_out.append("\\")
+    i += 1
+    hx: list[str] = []
+    while len(hx) < 6 and i < n and src[i] in "0123456789abcdefABCDEF":
+        raw_out.append(src[i])
+        hx.append(src[i])
+        i += 1
+    if not hx:
+        ch = src[i]
+        raw_out.append(ch)
+        return ch, i + 1
+    if i < n and src[i] in (" ", "\t", "\n"):
+        raw_out.append(src[i])
+        i += 1
+    cp = int("".join(hx), 16)
+    ch = chr(cp) if 1 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd"
+    return ch, i
+
+
+def _consume_css_ident(src: str, i: int, raw_out: list[str]) -> tuple[str, int]:
+    n = len(src)
+    decoded: list[str] = []
+    while i < n:
+        esc, nxt = _read_css_escape(src, i, raw_out)
+        if esc is not None:
+            decoded.append(esc.lower())
+            i = nxt
+        elif _is_css_ident_char(src[i]):
+            raw_out.append(src[i])
+            decoded.append(src[i].lower())
+            i += 1
+        else:
+            break
+    return "".join(decoded), i
 
 
 def _is_html5_whitespace(ch: str) -> bool:
@@ -783,7 +827,7 @@ def _is_html5_whitespace(ch: str) -> bool:
 
 
 def normalize_css(css: str) -> str:
-    """Strip CSS comments (ignoring comment tokens inside strings or unquoted url()) and decode escapes."""
+    """Strip CSS comments (respecting strings, unquoted/escaped url(), hash/at tokens, and escapes)."""
     preprocessed = css.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
     no_comments: list[str] = []
     n = len(preprocessed)
@@ -812,23 +856,40 @@ def normalize_css(css: str) -> str:
                     i += 2
                     break
                 i += 1
-        elif (i == 0 or not _is_css_ident_char(preprocessed[i - 1])) and preprocessed[i : i + 4].lower() == "url(":
-            no_comments.append(preprocessed[i : i + 4])
-            i += 4
-            j = i
-            while j < n and preprocessed[j] in (" ", "\t", "\n"):
-                j += 1
-            if not (j < n and preprocessed[j] in ('"', "'")):
-                while i < n:
-                    u = preprocessed[i]
-                    no_comments.append(u)
+        elif ch in ("#", "@") or ("0" <= ch <= "9"):
+            if "0" <= ch <= "9":
+                while i < n and "0" <= preprocessed[i] <= "9":
+                    no_comments.append(preprocessed[i])
                     i += 1
-                    if u == "\\":
-                        if i < n and preprocessed[i] != "\n":
-                            no_comments.append(preprocessed[i])
-                            i += 1
-                    elif u == ")":
-                        break
+                if i + 1 < n and preprocessed[i] == "." and "0" <= preprocessed[i + 1] <= "9":
+                    no_comments.append(".")
+                    i += 1
+                    while i < n and "0" <= preprocessed[i] <= "9":
+                        no_comments.append(preprocessed[i])
+                        i += 1
+            else:
+                no_comments.append(ch)
+                i += 1
+            _, i = _consume_css_ident(preprocessed, i, no_comments)
+        elif _is_css_ident_char(ch) or _starts_valid_css_escape(preprocessed, i):
+            ident, i = _consume_css_ident(preprocessed, i, no_comments)
+            if ident == "url" and i < n and preprocessed[i] == "(":
+                no_comments.append("(")
+                i += 1
+                j = i
+                while j < n and preprocessed[j] in (" ", "\t", "\n"):
+                    j += 1
+                if not (j < n and preprocessed[j] in ('"', "'")):
+                    while i < n:
+                        u = preprocessed[i]
+                        no_comments.append(u)
+                        i += 1
+                        if u == "\\":
+                            if i < n and preprocessed[i] != "\n":
+                                no_comments.append(preprocessed[i])
+                                i += 1
+                        elif u == ")":
+                            break
         else:
             no_comments.append(ch)
             i += 1

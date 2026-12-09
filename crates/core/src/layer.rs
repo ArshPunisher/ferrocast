@@ -185,7 +185,53 @@ pub fn check_css(path: &str, css: &str) -> Check {
 }
 
 fn is_css_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\\') || !c.is_ascii()
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || !c.is_ascii()
+}
+
+fn starts_valid_css_escape(chars: &[char], i: usize) -> bool {
+    chars.get(i) == Some(&'\\') && chars.get(i + 1).is_some_and(|&n| n != '\n')
+}
+
+fn read_css_escape(chars: &[char], i: &mut usize, raw_out: &mut String) -> Option<char> {
+    if !starts_valid_css_escape(chars, *i) {
+        return None;
+    }
+    raw_out.push('\\');
+    *i += 1;
+    let mut hex = String::new();
+    while hex.len() < 6 && *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+        raw_out.push(chars[*i]);
+        hex.push(chars[*i]);
+        *i += 1;
+    }
+    if hex.is_empty() {
+        let ch = chars[*i];
+        raw_out.push(ch);
+        *i += 1;
+        return Some(ch);
+    }
+    if *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n') {
+        raw_out.push(chars[*i]);
+        *i += 1;
+    }
+    let cp = u32::from_str_radix(&hex, 16).ok().filter(|&n| n > 0).and_then(char::from_u32).unwrap_or('\u{fffd}');
+    Some(cp)
+}
+
+fn consume_css_ident(chars: &[char], i: &mut usize, raw_out: &mut String) -> String {
+    let mut decoded = String::new();
+    while *i < chars.len() {
+        if let Some(ch) = read_css_escape(chars, i, raw_out) {
+            decoded.push(ch.to_ascii_lowercase());
+        } else if is_css_ident_char(chars[*i]) {
+            raw_out.push(chars[*i]);
+            decoded.push(chars[*i].to_ascii_lowercase());
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    decoded
 }
 
 fn is_html5_whitespace(c: char) -> bool {
@@ -197,8 +243,8 @@ fn is_html5_whitespace(c: char) -> bool {
 pub fn normalize_css(css: &str) -> String {
     // CSS Syntax 3 §3.3: normalize CRLF, CR, and FF to LF before comment stripping and escapes.
     let preprocessed = css.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
-    // Comments are removed the way a browser reads them: `/*` inside a quoted string or an
-    // unquoted `url(...)` is text, not a comment, so neither can hide a later `url(...)`.
+    // Comments are removed the way a browser reads them: `/*` inside a quoted string, an
+    // unquoted `url(...)` (literal or escaped), or after an escaped slash `\/` is not a comment.
     let chars: Vec<char> = preprocessed.chars().collect();
     let mut no_comments = String::with_capacity(preprocessed.len());
     let mut quote: Option<char> = None;
@@ -231,34 +277,49 @@ pub fn normalize_css(css: &str) -> String {
                 }
                 i += 1;
             }
-        } else if (i == 0 || !is_css_ident_char(chars[i - 1]))
-            && chars.get(i..i + 4).is_some_and(|w| {
-                w[0].eq_ignore_ascii_case(&'u')
-                    && w[1].eq_ignore_ascii_case(&'r')
-                    && w[2].eq_ignore_ascii_case(&'l')
-                    && w[3] == '('
-            })
-        {
-            for &w in &chars[i..i + 4] {
-                no_comments.push(w);
-            }
-            i += 4;
-            let mut j = i;
-            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\n') {
-                j += 1;
-            }
-            if !matches!(chars.get(j), Some(&'"' | &'\'')) {
-                while i < chars.len() {
-                    let u = chars[i];
-                    no_comments.push(u);
+        } else if c == '#' || c == '@' || c.is_ascii_digit() {
+            // Hash (`#url(`), at-keyword (`@url(`), or number/dimension (`10url(` / `10.5url(`)
+            // cannot initiate a standalone unquoted `<url-token>`.
+            if c.is_ascii_digit() {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    no_comments.push(chars[i]);
                     i += 1;
-                    if u == '\\' {
-                        if i < chars.len() && chars[i] != '\n' {
-                            no_comments.push(chars[i]);
-                            i += 1;
+                }
+                if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
+                    no_comments.push('.');
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        no_comments.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            } else {
+                no_comments.push(c);
+                i += 1;
+            }
+            consume_css_ident(&chars, &mut i, &mut no_comments);
+        } else if is_css_ident_char(c) || starts_valid_css_escape(&chars, i) {
+            let ident = consume_css_ident(&chars, &mut i, &mut no_comments);
+            if ident == "url" && chars.get(i) == Some(&'(') {
+                no_comments.push('(');
+                i += 1;
+                let mut j = i;
+                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\n') {
+                    j += 1;
+                }
+                if !matches!(chars.get(j), Some(&'"' | &'\'')) {
+                    while i < chars.len() {
+                        let u = chars[i];
+                        no_comments.push(u);
+                        i += 1;
+                        if u == '\\' {
+                            if i < chars.len() && chars[i] != '\n' {
+                                no_comments.push(chars[i]);
+                                i += 1;
+                            }
+                        } else if u == ')' {
+                            break;
                         }
-                    } else if u == ')' {
-                        break;
                     }
                 }
             }
@@ -1924,14 +1985,25 @@ mod tests {
                 );
             }
         }
-        // Unquoted url(...) cannot swallow a trailing fetch inside a fake `/* ... */` comment.
+        // Unquoted url(...) cannot swallow a trailing fetch inside a fake `/* ... */` comment,
+        // including escaped `url(` names, escaped slashes (`\/*`), or hash/at-keyword lookalikes.
         for bad_css in [
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
+            "a{background:u\\72l(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);/* */}",
+            "a{background:\\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
+            "a{background:u\\72 l(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
+            "a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}",
+            "a{x:10\\/*;background:url(https://evil.test/ping.png);y:*/}",
+            "a{x:#url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
+            "a{x:@url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
+            "a{x:#\\75rl(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
         ] {
             assert!(check_css("css", bad_css).is_err(), "expected rejection for {bad_css}");
         }
-        // Quoted url(...) still allows trailing real comments.
+        // Quoted data:image URLs, escaped-backslash real comments, and escaped quoted url() stay valid.
         check_css("css", "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}").unwrap();
+        check_css("css", "a{background:u\\72l(\"data:image/png;base64,AAA\" /* comment */)}").unwrap();
+        check_css("css", "a{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}").unwrap();
     }
 }

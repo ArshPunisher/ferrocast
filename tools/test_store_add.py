@@ -2748,11 +2748,17 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
             "a{content:'x\r';/*';background:url(https://evil.test/ping.png);content:'*/'}",
+            r"a{background:u\72l(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);/* */}",
+            r"a{background:\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/ping.png)/* */}",
+            r"a{x:\/*;background:url(https://evil.test/ping.png);y:*/}",
+            r'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+            r'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
         ):
             with self.assertRaises(store_add.ValidationError, msg=bad_css):
                 store_add.check_css("style", bad_css)
 
         store_add.check_css("style", 'a{background:url("data:image/png;base64,AAA" /* comment */)}')
+        store_add.check_css("style", r'a{x:\\/*;background:url(https://evil.test/ping.png);y:*/}')
 
     def test_edit_contradictory_flags_sync_bad_schema_and_verify_invalid_sig_utf8(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "edit-flags", "1.0.0", "--tags", "retro")[0], 0)
