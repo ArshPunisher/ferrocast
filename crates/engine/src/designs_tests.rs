@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use ferrocast_core::design::{Design, DesignContent, DesignKind, OriginKind, SCENE_KEYS, Scene, ThemeContent};
+use ferrocast_core::design::{
+    Design, DesignContent, DesignKind, EventKey, OriginKind, SCENE_KEYS, Scene, ThemeContent,
+};
 use ferrocast_core::event::*;
 use ferrocast_core::money::Money;
 use ferrocast_core::overlay::{Preset, Widget, WidgetKind};
@@ -662,4 +664,52 @@ async fn soft_removed_active_builtin_alert_stays_pinned_while_hidden_from_design
     assert_eq!(e2.active_alert_design().await.unwrap().as_deref(), Some("builtin.spark-burst"));
     assert_eq!(e2.state().active_design.as_ref().map(|d| d.id.as_str()), Some("builtin.spark-burst"));
     e2.shutdown();
+}
+
+#[tokio::test]
+async fn saved_user_design_with_disallowed_css_still_loads_and_drops_css_on_render() {
+    let (e, _d) = engine().await;
+    let mut builtin_plain = alert_fixture();
+    builtin_plain.id = "builtin.plain-css".into();
+    builtin_plain.built_in = true;
+    builtin_plain.branded = true;
+    builtin_plain.origin.kind = OriginKind::BuiltIn;
+    if let DesignContent::Alert(ref mut a) = builtin_plain.content {
+        a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+            ".fa-plate { border-radius: 10px; content: '•'; }".into();
+    }
+    e.set_builtin_designs(vec![builtin_plain]).await;
+    assert!(e.design("builtin.plain-css").await.is_ok());
+
+    let mine = e.create_design(alert_fixture()).await.unwrap();
+    let mut legacy = mine.clone();
+    if let DesignContent::Alert(ref mut a) = legacy.content {
+        a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+            "/* saved */ .fa-plate { content: '\\2022'; }".into();
+    }
+    let id = legacy.id.clone();
+    let json_data = serde_json::to_string(&legacy).unwrap();
+    e.db(move |s| {
+        s.write(|tx| {
+            tx.execute("UPDATE designs SET data = ?2 WHERE id = ?1", [&id, &json_data])?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    // Saved user design still lists, loads, activates, and plays without crashing, dropping only the CSS.
+    let listed = e.designs(None).await.unwrap();
+    assert!(listed.iter().any(|d| d.id == mine.id));
+    let loaded = e.design(&mine.id).await.unwrap();
+    assert!(matches!(
+        &loaded.content,
+        DesignContent::Alert(a) if a.events[&EventKey::Tip].variations[0].look.css.contains("/* saved */")
+    ));
+    e.set_active_alert_design(Some(&mine.id)).await.unwrap();
+    let mut rx = e.subscribe_overlays();
+    e.test("tip", None).await.unwrap();
+    let rendered = next_alert(&mut rx).await;
+    assert_eq!(rendered["css"], "");
+    assert_eq!(rendered["design"]["look"]["css"], "");
 }

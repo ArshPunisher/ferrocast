@@ -1829,13 +1829,16 @@ pub fn render_onto(alert: &mut RenderedAlert, design: &Design, key: EventKey, v:
     alert.volume = look.sound.volume.min(100);
     alert.duration_ms = look.duration_ms.clamp(MIN_DURATION_MS, MAX_DURATION_MS);
     alert.layout = "design".into();
-    alert.css = look.css.clone();
+    let safe_css = layer::render_safe_css(&look.css);
+    let mut view_look = look.clone();
+    view_look.css = safe_css.clone();
+    alert.css = safe_css;
     alert.design = Some(AlertDesignView {
         design_id: design.id.clone(),
         variation_id: v.id.clone(),
         event_key: key,
         branded: design.branded,
-        look: look.clone(),
+        look: view_look,
         title_parts,
         body_parts,
         intensity: intensity_of(event),
@@ -3863,5 +3866,38 @@ pub(crate) mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn builtin_design_with_plain_css_passes_and_saved_disallowed_css_drops_on_render() {
+        let mut builtin = alert_design("builtin.plain");
+        builtin.built_in = true;
+        builtin.branded = true;
+        if let DesignContent::Alert(ref mut a) = builtin.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+                ".fa-plate{border-radius:12px} .fa-sub::before{content:'•'}".into();
+        }
+        builtin.validate().unwrap();
+
+        let mut bad = builtin.clone();
+        if let DesignContent::Alert(ref mut a) = bad.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+                "/* note */ .fa-plate{content:'\\2022'}".into();
+        }
+        let msg = bad.validate().unwrap_err().to_string();
+        assert!(
+            msg.contains("Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."),
+            "{msg}"
+        );
+
+        // Saved user design that predates the rule still renders cleanly with its CSS dropped.
+        let e = live("tip", Platform::Twitch);
+        let (key, dv) = pick(&bad, &e).unwrap();
+        let rules = crate::alert::default_rules();
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a-saved", rule, var, &e);
+        render_onto(&mut a, &bad, key, dv, &e);
+        assert_eq!(a.css, "");
+        assert_eq!(a.design.unwrap().look.css, "");
     }
 }

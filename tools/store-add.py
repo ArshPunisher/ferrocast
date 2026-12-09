@@ -774,153 +774,11 @@ def asset_matches_mime(mime: str, data: bytes) -> bool:
     return False
 
 
-def _is_css_ident_char(ch: str) -> bool:
-    return (ch.isascii() and (ch.isalnum() or ch in ("_", "-"))) or not ch.isascii()
-
-
-def _starts_valid_css_escape(src: str, i: int) -> bool:
-    return i + 1 < len(src) and src[i] == "\\" and src[i + 1] != "\n"
-
-
-def _read_css_escape(src: str, i: int, raw_out: list[str]) -> tuple[str | None, int]:
-    if not _starts_valid_css_escape(src, i):
-        return None, i
-    n = len(src)
-    raw_out.append("\\")
-    i += 1
-    hx: list[str] = []
-    while len(hx) < 6 and i < n and src[i] in "0123456789abcdefABCDEF":
-        raw_out.append(src[i])
-        hx.append(src[i])
-        i += 1
-    if not hx:
-        ch = src[i]
-        raw_out.append(ch)
-        return ch, i + 1
-    if i < n and src[i] in (" ", "\t", "\n"):
-        raw_out.append(src[i])
-        i += 1
-    cp = int("".join(hx), 16)
-    ch = chr(cp) if 1 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd"
-    return ch, i
-
-
-def _consume_css_ident(src: str, i: int, raw_out: list[str]) -> tuple[str, int]:
-    n = len(src)
-    decoded: list[str] = []
-    while i < n:
-        esc, nxt = _read_css_escape(src, i, raw_out)
-        if esc is not None:
-            decoded.append(esc.lower())
-            i = nxt
-        elif _is_css_ident_char(src[i]):
-            raw_out.append(src[i])
-            decoded.append(src[i].lower())
-            i += 1
-        else:
-            break
-    return "".join(decoded), i
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def _is_html5_whitespace(ch: str) -> bool:
     return ch in ("\t", "\n", "\x0c", "\r", " ")
-
-
-def normalize_css(css: str) -> str:
-    """Strip CSS comments (respecting strings, unquoted/escaped url(), hash/at tokens, and escapes)."""
-    preprocessed = css.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
-    no_comments: list[str] = []
-    n = len(preprocessed)
-    i = 0
-    quote: str | None = None
-    while i < n:
-        ch = preprocessed[i]
-        if quote is not None:
-            no_comments.append(ch)
-            i += 1
-            if ch == "\\":
-                if i < n:
-                    no_comments.append(preprocessed[i])
-                    i += 1
-            elif ch == quote or ch == "\n":
-                quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            no_comments.append(ch)
-            i += 1
-        elif ch == "/" and i + 1 < n and preprocessed[i + 1] == "*":
-            i += 2
-            while i < n:
-                if preprocessed[i] == "*" and i + 1 < n and preprocessed[i + 1] == "/":
-                    i += 2
-                    break
-                i += 1
-        elif ch in ("#", "@") or ("0" <= ch <= "9"):
-            if "0" <= ch <= "9":
-                while i < n and "0" <= preprocessed[i] <= "9":
-                    no_comments.append(preprocessed[i])
-                    i += 1
-                if i + 1 < n and preprocessed[i] == "." and "0" <= preprocessed[i + 1] <= "9":
-                    no_comments.append(".")
-                    i += 1
-                    while i < n and "0" <= preprocessed[i] <= "9":
-                        no_comments.append(preprocessed[i])
-                        i += 1
-            else:
-                no_comments.append(ch)
-                i += 1
-            _, i = _consume_css_ident(preprocessed, i, no_comments)
-        elif _is_css_ident_char(ch) or _starts_valid_css_escape(preprocessed, i):
-            ident, i = _consume_css_ident(preprocessed, i, no_comments)
-            if ident == "url" and i < n and preprocessed[i] == "(":
-                no_comments.append("(")
-                i += 1
-                j = i
-                while j < n and preprocessed[j] in (" ", "\t", "\n"):
-                    j += 1
-                if not (j < n and preprocessed[j] in ('"', "'")):
-                    while i < n:
-                        u = preprocessed[i]
-                        no_comments.append(u)
-                        i += 1
-                        if u == "\\":
-                            if i < n and preprocessed[i] != "\n":
-                                no_comments.append(preprocessed[i])
-                                i += 1
-                        elif u == ")":
-                            break
-        else:
-            no_comments.append(ch)
-            i += 1
-
-    text = "".join(no_comments)
-    out: list[str] = []
-    m = len(text)
-    j = 0
-    while j < m:
-        ch = text[j]
-        if ch != "\\":
-            out.append(ch)
-            j += 1
-            continue
-        j += 1
-        hx: list[str] = []
-        while len(hx) < 6 and j < m and text[j] in "0123456789abcdefABCDEF":
-            hx.append(text[j])
-            j += 1
-        if not hx:
-            if j < m:
-                nxt = text[j]
-                if nxt != "\n":
-                    out.append(nxt)
-                j += 1
-            continue
-        if j < m and text[j] in (" ", "\t", "\n", "\r", "\x0c"):
-            j += 1
-        cp = int("".join(hx), 16)
-        out.append(chr(cp) if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else "\ufffd")
-    return "".join(out).lower()
 
 
 def check_css(path: str, css: str) -> None:
@@ -928,7 +786,11 @@ def check_css(path: str, css: str) -> None:
         raise ValidationError(f"{path}: must be text")
     if len(css) > MAX_CSS:
         raise ValidationError(f"{path}: custom CSS can be up to {MAX_CSS} characters")
-    lower = normalize_css(css)
+    if "/*" in css or "\\" in css:
+        raise ValidationError(
+            f"{path}: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."
+        )
+    lower = css.translate(_ASCII_LOWER)
     if "@import" in lower:
         raise ValidationError(f"{path}: @import isn't allowed; paste the CSS itself")
     for bad in ("expression(", "javascript:", "-moz-binding", "behavior:", "image-set(", "src("):
@@ -939,7 +801,7 @@ def check_css(path: str, css: str) -> None:
         at = lower.find("url(", pos)
         if at == -1:
             break
-        inner = lower[at + 4 :].lstrip().lstrip("\"'")
+        inner = lower[at + 4 :].lstrip(" \t\n\r\x0c").lstrip("\"'")
         if not inner.startswith("data:image/"):
             raise ValidationError(
                 f"{path}: url() can only use data:image/... pictures; files from the internet aren't allowed"
@@ -1325,9 +1187,16 @@ def check_custom_html(
                 if tok not in KNOWN_VARS and tok not in extra_builtin_vars and tok not in custom_keys:
                     raise ValidationError(f"variation '{var_name}': unknown template token '{{{tok}}}'")
         if tag == "style":
-            end = lower.find("</style", i)
-            if end == -1:
-                end = n
+            search_from = i
+            end = n
+            while True:
+                cand = lower.find("</style", search_from)
+                if cand == -1:
+                    break
+                if cand + 7 >= n or _is_html5_whitespace(html_src[cand + 7]) or html_src[cand + 7] in ("/", ">"):
+                    end = cand
+                    break
+                search_from = cand + 7
             css_block = html_src[i:end]
             if "<" in css_block:
                 raise ValidationError(f"variation '{var_name}': custom HTML can't put < inside <style>")

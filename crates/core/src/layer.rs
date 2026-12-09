@@ -156,13 +156,18 @@ pub(crate) fn font_family(path: &str, s: &str) -> Check {
 
 /// Custom CSS stays inside the alert or widget it styles (Shadow DOM). It may not load
 /// anything from the internet (that would tell a stranger when the stream is on), and old
-/// browser hooks that run code are refused.
+/// browser hooks that run code are refused. Comments (`/* */`) and backslashes (`\`) are
+/// refused outright so CSS parsing cannot desync from the browser's tokenizer.
 pub fn check_css(path: &str, css: &str) -> Check {
     if css.chars().count() > MAX_CSS {
         return Err(format!("{path}: custom CSS can be up to {MAX_CSS} characters."));
     }
-    // Checked on what the browser will read: comments gone, escapes (`u\72l(`) decoded.
-    let lower = normalize_css(css);
+    if css.contains("/*") || css.contains('\\') {
+        return Err(format!(
+            "{path}: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again."
+        ));
+    }
+    let lower = css.to_ascii_lowercase();
     if lower.contains("@import") {
         return Err(format!("{path}: @import isn't allowed; paste the CSS itself."));
     }
@@ -173,7 +178,7 @@ pub fn check_css(path: &str, css: &str) -> Check {
     }
     let mut rest = lower.as_str();
     while let Some(at) = rest.find("url(") {
-        let inner = rest[at + 4..].trim_start().trim_start_matches(['"', '\'']);
+        let inner = rest[at + 4..].trim_start_matches([' ', '\t', '\n', '\r', '\x0c']).trim_start_matches(['"', '\'']);
         if !inner.starts_with("data:image/") {
             return Err(format!(
                 "{path}: url() can only use data:image/… pictures; files from the internet aren't allowed."
@@ -184,176 +189,14 @@ pub fn check_css(path: &str, css: &str) -> Check {
     Ok(())
 }
 
-fn is_css_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || !c.is_ascii()
-}
-
-fn starts_valid_css_escape(chars: &[char], i: usize) -> bool {
-    chars.get(i) == Some(&'\\') && chars.get(i + 1).is_some_and(|&n| n != '\n')
-}
-
-fn read_css_escape(chars: &[char], i: &mut usize, raw_out: &mut String) -> Option<char> {
-    if !starts_valid_css_escape(chars, *i) {
-        return None;
-    }
-    raw_out.push('\\');
-    *i += 1;
-    let mut hex = String::new();
-    while hex.len() < 6 && *i < chars.len() && chars[*i].is_ascii_hexdigit() {
-        raw_out.push(chars[*i]);
-        hex.push(chars[*i]);
-        *i += 1;
-    }
-    if hex.is_empty() {
-        let ch = chars[*i];
-        raw_out.push(ch);
-        *i += 1;
-        return Some(ch);
-    }
-    if *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n') {
-        raw_out.push(chars[*i]);
-        *i += 1;
-    }
-    let cp = u32::from_str_radix(&hex, 16).ok().filter(|&n| n > 0).and_then(char::from_u32).unwrap_or('\u{fffd}');
-    Some(cp)
-}
-
-fn consume_css_ident(chars: &[char], i: &mut usize, raw_out: &mut String) -> String {
-    let mut decoded = String::new();
-    while *i < chars.len() {
-        if let Some(ch) = read_css_escape(chars, i, raw_out) {
-            decoded.push(ch.to_ascii_lowercase());
-        } else if is_css_ident_char(chars[*i]) {
-            raw_out.push(chars[*i]);
-            decoded.push(chars[*i].to_ascii_lowercase());
-            *i += 1;
-        } else {
-            break;
-        }
-    }
-    decoded
+/// Drops any custom CSS block that breaks [`check_css`] at render time so previously saved
+/// user designs load cleanly without rendering unsafe or disallowed CSS.
+pub fn render_safe_css(css: &str) -> String {
+    if check_css("css", css).is_ok() { css.to_string() } else { String::new() }
 }
 
 fn is_html5_whitespace(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
-}
-
-/// Lowercase CSS with comments removed and backslash escapes decoded, the way a browser
-/// tokenises it, so `u\72l(`, `@\69mport` or `ur\l(` can't sneak past the checks.
-pub fn normalize_css(css: &str) -> String {
-    // CSS Syntax 3 §3.3: normalize CRLF, CR, and FF to LF before comment stripping and escapes.
-    let preprocessed = css.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
-    // Comments are removed the way a browser reads them: `/*` inside a quoted string, an
-    // unquoted `url(...)` (literal or escaped), or after an escaped slash `\/` is not a comment.
-    let chars: Vec<char> = preprocessed.chars().collect();
-    let mut no_comments = String::with_capacity(preprocessed.len());
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(q) = quote {
-            no_comments.push(c);
-            i += 1;
-            if c == '\\' {
-                if i < chars.len() {
-                    no_comments.push(chars[i]);
-                    i += 1;
-                }
-            } else if c == q || c == '\n' {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-            no_comments.push(c);
-            i += 1;
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i < chars.len() {
-                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-        } else if c == '#' || c == '@' || c.is_ascii_digit() {
-            // Hash (`#url(`), at-keyword (`@url(`), or number/dimension (`10url(` / `10.5url(`)
-            // cannot initiate a standalone unquoted `<url-token>`.
-            if c.is_ascii_digit() {
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    no_comments.push(chars[i]);
-                    i += 1;
-                }
-                if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
-                    no_comments.push('.');
-                    i += 1;
-                    while i < chars.len() && chars[i].is_ascii_digit() {
-                        no_comments.push(chars[i]);
-                        i += 1;
-                    }
-                }
-            } else {
-                no_comments.push(c);
-                i += 1;
-            }
-            consume_css_ident(&chars, &mut i, &mut no_comments);
-        } else if is_css_ident_char(c) || starts_valid_css_escape(&chars, i) {
-            let ident = consume_css_ident(&chars, &mut i, &mut no_comments);
-            if ident == "url" && chars.get(i) == Some(&'(') {
-                no_comments.push('(');
-                i += 1;
-                let mut j = i;
-                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\n') {
-                    j += 1;
-                }
-                if !matches!(chars.get(j), Some(&'"' | &'\'')) {
-                    while i < chars.len() {
-                        let u = chars[i];
-                        no_comments.push(u);
-                        i += 1;
-                        if u == '\\' {
-                            if i < chars.len() && chars[i] != '\n' {
-                                no_comments.push(chars[i]);
-                                i += 1;
-                            }
-                        } else if u == ')' {
-                            break;
-                        }
-                    }
-                }
-            }
-        } else {
-            no_comments.push(c);
-            i += 1;
-        }
-    }
-    let mut out = String::with_capacity(no_comments.len());
-    let mut chars = no_comments.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            hex.extend(chars.next());
-        }
-        if hex.is_empty() {
-            // `\l` is just `l`; a backslash before a newline is a line continuation.
-            if let Some(n) = chars.next()
-                && n != '\n'
-            {
-                out.push(n);
-            }
-            continue;
-        }
-        if chars.peek().is_some_and(|w| matches!(w, ' ' | '\t' | '\n' | '\r' | '\x0c')) {
-            chars.next();
-        }
-        out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
-    }
-    out.to_lowercase()
 }
 
 fn clip(s: &str) -> String {
@@ -1240,7 +1083,7 @@ impl CustomCode {
     pub fn render_payload(&self, vars: Vars) -> CustomRender {
         CustomRender {
             html: self.html.clone(),
-            css: self.css.clone(),
+            css: render_safe_css(&self.css),
             fields: resolve_custom_fields(&self.fields, &self.field_values),
             vars: cap_custom_vars(vars),
         }
@@ -1386,15 +1229,24 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_opener_inside_a_string_cannot_hide_a_fetch() {
-        let sneaky = ".x{content:\"/*\"} .y{background:url(https://tracker.test/p.gif)} /* */";
-        assert!(check_css("css", sneaky).is_err(), "the url() after the string is still seen");
-        let single = ".x{content:'/*'} .y{background:url(//t.test/p.gif)}";
-        assert!(check_css("css", single).is_err());
-        // a real comment is still removed, and strings survive whole
-        assert_eq!(normalize_css("a{/* hi */color:red}"), "a{color:red}");
-        assert_eq!(normalize_css(".x{content:\"/* not a comment */\"}"), ".x{content:\"/* not a comment */\"}");
-        assert_eq!(normalize_css(".x{content:\"a\\\"/*\"}"), ".x{content:\"a\"/*\"}");
+    fn comments_and_backslashes_are_refused_and_plain_css_passes() {
+        let want = "css: Custom CSS can't contain comments (/* */) or backslashes. Remove them and try again.";
+        for bad in [
+            ".x{content:\"/*\"} .y{background:url(https://tracker.test/p.gif)} /* */",
+            ".x{content:'/*'} .y{background:url(//t.test/p.gif)}",
+            "a{/* hi */color:red}",
+            ".x{content:\"/* not a comment */\"}",
+            ".x{content:\"\\2022\"}",
+            ".x{content:\"a\\\"/*\"}",
+            "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}",
+            "a{background:u\\72l(\"data:image/png;base64,AAA\")}",
+            "a{x:\\\\}",
+        ] {
+            assert_eq!(check_css("css", bad).unwrap_err(), want, "expected comment/backslash refusal for {bad}");
+        }
+        assert!(check_css("css", ".x{content:\"•\"}").is_ok());
+        assert!(check_css("css", "div{background:url(\"data:image/png;base64,AAA\")}").is_ok());
+        assert!(check_css("css", "div{background:URL(\n  'data:image/png;base64,AAA')}").is_ok());
     }
 
     #[test]
@@ -1985,8 +1837,7 @@ mod tests {
                 );
             }
         }
-        // Unquoted url(...) cannot swallow a trailing fetch inside a fake `/* ... */` comment,
-        // including escaped `url(` names, escaped slashes (`\/*`), or hash/at-keyword lookalikes.
+        // Round-1 CSS comment/escape payloads must all be rejected.
         for bad_css in [
             "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}",
             "a{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}",
@@ -1998,12 +1849,94 @@ mod tests {
             "a{x:#url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
             "a{x:@url(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
             "a{x:#\\75rl(data:image/png;base64,AAA\")/*\");background:url(https://evil.test/ping.png);y:/**/}",
+            "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}",
+            "a{background:u\\72l(\"data:image/png;base64,AAA\" /* comment */)}",
+            "a{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}",
         ] {
             assert!(check_css("css", bad_css).is_err(), "expected rejection for {bad_css}");
         }
-        // Quoted data:image URLs, escaped-backslash real comments, and escaped quoted url() stay valid.
-        check_css("css", "a{background:url(\"data:image/png;base64,AAA\" /* comment */)}").unwrap();
-        check_css("css", "a{background:u\\72l(\"data:image/png;base64,AAA\" /* comment */)}").unwrap();
-        check_css("css", "a{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}").unwrap();
+    }
+
+    #[test]
+    fn regression_round2_cdo_non_ascii_and_hex_escape_newline_payloads() {
+        // Round-2 Payload 1a: CSS <CDO-token> (`<!--`) before `url(`
+        assert!(
+            check_css(
+                "css",
+                "body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}"
+            )
+            .is_err()
+        );
+        // Round-2 Payload 1b: `<CDO-token>` inside inline `<div style="...">`
+        assert!(
+            check_custom_html(
+                "<div style=\"x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)\"></div>",
+                &HashSet::new(),
+                &[],
+                "custom",
+                "alerts",
+            )
+            .is_err()
+        );
+        // Round-2 Payload 1c: top-level `<CDO-token>` before `url(`
+        assert!(
+            check_css(
+                "css",
+                "<!--url(data:image/png;base64,AAA/*){}body{background:url(https://evil.test/ping.png)}a{x:*/}"
+            )
+            .is_err()
+        );
+        // Round-2 Payload 1d: non-ASCII non-ident code points before `url(`
+        for non_ident in [
+            "body{x:\u{00a0}url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+            "body{x:\u{00a9}url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}",
+        ] {
+            assert!(check_css("css", non_ident).is_err(), "expected rejection for {non_ident:?}");
+        }
+        // Round-2 Payload 2: hex escape + trailing newline inside CSS quoted strings (and in `<style>`)
+        for hex_nl in [
+            "body{content:\"\\61\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "body{content:\"\\a\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "body{content:\"\\61\r/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "body{content:\"\\61\r\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+            "body{content:\"\\61\x0c/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+        ] {
+            assert!(check_css("css", hex_nl).is_err(), "expected rejection for {hex_nl:?}");
+            let html = format!("<style>{hex_nl}</style>");
+            assert!(
+                check_custom_html(&html, &HashSet::new(), &[], "custom", "alerts").is_err(),
+                "expected HTML <style> rejection for {hex_nl:?}"
+            );
+            let attr_html = format!("<div style='{hex_nl}'></div>");
+            assert!(
+                check_custom_html(&attr_html, &HashSet::new(), &[], "custom", "alerts").is_err(),
+                "expected HTML style attribute rejection for {hex_nl:?}"
+            );
+        }
+        // Raw case-insensitive blocklist still catches all unsafe tokens without normalization.
+        for raw_bad in [
+            "@IMPORT 'x.css';",
+            "div{background:URL(https://evil.test/p.png)}",
+            "div{background:ImAgE-sEt('https://evil.test/a.png' 1x)}",
+            "div{src:SrC('https://evil.test/a.woff2')}",
+            "div{width:ExPrEsSiOn(alert(1))}",
+            "div{background:url(JaVaScRiPt:alert(1))}",
+            "div{-MoZ-bInDiNg:url(data:image/png;base64,AAA)}",
+            "div{BeHaViOr:url(data:image/png;base64,AAA)}",
+            "div{background:url(\u{00a0}\"data:image/png;base64,AAA\")}",
+        ] {
+            assert!(check_css("css", raw_bad).is_err(), "expected blocklist rejection for {raw_bad}");
+        }
+        // Render-time fallback drops disallowed CSS while passing plain CSS intact.
+        let mut custom = CustomCode {
+            enabled: true,
+            html: "<p>{name}</p>".into(),
+            css: "/* saved */ .card { color: #fff; }".into(),
+            fields: vec![],
+            field_values: BTreeMap::new(),
+        };
+        assert_eq!(custom.render_payload(Vars::new()).css, "");
+        custom.css = ".card { color: #fff; content: '•'; }".into();
+        assert_eq!(custom.render_payload(Vars::new()).css, ".card { color: #fff; content: '•'; }");
     }
 }
