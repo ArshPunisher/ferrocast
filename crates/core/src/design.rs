@@ -23,8 +23,9 @@ use crate::template::{Template, TextPart, event_vars, with_plurals};
 pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
 /// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
-/// lets a streamer's own alert keep one of the app's characters.
-pub const MAX_SCHEMA: u32 = 4;
+/// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
+/// `text_lines` on alert looks.
+pub const MAX_SCHEMA: u32 = 5;
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -861,6 +862,37 @@ pub enum BrandSpot {
 
 pub const BRAND_SPOT_NAMES: [&str; 6] = ["corner", "divider", "watermark", "notch", "badge", "edge"];
 
+/// How wide the alert text block grows before wrapping or auto-shrinking (`narrow` | `normal` |
+/// `wide`). Absent on the wire means `Normal`; any other value makes the design schema 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWidth {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl TextWidth {
+    pub fn is_normal(&self) -> bool {
+        *self == TextWidth::Normal
+    }
+}
+
+/// All `TextWidth` variant names in wire snake_case order.
+pub const TEXT_WIDTH_NAMES: [&str; 3] = ["narrow", "normal", "wide"];
+pub const MIN_TEXT_LINES: u8 = 1;
+pub const MAX_TEXT_LINES: u8 = 3;
+pub const DEFAULT_TEXT_LINES: u8 = 2;
+
+fn default_text_lines() -> u8 {
+    DEFAULT_TEXT_LINES
+}
+
+fn is_default_text_lines(lines: &u8) -> bool {
+    *lines == DEFAULT_TEXT_LINES
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertLook {
     pub frame: Frame,
@@ -872,6 +904,12 @@ pub struct AlertLook {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// Width of the text block (`narrow`, `normal`, `wide`; absent = `normal`).
+    #[serde(default, skip_serializing_if = "TextWidth::is_normal")]
+    pub text_width: TextWidth,
+    /// Maximum lines for the alert text (`1`, `2`, `3`; absent = `2`).
+    #[serde(default = "default_text_lines", skip_serializing_if = "is_default_text_lines")]
+    pub text_lines: u8,
     pub font: Font,
     pub colors: Colors,
     pub plate: bool,
@@ -1041,6 +1079,21 @@ impl Design {
         }
     }
 
+    /// True if this design sets a non-default `text_width` (`narrow` or `wide`) or `text_lines`
+    /// (`1` or `3`) on an alert look: older engines don't know those fields and would silently
+    /// drop them on save or import, so format 5 makes them say "made by a newer Ferrocast".
+    pub fn uses_v5_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => a
+                .events
+                .values()
+                .chain(a.platform_events.values().flat_map(|m| m.values()))
+                .flat_map(|looks| &looks.variations)
+                .any(|v| !v.look.text_width.is_normal() || v.look.text_lines != DEFAULT_TEXT_LINES),
+            DesignContent::Theme(_) | DesignContent::Scene(_) | DesignContent::Widget(_) => false,
+        }
+    }
+
     /// True if a streamer's own alert draws one of the app's characters (`MediaKind::Graphic`):
     /// 4.1.x and older can't read that media kind, so they say "made by a newer Ferrocast". A
     /// built-in never leaves the app's own catalogue, so it stays at its old number.
@@ -1067,9 +1120,12 @@ impl Design {
     }
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
-    /// `3` when 4.1-only fields are used, or `4` when a streamer's alert draws a character.
+    /// `3` when 4.1-only fields are used, `4` when a streamer's alert draws a character, or `5`
+    /// when an alert look sets a non-default `text_width` or `text_lines`.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v4_features() {
+        if self.uses_v5_features() {
+            5
+        } else if self.uses_v4_features() {
             4
         } else if self.uses_v3_features() {
             3
@@ -1394,6 +1450,13 @@ impl AlertLook {
         }
         template(&format!("{path}.title"), &self.title, MAX_TITLE)?;
         template(&format!("{path}.body"), &self.body, MAX_BODY)?;
+        within(
+            &format!("{path}.text_lines"),
+            u32::from(self.text_lines),
+            u32::from(MIN_TEXT_LINES),
+            u32::from(MAX_TEXT_LINES),
+            "",
+        )?;
         font_family(&format!("{path}.font.family"), &self.font.family)?;
         within(&format!("{path}.font.size"), self.font.size, 10, 160, " px")?;
         within(&format!("{path}.font.weight"), self.font.weight, 100, 900, "")?;
@@ -1776,6 +1839,8 @@ pub(crate) mod tests {
             offsets: Offsets::default(),
             title: title.into(),
             body: "{message}".into(),
+            text_width: TextWidth::Normal,
+            text_lines: DEFAULT_TEXT_LINES,
             font: Font {
                 family: "Bricolage Grotesque".into(),
                 source: FontSource::Bundled,
@@ -2183,6 +2248,8 @@ pub(crate) mod tests {
             (Box::new(|l| l.title = "{name".into()), "look.title"),
             (Box::new(|l| l.title = "x".repeat(MAX_TITLE + 1)), "look.title"),
             (Box::new(|l| l.body = "x".repeat(MAX_BODY + 1)), "look.body"),
+            (Box::new(|l| l.text_lines = 0), "look.text_lines"),
+            (Box::new(|l| l.text_lines = 4), "look.text_lines"),
             (Box::new(|l| l.font.family = "Comic;}body{".into()), "look.font.family"),
             (Box::new(|l| l.font.size = 2), "look.font.size"),
             (Box::new(|l| l.font.weight = 1000), "look.font.weight"),
@@ -3376,7 +3443,116 @@ pub(crate) mod tests {
         let mut d = alert_design("d");
         d.schema = MAX_SCHEMA + 1;
         assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
-        assert_eq!(MAX_SCHEMA, 4);
+        assert_eq!(MAX_SCHEMA, 5);
+    }
+
+    #[test]
+    fn text_width_and_lines_default_validate_round_trip_and_bump_schema() {
+        // Older looks (no `text_width` / `text_lines`) default to `normal` and `2`, keep
+        // schema 1, and never write the defaults on the wire.
+        let mut old_look = serde_json::to_value(look("{name} tipped")).unwrap();
+        assert!(old_look.get("text_width").is_none());
+        assert!(old_look.get("text_lines").is_none());
+        let parsed_old: AlertLook = serde_json::from_value(old_look.clone()).unwrap();
+        assert_eq!(parsed_old.text_width, TextWidth::Normal);
+        assert_eq!(parsed_old.text_lines, 2);
+
+        // Explicit defaults parse cleanly and still write nothing extra, keeping schema 1.
+        old_look["text_width"] = json!("normal");
+        old_look["text_lines"] = json!(2);
+        let parsed_explicit_defaults: AlertLook = serde_json::from_value(old_look).unwrap();
+        assert_eq!(parsed_explicit_defaults, parsed_old);
+        let plain = alert_design("plain");
+        assert_eq!(plain.required_schema(), SCHEMA);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("text_width"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("text_lines"));
+
+        // Every allowed `text_width` and `text_lines` bound (`1..=3`) validates and round-trips.
+        for width_name in TEXT_WIDTH_NAMES {
+            let width: TextWidth = serde_json::from_value(json!(width_name)).unwrap();
+            assert_eq!(serde_json::to_value(width).unwrap(), json!(width_name));
+        }
+        for width in [TextWidth::Narrow, TextWidth::Normal, TextWidth::Wide] {
+            for lines in MIN_TEXT_LINES..=MAX_TEXT_LINES {
+                let mut d = with_tip_look(|l| {
+                    l.text_width = width;
+                    l.text_lines = lines;
+                });
+                d.validate().unwrap();
+                let wants_v5 = width != TextWidth::Normal || lines != DEFAULT_TEXT_LINES;
+                assert_eq!(d.required_schema(), if wants_v5 { 5 } else { 1 });
+                d.schema = d.required_schema();
+                let j = serde_json::to_value(&d).unwrap();
+                let back: Design = serde_json::from_value(j).unwrap();
+                assert_eq!(back, d);
+            }
+        }
+
+        // Platform-specific looks with non-default text_width / text_lines also require schema 5.
+        let mut plat = alert_design("plat-v5");
+        if let DesignContent::Alert(a) = &mut plat.content {
+            let mut l = look("{name} subbed");
+            l.text_width = TextWidth::Wide;
+            l.text_lines = 3;
+            a.platform_events.insert(
+                Platform::Kick,
+                BTreeMap::from([(
+                    EventKey::Sub,
+                    EventLooks {
+                        variations: vec![DesignVariation {
+                            id: "kick-sub".into(),
+                            name: "Kick sub".into(),
+                            condition: None,
+                            priority: 0,
+                            weight: 1,
+                            look: l,
+                        }],
+                    },
+                )]),
+            );
+        }
+        assert_eq!(plat.required_schema(), 5);
+        let user = plat.into_user("u5".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 5);
+        user.validate().unwrap();
+
+        // Bounds and invalid inputs are rejected.
+        for bad_lines in [0u8, 4, 255] {
+            let msg = err(&with_tip_look(|l| l.text_lines = bad_lines));
+            assert!(msg.contains("look.text_lines: must be 1 to 3."), "{msg}");
+        }
+        for bad_width in [json!("extra_wide"), json!("Narrow"), json!(""), json!(1), json!(null)] {
+            let mut v = serde_json::to_value(look("x")).unwrap();
+            v["text_width"] = bad_width.clone();
+            assert!(serde_json::from_value::<AlertLook>(v).is_err(), "{bad_width}");
+        }
+        for bad_lines in [json!(-1), json!(2.5), json!("2"), json!(null)] {
+            let mut v = serde_json::to_value(look("x")).unwrap();
+            v["text_lines"] = bad_lines.clone();
+            assert!(serde_json::from_value::<AlertLook>(v).is_err(), "{bad_lines}");
+        }
+    }
+
+    #[test]
+    fn text_width_and_lines_pass_through_to_rendered_alert_payload() {
+        let rules = crate::alert::default_rules();
+        let e = live("tip", Platform::Twitch);
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a1", rule, var, &e);
+        let mut d = with_tip_look(|l| {
+            l.text_width = TextWidth::Narrow;
+            l.text_lines = 1;
+        });
+        d.schema = d.required_schema();
+        let (key, v) = pick(&d, &e).unwrap();
+        render_onto(&mut a, &d, key, v, &e);
+        let payload = serde_json::to_value(&a).unwrap();
+        assert_eq!(payload["design"]["look"]["text_width"], "narrow");
+        assert_eq!(payload["design"]["look"]["text_lines"], 1);
+        let back: RenderedAlert = serde_json::from_value(payload).unwrap();
+        let look_out = &back.design.unwrap().look;
+        assert_eq!(look_out.text_width, TextWidth::Narrow);
+        assert_eq!(look_out.text_lines, 1);
     }
 
     #[test]
