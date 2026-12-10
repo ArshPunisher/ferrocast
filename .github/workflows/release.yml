@@ -61,6 +61,16 @@ jobs:
             v="$(awk '/^\[workspace.package\]/{s=1;next} /^\[/{s=0} s&&$1=="version"{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)"
             packaging/check-version.sh "v$v" | tee -a "$GITHUB_OUTPUT"
           fi
+      - name: The tag is on main (tagged releases only)
+        if: github.ref_type == 'tag'
+        run: |
+          # Releases ship from main only (owner, 10 Dec 2026), so main always shows what users run.
+          git fetch --no-tags --quiet origin "+refs/heads/main:refs/remotes/origin/main"
+          git fetch --no-tags --quiet --unshallow origin 2>/dev/null || true
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The tag's commit is not on main. Merge the release into main, then tag main."
+            exit 1
+          fi
       - name: The catalog backup key is baked in (tagged releases only)
         if: github.ref_type == 'tag'
         run: |
