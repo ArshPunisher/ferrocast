@@ -283,12 +283,13 @@ const {
 function assertNoUnsafeOutput(label, input, out) {
   if (out === null) return;
   const l = out.toLowerCase();
-  if (l.includes('evil.test') || l.includes('/*') || l.includes('\\')) {
+  // Only the four string escapes (\\A , \\22 , \\27 , \\5C ) may remain.
+  if (l.includes('evil.test') || l.includes('/*') || out.replace(/\\(?:A|22|27|5C) /g, '').includes('\\')) {
     throw new Error(`${label} kept unsafe marker for ${input} => ${out}`);
   }
   let at = l.indexOf('url(');
   while (at !== -1) {
-    const inner = l.slice(at + 4).replace(/^[ \t\n\r\f]+/, '').replace(/^["']+/, '');
+    const inner = l.slice(at + 4).replace(/^[ \t\n\r\f]+/, '').replace(/^["']/, '');
     if (!inner.startsWith('data:image/')) {
       throw new Error(`${label} kept non-data:image url( for ${input} => ${out}`);
     }
@@ -354,6 +355,23 @@ const mustRejectCases = [
   'div{-MoZ-bInDiNg:url(data:image/png;base64,AAA)}',
   'div{BeHaViOr:url(data:image/png;base64,AAA)}',
   'div{background:ImAgE("https://evil.test/a.png")}',
+  // A run of quotes before data:image/ is not a data:image/ url (same-origin relative fetch).
+  "a{background:url('\"data:image/x')}",
+  'a{background:url("\'data:image/../../api/v1/x")}',
+  'a{background:url(""data:image/x")}',
+  // A comment can't hide a blocked word.
+  'a{background:u/**/rl(https://evil.test/a.png)}',
+  'a{background:image/**/-set(x 1x)}',
+  // Escapes that close a string early and hide a comment can't smuggle a live url( through.
+  'a{x:"\\22 \\5C 2f\\5C 2a ";background:url(https://evil.test/p);y:"*/"}',
+  "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
+  // An unquoted url( ends at ) and never opens a string: a quote, backslash or inner space is a bad url.
+  'a{x:url(data:image/");background:url(\\22 data:image/../../api/v1/x)}',
+  "a{x:url(data:image/');background:url(\\27 data:image/../../api/v1/x)}",
+  'a{background:url(data:image/png;base64,AA BB)}',
+  'a{background:url("data:image/png;base64,AA" x)}',
+  // Escaped backslash can't hide a blocked word.
+  'a{content:"\\5C 75 rl(https://evil.test/a.png)"}',
 ];
 for (const c of mustRejectCases) {
   if (checkAndCanonicalizeCss(c, true) !== null) {
@@ -376,7 +394,19 @@ const keptCases = [
   // 4.1 rewind-vhs & neon-kanban
   ['.fa-text::before{content:"PLAY \\25B6\\00a0\\00a0SP 00:00:12"}', '.fa-text::before{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}'],
   ['/* v4.1 */ .fa-text::before{content:"PLAY \\25B6\\00a0\\00a0SP 00:00:12"}', ' .fa-text::before{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}'],
-  ['.fa-text::before{content:"L\\A I\\A V\\A E"}', '.fa-text::before{content:"L\nI\nV\nE"}'],
+  // A string keeps newline, quote and backslash as hex escapes (a raw newline breaks the string).
+  ['.fa-text::before{content:"L\\A I\\A V\\A E"}', '.fa-text::before{content:"L\\A I\\A V\\A E"}'],
+  ['a{content:"\\""}', 'a{content:"\\22 "}'],
+  ['a{content:"\\\\"}', 'a{content:"\\5C "}'],
+  ["a{content:'\\''}", "a{content:'\\27 '}"],
+  // A comment is a space only where two tokens would merge.
+  ['a/**/b{x:y}', 'a b{x:y}'],
+  ['div/**/.card{x:y}', 'div.card{x:y}'],
+  ['div/**/#id{x:y}', 'div#id{x:y}'],
+  ['@media screen and/**/(min-width:600px){a{x:y}}', '@media screen and (min-width:600px){a{x:y}}'],
+  ['a{x:\\5c 5c d }', 'a{x:\n}'],
+  ['a/**/:hover{x:y}', 'a:hover{x:y}'],
+  ["a{background:url('data:image/png;base64,AA')}", "a{background:url('data:image/png;base64,AA')}"],
 ];
 for (const [input, want] of keptCases) {
   const got = checkAndCanonicalizeCss(input, true);
@@ -464,7 +494,7 @@ if (smuggleStyleAttr) assertNoUnsafeOutput('sanitize style attr', 'cdo-smuggle',
 if (!smuggleStyleAttrDiv.attributes.some(a => a.name === 'class')) throw new Error('expected safe class attr to stay');
 if (badHexStyleAttrDiv.attributes.some(a => a.name === 'style')) throw new Error('expected bad hex-nl style attr to be dropped');
 const canonAttrVal = canonStyleAttrDiv.attributes.find(a => a.name === 'style')?.value;
-if (canonAttrVal !== 'content:"L\nI\nV\nE";color:#33d4ff') {
+if (canonAttrVal !== 'content:"L\\A I\\A V\\A E";color:#33d4ff') {
   throw new Error('expected canonicalized style attr, got: ' + canonAttrVal);
 }
 if (goodStyleAttrDiv.attributes.find(a => a.name === 'style')?.value !== 'color:#33d4ff') {
