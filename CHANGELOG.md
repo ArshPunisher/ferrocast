@@ -17,9 +17,14 @@ Your own widget styles, cloud designs that keep working offline, and a calmer sc
 - **Clean glass** is the new starting look for scenes, with two more themes to pick from.
 - **Scene editor**: one slim toolbar under the canvas, a wider Inspector you can drag, and a
   phone layout with a Layers and Inspector switch.
-- **Alert editor**: a small Reset button in the top bar, side columns you can drag wider, real
-  mountain backdrops in the preview, and the text width and number of lines you choose. Built-in
-  alerts are easy to read on light and dark backgrounds.
+- **A new alert editor**: your events on the left, a big preview in the middle, and the settings
+  in tabs on the right. Drag the columns to the width you like; on a phone the platform and the
+  event are two dropdowns. Preview at stream size, play the whole run, and reset an alert from the
+  top bar. Real mountain backdrops, and the text width and number of lines you choose.
+- **Character alerts**: Sparky and Spark, easy to read on light and dark backgrounds. New installs
+  start with Sparky peeks.
+- **More ways to alert**: give a look a chance so one alert can pick between its looks, keep a
+  look for one platform only, and test the read-aloud voice with your own text.
 - **Designs from the cloud**: new alerts and themes arrive without an app update. They are
   signed, a copy is kept for when you're offline, and a design that is taken down swaps to the
   default instead of breaking your stream.
