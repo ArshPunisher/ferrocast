@@ -6,12 +6,12 @@
   <a href="https://github.com/ArshPunisher/ferrocast/releases/latest"><img src="https://img.shields.io/github/v/release/ArshPunisher/ferrocast?style=flat-square&color=ffa424&labelColor=101216&label=download" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-GPL--3.0-33d4ff?style=flat-square&labelColor=101216" alt="GPL-3.0 licence"></a>
   <img src="https://img.shields.io/badge/macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-eef0f4?style=flat-square&labelColor=101216&label=runs%20on" alt="Runs on macOS, Windows and Linux">
-  <img src="https://img.shields.io/badge/built%20with-Rust-eef0f4?style=flat-square&labelColor=101216&logo=rust&logoColor=white" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/engine-Ferrocore%20(Rust)-eef0f4?style=flat-square&labelColor=101216&logo=rust&logoColor=white" alt="Engine: Ferrocore, written in Rust">
 </p>
 
 <p align="center">
-  <b>Stream, alerts, chat and moderation for Twitch, YouTube and Kick.</b><br>
-  One free app on your own computer. No cloud to rent, nothing to lose if a server goes away.
+  <b>The free, open-source stream studio with multistreaming built in.</b><br>
+  Scenes, alerts, chat and moderation for Twitch, YouTube, Kick and Facebook, in one app on your own computer.
 </p>
 
 <p align="center">
@@ -20,19 +20,42 @@
   <a href="https://ferrocast.clearcraftlabs.com"><b>Website</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="CHANGELOG.md"><b>What's new</b></a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="#questions"><b>Questions</b></a>
 </p>
 
 <br>
 
+## In one line
+
+Ferrocast is a complete streaming app: a studio with scenes and sources, multistreaming, alerts and overlays, one chat for every platform, moderation and a chatbot. It runs on **Ferrocore**, its own video and sound engine written in Rust. It does **not** use OBS or libobs, and it needs no plugins. It's free, GPL-3.0, and works without a Ferrocast account.
+
 ## Go live everywhere at once
 
-Press one button and your stream goes to Twitch, YouTube and Kick together, wide and vertical at the same time. Your title, thumbnail and description go to every platform in one go. Use the built-in Studio, or keep OBS and point it at Ferrocast.
+Press one button and your stream goes to Twitch, YouTube, Kick and Facebook together, wide and vertical at the same time. Your title, thumbnail and description go to every platform in one go. Any other service works too: add your own **RTMP, SRT, RIST or WHIP** server.
+
+No paid plan and no plugin are needed to multistream. Ferrocast sends each platform its own copy straight from your computer, so your upload speed needs to cover every stream you send.
 
 <p align="center"><img src="docs/media/shot-studio.webp" alt="The Studio's Go live tab with Twitch, YouTube and Kick switched on" width="88%"></p>
 
+## A full studio, built in
+
+- **Scenes and sources:** cameras, screen and window capture, images, text, browser sources, media, countdowns and audio visualisers.
+- **Studio Mode:** preview a scene, then cut or fade it live.
+- **Recording and replay buffer:** MKV, MP4, MOV or FLV.
+- **Hardware encoding:** NVIDIA NVENC, AMD AMF, Intel Quick Sync and Apple VideoToolbox, or x264. H.264 and HEVC.
+- **Sound:** a mixer, noise removal and VST plugins.
+- **Video effects:** colour key (green screen), background removal, LUTs and filters.
+- **Extras:**
+  - A virtual camera, so other apps can use your scene.
+  - NDI in and out.
+  - Guests who join from a browser.
+
+Already happy with OBS? Keep it. Point OBS at Ferrocast and still get the alerts, the shared chat and multistreaming.
+
 ## Alerts that look like yours
 
-Themes, alerts and widgets that play the real thing, ready for OBS or the built-in Studio. Use one as it is, or duplicate it and make it your own.
+Themes, alerts and widgets that play the real thing, on stream or in OBS. Use one as it is, change its style in a few clicks, or write your own HTML and CSS.
 
 <table>
   <tr>
@@ -43,7 +66,7 @@ Themes, alerts and widgets that play the real thing, ready for OBS or the built-
 
 ## All your chats, one ban button
 
-Twitch, YouTube and Kick chat in one feed. Ban a spammer once and they are gone from all three. One panic button locks chat everywhere during a hate raid.
+Every platform's chat in one feed. Ban a spammer once and they're gone everywhere. One panic button locks every chat during a hate raid.
 
 <table>
   <tr>
@@ -52,7 +75,7 @@ Twitch, YouTube and Kick chat in one feed. Ban a spammer once and they are gone 
   </tr>
 </table>
 
-## Built in, no plugins
+## More, with no add-ons
 
 <table>
   <tr><td width="26%"><b>Show styles</b></td><td>Just go live, or a countdown and starting scene first. Ending your stream runs the ending.</td></tr>
@@ -68,12 +91,50 @@ Twitch, YouTube and Kick chat in one feed. Ban a spammer once and they are gone 
 
 Captions, voice control and follow my face need a Mac for now.
 
+## How it compares
+
+| | Ferrocast | OBS Studio |
+|---|---|---|
+| Price | Free | Free |
+| Open source | Yes (GPL-3.0) | Yes (GPL-2.0) |
+| Video engine | Ferrocore (own, Rust) | libobs |
+| Multistream to several platforms | Built in | Needs a plugin |
+| Wide and vertical at the same time | Built in | Needs a plugin |
+| One chat for every platform | Built in | No |
+| One ban on every platform | Built in | No |
+| Alerts, overlays, chatbot, tips | Built in | Needs other tools |
+| Account needed to stream | No | No |
+
+Compared with Streamlabs Desktop, Ferrocast gives you multistreaming, the shared chat and the full desktop app for free, keeps your data on your computer, and needs no account. Streamlabs supports more platforms (such as TikTok) and has mobile and console apps. Check each product's current plans before you choose.
+
+OBS has a much larger plugin library and many years of community guides, and Ferrocast is a newer, smaller project.
+
 ## Why Ferrocast
 
 - **You own your setup.** Overlays, sounds, commands, points and tip history live on your machine. One click exports all of it.
-- **Light while you game.** Ferrocore, the video engine, is Rust. The window closes to the tray, and overlays are plain HTML.
+- **Light while you game.** Ferrocore draws your scenes on the GPU and uses your hardware encoder. The window closes to the tray, and overlays are plain HTML.
 - **Few clicks.** Sign in, pick a look, press Go live.
-- **Free and open.** GPL-3.0. You don't need a Ferrocast account to stream.
+- **Free and open.** The whole desktop app is GPL-3.0, with nothing locked. Ferrocast Pro is optional and only adds cloud extras (see the [pricing page](https://ferrocast.clearcraftlabs.com/pricing/)).
+
+## Questions
+
+**Is Ferrocast built on OBS?**
+No. Early versions used OBS's libobs, but since version 3 Ferrocast runs on Ferrocore, its own engine written in Rust: GPU compositor (wgpu), capture, encoders and mixer. You can still connect OBS to Ferrocast if you prefer OBS's studio.
+
+**Which platforms can I stream to?**
+Twitch, YouTube, Kick and Facebook (Pages) with sign-in. You can also add any service that accepts RTMP, SRT, RIST or WHIP.
+
+**Is it really free?**
+Yes. The desktop app, multistreaming, alerts, the shared chat and moderation are free, with no time limit and no watermark. Pro is a paid plan for cloud extras, such as a chatbot that keeps running when your computer is off.
+
+**Do I need an account or the internet?**
+No Ferrocast account is needed to stream. A small hosted relay is used only for things that need a public address: Kick events, tip payments and signing in with platforms. Its code is in this repo.
+
+**Which systems does it run on?**
+macOS, Windows and Linux. Live captions, voice control and follow my face are Mac-only for now.
+
+**Can I bring my OBS scenes?**
+Yes. The Studio can import an OBS scene collection.
 
 ## What's in this repo
 
@@ -86,8 +147,8 @@ This repo holds the engine, the local server, the desktop app and the small rela
 | `crates/ferrocore` | **Ferrocore**, our own video and sound engine: GPU compositor (wgpu), capture, encoders, mixer. No libobs. |
 | `crates/studio` | The built-in Studio: scenes, sources and outputs, run on Ferrocore. |
 | `crates/golive` | Go live everywhere: a local ingest and one forwarder per platform, no re-encode. |
-| `crates/twitch`, `crates/youtube`, `crates/kick` | One adapter per platform. |
-| `crates/obs` | OBS WebSocket v5 control. |
+| `crates/twitch`, `crates/youtube`, `crates/kick`, `crates/facebook` | One adapter per platform. |
+| `crates/obs` | OBS WebSocket v5 control, for people who keep OBS. |
 | `crates/server` | The local HTTP + WebSocket server for overlays and the dashboard. |
 | `crates/store`, `crates/secrets` | SQLite storage, and tokens kept out of the database. |
 | `crates/relay` | The hosted relay: Kick webhooks, tip payments, sign-in broker. |
