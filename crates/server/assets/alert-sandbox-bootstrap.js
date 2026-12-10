@@ -121,6 +121,8 @@
   function isHexDigit(c) {
     return c !== undefined && /^[0-9a-fA-F]$/.test(c)
   }
+  // Custom CSS is capped at 20,000 characters (code points), like the save-time check.
+  var MAX_CSS_CHARS = 20000
   function isCssNonAsciiIdent(c) {
     var n = c.codePointAt(0) || 0
     return (
@@ -147,11 +149,39 @@
   function isCssDigit(c) {
     return c !== undefined && c >= '0' && c <= '9'
   }
-  function isCssTokenLeftBoundary(c) {
-    return c !== undefined && (isCssIdentChar(c) || isCssDigit(c) || '%)#'.indexOf(c) !== -1)
+  // True when the text ends a number (1, 1.5, -2), not an identifier ending in a digit (a1).
+  function cssEndsWithNumber(out) {
+    var i = out.length - 1
+    var digits = 0
+    while (i >= 0 && (isCssDigit(out[i]) || out[i] === '.')) {
+      if (isCssDigit(out[i])) digits += 1
+      i -= 1
+    }
+    if (digits === 0) return false
+    var prev = out[i]
+    if (prev === undefined) return true
+    if (prev === '-') return !(isCssIdentChar(out[i - 1]) || out[i - 1] === '\\')
+    return !(isCssIdentChar(prev) || prev === '#' || prev === '@' || prev === '\\')
   }
-  function isCssTokenRightBoundary(c) {
-    return c !== undefined && (isCssIdentChar(c) || isCssDigit(c) || '#.'.indexOf(c) !== -1)
+  // Whether removing a comment would glue the text before it to the text after it into different
+  // tokens (CSS Syntax 3, "serialization needs a comment"): identifier, number or hash followed by
+  // an identifier, number, -, ( or %, and the like. Anywhere else the comment just vanishes.
+  function commentNeedsSpace(out, next) {
+    var last = out[out.length - 1]
+    if (last === undefined || next === undefined) return false
+    var nextIdentStart = /^[A-Za-z_\\]$/.test(next) || isCssNonAsciiIdent(next)
+    var identLikeEnd = isCssIdentChar(last)
+    if (identLikeEnd && (nextIdentStart || isCssDigit(next) || next === '-')) return true
+    if (identLikeEnd && next === '(' && !cssEndsWithNumber(out)) return true
+    if (cssEndsWithNumber(out) && (next === '%' || next === '.')) return true
+    if ((last === '#' || last === '@') && (nextIdentStart || isCssDigit(next) || next === '-'))
+      return true
+    if ((last === '.' || last === '+') && isCssDigit(next)) return true
+    return (
+      (last === '/' && next === '*') ||
+      (next === '>' && out[out.length - 2] === '-' && last === '-') ||
+      (last === '!' && next === '-' && out[out.length - 2] === '<')
+    )
   }
   function isCssSpace(c) {
     return c === ' ' || c === '\t' || c === '\n'
@@ -262,12 +292,7 @@
           j += 1
         }
         if (closed) {
-          if (
-            !join &&
-            isCssTokenLeftBoundary(out[out.length - 1]) &&
-            isCssTokenRightBoundary(chars[j])
-          )
-            out.push(' ')
+          if (!join && commentNeedsSpace(out, chars[j])) out.push(' ')
           pos.i = j
         } else {
           out.push('/', '*')
@@ -386,15 +411,21 @@
     }
     return out
   }
+  function preprocessCss(text) {
+    return text.replace(/\r\n|\r|\f/g, '\n').replace(/\0/g, '�')
+  }
+  function cssPass(text, keep, join) {
+    return decodeCssEscapes(stripCssComments(preprocessCss(text), join), keep)
+  }
   function canonicalizeView(css, keep, join) {
     var cur = css
     for (var pass = 0; pass < 3; pass++) {
-      var pre = cur.replace(/\r\n|\r|\f/g, '\n').replace(/\0/g, '�')
-      var next = decodeCssEscapes(stripCssComments(pre, join), keep)
+      var next = cssPass(cur, keep, join)
       if (next === cur) return next
       cur = next
     }
-    return cur
+    // A decoded \D or \C can still be a raw CR/FF here; normalize once more so it is stable.
+    return preprocessCss(cur)
   }
   // The stored/rendered form: string escapes kept, comments spaced.
   function canonicalizeCss(css) {
@@ -437,6 +468,72 @@
     return true
   }
   // Every url( must open a data:image/ picture; at most one opening quote is skipped.
+  function isCssControlChar(c) {
+    var n = c.charCodeAt(0)
+    return n <= 0x1f || n === 0x7f
+  }
+  function isCssSpaceChar(c) {
+    return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
+  }
+  // Checks every url( in the stored CSS the way a browser tokenizes it. A quoted url("...") must
+  // hold a string that starts with data:image/. An unquoted one ends at ) and must start with
+  // data:image/ too, and may not hold a quote, (, a backslash, a control character or inner
+  // whitespace (a bad url). url( inside a string is plain text.
+  function storedUrlsOk(canon) {
+    var chars = Array.from(canon)
+    var i = 0
+    while (i < chars.length) {
+      var c = chars[i]
+      if (c === '"' || c === "'") {
+        var j = i + 1
+        while (j < chars.length && chars[j] !== c && chars[j] !== '\n')
+          j += chars[j] === '\\' ? 2 : 1
+        i = chars[j] === c ? j + 1 : j
+      } else if (
+        chars
+          .slice(i, i + 4)
+          .join('')
+          .toLowerCase() === 'url('
+      ) {
+        i += 4
+        while (isCssSpaceChar(chars[i])) i += 1
+        var value = ''
+        var q = chars[i]
+        if (q === '"' || q === "'") {
+          i += 1
+          while (i < chars.length && chars[i] !== q && chars[i] !== '\n') {
+            value += chars[i]
+            i += 1
+          }
+          if (chars[i] !== q) return false
+          value = undoStringEscapes(value)
+          i += 1
+          while (isCssSpaceChar(chars[i])) i += 1
+          if (chars[i] !== ')') return false
+        } else {
+          for (;;) {
+            var ch = chars[i]
+            if (ch === undefined) return false
+            if (ch === ')') break
+            if (isCssSpaceChar(ch)) {
+              while (isCssSpaceChar(chars[i])) i += 1
+              if (chars[i] !== ')') return false
+              break
+            }
+            if (ch === '"' || ch === "'" || ch === '(' || ch === '\\' || isCssControlChar(ch))
+              return false
+            value += ch
+            i += 1
+          }
+        }
+        if (!asciiLower(value).startsWith('data:image/')) return false
+        i += 1
+      } else {
+        i += 1
+      }
+    }
+    return true
+  }
   function onlyDataImageUrls(lower) {
     var rest = lower
     var at = rest.indexOf('url(')
@@ -472,12 +569,15 @@
   // allowDataImageUrl is true for a stylesheet or style attribute (string escapes are kept) and
   // false for an SVG presentation attribute value (fully decoded, no url()).
   function checkAndCanonicalizeCss(css, allowDataImageUrl) {
-    if (typeof css !== 'string' || css.length > MAX_CSS) return null
+    if (typeof css !== 'string' || Array.from(css).length > MAX_CSS_CHARS) return null
     var canon = allowDataImageUrl ? canonicalizeCss(css) : canonicalizeView(css, false, false)
-    if (canon.length > MAX_CSS) return null
+    if (Array.from(canon).length > MAX_CSS_CHARS) return null
     if (canon.indexOf('/*') !== -1) return null
     if (allowDataImageUrl ? !onlyStringEscapesRemain(canon) : canon.indexOf('\\') !== -1)
       return null
+    // The stored form must be a fixed point, or saving and rendering it again would change it.
+    if (cssPass(canon, allowDataImageUrl, false) !== canon) return null
+    if (allowDataImageUrl && !storedUrlsOk(canon)) return null
     var decoded = allowDataImageUrl ? canonicalizeView(css, false, false) : canon
     if (decoded.indexOf('/*') !== -1 || decoded.indexOf('\\') !== -1) return null
     // The stored text itself is checked too: the over-decoded view can read an escaped quote as
@@ -488,7 +588,9 @@
     return canon
   }
   function isFragmentUrlOnly(value) {
-    return /^\s*url\(\s*(["']?)#[A-Za-z0-9_:-]+\1\s*\)\s*$/i.test(String(value))
+    return /^[ \t\n\f\r]*url\([ \t\n\f\r]*(["']?)#[A-Za-z0-9_:-]+\1[ \t\n\f\r]*\)[ \t\n\f\r]*$/i.test(
+      String(value),
+    )
   }
   function urlOk(value) {
     var v = String(value).trim().toLowerCase()

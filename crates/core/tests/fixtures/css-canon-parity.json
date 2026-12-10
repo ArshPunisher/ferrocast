@@ -192,7 +192,7 @@
   {
     "name": "comment before a bracket",
     "css": "a{x:foo/**/(1)}",
-    "canon": "a{x:foo(1)}"
+    "canon": "a{x:foo (1)}"
   },
   {
     "name": "comment after a space is dropped",
@@ -213,6 +213,51 @@
     "name": "comment inside a string is not a comment",
     "css": "a{content:\"x\"}/* y */",
     "canon": "a{content:\"x\"}"
+  },
+  {
+    "name": "comment before a class",
+    "css": "div/**/.card{x:y}",
+    "canon": "div.card{x:y}"
+  },
+  {
+    "name": "comment before an id",
+    "css": "div/**/#id{x:y}",
+    "canon": "div#id{x:y}"
+  },
+  {
+    "name": "comment before a media condition",
+    "css": "@media screen and/**/(min-width:600px){a{x:y}}",
+    "canon": "@media screen and (min-width:600px){a{x:y}}"
+  },
+  {
+    "name": "comment between a number and a decimal",
+    "css": "a{margin:1/**/.5em}",
+    "canon": "a{margin:1 .5em}"
+  },
+  {
+    "name": "comment between a number and a percent",
+    "css": "a{x:1/**/%}",
+    "canon": "a{x:1 %}"
+  },
+  {
+    "name": "comment between a number and a bracket",
+    "css": "a{x:1/**/(2)}",
+    "canon": "a{x:1(2)}"
+  },
+  {
+    "name": "two comments in a row",
+    "css": "a/**//**/b{x:y}",
+    "canon": "a b{x:y}"
+  },
+  {
+    "name": "comment after a hash delimiter",
+    "css": "a{x:#/**/f00}",
+    "canon": "a{x:# f00}"
+  },
+  {
+    "name": "comment between slash and star",
+    "css": "a{x:b//**/*c}",
+    "canon": "a{x:b/ *c}"
   },
   {
     "name": "comment splits url(",
@@ -348,6 +393,61 @@
     "name": "url text inside a string to a host",
     "css": "a::before{content:\"url(\\\"https://x.test/\\\")\"}",
     "canon": null
+  },
+  {
+    "name": "quote in an unquoted url hides an escaped quote",
+    "css": "a{x:url(data:image/\");background:url(\\22 data:image/../../api/v1/x)}",
+    "canon": null
+  },
+  {
+    "name": "same with single quotes",
+    "css": "a{x:url(data:image/');background:url(\\27 data:image/../../api/v1/x)}",
+    "canon": null
+  },
+  {
+    "name": "quote inside an unquoted data url",
+    "css": "a{background:url(data:image/png;base64,AA\"x)}",
+    "canon": null
+  },
+  {
+    "name": "escaped quote inside an unquoted data url",
+    "css": "a{background:url(data:image/a\\22 b)}",
+    "canon": null
+  },
+  {
+    "name": "inner space in an unquoted data url",
+    "css": "a{background:url(data:image/png;base64,AA BB)}",
+    "canon": null
+  },
+  {
+    "name": "unquoted data url with a bracket",
+    "css": "a{background:url(data:image/png;base64,A(A)}",
+    "canon": null
+  },
+  {
+    "name": "text after the string in url()",
+    "css": "a{background:url(\"data:image/png;base64,AA\" x)}",
+    "canon": null
+  },
+  {
+    "name": "unterminated unquoted url",
+    "css": "a{background:url(data:image/png;base64,AA",
+    "canon": null
+  },
+  {
+    "name": "unquoted data url",
+    "css": "a{background:url(data:image/svg+xml;base64,AA==)}",
+    "canon": "a{background:url(data:image/svg+xml;base64,AA==)}"
+  },
+  {
+    "name": "escape inside an unquoted url is decoded",
+    "css": "a{background:url(\\64 ata:image/png;base64,AA)}",
+    "canon": "a{background:url(data:image/png;base64,AA)}"
+  },
+  {
+    "name": "escape that decodes to a carriage return on the third pass",
+    "css": "a{x:\\5c 5c d }",
+    "canon": "a{x:\n}"
   },
   {
     "name": "plain css",

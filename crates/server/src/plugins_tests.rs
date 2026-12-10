@@ -365,6 +365,11 @@ const mustRejectCases = [
   // Escapes that close a string early and hide a comment can't smuggle a live url( through.
   'a{x:"\\22 \\5C 2f\\5C 2a ";background:url(https://evil.test/p);y:"*/"}',
   "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
+  // An unquoted url( ends at ) and never opens a string: a quote, backslash or inner space is a bad url.
+  'a{x:url(data:image/");background:url(\\22 data:image/../../api/v1/x)}',
+  "a{x:url(data:image/');background:url(\\27 data:image/../../api/v1/x)}",
+  'a{background:url(data:image/png;base64,AA BB)}',
+  'a{background:url("data:image/png;base64,AA" x)}',
   // Escaped backslash can't hide a blocked word.
   'a{content:"\\5C 75 rl(https://evil.test/a.png)"}',
 ];
@@ -396,6 +401,10 @@ const keptCases = [
   ["a{content:'\\''}", "a{content:'\\27 '}"],
   // A comment is a space only where two tokens would merge.
   ['a/**/b{x:y}', 'a b{x:y}'],
+  ['div/**/.card{x:y}', 'div.card{x:y}'],
+  ['div/**/#id{x:y}', 'div#id{x:y}'],
+  ['@media screen and/**/(min-width:600px){a{x:y}}', '@media screen and (min-width:600px){a{x:y}}'],
+  ['a{x:\\5c 5c d }', 'a{x:\n}'],
   ['a/**/:hover{x:y}', 'a:hover{x:y}'],
   ["a{background:url('data:image/png;base64,AA')}", "a{background:url('data:image/png;base64,AA')}"],
 ];

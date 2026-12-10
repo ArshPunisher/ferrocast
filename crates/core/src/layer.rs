@@ -226,12 +226,57 @@ fn consume_css_ident(chars: &[char], i: &mut usize, raw_out: &mut String) -> Str
     decoded
 }
 
-fn is_css_token_left_boundary(c: char) -> bool {
-    is_css_ident_char(c) || c.is_ascii_digit() || matches!(c, '%' | ')' | '#')
+/// True when the last characters of `out` end a number (`1`, `1.5`, `-2`), not an identifier
+/// that merely ends in a digit (`a1`, `#1`, `a-1`).
+fn css_ends_with_number(out: &str) -> bool {
+    let mut back = out.chars().rev().peekable();
+    let mut digits = 0;
+    while let Some(&c) = back.peek() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c != '.' {
+            break;
+        }
+        back.next();
+    }
+    if digits == 0 {
+        return false;
+    }
+    match back.next() {
+        None => true,
+        Some('-') => !back.next().is_some_and(|c| is_css_ident_char(c) || c == '\\'),
+        Some(c) => !(is_css_ident_char(c) || matches!(c, '#' | '@' | '\\')),
+    }
 }
 
-fn is_css_token_right_boundary(c: char) -> bool {
-    is_css_ident_char(c) || c.is_ascii_digit() || matches!(c, '#' | '.')
+/// Whether removing a comment would glue the text before it to the text after it into different
+/// tokens (CSS Syntax 3, "serialization needs a comment"): identifier, number or hash followed by
+/// an identifier, number, `-`, `(` or `%`, and the like. Anywhere else the comment just vanishes,
+/// so `a/**/:hover` and `div/**/.card` stay the selectors they were.
+fn comment_needs_space(out: &str, next: Option<char>) -> bool {
+    let (Some(last), Some(next)) = (out.chars().last(), next) else {
+        return false;
+    };
+    let next_ident_start = next.is_ascii_alphabetic() || next == '_' || next == '\\' || is_css_non_ascii_ident(next);
+    let ident_like_end = is_css_ident_char(last);
+    if ident_like_end && (next_ident_start || next.is_ascii_digit() || next == '-') {
+        return true;
+    }
+    if ident_like_end && next == '(' && !css_ends_with_number(out) {
+        return true;
+    }
+    if css_ends_with_number(out) && matches!(next, '%' | '.') {
+        return true;
+    }
+    if matches!(last, '#' | '@') && (next_ident_start || next.is_ascii_digit() || next == '-') {
+        return true;
+    }
+    if matches!(last, '.' | '+') && next.is_ascii_digit() {
+        return true;
+    }
+    (last == '/' && next == '*')
+        || (next == '>' && out.ends_with("--"))
+        || (last == '!' && next == '-' && out.ends_with("<!"))
 }
 
 fn strip_css_comments(preprocessed: &str, join: bool) -> String {
@@ -283,12 +328,7 @@ fn strip_css_comments(preprocessed: &str, join: bool) -> String {
                 j += 1;
             }
             if closed {
-                let prev = out.chars().last();
-                let next = chars.get(j).copied();
-                if !join
-                    && prev.is_some_and(is_css_token_left_boundary)
-                    && next.is_some_and(is_css_token_right_boundary)
-                {
+                if !join && comment_needs_space(&out, chars.get(j).copied()) {
                     out.push(' ');
                 }
                 i = j;
@@ -447,18 +487,26 @@ pub fn canonicalize_css(css: &str) -> String {
     canonicalize_css_view(css, CSS_OUTPUT)
 }
 
+/// Normalizes line endings and NULs the way the CSS preprocessor does.
+fn css_preprocess(text: &str) -> String {
+    text.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n").replace('\0', "\u{FFFD}")
+}
+
+fn css_pass(text: &str, view: CssView) -> String {
+    decode_css_escapes(&strip_css_comments(&css_preprocess(text), view.join_comments), view.keep_string_escapes)
+}
+
 fn canonicalize_css_view(css: &str, view: CssView) -> String {
     let mut cur = css.to_string();
     for _ in 0..3 {
-        let preprocessed = cur.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n").replace('\0', "\u{FFFD}");
-        let no_comments = strip_css_comments(&preprocessed, view.join_comments);
-        let next = decode_css_escapes(&no_comments, view.keep_string_escapes);
+        let next = css_pass(&cur, view);
         if next == cur {
             return next;
         }
         cur = next;
     }
-    cur
+    // A decoded `\D ` or `\C ` can still be a raw CR/FF here; normalize once more so the result is stable.
+    css_preprocess(&cur)
 }
 
 /// True when every backslash in canonical CSS is one of the four string escapes from
@@ -511,6 +559,82 @@ fn undo_string_escapes(canon: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn is_css_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+/// Checks every `url(` in the stored CSS the way a browser tokenizes it. A quoted `url("…")` must
+/// hold a string that starts with `data:image/`. An unquoted one ends at `)` and must start with
+/// `data:image/` too, and may not hold a quote, `(`, a backslash, a control character or inner
+/// whitespace (the browser calls that a bad url). `url(` inside a string is plain text.
+fn stored_urls_ok(canon: &str) -> bool {
+    let chars: Vec<char> = canon.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != c && chars[j] != '\n' {
+                j += if chars[j] == '\\' { 2 } else { 1 };
+            }
+            i = if chars.get(j) == Some(&c) { j + 1 } else { j };
+        } else if chars[i..].len() >= 4 && chars[i..i + 4].iter().map(char::to_ascii_lowercase).eq(['u', 'r', 'l', '('])
+        {
+            i += 4;
+            while chars.get(i).copied().is_some_and(is_css_space) {
+                i += 1;
+            }
+            let mut value = String::new();
+            if let Some(&q) = chars.get(i).filter(|c| matches!(c, '"' | '\'')) {
+                i += 1;
+                while i < chars.len() && chars[i] != q && chars[i] != '\n' {
+                    value.push(chars[i]);
+                    i += 1;
+                }
+                if chars.get(i) != Some(&q) {
+                    return false;
+                }
+                value = undo_string_escapes(&value);
+                i += 1;
+                while chars.get(i).copied().is_some_and(is_css_space) {
+                    i += 1;
+                }
+                if chars.get(i) != Some(&')') {
+                    return false;
+                }
+            } else {
+                loop {
+                    match chars.get(i) {
+                        None => return false,
+                        Some(&')') => break,
+                        Some(&ch) if is_css_space(ch) => {
+                            while chars.get(i).copied().is_some_and(is_css_space) {
+                                i += 1;
+                            }
+                            if chars.get(i) != Some(&')') {
+                                return false;
+                            }
+                            break;
+                        }
+                        Some(&ch) if matches!(ch, '"' | '\'' | '(' | '\\') || ch.is_control() => return false,
+                        Some(&ch) => {
+                            value.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if !value.to_ascii_lowercase().starts_with("data:image/") {
+                return false;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    true
 }
 
 /// Rejects the blocklisted words in a fully decoded view of the CSS.
@@ -569,6 +693,10 @@ pub fn check_css_canonical(path: &str, css: &str) -> Result<String, String> {
     if canon.chars().count() > MAX_CSS {
         return Err(format!("{path}: custom CSS can be up to {MAX_CSS} characters."));
     }
+    // The stored form must be a fixed point, or saving and rendering it again would change it.
+    if css_pass(&canon, CSS_OUTPUT) != canon {
+        return Err(format!("{path}: Custom CSS has escapes nested too deeply. Remove them and try again."));
+    }
     let decoded = canonicalize_css_view(css, CSS_DECODED);
     if decoded.contains("/*") || decoded.contains('\\') {
         return Err(no_markers());
@@ -578,6 +706,12 @@ pub fn check_css_canonical(path: &str, css: &str) -> Result<String, String> {
     check_css_blocklist(path, &undo_string_escapes(&canon))?;
     check_css_blocklist(path, &decoded)?;
     check_css_blocklist(path, &canonicalize_css_view(css, CSS_JOINED))?;
+    // Last, because the checks above give the more specific message for `@import` and the like.
+    if !stored_urls_ok(&canon) {
+        return Err(format!(
+            "{path}: url() can only use data:image/… pictures; files from the internet aren't allowed."
+        ));
+    }
     Ok(canon)
 }
 
@@ -1294,17 +1428,24 @@ fn closes_open_p(tag: &str) -> bool {
     )
 }
 
+/// Exact local SVG fragment reference `url(#id)` (optionally quoted), the same rule as the web
+/// check and the sandbox bootstrap.
 fn is_fragment_url_only(value: &str) -> bool {
     let trimmed = value.trim_matches(is_html5_whitespace);
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("url(") || !trimmed.ends_with(')') {
+    if !trimmed.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("url(")) || !trimmed.ends_with(')') {
         return false;
     }
-    let inner = trimmed[4..trimmed.len() - 1].trim_matches(is_html5_whitespace);
+    let mut inner = trimmed[4..trimmed.len() - 1].trim_matches(is_html5_whitespace);
+    if let Some(q) = inner.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let Some(unquoted) = inner[1..].strip_suffix(q) else {
+            return false;
+        };
+        inner = unquoted;
+    }
     let Some(id) = inner.strip_prefix('#') else {
         return false;
     };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
 fn check_presentation_attr_css(aname: &str, decoded: &str) -> Result<String, CustomCodeError> {
@@ -1323,10 +1464,11 @@ fn check_presentation_attr_css(aname: &str, decoded: &str) -> Result<String, Cus
             }
         }
     }
-    if (canon.to_ascii_lowercase().contains("url(")
+    // A plain `url(#id)` is accepted by the caller before this runs; anything else with `url(`,
+    // however it is spelled (escapes, comments), is refused.
+    if canon.to_ascii_lowercase().contains("url(")
         || joined.to_ascii_lowercase().contains("url(")
-        || decoded.to_ascii_lowercase().contains("url("))
-        && !is_fragment_url_only(&canon)
+        || decoded.to_ascii_lowercase().contains("url(")
     {
         return Err(CustomCodeError::Html(format!("\"{aname}\" can only use url(#id) references")));
     }
@@ -1673,6 +1815,8 @@ fn process_custom_html(
                         )));
                     }
                     drop_attr = true;
+                } else if is_fragment_url_only(&decoded) {
+                    // `url(#id)` stays exactly as written.
                 } else {
                     match check_presentation_attr_css(aname, &decoded) {
                         Ok(canon) => {
@@ -3063,6 +3207,46 @@ mod tests {
     }
 
     #[test]
+    fn fragment_urls_are_judged_the_same_before_and_after_canonicalization() {
+        for ok in ["url(#g1)", "url('#g1')", "url(\"#g1\")", " URL( #g:1 ) "] {
+            assert!(is_fragment_url_only(ok), "{ok}");
+            let html = format!("<svg><rect fill=\"{}\"></rect></svg>", ok.replace('"', "&quot;"));
+            assert!(check_custom_html(&html, &HashSet::new(), &[], "custom", "alerts").is_ok(), "{ok}");
+        }
+        for bad in [
+            "url/**/(#g1)",
+            "\\75 rl(#g1)",
+            "url(#g1) url(#g2)",
+            "url('#g1\")",
+            "url(# g1)",
+            "url(https://x.test/a.svg#g)",
+        ] {
+            assert!(!is_fragment_url_only(bad), "{bad}");
+            let html = format!("<svg><rect fill=\"{}\"></rect></svg>", bad.replace('"', "&quot;"));
+            assert!(check_custom_html(&html, &HashSet::new(), &[], "custom", "alerts").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unquoted_urls_end_at_the_bracket_and_never_open_a_string() {
+        // The quote inside `url(data:image/")` is a bad url to a browser, so the `\22 ` after it
+        // is not inside a string and becomes a quote, and the next url is a relative fetch.
+        for bad in [
+            r#"a{x:url(data:image/");background:url(\22 data:image/../../api/v1/x)}"#,
+            r#"a{x:url(data:image/');background:url(\27 data:image/../../api/v1/x)}"#,
+        ] {
+            assert!(check_css("css", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nested_escapes_reach_a_fixed_point() {
+        let once = canonicalize_css(r"a{x:\5c 5c d }");
+        assert_eq!(canonicalize_css(&once), once);
+        assert!(!once.contains('\r'));
+    }
+
+    #[test]
     fn picture_attributes_allow_only_picture_hosts_not_the_font_host() {
         for ok in ["https://cdn.discordapp.com/a.png", "https://static-cdn.jtvnw.net/a.png", "data:image/png;base64,AA"]
         {
@@ -3088,6 +3272,7 @@ mod tests {
                     assert_eq!(check_css_canonical("css", css).as_deref(), Ok(canon), "{name}");
                     assert_eq!(render_safe_css(css), canon, "{name}");
                     assert_eq!(check_css_canonical("css", canon).as_deref(), Ok(canon), "{name} (second pass)");
+                    assert_eq!(canonicalize_css(canon), canon, "{name} (idempotent)");
                 }
                 None => {
                     assert!(check_css_canonical("css", css).is_err(), "{name}");
