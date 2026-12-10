@@ -695,7 +695,7 @@ async fn saved_user_design_with_disallowed_css_still_loads_and_drops_css_on_rend
     }
     let created = e.create_design(create_req).await.unwrap();
     if let DesignContent::Alert(ref a) = e.design(&created.id).await.unwrap().content {
-        assert_eq!(a.events[&EventKey::Tip].variations[0].look.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
+        assert_eq!(a.events[&EventKey::Tip].variations[0].look.css, ".fa-text::before{content:\"L\\A I\\A V\\A E\"}");
     }
 
     // Legacy saved 4.0/4.1 design with comments & escapes in DB renders cleanly with CSS kept (canonicalized).

@@ -3645,7 +3645,7 @@ mod tests {
         assert_eq!(checked.variations[0].css, " .card { content: \"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"; }");
         assert_eq!(
             checked.variations[0].html,
-            "<style>.k{content:\"L\nI\nV\nE\"}</style><div class=\"card\" style=\"color:red\">{name}</div>"
+            "<style>.k{content:\"L\\A I\\A V\\A E\"}</style><div class=\"card\" style=\"color:red\">{name}</div>"
         );
     }
 

@@ -3961,8 +3961,8 @@ pub(crate) mod tests {
         let (rule, var) = select(&rules, &e).unwrap();
         let mut rendered_kanban = render("a-kanban", rule, var, &e);
         render_onto(&mut rendered_kanban, &kanban, k_key, k_dv, &e);
-        assert_eq!(rendered_kanban.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
-        assert_eq!(rendered_kanban.design.unwrap().look.css, ".fa-text::before{content:\"L\nI\nV\nE\"}");
+        assert_eq!(rendered_kanban.css, ".fa-text::before{content:\"L\\A I\\A V\\A E\"}");
+        assert_eq!(rendered_kanban.design.unwrap().look.css, ".fa-text::before{content:\"L\\A I\\A V\\A E\"}");
 
         let mut bad = builtin.clone();
         for unsafe_css in [

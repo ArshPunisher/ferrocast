@@ -1222,7 +1222,7 @@ mod tests {
         canon_rule.canonicalize().unwrap();
         assert_eq!(canon_rule.variations[0].css, " .card { content: \"•\"; }");
         assert!(canon_rule.variations[0].html.contains("PLAY ▶\u{00a0}\u{00a0}SP 00:00:12"));
-        assert!(canon_rule.variations[0].html.contains("L\nI\nV\nE"));
+        assert!(canon_rule.variations[0].html.contains("L\\A I\\A V\\A E"));
         let kept = render("a-canon", &canon_rule, &canon_rule.variations[0], &sub_with_months(3));
         assert_eq!(kept.css, " .card { content: \"•\"; }");
         assert!(kept.custom.unwrap().css.contains("•"));
