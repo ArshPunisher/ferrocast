@@ -473,6 +473,9 @@
       return null
     var decoded = allowDataImageUrl ? canonicalizeView(css, false, false) : canon
     if (decoded.indexOf('/*') !== -1 || decoded.indexOf('\\') !== -1) return null
+    // The stored text itself is checked too: the over-decoded view can read an escaped quote as
+    // closing a string and then see a comment where the browser sees live CSS.
+    if (cssBlocked(canon, allowDataImageUrl)) return null
     if (cssBlocked(decoded, allowDataImageUrl)) return null
     if (cssBlocked(canonicalizeView(css, false, true), allowDataImageUrl)) return null
     return canon

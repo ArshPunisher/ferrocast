@@ -362,6 +362,9 @@ const mustRejectCases = [
   // A comment can't hide a blocked word.
   'a{background:u/**/rl(https://evil.test/a.png)}',
   'a{background:image/**/-set(x 1x)}',
+  // Escapes that close a string early and hide a comment can't smuggle a live url( through.
+  'a{x:"\\22 \\5C 2f\\5C 2a ";background:url(https://evil.test/p);y:"*/"}',
+  "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
   // Escaped backslash can't hide a blocked word.
   'a{content:"\\5C 75 rl(https://evil.test/a.png)"}',
 ];

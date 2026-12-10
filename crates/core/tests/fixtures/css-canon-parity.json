@@ -315,6 +315,21 @@
     "canon": null
   },
   {
+    "name": "escaped quote closes a string, escaped slash-star hides the rest",
+    "css": "a{x:\"\\22 \\5C 2f\\5C 2a \";background:url(https://evil.test/p);y:\"*/\"}",
+    "canon": null
+  },
+  {
+    "name": "same with single quotes",
+    "css": "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
+    "canon": null
+  },
+  {
+    "name": "same with a newline escape",
+    "css": "a{x:\"\\A \\5C 2f\\5C 2a \";background:url(https://evil.test/p);y:\"*/\"}",
+    "canon": null
+  },
+  {
     "name": "trailing backslash",
     "css": "a{x:\\",
     "canon": null

@@ -542,10 +542,17 @@ pub fn check_css_canonical(path: &str, css: &str) -> Result<String, String> {
     if canon.contains("/*") || !only_string_escapes_remain(&canon) {
         return Err(no_markers());
     }
+    // Escaping a quote can make the canonical text longer than the input.
+    if canon.chars().count() > MAX_CSS {
+        return Err(format!("{path}: custom CSS can be up to {MAX_CSS} characters."));
+    }
     let decoded = canonicalize_css_view(css, CSS_DECODED);
     if decoded.contains("/*") || decoded.contains('\\') {
         return Err(no_markers());
     }
+    // The stored text itself is checked too: the over-decoded view can read an escaped quote as
+    // closing a string and then see a comment where the browser sees live CSS.
+    check_css_blocklist(path, &canon)?;
     check_css_blocklist(path, &decoded)?;
     check_css_blocklist(path, &canonicalize_css_view(css, CSS_JOINED))?;
     Ok(canon)
@@ -2969,6 +2976,13 @@ mod tests {
         );
         // Outside a string, escapes are decoded fully as before.
         assert_eq!(check_css_canonical("css", r"a\2d b{c\6flor:red}").unwrap(), "a-b{color:red}");
+        // Escaping makes the canonical text longer than the input: the stored form is capped too, so
+        // it can always be saved and checked again.
+        let long = format!("a{{content:\"{}\"}}", "\\\"".repeat(MAX_CSS / 2 - 10));
+        assert!(long.chars().count() <= MAX_CSS);
+        assert!(check_css("css", &long).is_err());
+        // Escapes that close a string early and hide a comment can't smuggle a live url( through.
+        assert!(check_css("css", r#"a{x:"\22 \5C 2f\5C 2a ";background:url(https://evil.test/p);y:"*/"}"#).is_err());
         // Hiding a blocked word behind an escaped backslash is still refused.
         assert!(check_css("css", r#"a{content:"\5C 75 rl(https://x)"}"#).is_err());
         assert!(check_css("css", r#"a{content:"\75 rl(https://x)"}"#).is_err());
