@@ -490,6 +490,29 @@ fn only_string_escapes_remain(canon: &str) -> bool {
     true
 }
 
+/// The canonical text with its four string escapes turned back into the characters they stand for.
+/// Everything outside strings is already literal, so this is what a browser reads, one level deep.
+fn undo_string_escapes(canon: &str) -> String {
+    let mut out = String::with_capacity(canon.len());
+    let mut rest = canon;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        match [("A ", '\n'), ("22 ", '"'), ("27 ", '\''), ("5C ", '\\')].iter().find(|(e, _)| tail.starts_with(e)) {
+            Some((e, ch)) => {
+                out.push(*ch);
+                rest = &tail[e.len()..];
+            }
+            None => {
+                out.push('\\');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Rejects the blocklisted words in a fully decoded view of the CSS.
 fn check_css_blocklist(path: &str, decoded: &str) -> Result<(), String> {
     let lower = decoded.to_ascii_lowercase();
@@ -552,7 +575,7 @@ pub fn check_css_canonical(path: &str, css: &str) -> Result<String, String> {
     }
     // The stored text itself is checked too: the over-decoded view can read an escaped quote as
     // closing a string and then see a comment where the browser sees live CSS.
-    check_css_blocklist(path, &canon)?;
+    check_css_blocklist(path, &undo_string_escapes(&canon))?;
     check_css_blocklist(path, &decoded)?;
     check_css_blocklist(path, &canonicalize_css_view(css, CSS_JOINED))?;
     Ok(canon)
@@ -2983,6 +3006,8 @@ mod tests {
         assert!(check_css("css", &long).is_err());
         // Escapes that close a string early and hide a comment can't smuggle a live url( through.
         assert!(check_css("css", r#"a{x:"\22 \5C 2f\5C 2a ";background:url(https://evil.test/p);y:"*/"}"#).is_err());
+        // `url(` text inside a string is judged like any other text: a data:image/ one is fine.
+        assert!(check_css("css", r#"b{color:red} a::before{content:"url(\"data:image/png;base64,AA\")"}"#).is_ok());
         // Hiding a blocked word behind an escaped backslash is still refused.
         assert!(check_css("css", r#"a{content:"\5C 75 rl(https://x)"}"#).is_err());
         assert!(check_css("css", r#"a{content:"\75 rl(https://x)"}"#).is_err());

@@ -340,6 +340,16 @@
     "canon": null
   },
   {
+    "name": "data image url text inside a string",
+    "css": "b{color:red} a::before{content:\"url(\\\"data:image/png;base64,AA\\\")\"}",
+    "canon": "b{color:red} a::before{content:\"url(\\22 data:image/png;base64,AA\\22 )\"}"
+  },
+  {
+    "name": "url text inside a string to a host",
+    "css": "a::before{content:\"url(\\\"https://x.test/\\\")\"}",
+    "canon": null
+  },
+  {
     "name": "plain css",
     "css": ".al-title { color: red; font: 700 12px/1.2 \"Inter\", sans-serif }",
     "canon": ".al-title { color: red; font: 700 12px/1.2 \"Inter\", sans-serif }"

@@ -400,6 +400,13 @@
   function canonicalizeCss(css) {
     return canonicalizeView(css, true, false)
   }
+  // The canonical text with its four string escapes turned back into the characters they stand for.
+  function undoStringEscapes(canon) {
+    var map = { 'A ': '\n', '22 ': '"', '27 ': "'", '5C ': '\\' }
+    return canon.replace(/\\(A |22 |27 |5C )/g, function (_m, e) {
+      return map[e]
+    })
+  }
   function onlyStringEscapesRemain(canon) {
     var chars = Array.from(canon)
     var quote = null
@@ -475,7 +482,7 @@
     if (decoded.indexOf('/*') !== -1 || decoded.indexOf('\\') !== -1) return null
     // The stored text itself is checked too: the over-decoded view can read an escaped quote as
     // closing a string and then see a comment where the browser sees live CSS.
-    if (cssBlocked(canon, allowDataImageUrl)) return null
+    if (cssBlocked(undoStringEscapes(canon), allowDataImageUrl)) return null
     if (cssBlocked(decoded, allowDataImageUrl)) return null
     if (cssBlocked(canonicalizeView(css, false, true), allowDataImageUrl)) return null
     return canon
