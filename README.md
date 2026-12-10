@@ -66,7 +66,7 @@ Themes, alerts and widgets that play the real thing, on stream or in OBS. Use on
 
 ## All your chats, one ban button
 
-Every platform's chat in one feed. Ban a spammer once and they're gone everywhere. One panic button locks every chat during a hate raid.
+Twitch, YouTube, Kick and Facebook chat in one feed. Ban a spammer once and they're gone from Twitch, YouTube and Kick. On Facebook you can remove their comments, because Facebook doesn't let apps ban viewers from a Page. One panic button locks chat everywhere it can during a hate raid.
 
 <table>
   <tr>
@@ -101,7 +101,7 @@ Captions, voice control and follow my face need a Mac for now.
 | Multistream to several platforms | Built in | Needs a plugin |
 | Wide and vertical at the same time | Built in | Needs a plugin |
 | One chat for every platform | Built in | No |
-| One ban on every platform | Built in | No |
+| One ban on Twitch, YouTube and Kick | Built in | No |
 | Alerts, overlays, chatbot, tips | Built in | Needs other tools |
 | Account needed to stream | No | No |
 
