@@ -116,177 +116,365 @@
     )
   }
 
+  // The CSS canonicalizer below mirrors `packages/api/src/css-check.ts` and the engine's
+  // `layer.rs`, so all three canonicalize and refuse exactly the same CSS.
   function isHexDigit(c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    return c !== undefined && /^[0-9a-fA-F]$/.test(c)
+  }
+  function isCssNonAsciiIdent(c) {
+    var n = c.codePointAt(0) || 0
+    return (
+      n === 0xb7 ||
+      (n >= 0xc0 && n <= 0xd6) ||
+      (n >= 0xd8 && n <= 0xf6) ||
+      (n >= 0xf8 && n <= 0x37d) ||
+      (n >= 0x37f && n <= 0x1fff) ||
+      n === 0x200c ||
+      n === 0x200d ||
+      n === 0x203f ||
+      n === 0x2040 ||
+      (n >= 0x2070 && n <= 0x218f) ||
+      (n >= 0x2c00 && n <= 0x2fef) ||
+      (n >= 0x3001 && n <= 0xd7ff) ||
+      (n >= 0xf900 && n <= 0xfdcf) ||
+      (n >= 0xfdf0 && n <= 0xfffd) ||
+      n >= 0x10000
+    )
   }
   function isCssIdentChar(c) {
-    return !!c && (/[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) >= 0x80)
+    return c !== undefined && (/^[A-Za-z0-9_-]$/.test(c) || isCssNonAsciiIdent(c))
+  }
+  function isCssDigit(c) {
+    return c !== undefined && c >= '0' && c <= '9'
+  }
+  function isCssTokenLeftBoundary(c) {
+    return c !== undefined && (isCssIdentChar(c) || isCssDigit(c) || '%)#'.indexOf(c) !== -1)
+  }
+  function isCssTokenRightBoundary(c) {
+    return c !== undefined && (isCssIdentChar(c) || isCssDigit(c) || '#.'.indexOf(c) !== -1)
+  }
+  function isCssSpace(c) {
+    return c === ' ' || c === '\t' || c === '\n'
+  }
+  function asciiLower(s) {
+    return s.replace(/[A-Z]/g, function (c) {
+      return c.toLowerCase()
+    })
   }
   function decodeCodePoint(hex) {
     var cp = parseInt(hex, 16)
     if (!isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-      return '\ufffd'
+      return '�'
     }
     return String.fromCodePoint(cp)
   }
-  function stripCssComments(src) {
-    if (src.indexOf('/*') === -1) return src
-    var out = ''
+  function startsValidCssEscape(chars, i) {
+    return chars[i] === '\\' && chars[i + 1] !== undefined && chars[i + 1] !== '\n'
+  }
+  function readCssEscapeRaw(chars, pos, rawOut) {
+    if (!startsValidCssEscape(chars, pos.i)) return null
+    rawOut.push('\\')
+    pos.i += 1
+    var hex = ''
+    while (hex.length < 6 && isHexDigit(chars[pos.i])) {
+      rawOut.push(chars[pos.i])
+      hex += chars[pos.i]
+      pos.i += 1
+    }
+    if (hex === '') {
+      var ch = chars[pos.i]
+      rawOut.push(ch)
+      pos.i += 1
+      return ch
+    }
+    if (isCssSpace(chars[pos.i])) {
+      rawOut.push(chars[pos.i])
+      pos.i += 1
+    }
+    return decodeCodePoint(hex)
+  }
+  function consumeCssIdent(chars, pos, rawOut) {
+    var decoded = ''
+    while (pos.i < chars.length) {
+      var ch = readCssEscapeRaw(chars, pos, rawOut)
+      if (ch !== null) {
+        decoded += asciiLower(ch)
+      } else if (isCssIdentChar(chars[pos.i])) {
+        rawOut.push(chars[pos.i])
+        decoded += asciiLower(chars[pos.i])
+        pos.i += 1
+      } else {
+        break
+      }
+    }
+    return decoded
+  }
+  // A comment becomes a space only where it separates two tokens that would otherwise merge;
+  // `join` drops it entirely so `u/**/rl(` reads as `url(`.
+  function stripCssComments(preprocessed, join) {
+    if (preprocessed.indexOf('/*') === -1) return preprocessed
+    var chars = Array.from(preprocessed)
+    var out = []
+    var pos = { i: 0 }
     var quote = null
-    var inUrl = false
-    for (var i = 0; i < src.length; i++) {
-      var c = src.charAt(i)
+    while (pos.i < chars.length) {
+      var i = pos.i
+      var c = chars[i]
       if (quote !== null) {
-        out += c
+        out.push(c)
+        pos.i += 1
         if (c === '\\') {
-          if (i + 1 < src.length) {
-            var n = src.charAt(i + 1)
-            if (isHexDigit(n)) {
-              var j = i + 1
-              var count = 0
-              while (j < src.length && count < 6 && isHexDigit(src.charAt(j))) {
-                out += src.charAt(j)
-                j += 1
-                count += 1
+          if (pos.i < chars.length) {
+            if (isHexDigit(chars[pos.i])) {
+              var hexLen = 0
+              while (hexLen < 6 && isHexDigit(chars[pos.i])) {
+                out.push(chars[pos.i])
+                pos.i += 1
+                hexLen += 1
               }
-              if (
-                j < src.length &&
-                (src.charAt(j) === ' ' || src.charAt(j) === '\t' || src.charAt(j) === '\n')
-              ) {
-                out += src.charAt(j)
-                j += 1
+              if (isCssSpace(chars[pos.i])) {
+                out.push(chars[pos.i])
+                pos.i += 1
               }
-              i = j - 1
             } else {
-              out += n
-              i += 1
+              out.push(chars[pos.i])
+              pos.i += 1
             }
           }
         } else if (c === quote || c === '\n') {
           quote = null
         }
-      } else if (inUrl) {
-        out += c
-        if (c === '\\') {
-          if (i + 1 < src.length) {
-            out += src.charAt(i + 1)
-            i += 1
-          }
-        } else if (c === ')') {
-          inUrl = false
-        }
-      } else if (c === '\\') {
-        out += c
-        if (i + 1 < src.length && src.charAt(i + 1) !== '\n') {
-          out += src.charAt(i + 1)
-          i += 1
-        }
-      } else if (c === '"' || c === "'") {
+        continue
+      }
+      if (c === '"' || c === "'") {
         quote = c
-        out += c
-      } else if (c === '/' && src.charAt(i + 1) === '*') {
-        var end = src.indexOf('*/', i + 2)
-        if (end === -1) {
-          out += '/*'
-          i += 1
+        out.push(c)
+        pos.i += 1
+      } else if (c === '/' && chars[i + 1] === '*') {
+        var j = i + 2
+        var closed = false
+        while (j + 1 < chars.length) {
+          if (chars[j] === '*' && chars[j + 1] === '/') {
+            j += 2
+            closed = true
+            break
+          }
+          j += 1
+        }
+        if (closed) {
+          if (
+            !join &&
+            isCssTokenLeftBoundary(out[out.length - 1]) &&
+            isCssTokenRightBoundary(chars[j])
+          )
+            out.push(' ')
+          pos.i = j
         } else {
-          i = end + 1
+          out.push('/', '*')
+          pos.i += 2
         }
       } else if (
-        (c === 'u' || c === 'U') &&
-        src.slice(i, i + 4).toLowerCase() === 'url(' &&
-        !isCssIdentChar(i > 0 ? src.charAt(i - 1) : '')
+        c === '<' &&
+        chars[i + 1] === '!' &&
+        chars[i + 2] === '-' &&
+        chars[i + 3] === '-'
       ) {
-        var q = i + 4
-        while (
-          q < src.length &&
-          (src.charAt(q) === ' ' || src.charAt(q) === '\t' || src.charAt(q) === '\n')
-        ) {
-          q += 1
+        out.push('<', '!', '-', '-')
+        pos.i += 4
+      } else if (c === '#' || c === '@' || isCssDigit(c)) {
+        if (isCssDigit(c)) {
+          while (isCssDigit(chars[pos.i])) {
+            out.push(chars[pos.i])
+            pos.i += 1
+          }
+          if (chars[pos.i] === '.' && isCssDigit(chars[pos.i + 1])) {
+            out.push('.')
+            pos.i += 1
+            while (isCssDigit(chars[pos.i])) {
+              out.push(chars[pos.i])
+              pos.i += 1
+            }
+          }
+        } else {
+          out.push(c)
+          pos.i += 1
         }
-        if (src.charAt(q) !== '"' && src.charAt(q) !== "'") inUrl = true
-        out += src.slice(i, i + 4)
-        i += 3
+        consumeCssIdent(chars, pos, out)
+      } else if (isCssIdentChar(c) || startsValidCssEscape(chars, i)) {
+        var ident = consumeCssIdent(chars, pos, out)
+        if (ident === 'url' && chars[pos.i] === '(') {
+          out.push('(')
+          pos.i += 1
+          var k = pos.i
+          while (isCssSpace(chars[k])) k += 1
+          if (chars[k] !== '"' && chars[k] !== "'") {
+            while (pos.i < chars.length) {
+              var u = chars[pos.i]
+              out.push(u)
+              pos.i += 1
+              if (u === '\\') {
+                if (pos.i < chars.length && chars[pos.i] !== '\n') {
+                  out.push(chars[pos.i])
+                  pos.i += 1
+                }
+              } else if (u === ')') {
+                break
+              }
+            }
+          }
+        }
       } else {
-        out += c
+        out.push(c)
+        pos.i += 1
       }
     }
-    return out
+    return out.join('')
   }
-  function decodeCssEscapes(src) {
+  // A string escape that re-serializes a character which would break a CSS string token.
+  function cssStringEscape(c) {
+    if (c === '\n' || c === '\r' || c === '\f') return '\\A '
+    if (c === '"') return '\\22 '
+    if (c === "'") return '\\27 '
+    if (c === '\\') return '\\5C '
+    return null
+  }
+  // With keep, an escape inside a string that decodes to a newline, quote or backslash is written
+  // back as \A , \22 , \27  or \5C  (a raw newline or quote would make the string invalid).
+  function decodeCssEscapes(src, keep) {
     if (src.indexOf('\\') === -1) return src
+    var chars = Array.from(src)
     var out = ''
-    for (var i = 0; i < src.length; i++) {
-      var c = src.charAt(i)
+    var quote = null
+    var i = 0
+    while (i < chars.length) {
+      var c = chars[i]
       if (c !== '\\') {
+        if (quote !== null) {
+          if (c === quote || c === '\n') quote = null
+        } else if (c === '"' || c === "'") {
+          quote = c
+        }
         out += c
-        continue
-      }
-      if (i + 1 >= src.length) {
-        out += '\\'
-        continue
-      }
-      var next = src.charAt(i + 1)
-      if (next === '\n') {
         i += 1
         continue
       }
-      if (isHexDigit(next)) {
-        var hex = ''
-        var j = i + 1
-        while (j < src.length && hex.length < 6 && isHexDigit(src.charAt(j))) {
-          hex += src.charAt(j)
-          j += 1
-        }
-        if (
-          j < src.length &&
-          (src.charAt(j) === ' ' || src.charAt(j) === '\t' || src.charAt(j) === '\n')
-        ) {
-          j += 1
-        }
-        out += decodeCodePoint(hex)
-        i = j - 1
+      if (i + 1 >= chars.length) {
+        out += '\\'
+        i += 1
         continue
       }
-      out += next
-      i += 1
+      if (chars[i + 1] === '\n') {
+        i += 2
+        continue
+      }
+      var decoded
+      if (isHexDigit(chars[i + 1])) {
+        i += 1
+        var hex = ''
+        while (hex.length < 6 && isHexDigit(chars[i])) {
+          hex += chars[i]
+          i += 1
+        }
+        if (isCssSpace(chars[i])) i += 1
+        decoded = decodeCodePoint(hex)
+      } else {
+        decoded = chars[i + 1]
+        i += 2
+      }
+      var esc = keep && quote !== null ? cssStringEscape(decoded) : null
+      out += esc !== null ? esc : decoded
     }
     return out
   }
-  function canonicalizeCss(css) {
-    var cur = css.replace(/\r\n|\r|\f/g, '\n').replace(/\0/g, '\ufffd')
+  function canonicalizeView(css, keep, join) {
+    var cur = css
     for (var pass = 0; pass < 3; pass++) {
-      var next = decodeCssEscapes(stripCssComments(cur))
-      if (next === cur) break
+      var pre = cur.replace(/\r\n|\r|\f/g, '\n').replace(/\0/g, '�')
+      var next = decodeCssEscapes(stripCssComments(pre, join), keep)
+      if (next === cur) return next
       cur = next
     }
     return cur
   }
+  // The stored/rendered form: string escapes kept, comments spaced.
+  function canonicalizeCss(css) {
+    return canonicalizeView(css, true, false)
+  }
+  function onlyStringEscapesRemain(canon) {
+    var chars = Array.from(canon)
+    var quote = null
+    var i = 0
+    while (i < chars.length) {
+      var c = chars[i]
+      if (c === '\\') {
+        var rest = chars.slice(i + 1, i + 4).join('')
+        var esc = null
+        var all = ['A ', '22 ', '27 ', '5C ']
+        for (var e = 0; e < all.length; e++) {
+          if (rest.indexOf(all[e]) === 0) {
+            esc = all[e]
+            break
+          }
+        }
+        if (esc === null || quote === null) return false
+        i += 1 + esc.length
+        continue
+      }
+      if (quote !== null) {
+        if (c === quote || c === '\n') quote = null
+      } else if (c === '"' || c === "'") {
+        quote = c
+      }
+      i += 1
+    }
+    return true
+  }
+  // Every url( must open a data:image/ picture; at most one opening quote is skipped.
+  function onlyDataImageUrls(lower) {
+    var rest = lower
+    var at = rest.indexOf('url(')
+    while (at !== -1) {
+      var afterOpen = rest.slice(at + 4)
+      var inner = afterOpen.replace(/^[ \t\n\r\f]+/, '')
+      if (inner.charAt(0) === '"' || inner.charAt(0) === "'") inner = inner.slice(1)
+      if (inner.indexOf('data:image/') !== 0) return false
+      rest = afterOpen
+      at = rest.indexOf('url(')
+    }
+    return true
+  }
+  var BLOCKED_CSS = [
+    '@import',
+    'expression(',
+    'javascript:',
+    '-moz-binding',
+    'behavior:',
+    'image-set(',
+    'src(',
+    'image(',
+  ]
+  function cssBlocked(decoded, allowDataImageUrl) {
+    var l = asciiLower(decoded)
+    for (var i = 0; i < BLOCKED_CSS.length; i++) if (l.indexOf(BLOCKED_CSS[i]) !== -1) return true
+    if (l.indexOf('url(') !== -1) {
+      if (!allowDataImageUrl) return true
+      if (!onlyDataImageUrls(l)) return true
+    }
+    return false
+  }
+  // allowDataImageUrl is true for a stylesheet or style attribute (string escapes are kept) and
+  // false for an SVG presentation attribute value (fully decoded, no url()).
   function checkAndCanonicalizeCss(css, allowDataImageUrl) {
     if (typeof css !== 'string' || css.length > MAX_CSS) return null
-    var canon = canonicalizeCss(css)
+    var canon = allowDataImageUrl ? canonicalizeCss(css) : canonicalizeView(css, false, false)
     if (canon.length > MAX_CSS) return null
-    if (canon.indexOf('/*') !== -1 || canon.indexOf('\\') !== -1) return null
-    var l = canon.toLowerCase()
-    var bad = [
-      '@import',
-      'expression(',
-      'javascript:',
-      '-moz-binding',
-      'behavior:',
-      'image-set(',
-      'src(',
-      'image(',
-    ]
-    for (var i = 0; i < bad.length; i++) if (l.indexOf(bad[i]) !== -1) return null
-    var at = l.indexOf('url(')
-    while (at !== -1) {
-      if (!allowDataImageUrl) return null
-      var afterOpen = l.slice(at + 4)
-      var inner = afterOpen.replace(/^[ \t\n\r\f]+/, '').replace(/^["']+/, '')
-      if (inner.indexOf('data:image/') !== 0) return null
-      at = l.indexOf('url(', at + 4)
-    }
+    if (canon.indexOf('/*') !== -1) return null
+    if (allowDataImageUrl ? !onlyStringEscapesRemain(canon) : canon.indexOf('\\') !== -1)
+      return null
+    var decoded = allowDataImageUrl ? canonicalizeView(css, false, false) : canon
+    if (decoded.indexOf('/*') !== -1 || decoded.indexOf('\\') !== -1) return null
+    if (cssBlocked(decoded, allowDataImageUrl)) return null
+    if (cssBlocked(canonicalizeView(css, false, true), allowDataImageUrl)) return null
     return canon
   }
   function isFragmentUrlOnly(value) {
