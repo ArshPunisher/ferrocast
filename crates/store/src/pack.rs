@@ -434,7 +434,7 @@ fn pack_design(row: &Map<String, Value>) -> Option<ferrocast_core::design::Desig
     d.built_in = false;
     d.branded = false;
     d.pro = false;
-    d.validate().ok()?;
+    d.canonicalize().ok()?;
     Some(d)
 }
 

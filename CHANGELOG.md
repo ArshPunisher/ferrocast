@@ -5,6 +5,34 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.2.0
+
+Your own widget styles, cloud designs that keep working offline, and a calmer scene editor.
+
+- **Style any widget**: pick a font, colours, corners, a border, a text shadow or outline, the
+  goal bar's thickness, and how it comes in and goes out. Save a look as your own theme, or
+  apply it to every widget in one go. Reset puts the theme back.
+- **Custom code for widgets**: write your own HTML and CSS for a widget, with test values to see
+  it live. Scripts and outside links are blocked, so it stays safe on stream.
+- **Clean glass** is the new starting look for scenes, with two more themes to pick from.
+- **Scene editor**: one slim toolbar under the canvas, a wider Inspector you can drag, and a
+  phone layout with a Layers and Inspector switch.
+- **A new alert editor**: your events on the left, a big preview in the middle, and the settings
+  in tabs on the right. Drag the columns to the width you like; on a phone the platform and the
+  event are two dropdowns. Preview at stream size, play the whole run, and reset an alert from the
+  top bar. Real mountain backdrops, and the text width and number of lines you choose.
+- **Character alerts**: Sparky and Spark, easy to read on light and dark backgrounds. New installs
+  start with Sparky peeks.
+- **More ways to alert**: give a look a chance so one alert can pick between its looks, keep a
+  look for one platform only, and test the read-aloud voice with your own text.
+- **Designs from the cloud**: new alerts and themes arrive without an app update. They are
+  signed, a copy is kept for when you're offline, and a design that is taken down swaps to the
+  default instead of breaking your stream.
+- **Add a camera with its sound**: the camera's microphone is now really added, even when its
+  name is taken, and you're told if something goes wrong.
+- **Pro**: a free test plan no longer hides a paid plan on the Account page.
+- **Faster and steadier**: USB cameras keep their frame rate, and many small fixes.
+
 ## 4.1.2
 
 A new alert editor, and the Sparky character alerts.

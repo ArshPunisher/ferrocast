@@ -5,8 +5,9 @@ Read this first, every session.
 - **On Windows:** start with `docs/plan/WINDOWS-HANDOFF.md`, all of it, then
   `docs/plan/WINDOWS-SESSION-10NOV.md` (what the 10-11 Nov session hit, fixed and left), then
   `docs/plan/WINDOWS-NEXT.md`. Run everything on the PC before calling it fixed.
-- **Branch:** `own-engine-only` in this repo and in `ferrocast-web`, the dashboard, which sits
-  beside this repo.
+- **Branch:** releases ship from `main` only (owner, 10 Dec 2026): work on a branch, merge into
+  `main`, tag `main`. The release workflow refuses a tag that is not on `main`. `ferrocast-web`,
+  the dashboard, sits beside this repo and follows the same rule.
 - **Docs:** API contract in `docs/API.md`; engine plan in `docs/plan/ENGINE.md`; plugins in
   `docs/PLUGINS.md`; lessons R-01… in `docs/LESSONS.md`.
 

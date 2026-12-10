@@ -1,0 +1,457 @@
+[
+  {
+    "name": "neon-kanban stacked letters",
+    "css": ".fa-text::before{content:\"L\\A I\\A V\\A E\"}",
+    "canon": ".fa-text::before{content:\"L\\A I\\A V\\A E\"}"
+  },
+  {
+    "name": "rewind-vhs play glyph",
+    "css": ".fa-text::before{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}",
+    "canon": ".fa-text::before{content:\"PLAY ▶  SP 00:00:12\"}"
+  },
+  {
+    "name": "escaped double quote",
+    "css": "a{content:\"\\\"\"}",
+    "canon": "a{content:\"\\22 \"}"
+  },
+  {
+    "name": "escaped backslash",
+    "css": "a{content:\"\\\\\"}",
+    "canon": "a{content:\"\\5C \"}"
+  },
+  {
+    "name": "escaped single quote in single-quoted string",
+    "css": "a{content:'\\''}",
+    "canon": "a{content:'\\27 '}"
+  },
+  {
+    "name": "hex escaped quotes are kept",
+    "css": "a{content:\"\\27 s \\22 q\\22 \"}",
+    "canon": "a{content:\"\\27 s \\22 q\\22 \"}"
+  },
+  {
+    "name": "raw apostrophe in double-quoted string is untouched",
+    "css": "a{content:\"it's\"}",
+    "canon": "a{content:\"it's\"}"
+  },
+  {
+    "name": "carriage return and form feed escapes become newline escapes",
+    "css": "a{content:\"\\D \\C x\"}",
+    "canon": "a{content:\"\\A \\A x\"}"
+  },
+  {
+    "name": "escape at end of string",
+    "css": "a{content:\"x\\A\"}",
+    "canon": "a{content:\"x\\A \"}"
+  },
+  {
+    "name": "line continuation inside a string is dropped",
+    "css": "a{content:\"a\\\nb\"}",
+    "canon": "a{content:\"ab\"}"
+  },
+  {
+    "name": "newline escape followed by a space character",
+    "css": "a{content:\"a\\A  b\"}",
+    "canon": "a{content:\"a\\A  b\"}"
+  },
+  {
+    "name": "escapes outside strings are decoded",
+    "css": "a\\2d b{c\\6flor:red}",
+    "canon": "a-b{color:red}"
+  },
+  {
+    "name": "NUL escape becomes the replacement character",
+    "css": "a{content:\"\\0\"}",
+    "canon": "a{content:\"�\"}"
+  },
+  {
+    "name": "astral escape",
+    "css": "a{content:\"\\1F600 \"}",
+    "canon": "a{content:\"😀\"}"
+  },
+  {
+    "name": "string escapes survive a second pass",
+    "css": "a{content:\"\\22 \\5C \\5C 75 rl\"}",
+    "canon": "a{content:\"\\22 \\5C \\5C 75 rl\"}"
+  },
+  {
+    "name": "escaped backslash is never decoded twice",
+    "css": "a{content:\"\\5c 2022\"}",
+    "canon": "a{content:\"\\5C 2022\"}"
+  },
+  {
+    "name": "escaped backslash then url( is refused",
+    "css": "a{content:\"\\5C 75 rl(https://x)\"}",
+    "canon": null
+  },
+  {
+    "name": "escape-built url( inside a string is refused",
+    "css": "a{content:\"\\75 rl(https://x)\"}",
+    "canon": null
+  },
+  {
+    "name": "escape-built url( is refused",
+    "css": "a{background:\\75\\72\\6c(https://x)}",
+    "canon": null
+  },
+  {
+    "name": "double-escaped url( is refused",
+    "css": "a{x:\\5c 75 rl(https://x)}",
+    "canon": null
+  },
+  {
+    "name": "double-quoted data image",
+    "css": "a{background:url(\"data:image/png;base64,AA\")}",
+    "canon": "a{background:url(\"data:image/png;base64,AA\")}"
+  },
+  {
+    "name": "single-quoted data image",
+    "css": "a{background:url('data:image/png;base64,AA')}",
+    "canon": "a{background:url('data:image/png;base64,AA')}"
+  },
+  {
+    "name": "unquoted data image with spaces",
+    "css": "a{background:url( data:image/png;base64,AA )}",
+    "canon": "a{background:url( data:image/png;base64,AA )}"
+  },
+  {
+    "name": "data image after a newline",
+    "css": "a{background:url(\n\"data:image/png;base64,AA\")}",
+    "canon": "a{background:url(\n\"data:image/png;base64,AA\")}"
+  },
+  {
+    "name": "uppercase URL(",
+    "css": "a{background:URL(\"data:image/gif;base64,AA\")}",
+    "canon": "a{background:URL(\"data:image/gif;base64,AA\")}"
+  },
+  {
+    "name": "quote run before data:image/",
+    "css": "a{background:url('\"data:image/x')}",
+    "canon": null
+  },
+  {
+    "name": "quote run with relative path",
+    "css": "a{background:url(\"'data:image/../../api/v1/x\")}",
+    "canon": null
+  },
+  {
+    "name": "two quotes before data:image/",
+    "css": "a{background:url(\"\"data:image/x\")}",
+    "canon": null
+  },
+  {
+    "name": "url to a host",
+    "css": "a{background:url(https://x.test/y.png)}",
+    "canon": null
+  },
+  {
+    "name": "url to a protocol-relative host",
+    "css": "a{background:url(//x.test/y.png)}",
+    "canon": null
+  },
+  {
+    "name": "url with no-break space",
+    "css": "a{background:url( https://t.test/a.png)}",
+    "canon": null
+  },
+  {
+    "name": "second url is a host",
+    "css": "a{background:url(\"data:image/png;base64,AA\"),url(https://x.test/y)}",
+    "canon": null
+  },
+  {
+    "name": "comment between rules",
+    "css": "a{color:red}/* c */b{color:blue}",
+    "canon": "a{color:red}b{color:blue}"
+  },
+  {
+    "name": "comment between identifiers",
+    "css": "a/**/b{x:y}",
+    "canon": "a b{x:y}"
+  },
+  {
+    "name": "comment before a pseudo-class",
+    "css": "a/**/:hover{x:y}",
+    "canon": "a:hover{x:y}"
+  },
+  {
+    "name": "comment between number and unit",
+    "css": "a{margin:1/**/px}",
+    "canon": "a{margin:1 px}"
+  },
+  {
+    "name": "comment between decimal and unit",
+    "css": ".a{width:1.5/**/em}",
+    "canon": ".a{width:1.5 em}"
+  },
+  {
+    "name": "comment before a semicolon",
+    "css": "a{x:1/**/;}",
+    "canon": "a{x:1;}"
+  },
+  {
+    "name": "comment before a bracket",
+    "css": "a{x:foo/**/(1)}",
+    "canon": "a{x:foo (1)}"
+  },
+  {
+    "name": "comment after a space is dropped",
+    "css": "a{x:1 /* c */ 2}",
+    "canon": "a{x:1  2}"
+  },
+  {
+    "name": "comment at the very start",
+    "css": "/* v4.1 */ .a{x:y}",
+    "canon": " .a{x:y}"
+  },
+  {
+    "name": "comment between astral identifiers",
+    "css": "a😀/**/b{x:y}",
+    "canon": "a😀 b{x:y}"
+  },
+  {
+    "name": "comment inside a string is not a comment",
+    "css": "a{content:\"x\"}/* y */",
+    "canon": "a{content:\"x\"}"
+  },
+  {
+    "name": "comment before a class",
+    "css": "div/**/.card{x:y}",
+    "canon": "div.card{x:y}"
+  },
+  {
+    "name": "comment before an id",
+    "css": "div/**/#id{x:y}",
+    "canon": "div#id{x:y}"
+  },
+  {
+    "name": "comment before a media condition",
+    "css": "@media screen and/**/(min-width:600px){a{x:y}}",
+    "canon": "@media screen and (min-width:600px){a{x:y}}"
+  },
+  {
+    "name": "comment between a number and a decimal",
+    "css": "a{margin:1/**/.5em}",
+    "canon": "a{margin:1 .5em}"
+  },
+  {
+    "name": "comment between a number and a percent",
+    "css": "a{x:1/**/%}",
+    "canon": "a{x:1 %}"
+  },
+  {
+    "name": "comment between a number and a bracket",
+    "css": "a{x:1/**/(2)}",
+    "canon": "a{x:1(2)}"
+  },
+  {
+    "name": "two comments in a row",
+    "css": "a/**//**/b{x:y}",
+    "canon": "a b{x:y}"
+  },
+  {
+    "name": "comment after a hash delimiter",
+    "css": "a{x:#/**/f00}",
+    "canon": "a{x:# f00}"
+  },
+  {
+    "name": "comment between slash and star",
+    "css": "a{x:b//**/*c}",
+    "canon": "a{x:b/ *c}"
+  },
+  {
+    "name": "comment splits url(",
+    "css": "a{background:u/**/rl(https://x.test/a.png)}",
+    "canon": null
+  },
+  {
+    "name": "comment splits url( in a function name",
+    "css": "a{background:ur/**/l(https://x.test/a.png)}",
+    "canon": null
+  },
+  {
+    "name": "comment splits expression(",
+    "css": "a{width:expr/**/ession(1)}",
+    "canon": null
+  },
+  {
+    "name": "comment splits image-set(",
+    "css": "a{background:image/**/-set(x 1x)}",
+    "canon": null
+  },
+  {
+    "name": "comment smuggles a second url",
+    "css": "a{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/p)*/)}",
+    "canon": null
+  },
+  {
+    "name": "comment inside a string",
+    "css": "a{x:\"/*\"}",
+    "canon": null
+  },
+  {
+    "name": "unclosed comment",
+    "css": "/* unclosed",
+    "canon": null
+  },
+  {
+    "name": "comment starts inside a string",
+    "css": ".x{content:'/*'} .y{background:url(//t.test/p.gif)}",
+    "canon": null
+  },
+  {
+    "name": "newline escape swallows the string end",
+    "css": "body{content:\"\\a\n/*\";background:url(https://evil.test/ping.png);content:\"*/\"}",
+    "canon": null
+  },
+  {
+    "name": "image(",
+    "css": "a{background:image(\"x.png\")}",
+    "canon": null
+  },
+  {
+    "name": "IMAGE(",
+    "css": "a{background:IMAGE(\"x.png\")}",
+    "canon": null
+  },
+  {
+    "name": "image-set(",
+    "css": "a{background:image-set('x.png' 1x)}",
+    "canon": null
+  },
+  {
+    "name": "src(",
+    "css": "a{src:src('x.woff2')}",
+    "canon": null
+  },
+  {
+    "name": "@import",
+    "css": "@import url(x.css);",
+    "canon": null
+  },
+  {
+    "name": "escaped @import",
+    "css": "@\\69mport 'x.css';",
+    "canon": null
+  },
+  {
+    "name": "expression(",
+    "css": "a{width:expression(1)}",
+    "canon": null
+  },
+  {
+    "name": "escaped expression(",
+    "css": "a{width:\\65xpression(1)}",
+    "canon": null
+  },
+  {
+    "name": "javascript:",
+    "css": "a{background:url(javascript:alert(1))}",
+    "canon": null
+  },
+  {
+    "name": "-moz-binding",
+    "css": "a{-moz-binding:url(data:image/png;base64,AA)}",
+    "canon": null
+  },
+  {
+    "name": "behavior:",
+    "css": "a{behavior:url(data:image/png;base64,AA)}",
+    "canon": null
+  },
+  {
+    "name": "escaped quote closes a string, escaped slash-star hides the rest",
+    "css": "a{x:\"\\22 \\5C 2f\\5C 2a \";background:url(https://evil.test/p);y:\"*/\"}",
+    "canon": null
+  },
+  {
+    "name": "same with single quotes",
+    "css": "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
+    "canon": null
+  },
+  {
+    "name": "same with a newline escape",
+    "css": "a{x:\"\\A \\5C 2f\\5C 2a \";background:url(https://evil.test/p);y:\"*/\"}",
+    "canon": null
+  },
+  {
+    "name": "trailing backslash",
+    "css": "a{x:\\",
+    "canon": null
+  },
+  {
+    "name": "many backslashes",
+    "css": "a{x:\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\",
+    "canon": null
+  },
+  {
+    "name": "data image url text inside a string",
+    "css": "b{color:red} a::before{content:\"url(\\\"data:image/png;base64,AA\\\")\"}",
+    "canon": "b{color:red} a::before{content:\"url(\\22 data:image/png;base64,AA\\22 )\"}"
+  },
+  {
+    "name": "url text inside a string to a host",
+    "css": "a::before{content:\"url(\\\"https://x.test/\\\")\"}",
+    "canon": null
+  },
+  {
+    "name": "quote in an unquoted url hides an escaped quote",
+    "css": "a{x:url(data:image/\");background:url(\\22 data:image/../../api/v1/x)}",
+    "canon": null
+  },
+  {
+    "name": "same with single quotes",
+    "css": "a{x:url(data:image/');background:url(\\27 data:image/../../api/v1/x)}",
+    "canon": null
+  },
+  {
+    "name": "quote inside an unquoted data url",
+    "css": "a{background:url(data:image/png;base64,AA\"x)}",
+    "canon": null
+  },
+  {
+    "name": "escaped quote inside an unquoted data url",
+    "css": "a{background:url(data:image/a\\22 b)}",
+    "canon": null
+  },
+  {
+    "name": "inner space in an unquoted data url",
+    "css": "a{background:url(data:image/png;base64,AA BB)}",
+    "canon": null
+  },
+  {
+    "name": "unquoted data url with a bracket",
+    "css": "a{background:url(data:image/png;base64,A(A)}",
+    "canon": null
+  },
+  {
+    "name": "text after the string in url()",
+    "css": "a{background:url(\"data:image/png;base64,AA\" x)}",
+    "canon": null
+  },
+  {
+    "name": "unterminated unquoted url",
+    "css": "a{background:url(data:image/png;base64,AA",
+    "canon": null
+  },
+  {
+    "name": "unquoted data url",
+    "css": "a{background:url(data:image/svg+xml;base64,AA==)}",
+    "canon": "a{background:url(data:image/svg+xml;base64,AA==)}"
+  },
+  {
+    "name": "escape inside an unquoted url is decoded",
+    "css": "a{background:url(\\64 ata:image/png;base64,AA)}",
+    "canon": "a{background:url(data:image/png;base64,AA)}"
+  },
+  {
+    "name": "escape that decodes to a carriage return on the third pass",
+    "css": "a{x:\\5c 5c d }",
+    "canon": "a{x:\n}"
+  },
+  {
+    "name": "plain css",
+    "css": ".al-title { color: red; font: 700 12px/1.2 \"Inter\", sans-serif }",
+    "canon": ".al-title { color: red; font: 700 12px/1.2 \"Inter\", sans-serif }"
+  }
+]

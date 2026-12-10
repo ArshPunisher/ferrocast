@@ -178,8 +178,8 @@ pub(crate) fn new_id(prefix: &str) -> String {
 }
 
 /// Sub rows the way `billing::store` reads them.
-const SUB_COLS: &str =
-    "s.id, s.plan, s.email_hash, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at";
+const SUB_COLS: &str = "s.id, s.plan, s.email_hash, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at, \
+     s.gateway, s.customer_id, s.currency";
 
 fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
     Ok(SubRow {
@@ -191,6 +191,9 @@ fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
         cancel_at_end: r.get::<_, i64>(5)? != 0,
         refunded_at: r.get(6)?,
         synced_at: r.get(7)?,
+        gateway: r.get(8)?,
+        customer_id: r.get(9)?,
+        currency: r.get(10)?,
     })
 }
 
@@ -329,6 +332,16 @@ impl Db {
     /// The account's subscription for Pro: [`best_sub`].
     pub(crate) fn account_sub(&self, account_id: &str, now: i64) -> rusqlite::Result<Option<SubRow>> {
         Ok(best_sub(self.account_subs(account_id)?, now))
+    }
+
+    /// The account's verified email addresses (its own and its sign-in identities').
+    pub(crate) fn account_emails(&self, account_id: &str) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT email FROM accounts WHERE id = ?1 UNION SELECT email FROM account_identities WHERE account_id = ?1",
+        )?;
+        let rows = q.query_map([account_id], |r| r.get(0))?;
+        rows.collect()
     }
 
     /// The (active) account an install is signed in to, if the install is among the account's

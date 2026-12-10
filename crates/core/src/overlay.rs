@@ -492,6 +492,25 @@ impl Overlay {
         Ok(())
     }
 
+    /// Validates the overlay and canonicalizes every widget's CSS and custom HTML in place.
+    pub fn canonicalize(&mut self) -> Result<(), OverlayError> {
+        self.validate()?;
+        for w in &mut self.widgets {
+            if w.kind == WidgetKind::Layer {
+                crate::layer::canonicalize_layer_config(&mut w.config)
+                    .map_err(|message| OverlayError::Layer { id: w.id.clone(), message })?;
+            } else {
+                canonicalize_widget_config(w.kind, &mut w.config)
+                    .map_err(|message| OverlayError::Style { id: w.id.clone(), message })?;
+            }
+            let size = serde_json::to_string(&w.config).map(|s| s.len()).unwrap_or(usize::MAX);
+            if size > MAX_CONFIG_BYTES {
+                return Err(OverlayError::Config(w.id.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the overlay still shows the brand mark a built-in design carries.
     pub fn has_brand_layer(&self) -> bool {
         self.widgets.iter().any(|w| {
@@ -547,14 +566,15 @@ pub fn preset_widgets(preset: Preset) -> Vec<Widget> {
         WidgetKind::Chat,
         (40, 560, 520, 480),
         json!({ "platforms": [], "max_messages": 30, "fade_after_s": null, "show_badges": true,
-                "show_platform": true, "hide_commands": true, "hide_bots": true, "font_size": 20, "theme": "molten" }),
+                "show_platform": true, "hide_commands": true, "hide_bots": true, "font_size": 20,
+                "theme": "daylight", "style": { "variant": "clean_glass" } }),
     );
     let events = Widget::new(
         "events",
         WidgetKind::Events,
         (1500, 40, 380, 320),
         json!({ "kinds": ["follow", "subscription", "gift_batch", "platform_gift", "paid_message", "tip", "raid"],
-                "max_items": 6, "theme": "molten" }),
+                "max_items": 6, "theme": "daylight", "style": { "variant": "clean_glass" } }),
     );
     match preset {
         Preset::Starter => vec![alerts, chat, events],
@@ -579,10 +599,10 @@ pub fn preset_widgets_for(preset: Preset, width: i32, height: i32) -> Vec<Widget
 /// layer that covers the whole source canvas is a background and still fills it; a turned one
 /// is fitted by its turned outline, so it doesn't spill out of the box). Text sizes
 /// (`font_size`, a text layer's `size`, a music layer's `title_size`, a widget style's
-/// `font_size`, the emote wall's `size`) scale by the smaller of the two axis factors, kept
-/// inside the range each allows; a size the config doesn't set stays unset. Everything else in
-/// `config` stays as it is. An empty `from` canvas, or the same canvas, returns the widgets
-/// unchanged.
+/// `font_size`, `title_size` and `value_size`, the emote wall's `size`) scale by the smaller of
+/// the two axis factors, kept inside the range each allows; a size the config doesn't set stays
+/// unset. Everything else in `config` stays as it is. An empty `from` canvas, or the same canvas,
+/// returns the widgets unchanged.
 pub fn scale_widgets(widgets: &[Widget], from: (i32, i32), to: (i32, i32)) -> Vec<Widget> {
     if from.0 <= 0 || from.1 <= 0 || to.0 <= 0 || to.1 <= 0 || from == to {
         return widgets.to_vec();
@@ -672,7 +692,9 @@ fn scale_text_sizes(w: &mut Widget, factor: f64) {
         scale_number(config, key, factor, lo, hi);
     }
     if let Some(style) = config.get_mut("style").and_then(Value::as_object_mut) {
-        scale_number(style, "font_size", factor, 8.0, 120.0);
+        for key in ["font_size", "title_size", "value_size"] {
+            scale_number(style, key, factor, 8.0, 120.0);
+        }
     }
 }
 
@@ -818,14 +840,63 @@ fn check_optional_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Check
     Ok(())
 }
 
-/// Validates widget `config` for interactive widget kinds (`end_credits`, `emote_wall`,
-/// `chat_highlight`). Existing widget kinds keep backward-compatible validation here.
+/// Live-state variable names a widget's `config.custom.html` may interpolate in addition to
+/// `KNOWN_VARS` and its declared `custom.fields` keys.
+pub fn widget_builtin_vars(kind: WidgetKind) -> &'static [&'static str] {
+    match kind {
+        WidgetKind::Alerts | WidgetKind::Chat | WidgetKind::Events => &[],
+        WidgetKind::ChatHighlight => &["color"],
+        WidgetKind::EmoteWall => &["total"],
+        WidgetKind::Goal => &["title", "kind", "current", "target", "percent", "remaining"],
+        WidgetKind::Label => &["label"],
+        WidgetKind::Viewers => &["total", "twitch", "youtube", "kick"],
+        WidgetKind::Poll => &["question", "total", "closed", "status"],
+        WidgetKind::Giveaway => &["prize", "keyword", "entries", "winner", "open", "status"],
+        WidgetKind::EndCredits => &["title", "total"],
+        WidgetKind::Counter => &["label", "goal", "percent", "remaining", "twitch", "youtube", "kick"],
+        WidgetKind::Layer => &["text", "label", "time", "title", "artist", "playing"],
+    }
+}
+
+/// Re-canonicalizes widget `config.css` and `config.custom` at render time, dropping any
+/// unsafe blocks so previously saved overlays render safely.
+pub fn safe_render_widgets(widgets: &[Widget]) -> Vec<Widget> {
+    widgets
+        .iter()
+        .cloned()
+        .map(|mut w| {
+            if w.kind == WidgetKind::Layer {
+                crate::layer::safe_render_layer_config(&mut w.config);
+            } else if let Some(custom) =
+                w.config.as_object_mut().and_then(|o| o.get_mut("custom")).filter(|v| !v.is_null())
+            {
+                crate::layer::safe_render_widget_custom(custom);
+            }
+            w
+        })
+        .collect()
+}
+
+/// Validates and canonicalizes `config.custom` (if present) on a non-layer widget config.
+pub fn canonicalize_widget_config(kind: WidgetKind, config: &mut Value) -> Check {
+    validate_widget_config(kind, config)?;
+    if let Some(custom) = config.as_object_mut().and_then(|o| o.get_mut("custom")).filter(|v| !v.is_null()) {
+        crate::layer::canonicalize_widget_custom(custom, widget_builtin_vars(kind))?;
+    }
+    Ok(())
+}
+
+/// Validates widget `config` for custom code (`config.custom`, any kind) and interactive
+/// widget kinds (`end_credits`, `emote_wall`, `chat_highlight`, `counter`).
 pub fn validate_widget_config(kind: WidgetKind, config: &Value) -> Check {
+    let obj = config.as_object().ok_or_else(|| "config: must be an object.".to_string())?;
+    if let Some(custom) = obj.get("custom").filter(|v| !v.is_null()) {
+        crate::layer::validate_widget_custom(custom, widget_builtin_vars(kind))?;
+    }
     if !matches!(kind, WidgetKind::EndCredits | WidgetKind::EmoteWall | WidgetKind::ChatHighlight | WidgetKind::Counter)
     {
         return Ok(());
     }
-    let obj = config.as_object().ok_or_else(|| "config: must be an object.".to_string())?;
     check_theme(obj)?;
     match kind {
         WidgetKind::EndCredits => {
@@ -1214,6 +1285,74 @@ mod tests {
     }
 
     #[test]
+    fn widget_style_title_and_value_sizes_scale_within_bounds() {
+        let widget = Widget::new(
+            "g",
+            WidgetKind::Goal,
+            (0, 0, 640, 120),
+            json!({
+                "style": {
+                    "font_size": 22,
+                    "title_size": 28,
+                    "value_size": 40,
+                    "bar_height": 16,
+                    "border_width": 2,
+                    "outline_width": 1,
+                    "radius": 12,
+                    "anim_ms": 300
+                }
+            }),
+        );
+        // 1920x1080 -> 1080x1920: factor = min(0.5625, 1.7778) = 0.5625.
+        let tall = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (1080, 1920));
+        assert_eq!(tall[0].config["style"]["font_size"], json!(12));
+        assert_eq!(tall[0].config["style"]["title_size"], json!(16));
+        assert_eq!(tall[0].config["style"]["value_size"], json!(23));
+        // Non-text pixel and timing fields keep the existing rule: left untouched.
+        assert_eq!(tall[0].config["style"]["bar_height"], json!(16));
+        assert_eq!(tall[0].config["style"]["border_width"], json!(2));
+        assert_eq!(tall[0].config["style"]["outline_width"], json!(1));
+        assert_eq!(tall[0].config["style"]["radius"], json!(12));
+        assert_eq!(tall[0].config["style"]["anim_ms"], json!(300));
+
+        // Clamped to 8..120 at small and large canvases, and stays valid.
+        let tiny = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (320, 180));
+        assert_eq!(tiny[0].config["style"]["title_size"], json!(8));
+        assert_eq!(tiny[0].config["style"]["value_size"], json!(8));
+
+        let huge = scale_widgets(std::slice::from_ref(&widget), (1920, 1080), (7680, 4320));
+        assert_eq!(huge[0].config["style"]["title_size"], json!(112));
+        assert_eq!(huge[0].config["style"]["value_size"], json!(120));
+
+        let floats = Widget::new(
+            "f",
+            WidgetKind::Counter,
+            (0, 0, 400, 100),
+            json!({ "style": { "title_size": 24.5, "value_size": 36.5 } }),
+        );
+        let half = scale_widgets(std::slice::from_ref(&floats), (1920, 1080), (960, 540));
+        assert_eq!(half[0].config["style"]["title_size"], json!(12.3));
+        assert_eq!(half[0].config["style"]["value_size"], json!(18.3));
+
+        for (w, h) in [(320, 180), (1080, 1920), (2560, 1440), (7680, 4320)] {
+            let mut o = overlay(vec![]);
+            (o.width, o.height) = (w, h);
+            o.widgets = scale_widgets(&[widget.clone(), floats.clone()], (1920, 1080), (w, h));
+            assert_eq!(o.validate(), Ok(()), "{w}x{h}");
+        }
+
+        // Unset, null, and already-out-of-range sizes stay untouched.
+        let edge = Widget::new(
+            "e",
+            WidgetKind::Goal,
+            (0, 0, 400, 100),
+            json!({ "style": { "title_size": 4, "value_size": null } }),
+        );
+        let scaled_edge = scale_widgets(std::slice::from_ref(&edge), (1920, 1080), (960, 540));
+        assert_eq!(scaled_edge[0].config, edge.config);
+    }
+
+    #[test]
     fn a_copy_is_scaled_and_stops_following_its_design() {
         let mut src = overlay(preset_widgets(Preset::Starter));
         src.design = Some(DesignRef { id: "builtin.forge".into(), scene: "live".into(), branded: true, follows: true });
@@ -1234,6 +1373,30 @@ mod tests {
         }
         assert!(overlay(preset_widgets(Preset::Starter)).wants_chat());
         assert!(!overlay(preset_widgets(Preset::AlertsOnly)).wants_chat());
+
+        let starter = preset_widgets(Preset::Starter);
+        assert_eq!(starter[0].kind, WidgetKind::Alerts);
+        assert_eq!(starter[0].config["theme"], "molten");
+        assert!(starter[0].config.get("style").is_none());
+        for w in &starter[1..] {
+            assert!(matches!(w.kind, WidgetKind::Chat | WidgetKind::Events));
+            assert_eq!(w.config["theme"], "daylight");
+            assert_eq!(w.config["style"], json!({ "variant": "clean_glass" }));
+        }
+
+        let alerts_only = preset_widgets(Preset::AlertsOnly);
+        assert_eq!(alerts_only.len(), 1);
+        assert_eq!(alerts_only[0].kind, WidgetKind::Alerts);
+        assert_eq!(alerts_only[0].config["theme"], "molten");
+
+        let chat_only = preset_widgets(Preset::ChatOnly);
+        assert_eq!(chat_only.len(), 1);
+        assert_eq!(chat_only[0].kind, WidgetKind::Chat);
+        assert_eq!(chat_only[0].config["theme"], "daylight");
+        assert_eq!(chat_only[0].config["style"], json!({ "variant": "clean_glass" }));
+        assert_eq!(chat_only[0].config["font_size"], 20);
+
+        assert!(preset_widgets(Preset::Blank).is_empty());
     }
 
     #[test]
@@ -1453,5 +1616,180 @@ mod tests {
                 ok(bad.clone())
             );
         }
+    }
+
+    #[test]
+    fn widget_custom_code_is_validated_across_kinds_and_overlay() {
+        let valid_custom = |html: &str| {
+            json!({
+                "enabled": true,
+                "html": html,
+                "css": ".w { color: #eef0f4; border: 1px solid var(--field-accent_color); }",
+                "fields": [
+                    { "key": "accent_color", "label": "Accent", "type": "color", "default": "#33d4ff" },
+                    { "key": "badge_label", "label": "Badge", "type": "text", "default": "LIVE" }
+                ],
+                "field_values": { "badge_label": "TOP" }
+            })
+        };
+
+        // Accepted across every widget kind with its own live tokens + custom fields.
+        let valid_widgets = vec![
+            Widget::new(
+                "alerts",
+                WidgetKind::Alerts,
+                (0, 0, 400, 200),
+                json!({ "custom": valid_custom("<p>{name} {badge_label}</p>") }),
+            ),
+            Widget::new(
+                "chat",
+                WidgetKind::Chat,
+                (0, 0, 400, 300),
+                json!({ "custom": valid_custom("<p>{name}: {message}</p>") }),
+            ),
+            Widget::new(
+                "events",
+                WidgetKind::Events,
+                (0, 0, 400, 300),
+                json!({ "custom": valid_custom("<p>{name} {amount}</p>") }),
+            ),
+            Widget::new(
+                "goal",
+                WidgetKind::Goal,
+                (0, 0, 400, 120),
+                json!({ "custom": valid_custom("<div>{title}: {current}/{target} ({percent}%) {remaining}</div>") }),
+            ),
+            Widget::new(
+                "label",
+                WidgetKind::Label,
+                (0, 0, 300, 80),
+                json!({ "source": "latest_follower", "custom": valid_custom("<span>{label}: {value}</span>") }),
+            ),
+            Widget::new(
+                "viewers",
+                WidgetKind::Viewers,
+                (0, 0, 300, 80),
+                json!({ "custom": valid_custom("<span>{total} ({twitch}/{youtube}/{kick})</span>") }),
+            ),
+            Widget::new(
+                "poll",
+                WidgetKind::Poll,
+                (0, 0, 400, 200),
+                json!({ "custom": valid_custom("<div>{question} ({total}) {status}</div>") }),
+            ),
+            Widget::new(
+                "giveaway",
+                WidgetKind::Giveaway,
+                (0, 0, 400, 200),
+                json!({ "custom": valid_custom("<div>{prize} {keyword} {entries} {winner}</div>") }),
+            ),
+            Widget::new(
+                "credits",
+                WidgetKind::EndCredits,
+                (0, 0, 500, 400),
+                json!({ "custom": valid_custom("<div>{title} ({total})</div>") }),
+            ),
+            Widget::new(
+                "emotes",
+                WidgetKind::EmoteWall,
+                (0, 0, 500, 400),
+                json!({ "custom": valid_custom("<div>{total}</div>") }),
+            ),
+            Widget::new(
+                "hl",
+                WidgetKind::ChatHighlight,
+                (0, 0, 500, 200),
+                json!({ "custom": valid_custom("<div data-color=\"{color}\">{name}: {message}</div>") }),
+            ),
+            Widget::new(
+                "counter",
+                WidgetKind::Counter,
+                (0, 0, 300, 100),
+                json!({ "custom": valid_custom("<div>{label}: {count}/{goal} ({percent}%)</div>") }),
+            ),
+            Widget::new(
+                "layer",
+                WidgetKind::Layer,
+                (0, 0, 400, 120),
+                json!({ "type": "text", "text": "Hi", "custom": valid_custom("<span>{text} {time}</span>") }),
+            ),
+        ];
+        overlay(valid_widgets.clone()).validate().unwrap();
+
+        // Explicit null custom object is accepted, and scaling leaves custom untouched.
+        let goal_null = Widget::new("g0", WidgetKind::Goal, (0, 0, 400, 100), json!({ "custom": null }));
+        overlay(vec![goal_null]).validate().unwrap();
+        let scaled = scale_widgets(&[valid_widgets[3].clone()], (1920, 1080), (960, 540));
+        assert_eq!(scaled[0].config["custom"], valid_widgets[3].config["custom"]);
+
+        // Reject script tags, event handlers, url() fetches, oversize html/css, undeclared field_values, and unknown tokens.
+        for bad_custom in [
+            json!({ "enabled": true, "html": "<script>alert(1)</script>" }),
+            json!({ "enabled": false, "html": "<div onclick=\"alert(1)\">x</div>" }),
+            json!({ "enabled": true, "html": "<img src=\"x\" onerror=\"alert(1)\">" }),
+            json!({ "enabled": true, "css": ".x { background: url(https://evil.example/a.png); }" }),
+            json!({ "enabled": true, "html": "<style>.x{background:url(https://evil.example/a.png)}</style>" }),
+            json!({ "enabled": true, "html": "<div style=\"background:url(https://evil.example/a.png)\">x</div>" }),
+            json!({ "enabled": true, "html": "x".repeat(crate::layer::MAX_CUSTOM_HTML + 1) }),
+            json!({ "enabled": true, "css": "a".repeat(crate::layer::MAX_CSS + 1) }),
+            json!({
+                "enabled": true,
+                "fields": [{ "key": "badge", "label": "Badge", "type": "text", "default": "A" }],
+                "field_values": { "undeclared": "B" }
+            }),
+            json!({ "enabled": true, "html": "<p>{bogus}</p>" }),
+        ] {
+            let w_goal = Widget::new("g", WidgetKind::Goal, (0, 0, 400, 100), json!({ "custom": bad_custom.clone() }));
+            assert!(
+                matches!(overlay(vec![w_goal]).validate(), Err(OverlayError::Style { .. })),
+                "goal should reject: {bad_custom}"
+            );
+            let w_lbl = Widget::new(
+                "l",
+                WidgetKind::Label,
+                (0, 0, 300, 80),
+                json!({ "source": "latest_follower", "custom": bad_custom.clone() }),
+            );
+            assert!(
+                matches!(overlay(vec![w_lbl]).validate(), Err(OverlayError::Style { .. })),
+                "label should reject: {bad_custom}"
+            );
+            let w_layer = Widget::new(
+                "ly",
+                WidgetKind::Layer,
+                (0, 0, 300, 80),
+                json!({ "type": "text", "text": "Hi", "custom": bad_custom.clone() }),
+            );
+            assert!(
+                matches!(overlay(vec![w_layer]).validate(), Err(OverlayError::Layer { .. })),
+                "layer should reject: {bad_custom}"
+            );
+        }
+
+        // Custom field keys cannot collide with the widget kind's live-state tokens, while non-colliding
+        // keys (including keys that are live tokens on *other* kinds) pass.
+        let goal_collision = Widget::new(
+            "g-col",
+            WidgetKind::Goal,
+            (0, 0, 400, 100),
+            json!({ "custom": { "fields": [{ "key": "current", "label": "Cur", "type": "text", "default": "0" }] } }),
+        );
+        assert!(matches!(overlay(vec![goal_collision]).validate(), Err(OverlayError::Style { .. })));
+
+        let counter_collision = Widget::new(
+            "c-col",
+            WidgetKind::Counter,
+            (0, 0, 300, 100),
+            json!({ "custom": { "fields": [{ "key": "twitch", "label": "Tw", "type": "text", "default": "0" }] } }),
+        );
+        assert!(matches!(overlay(vec![counter_collision]).validate(), Err(OverlayError::Style { .. })));
+
+        let chat_non_collision = Widget::new(
+            "ch-ok",
+            WidgetKind::Chat,
+            (0, 0, 400, 300),
+            json!({ "custom": { "fields": [{ "key": "title", "label": "Title", "type": "text", "default": "Chat" }] } }),
+        );
+        overlay(vec![chat_non_collision]).validate().unwrap();
     }
 }

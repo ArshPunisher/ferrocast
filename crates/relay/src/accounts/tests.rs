@@ -828,6 +828,10 @@ async fn a_disabled_account_is_refused_everywhere() {
     w.db.c().execute("UPDATE accounts SET disabled_at = 1 WHERE id = ?1", [&id]).unwrap();
     let (s, v) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
     assert_eq!((s, v["error"]["code"].as_str()), (403, Some("account_disabled")));
+    // The one mailbox a user can really write to: support@ and privacy@ are not read.
+    let hint = v["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("hello@clearcraftlabs.com"), "hint: {hint}");
+    assert!(!hint.contains("support@"), "hint: {hint}");
     assert_eq!(w.db.account_for_install("i1", now_ms()).unwrap(), None, "no account Pro either");
     let mut b = Browser::default();
     let (_, mid, _, code) = w.ask_email(&mut b, "a@b.co", "").await;
@@ -836,6 +840,9 @@ async fn a_disabled_account_is_refused_everywhere() {
         w.req(&mut b, Method::POST, "/login/code", Some(&[("csrf", &token), ("m", &mid), ("code", &code)]), &[]).await;
     assert_eq!(r.status, 403);
     assert!(!b.cookies.contains_key(SESSION_COOKIE));
+    let page = r.body.clone();
+    assert!(page.contains("hello@clearcraftlabs.com"), "the sign-in page names the real mailbox");
+    assert!(!page.contains("support@"), "no unread mailbox on the sign-in page");
 }
 
 #[tokio::test]
@@ -848,6 +855,62 @@ async fn an_expired_session_is_signed_out() {
 }
 
 // ── Pro on accounts ──────────────────────────────────────────────────────────────────
+
+/// The web dashboard describes the right gateway's receipts and billing from `pro.gateway` and
+/// `pro.currency` on the account answer (docs/API.md). Optional fields: nothing else changes.
+#[tokio::test]
+async fn the_account_answer_names_the_subscriptions_gateway_and_currency() {
+    let w = world().await;
+    // A free account: no subscription, so neither is named.
+    let free = w.app_sign_in(&w.install("f1"), "free@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&free), None).await;
+    assert_eq!(me["plan"], "free");
+    // Present and null, not left out: the dashboard tells "none" from "an older relay".
+    assert_eq!(me["pro"].get("gateway"), Some(&Value::Null), "{me}");
+    assert_eq!(me["pro"].get("currency"), Some(&Value::Null), "{me}");
+
+    // A Razorpay subscription, as every older row is.
+    let _buyer = w.install("old");
+    let h = crate::billing::email_hash(&email_key(), "asha@example.com");
+    w.db.add_pro_sub("sub_Paid0000000001", "monthly", &h, "created", "old").unwrap();
+    w.set_sub("sub_Paid0000000001", "active", Some(now_ms() + 20 * DAY));
+    let tok = w.app_sign_in(&w.install("a1"), "asha@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&tok), None).await;
+    assert_eq!(me["pro"]["gateway"], "razorpay", "{me}");
+    assert_eq!(me["pro"]["currency"], "INR", "{me}");
+
+    // The same subscription on Paddle, in dollars.
+    w.db.c()
+        .execute("UPDATE pro_subs SET gateway = 'paddle', currency = 'USD' WHERE id = 'sub_Paid0000000001'", [])
+        .unwrap();
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&tok), None).await;
+    assert_eq!((me["pro"]["gateway"].as_str(), me["pro"]["currency"].as_str()), (Some("paddle"), Some("USD")), "{me}");
+    // The fields the older dashboard reads are untouched.
+    assert_eq!(me["pro"]["subscription_id"], "sub_Paid0000000001");
+    assert_eq!(me["pro"]["renews"], true);
+}
+
+/// A tester's grant pays nothing: it is a `comp` gateway with no currency.
+#[tokio::test]
+async fn a_grants_gateway_is_comp_with_no_currency() {
+    let w = world().await;
+    let app = w.app_sign_in(&w.install("i1"), "g@example.com").await;
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
+    let id = me["account"]["id"].as_str().unwrap().to_string();
+    let (s, v) = w
+        .admin(
+            Method::POST,
+            &format!("/admin/v1/accounts/{id}/grant"),
+            Some(json!({ "days": 7, "note": "tester" })),
+            Some("o@x.co"),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let (_, me) = w.api(Method::GET, "/v1/account", Some(&app), None).await;
+    assert_eq!(me["pro"]["source"], "grant");
+    assert_eq!(me["pro"]["gateway"], "comp", "{me}");
+    assert_eq!(me["pro"].get("currency"), Some(&Value::Null), "{me}");
+}
 
 #[tokio::test]
 async fn subscriptions_bought_with_the_email_join_the_account_and_reach_its_pcs() {

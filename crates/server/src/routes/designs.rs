@@ -44,7 +44,19 @@ pub async fn get(State(app): State<AppState>, Path(id): Path<String>) -> ApiResu
     Ok(Json(json!(app.engine.design(&id).await?)))
 }
 
-pub async fn create(State(app): State<AppState>, Body(d): Body<Design>) -> ApiResult<impl IntoResponse> {
+pub async fn create(
+    State(app): State<AppState>,
+    api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
+    Body(d): Body<Design>,
+) -> ApiResult<impl IntoResponse> {
+    if (api_key.is_some() || remote.is_some()) && crate::remote::design_custom_changed(None, &d) {
+        return Err(crate::remote::widget_custom_error(
+            remote.is_some(),
+            "Everything else about a design works from here.",
+            "Everything else about a design works with an API key.",
+        ));
+    }
     Ok((StatusCode::CREATED, Json(json!(app.engine.create_design(d).await?))))
 }
 
@@ -57,10 +69,26 @@ pub struct UpdateQuery {
 
 pub async fn update(
     State(app): State<AppState>,
+    api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Path(id): Path<String>,
     Query(q): Query<UpdateQuery>,
     Body(d): Body<Design>,
 ) -> ApiResult<Json<Value>> {
+    if api_key.is_some() || remote.is_some() {
+        let stored = if id.starts_with(ferrocast_engine::designs::BUILTIN_PREFIX) {
+            app.engine.design(&id).await.ok()
+        } else {
+            Some(app.engine.design(&id).await?)
+        };
+        if crate::remote::design_custom_changed(stored.as_ref(), &d) {
+            return Err(crate::remote::widget_custom_error(
+                remote.is_some(),
+                "Everything else about a design works from here.",
+                "Everything else about a design works with an API key.",
+            ));
+        }
+    }
     Ok(Json(json!(app.engine.update_design_if(&id, d, q.base_updated_at).await?)))
 }
 

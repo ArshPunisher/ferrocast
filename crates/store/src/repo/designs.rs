@@ -14,11 +14,13 @@ pub const ACTIVE_ALERT_KEY: &str = "alert_design";
 /// The alert design a new install starts with (a built-in drawn character).
 pub const DEFAULT_ALERT: &str = ferrocast_core::design::DEFAULT_ALERT;
 
-fn checked(d: &Design) -> Result<()> {
+fn canonicalized(d: &Design) -> Result<Design> {
     if d.built_in || d.branded {
         return Err(StoreError::Conflict("Built-in designs ship with the app and can't be saved as your own.".into()));
     }
-    d.validate().map_err(|e| StoreError::Conflict(e.to_string()))
+    let mut out = d.clone();
+    out.canonicalize().map_err(|e| StoreError::Conflict(e.to_string()))?;
+    Ok(out)
 }
 
 /// Newest first.
@@ -41,16 +43,16 @@ pub fn get(store: &Store, id: &str) -> Result<Design> {
 /// Saves a new design. The caller has already made it the streamer's own
 /// (`Design::into_user`), so the id is fresh and branding is off.
 pub fn insert(store: &Store, d: &Design) -> Result<Design> {
-    checked(d)?;
-    let json = serde_json::to_string(d)?;
+    let saved = canonicalized(d)?;
+    let json = serde_json::to_string(&saved)?;
     store.write(|tx| {
         tx.execute(
             "INSERT INTO designs(id, kind, name, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![d.id, d.kind().key(), d.name.trim(), json, d.created_at, d.updated_at],
+            params![saved.id, saved.kind().key(), saved.name.trim(), json, saved.created_at, saved.updated_at],
         )?;
         Ok(())
     })?;
-    Ok(d.clone())
+    Ok(saved)
 }
 
 /// Saves an edit. The kind can't change (an alert look doesn't become a theme), and the
@@ -75,26 +77,26 @@ pub fn update_import(store: &Store, d: &Design) -> Result<Design> {
 }
 
 fn save_update(store: &Store, d: &Design, record_source: bool, base_updated_at: Option<i64>) -> Result<Design> {
-    checked(d)?;
+    let canon = canonicalized(d)?;
     store.write(|tx| {
         // Read inside the write transaction: what we compare is what we replace.
         let raw: Option<String> =
-            tx.query_row("SELECT data FROM designs WHERE id = ?1", [&d.id], |r| r.get(0)).optional()?;
+            tx.query_row("SELECT data FROM designs WHERE id = ?1", [&canon.id], |r| r.get(0)).optional()?;
         let Some(raw) = raw else { return Err(StoreError::NotFound("design")) };
         let current: Design =
             serde_json::from_str(&raw).map_err(|e| StoreError::Corrupt { what: "design", detail: e.to_string() })?;
         if base_updated_at.is_some_and(|base| base != current.updated_at) {
             return Err(StoreError::Changed("design"));
         }
-        if current.kind() != d.kind() {
+        if current.kind() != canon.kind() {
             return Err(StoreError::Conflict(format!(
                 "This design is a{} {} design; it can't become a {} design.",
                 if current.kind() == DesignKind::Alert { "n" } else { "" },
                 current.kind().key(),
-                d.kind().key()
+                canon.kind().key()
             )));
         }
-        let mut saved = d.clone();
+        let mut saved = canon;
         saved.created_at = current.created_at;
         saved.origin = current.origin;
         if record_source && saved.origin.source.is_none() {

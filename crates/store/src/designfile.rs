@@ -36,6 +36,10 @@ pub struct FileEntry {
     pub mime: String,
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub format: String,
@@ -45,6 +49,10 @@ pub struct Manifest {
     pub name: String,
     pub kind: String,
     pub designs: usize,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub abilities: Vec<String>,
     #[serde(default)]
     pub files: BTreeMap<String, FileEntry>,
 }
@@ -173,6 +181,7 @@ pub fn export(
             t.alert_design = t.alert_design.as_ref().and_then(|a| ids.get(a).cloned());
         }
     }
+    let schema_version = designs.iter().map(|d| d.schema).max().unwrap_or(1);
     let manifest = Manifest {
         format: FORMAT.into(),
         version: VERSION,
@@ -181,6 +190,8 @@ pub fn export(
         name: design.name.clone(),
         kind: design.kind().key().into(),
         designs: designs.len(),
+        schema_version,
+        abilities: Vec::new(),
         files,
     };
     let tmp = out.with_extension("ferrodesign.partial");
@@ -310,6 +321,29 @@ pub fn import_into(store: &Store, path: &Path, existing: &[Design]) -> Result<Im
     if manifest.version > VERSION {
         return Err(DesignFileError::TooNew(manifest.version).into());
     }
+    if manifest.schema_version == 0 {
+        return Err(DesignFileError::Invalid("manifest.json: schema_version must be at least 1.".into()).into());
+    }
+    if manifest.schema_version > ferrocast_core::design::MAX_SCHEMA {
+        return Err(DesignFileError::TooNew(manifest.schema_version).into());
+    }
+    if manifest.abilities.len() > ferrocast_core::design::MAX_ABILITIES {
+        return Err(DesignFileError::Invalid(format!(
+            "manifest.json: at most {} abilities are allowed.",
+            ferrocast_core::design::MAX_ABILITIES
+        ))
+        .into());
+    }
+    for ability in &manifest.abilities {
+        if !ferrocast_core::design::valid_ability_slug(ability) {
+            return Err(DesignFileError::Invalid(format!("manifest.json: invalid ability \"{ability}\".")).into());
+        }
+        if !ferrocast_core::design::supported_ability(ability) {
+            return Err(
+                DesignFileError::TooNew(manifest.schema_version.max(ferrocast_core::design::MAX_SCHEMA + 1)).into()
+            );
+        }
+    }
     if design_names.is_empty() {
         return Err(DesignFileError::Invalid("The design file has no designs in it.".into()).into());
     }
@@ -332,7 +366,7 @@ pub fn import_into(store: &Store, path: &Path, existing: &[Design]) -> Result<Im
         let mut check = d.clone();
         check.built_in = false;
         check.branded = false;
-        check.validate().map_err(|e| match e {
+        check.canonicalize().map_err(|e| match e {
             DesignError::TooNew(v) => Error::from(DesignFileError::TooNew(v)),
             DesignError::Invalid(m) => DesignFileError::Invalid(format!("{name}: {m}")).into(),
         })?;
@@ -789,9 +823,10 @@ mod tests {
         let newer = zip_of(&[("manifest.json", &manifest(2)), ("designs/1.json", &design)]);
         assert_eq!(file_err(&s, newer.path()), DesignFileError::TooNew(2));
         let mut v: serde_json::Value = serde_json::from_slice(&design).unwrap();
-        v["schema"] = serde_json::json!(5);
+        let too_new = ferrocast_core::design::MAX_SCHEMA + 1;
+        v["schema"] = serde_json::json!(too_new);
         let newer_design = zip_of(&[("manifest.json", &m), ("designs/1.json", &serde_json::to_vec(&v).unwrap())]);
-        assert_eq!(file_err(&s, newer_design.path()), DesignFileError::TooNew(5));
+        assert_eq!(file_err(&s, newer_design.path()), DesignFileError::TooNew(too_new));
         let mut bad = fixture();
         bad.name = String::new();
         let invalid = zip_of(&[("manifest.json", &m), ("designs/1.json", &serde_json::to_vec(&bad).unwrap())]);
@@ -942,5 +977,39 @@ mod tests {
         assert_eq!(rep_v2.designs[0].schema, 2);
         let DesignContent::Alert(a2) = &rep_v2.designs[0].content else { panic!("alert") };
         assert!(a2.platform_events.contains_key(&ferrocast_core::event::Platform::Twitch));
+        assert_eq!(export(&s, &d4, None, &v2_zip, "4.0.0").unwrap().schema_version, 2);
+    }
+
+    #[test]
+    fn manifest_schema_version_and_abilities_are_checked_before_design_parse() {
+        let (_d, s) = store();
+        let future_design = br#"{"schema":6,"id":"x","name":"Future","kind":"character","content":{}}"#;
+        let m_schema = serde_json::to_vec(&serde_json::json!({
+            "format": FORMAT, "version": 1, "app_version": "4.3.0", "created_at": 0,
+            "name": "Future", "kind": "alert", "designs": 1, "schema_version": 6,
+            "abilities": ["character.builtin.v1"], "extra_future_field": true, "files": {}
+        }))
+        .unwrap();
+        let f_schema = zip_of(&[("manifest.json", &m_schema), ("designs/1.json", future_design)]);
+        assert_eq!(file_err(&s, f_schema.path()), DesignFileError::TooNew(6));
+
+        let m_ability = serde_json::to_vec(&serde_json::json!({
+            "format": FORMAT, "version": 1, "app_version": "4.3.0", "created_at": 0,
+            "name": "FutureAbility", "kind": "alert", "designs": 1, "schema_version": 5,
+            "abilities": ["character.data.v1"], "files": {}
+        }))
+        .unwrap();
+        let f_ability = zip_of(&[("manifest.json", &m_ability), ("designs/1.json", future_design)]);
+        assert_eq!(file_err(&s, f_ability.path()), DesignFileError::TooNew(ferrocast_core::design::MAX_SCHEMA + 1));
+
+        let m_bad_slug = serde_json::to_vec(&serde_json::json!({
+            "format": FORMAT, "version": 1, "app_version": "4.2.0", "created_at": 0,
+            "name": "BadSlug", "kind": "alert", "designs": 1, "schema_version": 1,
+            "abilities": ["Bad Slug!"], "files": {}
+        }))
+        .unwrap();
+        let f_bad =
+            zip_of(&[("manifest.json", &m_bad_slug), ("designs/1.json", &serde_json::to_vec(&fixture()).unwrap())]);
+        assert!(matches!(file_err(&s, f_bad.path()), DesignFileError::Invalid(m) if m.contains("invalid ability")));
     }
 }

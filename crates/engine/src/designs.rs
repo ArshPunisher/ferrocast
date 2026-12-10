@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use ferrocast_core::design::{Design, DesignContent, DesignKind, Origin, OriginKind, is_brand_layer};
+use ferrocast_core::design::{DEFAULT_ALERT, Design, DesignContent, DesignKind, Origin, OriginKind, is_brand_layer};
 use ferrocast_core::overlay::{DesignRef, MAX_WIDGETS, Overlay, Widget};
 use ferrocast_store::designfile::{self, DesignFileError};
 use ferrocast_store::{StoreError, repo};
@@ -17,6 +17,7 @@ use crate::{Engine, EngineError, now};
 
 /// Built-in ids all start with this; the streamer's own never do.
 pub const BUILTIN_PREFIX: &str = "builtin.";
+pub(crate) const PINNED_BUILTIN_ALERT_KEY: &str = "pinned_builtin_alert";
 
 /// What "Use" should do (API.md `POST /designs/{id}/use`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -121,25 +122,176 @@ pub(crate) fn unique_overlay_name(existing: &[Overlay], raw: &str) -> String {
     }
 }
 
+fn sanitize_builtins(list: Vec<Design>) -> Vec<Design> {
+    let mut ok = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for mut d in list {
+        d.built_in = true;
+        if !d.id.starts_with(BUILTIN_PREFIX) || !seen.insert(d.id.clone()) {
+            tracing::warn!(id = %d.id, "skipped a built-in design with a bad or repeated id");
+            continue;
+        }
+        match d.canonicalize() {
+            Ok(()) => ok.push(d),
+            Err(e) => tracing::warn!(id = %d.id, error = %e, "skipped a broken built-in design"),
+        }
+    }
+    ok
+}
+
 impl Engine {
-    /// Loads the catalogue that ships with the app (`designs/catalog.json` in the overlay
-    /// bundle). Anything that isn't a valid built-in is left out with a warning.
+    /// Loads the shipped offline built-in fallback catalogue (`designs/default-alert.json`, or
+    /// `designs/catalog.json` during transition). Anything that isn't a valid built-in is skipped.
     pub async fn set_builtin_designs(&self, list: Vec<Design>) {
-        let mut ok = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for mut d in list {
-            d.built_in = true;
-            if !d.id.starts_with(BUILTIN_PREFIX) || !seen.insert(d.id.clone()) {
-                tracing::warn!(id = %d.id, "skipped a built-in design with a bad or repeated id");
-                continue;
+        let ok = Arc::new(sanitize_builtins(list));
+        *self.inner.shipped_builtins.write().unwrap_or_else(|p| p.into_inner()) = ok.clone();
+        *self.inner.builtins.write().unwrap_or_else(|p| p.into_inner()) = ok;
+        self.refresh_active_design().await;
+    }
+
+    pub(crate) fn shipped_builtin_designs(&self) -> Arc<Vec<Design>> {
+        self.inner.shipped_builtins.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) async fn apply_catalog_snapshot(
+        &self,
+        list: Vec<Design>,
+        pulled: Vec<crate::store_catalog::PulledItem>,
+    ) {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        let mut ok = sanitize_builtins(list);
+        ok.retain(|d| d.id == DEFAULT_ALERT || !pulled.iter().any(|p| p.id == d.id));
+        let old_builtins = self.builtin_designs();
+        let old_pulled = self.pulled_items();
+
+        let active = self.db(repo::designs::active_alert).await.ok().flatten();
+        let existing_pinned = self.raw_pinned_builtin_alert().await;
+        let drop_pinned =
+            existing_pinned.as_ref().is_some_and(|p| p.id != DEFAULT_ALERT && pulled.iter().any(|x| x.id == p.id));
+        let next_pin = active.as_deref().filter(|id| id.starts_with(BUILTIN_PREFIX)).and_then(|active_id| {
+            if active_id != DEFAULT_ALERT && pulled.iter().any(|p| p.id == active_id) {
+                return None;
             }
-            match d.validate() {
-                Ok(()) => ok.push(d),
-                Err(e) => tracing::warn!(id = %d.id, error = %e, "skipped a broken built-in design"),
+            ok.iter()
+                .find(|d| d.id == active_id && d.kind() == DesignKind::Alert)
+                .or_else(|| old_builtins.iter().find(|d| d.id == active_id && d.kind() == DesignKind::Alert))
+                .cloned()
+        });
+        if let Some(pin) = next_pin {
+            if existing_pinned.as_ref() != Some(&pin) {
+                let _ = self.db(move |s| repo::settings::set(s, PINNED_BUILTIN_ALERT_KEY, &pin)).await;
+            }
+        } else if drop_pinned
+            || active.as_deref().is_some_and(|id| id != DEFAULT_ALERT && pulled.iter().any(|p| p.id == id))
+        {
+            let _ = self.db(|s| repo::settings::delete(s, PINNED_BUILTIN_ALERT_KEY)).await;
+        }
+
+        let builtins_changed = *old_builtins != ok;
+        let pulled_changed = *old_pulled != pulled;
+        if builtins_changed {
+            *self.inner.builtins.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(ok);
+        }
+        if pulled_changed {
+            *self.inner.pulled_items.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(pulled);
+        }
+        if builtins_changed || pulled_changed {
+            self.refresh_active_design().await;
+        }
+    }
+
+    pub(crate) fn pulled_items(&self) -> Arc<Vec<crate::store_catalog::PulledItem>> {
+        self.inner.pulled_items.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn pulled_reason(&self, id: &str) -> Option<String> {
+        if id == DEFAULT_ALERT {
+            return None;
+        }
+        self.pulled_items().iter().find(|p| p.id == id).map(|p| crate::store_catalog::pulled_reason_text(&p.reason))
+    }
+
+    async fn raw_pinned_builtin_alert(&self) -> Option<Design> {
+        let val: Option<serde_json::Value> =
+            self.db(|s| repo::settings::get(s, PINNED_BUILTIN_ALERT_KEY)).await.ok().flatten();
+        let val = val?;
+        let mut d: Design = match serde_json::from_value(val) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "ignoring unreadable pinned_builtin_alert");
+                return None;
+            }
+        };
+        if !d.built_in
+            || !d.id.starts_with(BUILTIN_PREFIX)
+            || d.kind() != DesignKind::Alert
+            || d.canonicalize().is_err()
+        {
+            return None;
+        }
+        Some(d)
+    }
+
+    async fn pinned_builtin_alert(&self) -> Option<Design> {
+        let d = self.raw_pinned_builtin_alert().await?;
+        if d.id != DEFAULT_ALERT && self.pulled_reason(&d.id).is_some() {
+            return None;
+        }
+        Some(d)
+    }
+
+    pub(crate) async fn pin_builtin_alert_setting(&self, design: Option<&Design>) {
+        match design {
+            Some(d) if d.built_in && d.id.starts_with(BUILTIN_PREFIX) && d.kind() == DesignKind::Alert => {
+                let d = d.clone();
+                let _ = self.db(move |s| repo::settings::set(s, PINNED_BUILTIN_ALERT_KEY, &d)).await;
+            }
+            _ => {
+                let _ = self.db(|s| repo::settings::delete(s, PINNED_BUILTIN_ALERT_KEY)).await;
             }
         }
-        *self.inner.builtins.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(ok);
-        self.refresh_active_design().await;
+    }
+
+    /// Returns the pulled reason if `id` is pulled directly or resolves to a pulled Store item
+    /// (`store_installs.item_id`) or pulled upstream source (`origin.source`).
+    pub(crate) async fn is_design_pulled(&self, id: &str) -> Option<String> {
+        if id == DEFAULT_ALERT {
+            return None;
+        }
+        if let Some(reason) = self.pulled_reason(id) {
+            return Some(reason);
+        }
+        if id.starts_with(BUILTIN_PREFIX) {
+            return None;
+        }
+        let pulled = self.pulled_items();
+        if pulled.is_empty() {
+            return None;
+        }
+        let did = id.to_string();
+        let matched = self
+            .db(move |s| match repo::store_catalog::design_and_item(s, &did) {
+                Ok((d, item)) => Ok(item.or(d.origin.source)),
+                Err(StoreError::NotFound(_)) => {
+                    let installs = repo::store_catalog::list_installs(s)?;
+                    Ok(installs.into_iter().find(|r| r.design_ids.iter().any(|d| d == &did)).map(|r| r.item_id))
+                }
+                Err(e) => Err(e),
+            })
+            .await
+            .ok()
+            .flatten()?;
+        if matched == DEFAULT_ALERT {
+            return None;
+        }
+        pulled.iter().find(|p| p.id == matched).map(|p| crate::store_catalog::pulled_reason_text(&p.reason))
+    }
+
+    pub(crate) async fn check_design_not_pulled(&self, id: &str) -> Result<(), EngineError> {
+        if let Some(reason) = self.is_design_pulled(id).await {
+            return Err(crate::store_catalog::pulled_error(&reason));
+        }
+        Ok(())
     }
 
     pub fn builtin_designs(&self) -> Arc<Vec<Design>> {
@@ -161,6 +313,12 @@ impl Engine {
             return Ok(d);
         }
         if id.starts_with(BUILTIN_PREFIX) {
+            if self.pulled_reason(id).is_none()
+                && let Some(pinned) = self.pinned_builtin_alert().await
+                && pinned.id == id
+            {
+                return Ok(pinned);
+            }
             return Err(EngineError::NotFound("design"));
         }
         let did = id.to_string();
@@ -256,6 +414,7 @@ impl Engine {
         let Some(link) = o.design.clone() else {
             return Err(EngineError::Invalid("design: this overlay wasn't made from a design.".into()));
         };
+        self.check_design_not_pulled(&link.id).await?;
         let design = self.design(&link.id).await?;
         let scene = match &design.content {
             DesignContent::Theme(t) => t.scenes.iter().find(|s| s.key == link.scene).cloned(),
@@ -267,11 +426,54 @@ impl Engine {
         self.place_scene(&design, &scene, &o.name, Some(&o.id)).await
     }
 
+    /// Deletes a Store-managed design row under `alert_design_lock`, resetting or clearing DB
+    /// `active_alert` when it still matches `did`. Returns `true` when a non-pulled active alert
+    /// was cleared to `None` so callers can record `cleared_active_alert`.
+    pub(crate) async fn delete_store_design(&self, did: &str, item_pulled: bool) -> Result<bool, EngineError> {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        let raw_active = self.db(repo::designs::active_alert).await?;
+        let mut reset_pulled = false;
+        let mut clear_active = false;
+        if raw_active.as_deref() == Some(did) {
+            if item_pulled || self.is_design_pulled(did).await.is_some() {
+                reset_pulled = true;
+            } else if self.active_alert_design().await?.as_deref() == Some(did) {
+                clear_active = true;
+            }
+        }
+        let id = did.to_string();
+        match self.db(move |s| repo::designs::delete(s, &id)).await {
+            Ok(()) | Err(EngineError::Store(StoreError::NotFound(_))) => {}
+            Err(e) => return Err(e),
+        }
+        if reset_pulled {
+            self.reset_pulled_active_alert_to_default_locked().await?;
+            return Ok(false);
+        }
+        if clear_active {
+            self.set_active_alert_design_locked(None).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn reset_pulled_active_alert_to_default_locked(&self) -> Result<(), EngineError> {
+        self.db(|s| repo::designs::set_active_alert(s, Some(DEFAULT_ALERT))).await?;
+        let pin = self.builtin(DEFAULT_ALERT);
+        self.pin_builtin_alert_setting(pin.as_ref()).await;
+        self.refresh_active_design().await;
+        Ok(())
+    }
+
     pub async fn delete_design(&self, id: &str) -> Result<(), EngineError> {
         if id.starts_with(BUILTIN_PREFIX) {
             return Err(built_in_refusal("deleted"));
         }
-        if self.active_alert_design().await?.as_deref() == Some(id) {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        let raw_active = self.db(repo::designs::active_alert).await?;
+        let is_raw_active = raw_active.as_deref() == Some(id);
+        let is_pulled = is_raw_active && self.is_design_pulled(id).await.is_some();
+        if is_raw_active && !is_pulled {
             return Err(EngineError::Refused {
                 status: 409,
                 code: "in_use",
@@ -281,13 +483,31 @@ impl Engine {
             });
         }
         let did = id.to_string();
-        self.db(move |s| repo::designs::delete(s, &did)).await
+        self.db(move |s| repo::designs::delete(s, &did)).await?;
+        if is_pulled {
+            self.reset_pulled_active_alert_to_default_locked().await?;
+        }
+        Ok(())
     }
 
     /// The streamer's own copy of any design, without branding. A theme's built-in alert
     /// design is copied along, so using the copy never brings the mark back.
     pub async fn duplicate_design(&self, id: &str, name: Option<&str>) -> Result<Design, EngineError> {
-        let source = self.design(id).await?;
+        self.check_design_not_pulled(id).await?;
+        let (source, owning_item_id) = if id.starts_with(BUILTIN_PREFIX) {
+            (self.design(id).await?, None)
+        } else {
+            let did = id.to_string();
+            self.db(move |s| repo::store_catalog::design_and_item(s, &did)).await.map_err(|e| match e {
+                EngineError::Store(StoreError::NotFound(what)) => EngineError::NotFound(what),
+                other => other,
+            })?
+        };
+        if let Some(ref item_id) = owning_item_id
+            && let Some(reason) = self.pulled_reason(item_id)
+        {
+            return Err(crate::store_catalog::pulled_error(&reason));
+        }
         let name = name.map(|n| short(n, ferrocast_core::design::MAX_NAME)).filter(|n| !n.is_empty());
         let mut copy = source.clone();
         copy.name = name.unwrap_or_else(|| short(&format!("{} copy", source.name), ferrocast_core::design::MAX_NAME));
@@ -300,7 +520,13 @@ impl Engine {
                 None => None,
             };
         }
-        let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: None };
+        let origin_source = if source.built_in {
+            Some(source.id.clone())
+        } else {
+            owning_item_id.or_else(|| source.origin.source.clone())
+        };
+        let origin =
+            Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: origin_source };
         let mine = copy.into_user(ferrocast_store::new_id(), origin, now().0);
         let saved = mine.clone();
         self.db(move |s| repo::designs::insert(s, &saved)).await.map_err(|e| match e {
@@ -309,21 +535,52 @@ impl Engine {
         })
     }
 
-    /// The alert design in use. A saved built-in that the catalogue no longer has (an older app's
-    /// choice) reads as Sparky peeks; the saved value itself is left as it is.
+    /// The alert design in use. A soft-removed built-in keeps playing via `pinned_builtin_alert`;
+    /// a pulled or older removed built-in (or a user/installed design whose item/source was pulled)
+    /// reads as Sparky peeks without rewriting the stored setting.
     pub async fn active_alert_design(&self) -> Result<Option<String>, EngineError> {
         let saved = self.db(repo::designs::active_alert).await?;
-        Ok(saved.map(|id| self.live_alert_id(&id)))
+        let Some(id) = saved else {
+            return Ok(None);
+        };
+        if id.starts_with(BUILTIN_PREFIX) {
+            if id != DEFAULT_ALERT && self.pulled_reason(&id).is_some() {
+                return Ok(Some(DEFAULT_ALERT.to_string()));
+            }
+            if self.builtin(&id).is_some() {
+                return Ok(Some(id));
+            }
+            if let Some(pinned) = self.pinned_builtin_alert().await
+                && pinned.id == id
+            {
+                return Ok(Some(id));
+            }
+            return Ok(Some(self.live_alert_id(&id)));
+        }
+        if self.is_design_pulled(&id).await.is_some() {
+            return Ok(Some(DEFAULT_ALERT.to_string()));
+        }
+        Ok(Some(id))
     }
 
-    fn live_alert_id(&self, id: &str) -> String {
+    pub(crate) fn live_alert_id(&self, id: &str) -> String {
+        if id.starts_with(BUILTIN_PREFIX) && id != DEFAULT_ALERT && self.pulled_reason(id).is_some() {
+            return DEFAULT_ALERT.to_string();
+        }
         let all = self.builtin_designs();
         ferrocast_core::design::live_alert_id(id, !all.is_empty(), |i| all.iter().any(|d| d.id == i))
     }
 
     /// Picks the alert design every alert plays with (`None`: the rules' own look).
     pub async fn set_active_alert_design(&self, id: Option<&str>) -> Result<Option<String>, EngineError> {
+        let _guard = self.inner.alert_design_lock.lock().await;
+        self.set_active_alert_design_locked(id).await
+    }
+
+    async fn set_active_alert_design_locked(&self, id: Option<&str>) -> Result<Option<String>, EngineError> {
+        let mut pinned: Option<Design> = None;
         if let Some(id) = id {
+            self.check_design_not_pulled(id).await?;
             let d = self.design(id).await?;
             if d.kind() != DesignKind::Alert {
                 return Err(EngineError::Invalid(format!(
@@ -332,10 +589,14 @@ impl Engine {
                     d.kind().key()
                 )));
             }
+            if id.starts_with(BUILTIN_PREFIX) {
+                pinned = Some(d);
+            }
         }
         let value = id.map(str::to_string);
         let v = value.clone();
         self.db(move |s| repo::designs::set_active_alert(s, v.as_deref())).await?;
+        self.pin_builtin_alert_setting(pinned.as_ref()).await;
         self.refresh_active_design().await;
         Ok(value)
     }
@@ -371,6 +632,7 @@ impl Engine {
     /// replaces the layout of the one picked, keeping its URL); a widget design adds that
     /// widget to the overlay picked.
     pub async fn use_design(&self, id: &str, req: UseRequest) -> Result<UseResult, EngineError> {
+        self.check_design_not_pulled(id).await?;
         let design = self.design(id).await?;
         let _one_at_a_time = self.config_lock().await;
         let mut changed = Vec::new();
@@ -400,7 +662,11 @@ impl Engine {
                     let name = short(&format!("{} ({})", scene.name, design.name), 60);
                     changed.push(self.place_scene(&design, scene, &name, req.overlay_id.as_deref()).await?);
                 }
-                let theme_alert = t.alert_design.as_deref().map(|a| self.live_alert_id(a));
+                let theme_alert = match t.alert_design.as_deref() {
+                    Some(a) if self.is_design_pulled(a).await.is_some() => Some(DEFAULT_ALERT.to_string()),
+                    Some(a) => Some(self.live_alert_id(a)),
+                    None => None,
+                };
                 if req.alert_style.unwrap_or(true)
                     && let Some(a) = theme_alert
                     && self.design(&a).await.is_ok_and(|d| d.kind() == DesignKind::Alert)

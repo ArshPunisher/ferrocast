@@ -28,10 +28,60 @@ CREATE INDEX IF NOT EXISTS pro_install_subs_sub ON pro_install_subs(sub_id);
 INSERT OR IGNORE INTO pro_install_subs(install_id, sub_id, linked_at) SELECT install_id, sub_id, linked_at FROM pro_installs;
 ";
 
+/// Migration 19: Paddle Billing for buyers outside India (docs/API.md §8). Strictly additive: an
+/// older relay ignores the new columns and tables, and every existing query names its columns.
+/// Existing rows are Razorpay's (`gateway` defaults to it) except test grants (`comp_…`).
+///
+/// Rolling back to a relay from before this migration is safe for Razorpay's rows once
+/// [`ROLLBACK_PADDLE_SQL`] has been run first. An old relay doesn't read the new columns, so:
+/// - USD rows in `pro_prices` would be read as INR list prices;
+/// - a sale for USD only (`currencies` without INR) still stores its percentage in
+///   `pro_sales.discounts`, and the old relay would apply that percentage to INR checkouts.
+///
+/// This is only for a rollback before any Paddle sale. After one, `pro_subs` and `pro_payments`
+/// hold `gateway = 'paddle'` rows, which an old relay would read as Razorpay's and look up at
+/// Razorpay by their `sub_…` and `txn_…` ids. Roll forward instead.
+///
+/// The two statements run in one transaction, so a failure in the second leaves the first undone.
+/// The SQL deletes the USD price rows and stops (never deletes, so history stays) every sale that
+/// doesn't cover INR. Sales that cover INR, alone or with USD, keep running in rupees; their
+/// dollar-only settings (`prices_by_currency`) are simply not read.
+// Run by hand on the server (and by the test that keeps it correct), never by the relay itself.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ROLLBACK_PADDLE_SQL: &str = r#"
+BEGIN IMMEDIATE;
+DELETE FROM pro_prices WHERE currency <> 'INR';
+UPDATE pro_sales SET stopped_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000, updated_by = 'rollback'
+ WHERE stopped_at IS NULL AND currencies NOT LIKE '%"INR"%';
+COMMIT;
+"#;
+
+pub(crate) const SCHEMA_PADDLE: &str = r#"
+ALTER TABLE pro_subs ADD COLUMN gateway TEXT NOT NULL DEFAULT 'razorpay';
+ALTER TABLE pro_subs ADD COLUMN customer_id TEXT;
+ALTER TABLE pro_subs ADD COLUMN currency TEXT NOT NULL DEFAULT 'INR';
+UPDATE pro_subs SET gateway = 'comp' WHERE id LIKE 'comp\_%' ESCAPE '\';
+ALTER TABLE pro_payments ADD COLUMN gateway TEXT NOT NULL DEFAULT 'razorpay';
+ALTER TABLE pro_payments ADD COLUMN currency TEXT NOT NULL DEFAULT 'INR';
+ALTER TABLE pro_payments ADD COLUMN tax INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pro_prices ADD COLUMN currency TEXT NOT NULL DEFAULT 'INR';
+CREATE INDEX IF NOT EXISTS pro_prices_period_cur ON pro_prices(period, currency, created_at);
+ALTER TABLE pro_sub_prices ADD COLUMN currency TEXT NOT NULL DEFAULT 'INR';
+ALTER TABLE pro_sales ADD COLUMN currencies TEXT NOT NULL DEFAULT '["INR"]';
+ALTER TABLE pro_sales ADD COLUMN prices_by_currency TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS pro_paddle_prices (period TEXT NOT NULL, currency TEXT NOT NULL, amount INTEGER NOT NULL, price_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (period, currency, amount)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS paddle_checkouts (txn_id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, plan TEXT NOT NULL, currency TEXT NOT NULL, amount INTEGER NOT NULL, list_amount INTEGER NOT NULL, price_id TEXT NOT NULL, email_hash TEXT NOT NULL, code TEXT, sale_id TEXT, status TEXT NOT NULL, sub_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS paddle_checkouts_owner ON paddle_checkouts(owner_kind, owner_id, created_at);
+"#;
+
 /// Installs that can share one subscription (a streaming PC, a laptop, a spare).
 pub const MAX_INSTALLS: i64 = 3;
 /// Handled webhook ids are kept this long (Razorpay retries for about a day).
 pub const EVENT_KEEP_MS: i64 = 30 * 86_400_000;
+
+pub const GATEWAY_RAZORPAY: &str = "razorpay";
+pub const GATEWAY_PADDLE: &str = "paddle";
+pub const GATEWAY_COMP: &str = "comp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubRow {
@@ -43,9 +93,20 @@ pub struct SubRow {
     pub cancel_at_end: bool,
     pub refunded_at: Option<i64>,
     pub synced_at: i64,
+    /// `razorpay`, `paddle` or `comp`. Never tell them apart by the id: Razorpay's and
+    /// Paddle's both start with `sub_`.
+    pub gateway: String,
+    /// Paddle's customer (`ctm_…`), for its billing portal.
+    pub customer_id: Option<String>,
+    /// What the subscription is billed in (`INR`, `USD`).
+    pub currency: String,
 }
 
 impl SubRow {
+    pub fn is_paddle(&self) -> bool {
+        self.gateway == GATEWAY_PADDLE
+    }
+
     pub fn access(&self) -> SubState {
         SubState {
             status: self.status.clone(),
@@ -86,7 +147,8 @@ pub enum Applied {
     Duplicate,
 }
 
-const COLS: &str = "id, plan, email_hash, status, current_end, cancel_at_end, refunded_at, synced_at";
+pub(crate) const COLS: &str =
+    "id, plan, email_hash, status, current_end, cancel_at_end, refunded_at, synced_at, gateway, customer_id, currency";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
     Ok(SubRow {
@@ -98,12 +160,15 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubRow> {
         cancel_at_end: r.get::<_, i64>(5)? != 0,
         refunded_at: r.get(6)?,
         synced_at: r.get(7)?,
+        gateway: r.get(8)?,
+        customer_id: r.get(9)?,
+        currency: r.get(10)?,
     })
 }
 
 /// Links `install` to `sub` (moving it off any other), keeping at most [`MAX_INSTALLS`]:
 /// the ones linked longest ago drop off first. The link is also kept in `pro_install_subs`.
-pub(super) fn link(tx: &rusqlite::Transaction<'_>, install: &str, sub: &str, now: i64) -> rusqlite::Result<()> {
+pub(crate) fn link(tx: &rusqlite::Transaction<'_>, install: &str, sub: &str, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO pro_install_subs(install_id, sub_id, linked_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(install_id, sub_id) DO UPDATE SET linked_at = excluded.linked_at",
@@ -122,7 +187,7 @@ pub(super) fn link(tx: &rusqlite::Transaction<'_>, install: &str, sub: &str, now
     Ok(())
 }
 
-fn write_sync(tx: &rusqlite::Transaction<'_>, id: &str, s: &Synced, now: i64) -> rusqlite::Result<()> {
+pub(crate) fn write_sync(tx: &rusqlite::Transaction<'_>, id: &str, s: &Synced, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE pro_subs SET status = ?2, current_end = COALESCE(?3, current_end),
            cancel_at_end = COALESCE(?4, cancel_at_end), synced_at = ?5 WHERE id = ?1",
@@ -218,6 +283,28 @@ impl Db {
 
     pub fn pro_installs(&self, sub: &str) -> rusqlite::Result<i64> {
         self.c().query_row("SELECT COUNT(*) FROM pro_installs WHERE sub_id = ?1", [sub], |r| r.get(0))
+    }
+
+    /// Razorpay checkouts let go unconfirmed, made since `since` (ms), for the daily re-check.
+    pub fn released_rzp_subs_since(&self, since: i64) -> rusqlite::Result<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT id FROM pro_subs WHERE status = 'released' AND gateway = 'razorpay' AND created_at >= ?1",
+        )?;
+        let rows = q.query_map([since], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Lets go of an unpaid Razorpay checkout nobody could ask about: `created` → `released`, and
+    /// only if it is still `created` (a payment recorded meanwhile stays). It no longer blocks
+    /// anything, but Razorpay never said it was cancelled, so the daily re-check keeps asking
+    /// about it ([`Db::released_rzp_subs_since`]). `true` if it changed.
+    pub fn release_unpaid_rzp_sub(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE pro_subs SET status = 'released', synced_at = ?2
+              WHERE id = ?1 AND status = 'created' AND gateway = 'razorpay'",
+            params![id, now_ms()],
+        )? > 0)
     }
 
     /// Copies Razorpay's view. With an event id, records it in the same transaction, so a
@@ -335,19 +422,24 @@ impl Db {
     pub fn open_pro_subs(&self) -> rusqlite::Result<Vec<String>> {
         let c = self.c();
         let mut st = c.prepare(
-            "SELECT id FROM pro_subs WHERE status IN ('created','authenticated','active','pending','halted','paused')
+            "SELECT id FROM pro_subs WHERE status IN ('created','authenticated','active','pending','past_due','halted','paused')
                AND refunded_at IS NULL AND id NOT LIKE 'comp\\_%' ESCAPE '\\'",
         )?;
         let rows = st.query_map([], |r| r.get(0))?;
         rows.collect()
     }
 
-    /// Recent payments, for the daily refund re-check (a refund whose webhooks were all
-    /// lost still ends Pro).
+    /// Recent Razorpay payments, for the daily refund re-check (a refund whose webhooks were
+    /// all lost still ends Pro).
     pub fn recent_pro_payments(&self, since: i64) -> rusqlite::Result<Vec<String>> {
+        self.recent_pro_payments_of(since, GATEWAY_RAZORPAY)
+    }
+
+    /// The same for one gateway's payments (Paddle: transaction ids).
+    pub fn recent_pro_payments_of(&self, since: i64, gateway: &str) -> rusqlite::Result<Vec<String>> {
         let c = self.c();
-        let mut st = c.prepare("SELECT payment_id FROM pro_payments WHERE at >= ?1")?;
-        let rows = st.query_map([since], |r| r.get(0))?;
+        let mut st = c.prepare("SELECT payment_id FROM pro_payments WHERE at >= ?1 AND gateway = ?2")?;
+        let rows = st.query_map(params![since, gateway], |r| r.get(0))?;
         rows.collect()
     }
 
@@ -370,6 +462,18 @@ impl Db {
         let c = self.c();
         c.execute("DELETE FROM billing_events WHERE at < ?1", [now - EVENT_KEEP_MS])?;
         c.execute("DELETE FROM pro_manage WHERE expires_at < ?1", [now])?;
+        // Paddle checkouts nobody paid for (never linked to a subscription).
+        c.execute(
+            "DELETE FROM paddle_checkouts WHERE status NOT IN ('completed', 'released') AND sub_id IS NULL
+               AND created_at < ?1",
+            [now - 7 * 86_400_000],
+        )?;
+        // Ones let go without Paddle confirming them canceled are kept as long as the daily
+        // re-check looks for a late payment on them.
+        c.execute(
+            "DELETE FROM paddle_checkouts WHERE status = 'released' AND sub_id IS NULL AND created_at < ?1",
+            [now - super::paddle_flow::PAYMENT_RECHECK_MS],
+        )?;
         // Link history for installs or subscriptions that are gone.
         c.execute(
             "DELETE FROM pro_install_subs WHERE install_id NOT IN (SELECT id FROM installs)

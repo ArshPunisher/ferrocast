@@ -190,7 +190,8 @@ async fn detail(
                     Ok((r.get(0)?, r.get(1)?))
                 })?;
             let row = json!({
-                "id": s.id, "plan": s.plan, "status": s.status, "pro": access::is_pro(&st_, now),
+                "id": s.id, "gateway": s.gateway, "currency": s.currency,
+                "plan": s.plan, "status": s.status, "pro": access::is_pro(&st_, now),
                 "current_end": iso_opt(s.current_end), "access_until": iso_opt(access::access_until(&st_)),
                 "cancel_at_period_end": s.cancel_at_end, "refunded_at": iso_opt(s.refunded_at),
                 "linked_by": link.0, "linked_at": iso(link.1),
@@ -215,18 +216,36 @@ async fn detail(
                 Ok(json!({ "code": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "used_at": iso(r.get(2)?) }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // A buyer who paid on two gateways (two tabs, say) has two paid subscriptions giving Pro
+        // at once. Pro keeps working; the owner sees it here to refund the second one.
+        let paying: Vec<&str> = subs
+            .iter()
+            .filter(|s| !comp::is_comp(&s.id) && access::is_pro(&s.access(), now))
+            .map(|s| s.id.as_str())
+            .collect();
         Ok(json!({ "identities": identities, "sessions": sessions, "installs": installs,
-                   "subscriptions": subscriptions, "grants": grants, "codes_used": codes }))
+                   "subscriptions": subscriptions, "grants": grants, "codes_used": codes,
+                   "duplicate_active": paying.len() > 1,
+                   "duplicate_active_subscriptions": if paying.len() > 1 { json!(paying) } else { json!([]) } }))
     };
     let more = read().map_err(db)?;
-    for k in ["identities", "sessions", "installs", "subscriptions", "grants", "codes_used"] {
+    for k in [
+        "identities",
+        "sessions",
+        "installs",
+        "subscriptions",
+        "grants",
+        "codes_used",
+        "duplicate_active",
+        "duplicate_active_subscriptions",
+    ] {
         v[k] = more[k].clone();
     }
     ok(v)
 }
 
 /// Why an account grant didn't happen.
-enum GrantRefused {
+pub(crate) enum GrantRefused {
     Paying(String),
     Db(rusqlite::Error),
 }
@@ -240,7 +259,7 @@ impl From<rusqlite::Error> for GrantRefused {
 impl Db {
     /// Gives (or extends) free Pro to an account for some days (capped at 90 from now) or
     /// forever, like an install's grant: one `comp_` subscription that belongs to the account.
-    fn account_grant(
+    pub(crate) fn account_grant(
         &self,
         account: &str,
         length: comp::Length,
@@ -288,8 +307,8 @@ impl Db {
                 let id = format!("{}{}", comp::PREFIX, crate::random(12));
                 let until = length.until(None, now);
                 tx.execute(
-                    "INSERT INTO pro_subs(id, plan, email_hash, status, current_end, cancel_at_end, created_at, synced_at)
-                     VALUES (?1, ?2, '', 'active', ?3, 1, ?4, ?4)",
+                    "INSERT INTO pro_subs(id, plan, email_hash, status, current_end, cancel_at_end, created_at, synced_at, gateway)
+                     VALUES (?1, ?2, '', 'active', ?3, 1, ?4, ?4, 'comp')",
                     params![id, comp::PLAN, until, now],
                 )?;
                 tx.execute(
@@ -305,6 +324,8 @@ impl Db {
             params![id, by.source, by.actor, by.note, length.days(), until, now],
         )?;
         tx.commit()?;
+        drop(c);
+        self.pro_changed();
         Ok((id, until, extended))
     }
 
@@ -371,7 +392,7 @@ async fn revoke(
     let live = st.db.account_live_grants(&a.id, now).map_err(db)?;
     if live.is_empty() {
         return Err(e(StatusCode::CONFLICT, "already_ended", "That account has no free Pro running.")
-            .hint("Paid subscriptions are cancelled or refunded in Razorpay, not here."));
+            .hint("Paid subscriptions are cancelled or refunded in Razorpay or Paddle, not here."));
     }
     let by = GrantBy { source: "admin", code: None, actor: Some(actor.clone()), note: None };
     for g in &live {

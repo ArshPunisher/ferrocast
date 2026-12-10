@@ -173,10 +173,19 @@ pub struct OverlayEdit {
 
 pub async fn update_overlay(
     State(app): State<AppState>,
+    api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Path(id): Path<String>,
     Body(b): Body<OverlayEdit>,
 ) -> ApiResult<Json<Value>> {
     let current = app.engine.overlay(&id).await?;
+    if (api_key.is_some() || remote.is_some()) && crate::remote::widgets_custom_changed(&current.widgets, &b.widgets) {
+        return Err(crate::remote::widget_custom_error(
+            remote.is_some(),
+            "Everything else about an overlay works from here.",
+            "Everything else about an overlay works with an API key.",
+        ));
+    }
     let edited = Overlay { name: b.name, width: b.width, height: b.height, widgets: b.widgets, ..current };
     Ok(Json(json!(app.engine.update_overlay(edited).await?)))
 }
@@ -260,12 +269,14 @@ pub async fn rules(State(app): State<AppState>) -> Json<Value> {
 fn refuse_custom_code(
     app: &AppState,
     api_key: &Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: &Option<axum::Extension<crate::remote::RemotePrincipal>>,
     stored_id: Option<&str>,
     rule: &AlertRule,
 ) -> ApiResult<()> {
-    if api_key.is_some() && crate::remote::rule_custom_changed(&app.engine, stored_id, &json!(rule)) {
-        return Err(ApiError::forbidden("Custom alert code can only be added or changed on the PC itself.")
-            .hint("Everything else about an alert works with an API key."));
+    if (api_key.is_some() || remote.is_some())
+        && crate::remote::rule_custom_changed(&app.engine, stored_id, &json!(rule))
+    {
+        return Err(crate::remote::alert_custom_error(remote.is_some()));
     }
     Ok(())
 }
@@ -273,9 +284,10 @@ fn refuse_custom_code(
 pub async fn create_rule(
     State(app): State<AppState>,
     api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Body(mut r): Body<AlertRule>,
 ) -> ApiResult<impl IntoResponse> {
-    refuse_custom_code(&app, &api_key, None, &r)?;
+    refuse_custom_code(&app, &api_key, &remote, None, &r)?;
     if r.id.trim().is_empty() {
         r.id = ferrocast_store::new_id();
     }
@@ -288,13 +300,14 @@ pub async fn create_rule(
 pub async fn update_rule(
     State(app): State<AppState>,
     api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Path(id): Path<String>,
     Body(mut r): Body<AlertRule>,
 ) -> ApiResult<Json<Value>> {
     if !app.engine.rules().iter().any(|x| x.id == id) {
         return Err(ApiError::not_found("alert rule"));
     }
-    refuse_custom_code(&app, &api_key, Some(&id), &r)?;
+    refuse_custom_code(&app, &api_key, &remote, Some(&id), &r)?;
     r.id = id;
     Ok(Json(json!(app.engine.save_rule(r).await?)))
 }
@@ -314,12 +327,13 @@ pub struct ClonePlatformRuleBody {
 pub async fn clone_rule_platform(
     State(app): State<AppState>,
     api_key: Option<axum::Extension<super::api_keys::ApiKeyPrincipal>>,
+    remote: Option<axum::Extension<crate::remote::RemotePrincipal>>,
     Path(id): Path<String>,
     Body(b): Body<ClonePlatformRuleBody>,
 ) -> ApiResult<impl IntoResponse> {
     let p = alert_platform(&b.platform)?;
     if let Some(ref r) = b.rule {
-        refuse_custom_code(&app, &api_key, Some(&id), r)?;
+        refuse_custom_code(&app, &api_key, &remote, Some(&id), r)?;
     }
     let res = app.engine.clone_rule_for_platform(&id, p, b.rule).await?;
     Ok((StatusCode::CREATED, Json(json!(res))))

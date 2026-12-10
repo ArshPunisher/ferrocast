@@ -227,7 +227,8 @@ pub(crate) fn collect(st: &AppState, now: i64) -> rusqlite::Result<Value> {
             "uptime_seconds": (now - st.admin.started_at).max(0) / 1000,
             "now": now,
         },
-        "billing": { "mode": st.billing_cfg.mode(), "sales_open": st.billing_cfg.sales_open },
+        "billing": { "mode": st.billing_cfg.mode(), "sales_open": st.billing_cfg.sales_open,
+                     "paddle_env": st.paddle_cfg.mode(), "paddle_ready": crate::billing::paddle_flow::available(st) },
         "features": crate::billing::features(st),
         "installs": c.installs,
         "pro": c.pro,
@@ -321,6 +322,12 @@ pub fn mrr_paise(monthly: i64, yearly: i64) -> i64 {
     monthly * Plan::Monthly.amount_paise() + (year + 6) / 12
 }
 
+/// The same in US cents (Paddle's subscribers).
+pub fn mrr_cents(monthly: i64, yearly: i64) -> i64 {
+    let year = yearly * Plan::Yearly.amount_usd_cents();
+    monthly * Plan::Monthly.amount_usd_cents() + (year + 6) / 12
+}
+
 /// The first moment (ms) of the UTC month `now` is in.
 fn month_start(now: i64) -> i64 {
     let (y, m, _) = crate::quota::civil(now.div_euclid(DAY_MS));
@@ -356,7 +363,7 @@ impl Db {
         let mut q = tx.prepare(
             "SELECT s.id, s.plan, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.synced_at,
                     (SELECT MIN(p.at) FROM pro_payments p WHERE p.sub_id = s.id),
-                    (SELECT COUNT(*) FROM pro_installs i WHERE i.sub_id = s.id)
+                    (SELECT COUNT(*) FROM pro_installs i WHERE i.sub_id = s.id), s.gateway, s.currency
                FROM pro_subs s",
         )?;
         let subs = q
@@ -371,6 +378,9 @@ impl Db {
                         cancel_at_end: r.get::<_, i64>(4)? != 0,
                         refunded_at: r.get(5)?,
                         synced_at: r.get(6)?,
+                        gateway: r.get(9)?,
+                        customer_id: None,
+                        currency: r.get(10)?,
                     },
                     first_paid: r.get(7)?,
                     installs: r.get(8)?,
@@ -380,6 +390,11 @@ impl Db {
         drop(q);
 
         let (mut active, mut monthly, mut yearly, mut other, mut cancelling) = (0i64, 0i64, 0i64, 0i64, 0i64);
+        // Paying subscribers by the currency they pay in: [monthly, yearly]. Rupees and dollars
+        // are never added together, so each gets its own MRR.
+        let mut by_currency: std::collections::BTreeMap<String, [i64; 2]> = Default::default();
+        // And by gateway: [active, monthly, yearly].
+        let mut by_gateway: std::collections::BTreeMap<String, [i64; 3]> = Default::default();
         let (mut new_this_month, mut ended_this_month, mut pro_installs) = (0i64, 0i64, 0i64);
         let (mut comp_active, mut comp_installs) = (0i64, 0i64);
         // Subscriptions with Pro right now (test grants too): feature use is counted for these.
@@ -398,9 +413,19 @@ impl Db {
                 pro_now.insert(s.row.id.clone());
                 active += 1;
                 pro_installs += s.installs;
+                let g = by_gateway.entry(s.row.gateway.clone()).or_default();
+                g[0] += 1;
                 match Plan::parse(&s.row.plan) {
-                    Some(Plan::Monthly) => monthly += 1,
-                    Some(Plan::Yearly) => yearly += 1,
+                    Some(Plan::Monthly) => {
+                        monthly += 1;
+                        g[1] += 1;
+                        by_currency.entry(s.row.currency.clone()).or_default()[0] += 1;
+                    }
+                    Some(Plan::Yearly) => {
+                        yearly += 1;
+                        g[2] += 1;
+                        by_currency.entry(s.row.currency.clone()).or_default()[1] += 1;
+                    }
                     None => other += 1,
                 }
                 if s.row.cancel_at_end {
@@ -416,6 +441,14 @@ impl Db {
                 ended_this_month += 1;
             }
         }
+        let inr = by_currency.get("INR").copied().unwrap_or_default();
+        let usd = by_currency.get("USD").copied().unwrap_or_default();
+        let by_gateway_json = ["razorpay", "paddle"].map(|g| {
+            let c = by_gateway.get(g).copied().unwrap_or_default();
+            (g, json!({ "active": c[0], "monthly": c[1], "yearly": c[2] }))
+        });
+        let by_gateway_json: serde_json::Map<String, Value> =
+            by_gateway_json.into_iter().map(|(g, v)| (g.to_string(), v)).collect();
         let pro = json!({
             "active": active,
             "monthly": monthly,
@@ -423,8 +456,12 @@ impl Db {
             "other": other,
             "cancelling": cancelling,
             "currency": "INR",
-            "mrr_paise": mrr_paise(monthly, yearly),
+            // INR only (Razorpay's subscribers), as before Paddle; `mrr_by_currency` has both.
+            "mrr_paise": mrr_paise(inr[0], inr[1]),
+            "mrr_by_currency": { "INR": mrr_paise(inr[0], inr[1]), "USD": mrr_cents(usd[0], usd[1]) },
+            "by_gateway": by_gateway_json,
             "prices": { "monthly": Plan::Monthly.amount_paise(), "yearly": Plan::Yearly.amount_paise() },
+            "prices_usd": { "monthly": Plan::Monthly.amount_usd_cents(), "yearly": Plan::Yearly.amount_usd_cents() },
             "new_this_month": new_this_month,
             "ended_this_month": ended_this_month,
             "installs": pro_installs,

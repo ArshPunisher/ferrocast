@@ -105,6 +105,8 @@ pub struct AppState {
     /// Ferrocast Pro billing (Razorpay); off until its keys are set.
     pub billing_cfg: Arc<billing::BillingConfig>,
     pub(crate) billing: Arc<billing::Runtime>,
+    /// Paddle Billing for buyers outside India; off until `PADDLE_ENV` and its keys are set.
+    pub paddle_cfg: Arc<billing::paddle::PaddleConfig>,
     /// Encrypts the secrets Pro keeps; `None` without `RELAY_VAULT_KEY`.
     vault: Option<Arc<vault::Vault>>,
     /// Pro's files; `None` until the store is set up.
@@ -153,6 +155,7 @@ impl AppState {
             keys: Arc::default(),
             billing_cfg: Arc::default(),
             billing: Arc::default(),
+            paddle_cfg: Arc::default(),
             vault: None,
             blobs: None,
             tts: Arc::default(),
@@ -183,6 +186,14 @@ impl AppState {
     /// Billing settings (`billing::BillingConfig::from_env()` in production).
     pub fn with_billing(mut self, cfg: billing::BillingConfig) -> AppState {
         self.billing_cfg = Arc::new(cfg);
+        self.billing = Arc::default();
+        self
+    }
+
+    /// Paddle settings (`billing::paddle::PaddleConfig::from_env()` in production). Call it
+    /// after [`AppState::with_billing`], which starts billing's in-memory parts afresh.
+    pub fn with_paddle(mut self, cfg: billing::paddle::PaddleConfig) -> AppState {
+        self.paddle_cfg = Arc::new(cfg);
         self.billing = Arc::default();
         self
     }

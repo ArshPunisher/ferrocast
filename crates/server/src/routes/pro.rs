@@ -17,7 +17,7 @@ pub async fn status(State(app): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(app.engine.pro_status(false).await).unwrap_or(Value::Null))
 }
 
-/// `POST /pro/refresh`: ask the relay (and Razorpay) now, e.g. after paying.
+/// `POST /pro/refresh`: ask the relay (and the payment gateway) now, e.g. after paying.
 pub async fn refresh(State(app): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(app.engine.pro_status(true).await).unwrap_or(Value::Null))
 }
@@ -31,9 +31,12 @@ pub struct Checkout {
     /// A discount code (optional).
     #[serde(default)]
     code: Option<String>,
+    /// `razorpay` or `paddle` (optional; the relay picks Razorpay when it is left out).
+    #[serde(default)]
+    gateway: Option<String>,
 }
 
-/// `POST /pro/checkout {plan, email}` → 201 `{checkout_url, …}` to open in the browser.
+/// `POST /pro/checkout {plan, email, code?, gateway?}` → 201 `{checkout_url, …}` to open in the browser.
 pub async fn checkout(State(app): State<AppState>, Body(b): Body<Checkout>) -> ApiResult<(StatusCode, Json<Value>)> {
     if !matches!(b.plan.as_str(), "monthly" | "yearly") {
         return Err(ApiError::new(
@@ -52,17 +55,25 @@ pub async fn checkout(State(app): State<AppState>, Body(b): Body<Checkout>) -> A
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_email",
-            "Add the email for Razorpay's receipts.",
+            "Add the email for your receipts.",
+        ));
+    }
+    if b.gateway.as_deref().is_some_and(|g| !matches!(g, "razorpay" | "paddle")) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_gateway",
+            "Pick Razorpay (India, in rupees) or Paddle (everywhere else, in US dollars).",
         ));
     }
     if b.code.as_ref().is_some_and(|c| c.len() > 64) {
         return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_code", "That code is too long."));
     }
-    let v = app.engine.pro_checkout(&b.plan, &b.email, b.code.as_deref()).await?;
+    let v = app.engine.pro_checkout(&b.plan, &b.email, b.code.as_deref(), b.gateway.as_deref()).await?;
     Ok((StatusCode::CREATED, Json(v)))
 }
 
-/// `POST /pro/manage` → 201 `{url, expires_at}`: the relay's manage page, valid 30 minutes.
+/// `POST /pro/manage` → 201 `{url, gateway, urls, expires_at}`: the relay's manage page for
+/// Razorpay (valid 30 minutes), or Paddle's customer portal.
 pub async fn manage(State(app): State<AppState>) -> ApiResult<(StatusCode, Json<Value>)> {
     Ok((StatusCode::CREATED, Json(app.engine.pro_manage_link().await?)))
 }
@@ -169,11 +180,13 @@ pub async fn account_revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// End to end: dashboard API → engine → a real relay → fake Razorpay.
+/// End to end: dashboard API → engine → a real relay → fake Razorpay and fake Paddle.
 #[cfg(test)]
 mod tests {
     use ferrocast_engine::{Engine, PlatformApps};
     use ferrocast_relay::billing::BillingConfig;
+    use ferrocast_relay::billing::paddle::PaddleConfig;
+    use ferrocast_testkit::paddle::{self, FakePaddle};
     use ferrocast_testkit::razorpay::{FakeRazorpay, KEY_ID, KEY_SECRET};
     use reqwest::StatusCode;
     use serde_json::{Value, json};
@@ -188,20 +201,27 @@ mod tests {
         token: String,
         http: reqwest::Client,
         rzp: FakeRazorpay,
+        pdl: FakePaddle,
         engine: Engine,
         relay_db: std::sync::Arc<ferrocast_relay::Db>,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
 
     async fn world(sales_open: bool, relay_up: bool) -> World {
+        world_with(sales_open, relay_up, false).await
+    }
+
+    /// The same relay with Paddle set up too (US dollars, outside India).
+    async fn world_with(sales_open: bool, relay_up: bool, with_paddle: bool) -> World {
         let rzp = FakeRazorpay::start().await;
+        let pdl = FakePaddle::start().await;
         let billing = BillingConfig {
             key_id: Some(KEY_ID.into()),
             key_secret: Some(KEY_SECRET.into()),
             webhook_secret: Some(WEBHOOK_SECRET.into()),
             email_key: Some("email-key-for-e2e-tests-0123456789abcdef".into()),
-            plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-            plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+            plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+            plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
             api_url: rzp.base.clone(),
             sales_open,
         };
@@ -216,8 +236,22 @@ mod tests {
             kick_id_url: relay.clone(),
             kick_api_url: relay.clone(),
         };
-        let state = ferrocast_relay::AppState::new(cfg, ferrocast_relay::Db::open(&rdir.path().join("r.db")).unwrap())
-            .with_billing(billing);
+        let mut state =
+            ferrocast_relay::AppState::new(cfg, ferrocast_relay::Db::open(&rdir.path().join("r.db")).unwrap())
+                .with_billing(billing);
+        if with_paddle {
+            state = state.with_paddle(PaddleConfig {
+                env: Some("sandbox".into()),
+                api_key: Some(paddle::API_KEY.into()),
+                webhook_secret: Some(paddle::WEBHOOK_SECRET.into()),
+                client_token: Some(paddle::CLIENT_TOKEN.into()),
+                product_id: Some(paddle::PRODUCT_ID.into()),
+                price_monthly: Some(pdl.add_price("month", "USD", 1_300)),
+                price_yearly: Some(pdl.add_price("year", "USD", 12_900)),
+                checkout_url: Some("https://ferrocast.example/checkout/".into()),
+                api_url: Some(pdl.base.clone()),
+            });
+        }
         let relay_db = state.db.clone();
         let rapp = ferrocast_relay::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         if relay_up {
@@ -238,6 +272,7 @@ mod tests {
             token: server.sessions.desktop_token().to_string(),
             http: reqwest::Client::new(),
             rzp,
+            pdl,
             engine,
             relay_db,
             _dirs: (dir, rdir),
@@ -303,11 +338,11 @@ mod tests {
         add_code(&w, "SAVE30", "discount");
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "save30" }))).await;
         assert_eq!(s, 200, "{v}");
-        assert_eq!((v["kind"].as_str(), v["prices"]["monthly"]["amount"].as_i64()), (Some("discount"), Some(13_900)));
+        assert_eq!((v["kind"].as_str(), v["prices"]["monthly"]["amount"].as_i64()), (Some("discount"), Some(27_900)));
         let body = json!({ "plan": "monthly", "email": "a@b.co", "code": "SAVE30" });
         let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
         assert_eq!(s, 201, "{v}");
-        assert_eq!((v["amount"].as_i64(), v["code_applied"].as_bool()), (Some(13_900), Some(true)));
+        assert_eq!((v["amount"].as_i64(), v["code_applied"].as_bool()), (Some(27_900), Some(true)));
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "NOPE1" }))).await;
         assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (404, Some("code_not_found")), "{v}");
         let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "FRIENDS" }))).await;
@@ -315,7 +350,41 @@ mod tests {
         assert_eq!((v["kind"].as_str(), v["status"]["active"].as_bool()), (Some("grant"), Some(true)));
         let (_, v) = w.call(reqwest::Method::GET, "/pro", None).await;
         assert_eq!(v["active"], true, "the redeemed Pro is remembered");
-        assert_eq!(v["prices"]["monthly"], 19_900);
+        assert_eq!(v["prices"]["monthly"], 39_900);
+    }
+
+    #[tokio::test]
+    async fn discount_redeem_passes_through_by_currency_currency_and_valid_until() {
+        use ferrocast_relay::billing::codes::CodeRow;
+        let w = world_with(true, true, true).await;
+        let valid_until = 1_900_000_000_000_i64;
+        w.relay_db
+            .add_code(&CodeRow {
+                code: "USD30".into(),
+                kind: "discount".into(),
+                days: None,
+                percent_off: Some(30),
+                applies_period: Some("monthly".into()),
+                max_uses: None,
+                valid_until: Some(valid_until),
+                active: true,
+                note: None,
+                created_by: "owner@example.com".into(),
+                created_at: 1,
+                used: 0,
+            })
+            .unwrap();
+
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/redeem", Some(json!({ "code": "USD30" }))).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["kind"], "discount");
+        assert_eq!(v["currency"], "INR");
+        assert_eq!(v["valid_until"], valid_until);
+        assert_eq!(v["by_currency"]["INR"]["prices"]["monthly"]["amount"], 27_900);
+        assert_eq!(v["by_currency"]["USD"]["currency"], "USD");
+        assert_eq!(v["by_currency"]["USD"]["prices"]["monthly"]["amount"], 900);
+        assert_eq!(v["by_currency"]["USD"]["prices"]["monthly"]["code_applies"], true);
+        assert_eq!(v["by_currency"]["USD"]["prices"]["yearly"]["code_applies"], false);
     }
 
     #[tokio::test]
@@ -389,6 +458,84 @@ mod tests {
         assert_eq!((v["active"].as_bool(), v["cancel_at_period_end"].as_bool()), (Some(true), Some(true)));
         let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
         assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (409, Some("already_cancelled")));
+    }
+
+    #[tokio::test]
+    async fn buying_pro_in_dollars_through_paddle_end_to_end() {
+        let w = world_with(true, true, true).await;
+        // The relay says which gateway to offer, and both are there.
+        let (_, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(v["recommended_gateway"], "paddle", "no country header: outside India");
+        assert_eq!(v["gateways"]["paddle"]["available"], true);
+        assert_eq!(v["gateways"]["paddle"]["prices"]["monthly"], 1_300);
+        assert_eq!(v["gateways"]["paddle"]["currency"], "USD");
+        assert_eq!(v["gateways"]["razorpay"]["currency"], "INR");
+        assert_eq!(v["prices"]["currency"], "INR", "the top-level prices stay INR for older apps");
+        // Paying in dollars: the link is Ferrocast's own checkout page.
+        let body = json!({ "plan": "monthly", "email": "buyer@example.com", "gateway": "paddle" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(s, 201, "{v}");
+        let url = v["checkout_url"].as_str().unwrap();
+        assert!(url.starts_with("https://ferrocast.example/checkout/?_ptxn=txn_"), "{url}");
+        assert_eq!(
+            (v["gateway"].as_str(), v["currency"].as_str(), v["amount"].as_i64()),
+            (Some("paddle"), Some("USD"), Some(1_300))
+        );
+        let txn = url.split("_ptxn=").nth(1).unwrap().to_string();
+        // Paid at Paddle; Refresh finds it without waiting for the webhook.
+        let sub = w.pdl.pay(&txn, 30);
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(
+            (v["active"].as_bool(), v["status"].as_str(), v["gateway"].as_str()),
+            (Some(true), Some("active"), Some("paddle")),
+            "{v}"
+        );
+        assert_eq!((v["currency"].as_str(), v["subscription_id"].as_str()), (Some("USD"), Some(sub.as_str())));
+        assert!(w.engine.is_pro().await);
+        // Billing: Paddle's customer portal, not the relay's page.
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/manage", None).await;
+        assert_eq!(s, 201, "{v}");
+        assert_eq!(v["gateway"], "paddle");
+        assert!(v["url"].as_str().unwrap().starts_with("https://"), "{v}");
+        assert!(v["urls"].is_object());
+        // Paddle down: cancelling says so (502 paddle_unavailable), nothing changes.
+        w.pdl.fail_under("/subscriptions", Some(500));
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (502, Some("paddle_unavailable")), "{v}");
+        w.pdl.fail_under("/subscriptions", None);
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!((v["active"].as_bool(), v["cancel_at_period_end"].as_bool()), (Some(true), Some(true)));
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/cancel", None).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (409, Some("already_cancelled")), "{v}");
+    }
+
+    #[tokio::test]
+    async fn paddle_checkout_without_paddle_set_up_says_so() {
+        let w = world(true, true).await;
+        let body = json!({ "plan": "monthly", "email": "buyer@example.com", "gateway": "paddle" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(v["error"]["code"], "paddle_unavailable", "{v}");
+        assert!(s == 503 || s == 502 || s == 409, "{s}: {v}");
+        let (_, v) = w.call(reqwest::Method::POST, "/pro/refresh", None).await;
+        assert_eq!(v["gateways"]["paddle"]["available"], false);
+        assert_eq!(v["recommended_gateway"], "razorpay", "Paddle off: everyone is offered Razorpay");
+    }
+
+    #[tokio::test]
+    async fn checkout_takes_an_optional_gateway_and_older_apps_without_one_still_work() {
+        let w = world(true, true).await;
+        let body = json!({ "plan": "monthly", "email": "a@b.co", "gateway": "stripe" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!((s.as_u16(), v["error"]["code"].as_str()), (422, Some("invalid_gateway")), "{v}");
+        assert!(v["error"]["hint"].is_string() || v["error"]["message"].is_string());
+        // Named Razorpay: the same as leaving it out.
+        let body = json!({ "plan": "yearly", "email": "a@b.co", "gateway": "razorpay" });
+        let (s, v) = w.call(reqwest::Method::POST, "/pro/checkout", Some(body)).await;
+        assert_eq!(s, 201, "{v}");
+        assert!(v["checkout_url"].as_str().unwrap().starts_with("https://rzp.io/"));
+        assert_eq!(v["currency"], "INR", "the INR answer old dashboards expect");
     }
 
     #[tokio::test]

@@ -42,14 +42,17 @@ struct Catalog {
     designs: Vec<Value>,
 }
 
-/// Reads the overlay build's catalogue (`designs/catalog.json`); a missing or bad one means
-/// no built-ins, never a failed start.
-pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
-    let Ok(bytes) = std::fs::read(path) else {
-        tracing::warn!(path = %path.display(), "no built-in design catalogue for cloud mode");
-        return Vec::new();
-    };
-    let catalog: Catalog = match serde_json::from_slice(&bytes) {
+/// Reads `designs/default-alert.json`: accepts either a single `Design` object or a
+/// `{ format: "ferrocast-designs", version: 1, designs: [...] }` envelope.
+pub(crate) fn parse_default_alert(bytes: &[u8]) -> Vec<Design> {
+    if let Ok(d) = serde_json::from_slice::<Design>(bytes) {
+        return checked_builtins(vec![d]);
+    }
+    parse_catalog_bytes(bytes)
+}
+
+fn parse_catalog_bytes(bytes: &[u8]) -> Vec<Design> {
+    let catalog: Catalog = match serde_json::from_slice(bytes) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "the built-in design catalogue can't be read");
@@ -63,13 +66,35 @@ pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
     checked_builtins(catalog.designs.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
+/// Reads the overlay build's fallback built-ins (`designs/default-alert.json`, falling back to
+/// `designs/catalog.json` during transition).
+pub(crate) fn load_overlays_builtins(overlays_dir: &Path) -> Vec<Design> {
+    if let Ok(bytes) = std::fs::read(overlays_dir.join("designs/default-alert.json")) {
+        let parsed = parse_default_alert(&bytes);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    load_catalog(&overlays_dir.join("designs/catalog.json"))
+}
+
+/// Reads the overlay build's catalogue (`designs/catalog.json`); a missing or bad one means
+/// no built-ins, never a failed start.
+pub(crate) fn load_catalog(path: &Path) -> Vec<Design> {
+    let Ok(bytes) = std::fs::read(path) else {
+        tracing::warn!(path = %path.display(), "no built-in design catalogue for cloud mode");
+        return Vec::new();
+    };
+    parse_catalog_bytes(&bytes)
+}
+
 /// Built-ins as the engine keeps them: marked built-in, the right prefix, each once, valid.
 pub(crate) fn checked_builtins(list: Vec<Design>) -> Vec<Design> {
     let mut ok = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for mut d in list {
         d.built_in = true;
-        if !d.id.starts_with(BUILTIN_PREFIX) || !seen.insert(d.id.clone()) || d.validate().is_err() {
+        if !d.id.starts_with(BUILTIN_PREFIX) || !seen.insert(d.id.clone()) || d.canonicalize().is_err() {
             continue;
         }
         ok.push(d);
@@ -143,7 +168,7 @@ pub(crate) fn seed(st: &AppState, account: &str) -> Result<(), ApiError> {
 pub(crate) fn overlay_view(st: &AppState, account: &str, o: &Overlay) -> Result<Value, ApiError> {
     Ok(json!({
         "id": o.id, "name": o.name, "url": super::overlay_url(st, account, &o.id)?, "width": o.width,
-        "height": o.height, "widgets": o.widgets, "updated_at": o.updated_at, "design": o.design,
+        "height": o.height, "widgets": ferrocast_core::overlay::safe_render_widgets(&o.widgets), "updated_at": o.updated_at, "design": o.design,
     }))
 }
 
@@ -158,7 +183,7 @@ pub(crate) fn overlay(st: &AppState, account: &str, id: &str) -> Result<Overlay,
 fn store_overlay(st: &AppState, account: &str, o: &mut Overlay) -> Result<(), ApiError> {
     o.token = String::new();
     o.updated_at = now_ms();
-    o.validate().map_err(|e| invalid(e.to_string()))?;
+    o.canonicalize().map_err(|e| invalid(e.to_string()))?;
     save(st, account, OVERLAY, &o.id, Some(&encode(o)?))?;
     Ok(())
 }
@@ -230,18 +255,18 @@ pub(crate) fn rules(st: &AppState, account: &str) -> Result<Vec<AlertRule>, ApiE
     Ok(st.db.cloud_docs(account, RULE).map_err(ApiError::db)?.iter().filter_map(read).collect())
 }
 
-fn check_rule(r: &AlertRule) -> Result<(), ApiError> {
+fn check_rule(r: &mut AlertRule) -> Result<(), ApiError> {
     if r.id.is_empty() || r.id.len() > 80 || r.id.chars().any(char::is_control) {
         return Err(invalid("id: 1 to 80 characters."));
     }
-    r.validate().map_err(|e| invalid(e.to_string()))
+    r.canonicalize().map_err(|e| invalid(e.to_string()))
 }
 
 pub(crate) fn create_rule(st: &AppState, account: &str, mut r: AlertRule) -> Result<AlertRule, ApiError> {
     if r.id.trim().is_empty() {
         r.id = new_id();
     }
-    check_rule(&r)?;
+    check_rule(&mut r)?;
     if live_doc(st, account, RULE, &r.id)?.is_some() {
         return Err(super::e(axum::http::StatusCode::CONFLICT, "conflict", "A rule with that id already exists."));
     }
@@ -257,7 +282,7 @@ pub(crate) fn update_rule(st: &AppState, account: &str, id: &str, mut r: AlertRu
         return Err(not_found("alert rule"));
     }
     r.id = id.to_string();
-    check_rule(&r)?;
+    check_rule(&mut r)?;
     save(st, account, RULE, id, Some(&encode(&r)?))?;
     Ok(r)
 }
@@ -330,8 +355,8 @@ pub(crate) fn design(st: &AppState, account: &str, id: &str) -> Result<Design, A
     live_doc(st, account, DESIGN, id)?.as_ref().and_then(read).ok_or_else(|| not_found("design"))
 }
 
-fn store_design(st: &AppState, account: &str, d: &Design) -> Result<(), ApiError> {
-    d.validate().map_err(|e| invalid(e.to_string()))?;
+fn store_design(st: &AppState, account: &str, d: &mut Design) -> Result<(), ApiError> {
+    d.canonicalize().map_err(|e| invalid(e.to_string()))?;
     save(st, account, DESIGN, &d.id, Some(&encode(d)?))?;
     Ok(())
 }
@@ -352,8 +377,8 @@ pub(crate) fn create_design(st: &AppState, account: &str, d: Design) -> Result<D
         OriginKind::BuiltIn | OriginKind::Import => OriginKind::Scratch,
     };
     let from = d.origin.from.as_deref().map(|f| short(f, 120));
-    let mine = d.into_user(new_id(), Origin { kind, from, source: None }, now_ms());
-    store_design(st, account, &mine)?;
+    let mut mine = d.into_user(new_id(), Origin { kind, from, source: None }, now_ms());
+    store_design(st, account, &mut mine)?;
     Ok(mine)
 }
 
@@ -391,7 +416,7 @@ pub(crate) fn update_design(
     d.created_at = current.created_at;
     d.updated_at = now_ms().max(current.updated_at + 1);
     d.schema = d.required_schema();
-    d.validate().map_err(|e| invalid(e.to_string()))?;
+    d.canonicalize().map_err(|e| invalid(e.to_string()))?;
     let base = base_updated_at.and(doc.map(|x| x.version));
     match st.db.cloud_write(account, DESIGN, &d.id, Some(&encode(&d)?), base, now_ms()).map_err(ApiError::db)? {
         Write::Saved(_) => super::docs_changed(st, account),
@@ -440,9 +465,10 @@ pub(crate) fn duplicate_design(st: &AppState, account: &str, id: &str, name: Opt
             Err(_) => None,
         };
     }
-    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: None };
-    let mine = copy.into_user(new_id(), origin, now_ms());
-    store_design(st, account, &mine)?;
+    let origin_source = if source.built_in { Some(source.id.clone()) } else { source.origin.source.clone() };
+    let origin = Origin { kind: OriginKind::Duplicate, from: Some(short(&source.name, 120)), source: origin_source };
+    let mut mine = copy.into_user(new_id(), origin, now_ms());
+    store_design(st, account, &mut mine)?;
     Ok(mine)
 }
 
@@ -631,7 +657,7 @@ pub(crate) fn check_pushed(st: &AppState, account: &str, kind: &str, id: &str, b
             let mut v = fix_id(body.clone());
             v["token"] = json!("");
             let mut o: Overlay = serde_json::from_value(v).map_err(|e| format!("not an overlay: {e}"))?;
-            o.validate().map_err(|e| e.to_string())?;
+            o.canonicalize().map_err(|e| e.to_string())?;
             // Branding is checked against the cloud's own copy (as the web's PUT does), and its
             // design link stays; a new overlay is checked on its own.
             let stored = live_doc(st, account, OVERLAY, id).map_err(|e| e.message().to_string())?;
@@ -646,9 +672,9 @@ pub(crate) fn check_pushed(st: &AppState, account: &str, kind: &str, id: &str, b
             serde_json::to_string(&o).map_err(|e| e.to_string())
         }
         RULE => {
-            let r: AlertRule =
+            let mut r: AlertRule =
                 serde_json::from_value(fix_id(body.clone())).map_err(|e| format!("not an alert rule: {e}"))?;
-            check_rule(&r).map_err(|e| e.message().to_string())?;
+            check_rule(&mut r).map_err(|e| e.message().to_string())?;
             serde_json::to_string(&r).map_err(|e| e.to_string())
         }
         DESIGN => {
@@ -662,7 +688,7 @@ pub(crate) fn check_pushed(st: &AppState, account: &str, kind: &str, id: &str, b
             if d.built_in || d.branded {
                 return Err("branded: only built-in designs carry the Ferrocast mark".into());
             }
-            d.validate().map_err(|e| e.to_string())?;
+            d.canonicalize().map_err(|e| e.to_string())?;
             serde_json::to_string(&d).map_err(|e| e.to_string())
         }
         SETTINGS => {

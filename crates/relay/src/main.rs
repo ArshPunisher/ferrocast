@@ -86,6 +86,15 @@ async fn main() {
         }
         _ => tracing::warn!("Razorpay keys, webhook secret, PRO_EMAIL_KEY or plan ids not set: Pro billing is off"),
     }
+    let paddle_cfg = billing::paddle::PaddleConfig::from_env();
+    match (paddle_cfg.mode(), paddle_cfg.problem(), billing_cfg.email_key.is_some()) {
+        (Some(mode), None, true) => tracing::info!(mode, "Paddle billing is set up"),
+        (Some(_), Some(problem), _) => {
+            tracing::error!(problem, "Paddle billing stays off: fix the PADDLE_* settings (deploy/paddle-keys.sh)")
+        }
+        (Some(_), None, false) => tracing::warn!("PRO_EMAIL_KEY not set: Paddle billing is off"),
+        (None, _, _) => tracing::info!("PADDLE_ENV not set: Paddle billing is off"),
+    }
     // Pro's shared parts. Missing ones only switch off the features that need them.
     let vault = match Vault::from_env() {
         Ok(Some(v)) => Some(v),
@@ -139,6 +148,7 @@ async fn main() {
     }
     let state = AppState::new(cfg, db)
         .with_billing(billing_cfg)
+        .with_paddle(paddle_cfg)
         .with_vault(vault)
         .with_blobs(blobs)
         .with_tts(tts, tts_cap)
@@ -162,8 +172,12 @@ async fn main() {
         tracing::warn!("RELAY_GOOGLE_CLIENT_ID / _SECRET not set: Google sign-in is off (email sign-in works)");
     }
     let state = state.with_accounts(accounts_cfg);
-    let cloud_cfg = ferrocast_relay::cloud::CloudConfig::from_env();
-    if cloud_cfg.keyed() {
+    let mut cloud_cfg = ferrocast_relay::cloud::CloudConfig::from_env();
+    let cache_root =
+        data.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+    cloud_cfg = cloud_cfg.with_cache_dir(cache_root);
+    let cloud_on = cloud_cfg.keyed();
+    if cloud_on {
         tracing::info!(overlays = ?cloud_cfg.overlays_dir, "cloud mode is on (when RELAY_REMOTE_URL is set)");
     } else {
         tracing::warn!("RELAY_VAULT_KEY not set: cloud mode is off");
@@ -321,6 +335,18 @@ async fn main() {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
+    let cloud_catalog = state.clone();
+    if cloud_on {
+        ferrocast_relay::cloud::init_catalog(&cloud_catalog);
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = ferrocast_relay::cloud::refresh_catalog(&cloud_catalog).await {
+                    tracing::warn!(error = %e, "cloud mode Store catalog refresh failed; keeping cached/bundled built-ins");
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+    }
     let cloud = state.clone();
     tokio::spawn(async move {
         // Cloud mode: unfinished connects, old tombstones, channels to subscribe again.

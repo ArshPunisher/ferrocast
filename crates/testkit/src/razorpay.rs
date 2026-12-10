@@ -29,6 +29,8 @@ pub struct FakeState {
     pub fail_all: Option<u16>,
     /// Every request: method and path.
     pub requests: Vec<(String, String)>,
+    /// Reading a subscription waits (after being recorded) while this is set: a slow Razorpay.
+    pub hold_fetch: bool,
     next: u32,
 }
 
@@ -126,6 +128,11 @@ impl FakeRazorpay {
 
     pub fn subscription(&self, id: &str) -> Option<Value> {
         self.with(|s| s.subscriptions.get(id).cloned())
+    }
+
+    /// Makes `GET /subscriptions/{id}` wait until released, to test what happens meanwhile.
+    pub fn hold_fetches(&self, on: bool) {
+        self.with(|s| s.hold_fetch = on);
     }
 
     pub fn fail_all(&self, status: Option<u16>) {
@@ -238,6 +245,9 @@ async fn create_subscription(st: St, headers: HeaderMap, axum::Json(b): axum::Js
 async fn fetch_subscription(st: St, headers: HeaderMap, Path(id): Path<String>) -> Response {
     if let Some(r) = gate(&st, &headers, "GET", format!("/v1/subscriptions/{id}")) {
         return r;
+    }
+    while st.lock().unwrap().hold_fetch {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     match st.lock().unwrap().subscriptions.get(&id) {
         Some(e) => axum::Json(e.clone()).into_response(),

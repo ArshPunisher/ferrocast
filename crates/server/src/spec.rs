@@ -258,7 +258,7 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
         "POST",
         "/overlays/{id}/follow-design",
         "Alerts & Overlays",
-        "Bind an overlay to follow the active design.",
+        "Bind an overlay to follow the active design. Refuses pulled Store designs with 410 `store_item_pulled`.",
         None,
         None,
     ),
@@ -277,7 +277,14 @@ const ALERTS_DESIGNS_MEDIA: &[RouteDoc] = &[
     ),
     doc("DELETE", "/designs/{id}", "Alerts & Overlays", "Delete a custom design.", None, None),
     doc("POST", "/designs/{id}/duplicate", "Alerts & Overlays", "Duplicate an existing design.", None, None),
-    doc("POST", "/designs/{id}/use", "Alerts & Overlays", "Apply a design across matching overlays.", None, None),
+    doc(
+        "POST",
+        "/designs/{id}/use",
+        "Alerts & Overlays",
+        "Apply a design across matching overlays. Refuses pulled items with 410 `store_item_pulled`.",
+        None,
+        None,
+    ),
     doc(
         "GET",
         "/designs/{id}/obs",
@@ -1930,7 +1937,7 @@ const STORE_ROUTES: &[RouteDoc] = &[
         "POST",
         "/store/install",
         "Community Store",
-        "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_needs_newer_app` when the item asks for a newer Ferrocast.",
+        "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_core_builtin` for core built-ins, 409 `store_needs_newer_app` when the item asks for a newer Ferrocast, 410 `store_item_pulled` when pulled.",
         Some("StoreIdRequest"),
         Some("StoreMutationResult"),
     ),
@@ -1938,7 +1945,7 @@ const STORE_ROUTES: &[RouteDoc] = &[
         "POST",
         "/store/update",
         "Community Store",
-        "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast.",
+        "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast; 410 `store_item_pulled` when pulled.",
         Some("StoreIdRequest"),
         Some("StoreMutationResult"),
     ),
@@ -1962,7 +1969,7 @@ const STORE_ROUTES: &[RouteDoc] = &[
         "POST",
         "/store/resolve-link",
         "Community Store",
-        "Read a `ferrocast://` Store link into a preview. It never installs: the person confirms first (PC only).",
+        "Read a `ferrocast://` Store link into a preview. It never installs: the person confirms first (PC only). Returns 409 `store_needs_newer_app` for incompatible items and 410 `store_item_pulled` for pulled items.",
         Some("StoreLinkRequest"),
         Some("StoreLinkPreview"),
     ),
@@ -2507,7 +2514,34 @@ fn build_openapi() -> Value {
             responses.insert(
                 "409".into(),
                 json!({
-                    "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update).",
+                    "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); `store_core_builtin`: core built-ins are already in Designs; also already installed (install) or up to date (update).",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+            responses.insert(
+                "410".into(),
+                json!({
+                    "description": "`store_item_pulled`: the item was removed from the Community Store.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+        }
+        if r.method == "POST"
+            && matches!(r.rel_path, "/store/resolve-link" | "/designs/{id}/use" | "/overlays/{id}/follow-design")
+        {
+            if r.rel_path == "/store/resolve-link" {
+                responses.insert(
+                    "409".into(),
+                    json!({
+                        "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first).",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                    }),
+                );
+            }
+            responses.insert(
+                "410".into(),
+                json!({
+                    "description": "`store_item_pulled`: the item or design was removed from the Community Store.",
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                 }),
             );
@@ -2670,6 +2704,8 @@ fn store_schemas() -> Map<String, Value> {
             "headline": { "type": ["string", "null"] },
             "subline": { "type": ["string", "null"] },
             "layers_hint": { "type": ["integer", "null"] },
+            "scenes_hint": { "type": ["integer", "null"] },
+            "has_alerts": { "type": ["boolean", "null"] },
             "design": { "type": ["object", "null"], "description": "A design, as `GET /designs/{id}` returns one." },
             "custom_alert": custom_alert
         }
@@ -2680,7 +2716,7 @@ fn store_schemas() -> Map<String, Value> {
     });
     m.insert("StoreItem".into(), json!({
         "type": "object",
-        "required": ["id", "kind", "title", "summary", "version", "creator_id", "license", "package", "assets", "stats", "preview", "installed_version", "update_available", "min_app_version", "needs_newer_app"],
+        "required": ["id", "kind", "title", "summary", "version", "creator_id", "core", "schema_version", "abilities", "license", "package", "assets", "stats", "preview", "installed_version", "update_available", "min_app_version", "needs_newer_app"],
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string", "enum": ["theme", "alert", "widget", "overlay", "plugin"] },
@@ -2688,6 +2724,9 @@ fn store_schemas() -> Map<String, Value> {
             "summary": { "type": "string" },
             "version": { "type": "string" },
             "creator_id": { "type": "string" },
+            "core": { "type": "boolean" },
+            "schema_version": { "type": "integer" },
+            "abilities": { "type": "array", "items": { "type": "string" } },
             "tags": { "type": "array", "items": { "type": "string" } },
             "license": { "type": "string" },
             "sandboxed": { "type": "boolean" },
@@ -2696,7 +2735,7 @@ fn store_schemas() -> Map<String, Value> {
             "alert_events": events,
             "featured": { "type": "boolean" },
             "min_app_version": { "type": ["string", "null"], "description": "The oldest Ferrocast that can use the item; null means any." },
-            "needs_newer_app": { "type": "boolean", "description": "This Ferrocast is older than `min_app_version`: the item is listed, but install and update answer 409 `store_needs_newer_app` until Ferrocast is updated." },
+            "needs_newer_app": { "type": "boolean", "description": "Kept on the JSON shape for API compatibility; incompatible items are hidden from catalog listings (and refused with 409 `store_needs_newer_app` on deep link or direct install)." },
             "created_at": { "type": "integer" },
             "updated_at": { "type": "integer" },
             "package": package,
@@ -2709,7 +2748,7 @@ fn store_schemas() -> Map<String, Value> {
     }));
     m.insert("StoreInstalledItem".into(), json!({
         "type": "object",
-        "required": ["item_id", "kind", "format", "title", "version", "creator_id", "creator_name", "installed_at", "updated_at", "package_sha256", "design_ids", "rule_ids", "plugin_id", "can_undo", "undo_token", "latest_version", "update_available"],
+        "required": ["item_id", "kind", "format", "title", "version", "creator_id", "creator_name", "installed_at", "updated_at", "package_sha256", "design_ids", "rule_ids", "plugin_id", "can_undo", "undo_token", "latest_version", "update_available", "pulled_reason"],
         "properties": {
             "item_id": { "type": "string" },
             "kind": { "type": "string", "enum": ["theme", "alert", "widget", "overlay", "plugin"] },
@@ -2727,17 +2766,32 @@ fn store_schemas() -> Map<String, Value> {
             "can_undo": { "type": "boolean", "description": "This item's action is the latest one, so it can be undone." },
             "undo_token": { "type": ["string", "null"] },
             "latest_version": { "type": ["string", "null"] },
-            "update_available": { "type": "boolean" }
+            "update_available": { "type": "boolean" },
+            "pulled_reason": { "type": ["string", "null"], "description": "Present when the item appears in the catalog's `pulled` tombstones." }
         }
     }));
     m.insert("StoreCatalogView".into(), json!({
         "type": "object",
-        "required": ["version", "generated_at", "fetched_at", "stale", "creators", "items", "installed", "last_undo", "warnings"],
+        "required": ["version", "generated_at", "fetched_at", "stale", "source", "refresh_error", "creators", "items", "installed", "last_undo", "warnings"],
         "properties": {
             "version": { "type": "integer" },
             "generated_at": { "type": "integer" },
             "fetched_at": { "type": "integer" },
             "stale": { "type": "boolean" },
+            "source": { "type": "string", "enum": ["cloud", "cache", "bundled"] },
+            "refresh_error": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "required": ["code", "message"],
+                        "properties": {
+                            "code": { "type": "string" },
+                            "message": { "type": "string" }
+                        }
+                    },
+                    { "type": "null" }
+                ]
+            },
             "creators": { "type": "array", "items": { "$ref": "#/components/schemas/StoreCreator" } },
             "items": { "type": "array", "items": { "$ref": "#/components/schemas/StoreItem" } },
             "installed": { "type": "array", "items": { "$ref": "#/components/schemas/StoreInstalledItem" } },

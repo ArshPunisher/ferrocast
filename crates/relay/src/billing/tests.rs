@@ -45,8 +45,8 @@ fn webhook_signature_matches_only_the_exact_body_and_secret() {
 
 #[test]
 fn plan_amounts_match_the_price_list_and_stay_under_the_mandate_limit() {
-    assert_eq!(Plan::Monthly.amount_paise(), 19_900, "₹199 a month");
-    assert_eq!(Plan::Yearly.amount_paise(), 199_900, "₹1,999 a year");
+    assert_eq!(Plan::Monthly.amount_paise(), 39_900, "₹399 a month");
+    assert_eq!(Plan::Yearly.amount_paise(), 399_900, "₹3,999 a year");
     for p in Plan::ALL {
         assert!(p.amount_paise() < access::MANDATE_NO_OTP_LIMIT_PAISE, "{p:?} must stay under ₹15,000");
         assert_eq!(Plan::parse(p.key()), Some(p));
@@ -157,6 +157,9 @@ fn pro_stops_at_the_end_of_access_never_at_the_last_sync() {
         cancel_at_end: false,
         refunded_at,
         synced_at,
+        gateway: "razorpay".into(),
+        customer_id: None,
+        currency: "INR".into(),
     };
     let (end, g) = (1_000_000_000_000, access::GRACE_MS);
     assert_eq!(row("cancelled", Some(end), None, end + 99).stopped_at(), end, "the paid period");
@@ -185,7 +188,7 @@ fn an_event_id_changes_state_once() {
     assert_eq!((s.status.as_str(), s.current_end), ("active", Some(5)), "the replay changed nothing");
     assert!(db.billing_event_seen("evt_1").unwrap());
     assert_eq!(
-        db.record_pro_charge("evt_1", "sub_1", Some(("pay_1", 19_900)), &active).unwrap(),
+        db.record_pro_charge("evt_1", "sub_1", Some(("pay_1", 39_900)), &active).unwrap(),
         Applied::Duplicate,
         "a charge event replayed records no payment"
     );
@@ -250,8 +253,8 @@ fn cfg(rzp: &FakeRazorpay, open: bool) -> BillingConfig {
         key_secret: Some(KEY_SECRET.into()),
         webhook_secret: Some(WEBHOOK_SECRET.into()),
         email_key: Some(EMAIL_KEY.into()),
-        plan_monthly: Some(rzp.add_plan("monthly", 19_900)),
-        plan_yearly: Some(rzp.add_plan("yearly", 199_900)),
+        plan_monthly: Some(rzp.add_plan("monthly", 39_900)),
+        plan_yearly: Some(rzp.add_plan("yearly", 399_900)),
         api_url: rzp.base.clone(),
         sales_open: open,
     }
@@ -397,7 +400,7 @@ async fn a_new_install_has_no_pro_and_sees_the_prices() {
     assert_eq!(v["pro"], false);
     assert_eq!(v["status"], "none");
     assert_eq!(v["sales_open"], false);
-    assert_eq!(v["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+    assert_eq!(v["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
 }
 
 #[tokio::test]
@@ -458,10 +461,10 @@ async fn the_pro_gate_lets_only_current_subscribers_through() {
 async fn a_refund_closes_the_pro_gate() {
     let b = billing(true).await;
     let (auth, id) = b.pro_install().await;
-    b.hook("evt_gc1", &charged_event(&id, "pay_Gate00001", 19_900), None).await;
+    b.hook("evt_gc1", &charged_event(&id, "pay_Gate00001", 39_900), None).await;
     assert_eq!(b.probe(Some(&auth)).await.0, 200);
-    b.rzp.add_refund("pay_Gate00001", 19_900, "processed");
-    b.hook("evt_gr1", &refund_event("pay_Gate00001", 19_900), None).await;
+    b.rzp.add_refund("pay_Gate00001", 39_900, "processed");
+    b.hook("evt_gr1", &refund_event("pay_Gate00001", 39_900), None).await;
     let (s, v) = b.probe(Some(&auth)).await;
     assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")));
 }
@@ -487,7 +490,7 @@ async fn checkout_makes_a_subscription_with_razorpays_link() {
     assert!(v["checkout_url"].as_str().unwrap().starts_with("https://rzp.io/"));
     assert_eq!(
         (v["amount"].as_i64(), v["currency"].as_str(), v["plan"].as_str()),
-        (Some(199_900), Some("INR"), Some("yearly"))
+        (Some(399_900), Some("INR"), Some("yearly"))
     );
     assert_eq!(v["key_id"], KEY_ID, "the public key id, for Razorpay Checkout");
     let made = b.rzp.subscription(id).unwrap();
@@ -555,8 +558,9 @@ async fn an_active_subscriber_cant_buy_twice() {
 async fn checkout_refuses_a_plan_that_isnt_pros_price() {
     let rzp = FakeRazorpay::start().await;
     let mut c = cfg(&rzp, true);
-    c.plan_monthly = Some(rzp.add_plan("monthly", 9_900));
-    c.plan_yearly = Some(rzp.add_plan_raw("yearly", 199_900, "USD"));
+    // Right amount, wrong currency / wrong period: never charged.
+    c.plan_monthly = Some(rzp.add_plan_raw("monthly", 39_900, "USD"));
+    c.plan_yearly = Some(rzp.add_plan("monthly", 399_900));
     let b = start(rzp, c).await;
     let auth = b.install().await;
     for plan in ["monthly", "yearly"] {
@@ -564,6 +568,38 @@ async fn checkout_refuses_a_plan_that_isnt_pros_price() {
         assert_eq!((s, v["error"]["code"].as_str()), (503, Some("billing_misconfigured")), "{plan}");
     }
     assert_eq!(b.rzp.count("POST", "/v1/subscriptions"), 0);
+}
+
+/// A server set up when Pro cost ₹199 still has ₹199 plans in `RAZORPAY_PLAN_*`. Checkout at
+/// today's price must not use them (that would charge the old price, or be refused); the relay
+/// makes its own plan once and keeps using it.
+#[tokio::test]
+async fn older_configured_plans_are_skipped_and_the_relay_makes_its_own() {
+    let rzp = FakeRazorpay::start().await;
+    let mut c = cfg(&rzp, true);
+    let old_monthly = rzp.add_plan("monthly", 19_900);
+    let old_yearly = rzp.add_plan("yearly", 199_900);
+    c.plan_monthly = Some(old_monthly.clone());
+    c.plan_yearly = Some(old_yearly.clone());
+    let b = start(rzp, c).await;
+    let a1 = b.install().await;
+    let (s, v) = b.checkout(&a1, "monthly").await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["amount"], 39_900);
+    let sub = b.rzp.subscription(v["subscription_id"].as_str().unwrap()).unwrap();
+    assert_ne!(sub["plan_id"], json!(old_monthly), "never the ₹199 plan");
+    let made = b.rzp.count("POST", "/v1/plans");
+    assert_eq!(made, 1, "one new plan at ₹399");
+    // The next buyer reuses it.
+    let a2 = b.install().await;
+    let (s, v) = b.checkout(&a2, "monthly").await;
+    assert_eq!((s, v["amount"].as_i64()), (201, Some(39_900)));
+    assert_eq!(b.rzp.count("POST", "/v1/plans"), made, "the new plan is reused");
+    let a3 = b.install().await;
+    let (s, v) = b.checkout(&a3, "yearly").await;
+    assert_eq!((s, v["amount"].as_i64()), (201, Some(399_900)), "{v}");
+    let sub = b.rzp.subscription(v["subscription_id"].as_str().unwrap()).unwrap();
+    assert_ne!(sub["plan_id"], json!(old_yearly));
 }
 
 #[tokio::test]
@@ -704,7 +740,7 @@ async fn the_state_machine_follows_razorpay_through_a_subscriptions_life() {
         async move { assert_eq!(b.status(&auth, false).await["pro"], want, "{why}") }
     };
     b.rzp.activate(&id, 30);
-    let (s, _) = b.hook("evt_charge_1", &charged_event(&id, "pay_Fake0001", 19_900), None).await;
+    let (s, _) = b.hook("evt_charge_1", &charged_event(&id, "pay_Fake0001", 39_900), None).await;
     assert_eq!(s, 200);
     pro(true, "charged").await;
     step("pending", None, "subscription.pending").await;
@@ -726,7 +762,7 @@ async fn the_state_machine_follows_razorpay_through_a_subscriptions_life() {
 async fn a_full_refund_ends_pro_and_a_partial_one_doesnt() {
     let b = billing(true).await;
     let (auth, id) = b.pro_install().await;
-    b.hook("evt_c1", &charged_event(&id, "pay_Fake0002", 19_900), None).await;
+    b.hook("evt_c1", &charged_event(&id, "pay_Fake0002", 39_900), None).await;
     b.rzp.add_refund("pay_Fake0002", 5_000, "processed");
     let (s, _) = b.hook("evt_r1", &refund_event("pay_Fake0002", 5_000), None).await;
     assert_eq!(s, 200);
@@ -734,8 +770,8 @@ async fn a_full_refund_ends_pro_and_a_partial_one_doesnt() {
     b.rzp.add_refund("pay_Fake0002", 9_000, "failed");
     b.hook("evt_r2", &refund_event("pay_Fake0002", 9_000), None).await;
     assert_eq!(b.status(&auth, false).await["pro"], true, "a failed refund doesn't count");
-    b.rzp.add_refund("pay_Fake0002", 14_900, "processed");
-    let (s, v) = b.hook("evt_r3", &refund_event("pay_Fake0002", 14_900), None).await;
+    b.rzp.add_refund("pay_Fake0002", 34_900, "processed");
+    let (s, v) = b.hook("evt_r3", &refund_event("pay_Fake0002", 34_900), None).await;
     assert_eq!((s, v["status"].as_str()), (200, Some("ok")));
     let st = b.status(&auth, false).await;
     assert_eq!((st["pro"].as_bool(), st["refunded"].as_bool()), (Some(false), Some(true)), "{st}");
@@ -781,7 +817,7 @@ async fn the_manage_page_shows_and_cancels() {
     assert_eq!(page.headers()["referrer-policy"], "no-referrer");
     assert_eq!(page.headers()["cache-control"], "no-store");
     let html = page.text().await.unwrap();
-    assert!(html.contains(&id) && html.contains("Renews on") && html.contains("₹199 a month"), "{html}");
+    assert!(html.contains(&id) && html.contains("Renews on") && html.contains("₹399 a month"), "{html}");
     let done = b.http.post(format!("{url}/cancel")).send().await.unwrap();
     assert_eq!(done.status(), 200);
     assert!(done.text().await.unwrap().contains("Done. Pro won&#39;t renew"), "escaped, and said");
@@ -807,6 +843,23 @@ async fn pro_moves_to_a_new_install_with_the_id_and_email() {
     let (s, v) =
         b.post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": "../plans", "email": EMAIL }))).await;
     assert_eq!((s, v["error"]["code"].as_str()), (422, Some("invalid_subscription")));
+    // The hint is for either gateway's buyer: a Paddle customer's id is not in Razorpay's emails.
+    let hint = v["error"]["hint"].as_str().unwrap_or_default().to_string();
+    assert!(!hint.contains("Razorpay"), "hint: {hint}");
+    // A Paddle subscription id (`sub_01…`, 30 characters) is well formed: it is looked up, not refused.
+    let (s, v) = b
+        .post(
+            "/v1/pro/restore",
+            Some(&fresh),
+            Some(json!({ "subscription_id": "sub_01hv8x2k3m4n5p6q7r8s9t0abc", "email": EMAIL })),
+        )
+        .await;
+    assert_eq!((s, v["error"]["code"].as_str()), (404, Some("not_found")), "well formed, so looked up: {v}");
+    assert_eq!(
+        b.rzp.count("GET", "/v1/subscriptions/sub_01hv8x2k3m4n5p6q7r8s9t0abc"),
+        1,
+        "the id reached the subscription lookup"
+    );
     let (s, v) = b
         .post("/v1/pro/restore", Some(&fresh), Some(json!({ "subscription_id": id, "email": "streamer@EXAMPLE.com" })))
         .await;
@@ -906,11 +959,11 @@ async fn reconcile_rereads_open_subscriptions_and_refunds() {
         .record_pro_charge(
             "evt_x",
             id,
-            Some(("pay_Recon00001", 19_900)),
+            Some(("pay_Recon00001", 39_900)),
             &store::Synced { status: "active".into(), current_end: None, cancel_at_end: None },
         )
         .unwrap();
-    rzp.add_refund("pay_Recon00001", 19_900, "processed");
+    rzp.add_refund("pay_Recon00001", 39_900, "processed");
     reconcile(&st).await;
     let s = st.db.pro_sub(id).unwrap().unwrap();
     assert!(s.refunded_at.is_some(), "a refund whose webhooks were lost still ends Pro");

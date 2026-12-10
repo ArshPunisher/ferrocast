@@ -2936,6 +2936,36 @@
               }
             ]
           },
+          "refresh_error": {
+            "oneOf": [
+              {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "cloud",
+              "cache",
+              "bundled"
+            ],
+            "type": "string"
+          },
           "stale": {
             "type": "boolean"
           },
@@ -2954,6 +2984,8 @@
           "generated_at",
           "fetched_at",
           "stale",
+          "source",
+          "refresh_error",
           "creators",
           "items",
           "installed",
@@ -3085,6 +3117,13 @@
               "null"
             ]
           },
+          "pulled_reason": {
+            "description": "Present when the item appears in the catalog's `pulled` tombstones.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rule_ids": {
             "items": {
               "type": "string"
@@ -3127,7 +3166,8 @@
           "can_undo",
           "undo_token",
           "latest_version",
-          "update_available"
+          "update_available",
+          "pulled_reason"
         ],
         "type": "object"
       },
@@ -3158,6 +3198,12 @@
       },
       "StoreItem": {
         "properties": {
+          "abilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "alert_events": {
             "items": {
               "enum": [
@@ -3212,6 +3258,9 @@
             },
             "type": "array"
           },
+          "core": {
+            "type": "boolean"
+          },
           "created_at": {
             "type": "integer"
           },
@@ -3251,7 +3300,7 @@
             ]
           },
           "needs_newer_app": {
-            "description": "This Ferrocast is older than `min_app_version`: the item is listed, but install and update answer 409 `store_needs_newer_app` until Ferrocast is updated.",
+            "description": "Kept on the JSON shape for API compatibility; incompatible items are hidden from catalog listings (and refused with 409 `store_needs_newer_app` on deep link or direct install).",
             "type": "boolean"
           },
           "package": {
@@ -3327,6 +3376,12 @@
                   "null"
                 ]
               },
+              "has_alerts": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "headline": {
                 "type": [
                   "string",
@@ -3356,6 +3411,12 @@
                 "minItems": 3,
                 "type": "array"
               },
+              "scenes_hint": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "style": {
                 "enum": [
                   "minimal",
@@ -3383,6 +3444,9 @@
           },
           "sandboxed": {
             "type": "boolean"
+          },
+          "schema_version": {
+            "type": "integer"
           },
           "stats": {
             "properties": {
@@ -3432,6 +3496,9 @@
           "summary",
           "version",
           "creator_id",
+          "core",
+          "schema_version",
+          "abilities",
           "license",
           "package",
           "assets",
@@ -4105,7 +4172,7 @@
     "description": "Authenticate using a dashboard pairing token or a scoped local API key (`Authorization: Bearer fc_key_...`). Keys are hashed with SHA-256, rate-limited (120 req/min default), audited without storing the secret, and never permitted on PC-only secret, account, plugin, diagnostics, or key-management endpoints.",
     "summary": "Loopback HTTP API exposed by the local Ferrocast engine and desktop daemon.",
     "title": "Ferrocast Local REST API",
-    "version": "4.1.2"
+    "version": "4.2.0"
   },
   "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
   "openapi": "3.1.0",
@@ -9293,6 +9360,16 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_item_pulled`: the item or design was removed from the Community Store."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -9309,7 +9386,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Apply a design across matching overlays.",
+        "summary": "Apply a design across matching overlays. Refuses pulled items with 410 `store_item_pulled`.",
         "tags": [
           "Alerts & Overlays"
         ],
@@ -17829,6 +17906,16 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_item_pulled`: the item or design was removed from the Community Store."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -17845,7 +17932,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Bind an overlay to follow the active design.",
+        "summary": "Bind an overlay to follow the active design. Refuses pulled Store designs with 410 `store_item_pulled`.",
         "tags": [
           "Alerts & Overlays"
         ],
@@ -25379,7 +25466,17 @@
                 }
               }
             },
-            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update)."
+            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); `store_core_builtin`: core built-ins are already in Designs; also already installed (install) or up to date (update)."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_item_pulled`: the item was removed from the Community Store."
           },
           "429": {
             "content": {
@@ -25397,7 +25494,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_needs_newer_app` when the item asks for a newer Ferrocast.",
+        "summary": "Install a catalog item, checking its package first. 201 with the undo (PC only, at this computer). 409 `store_core_builtin` for core built-ins, 409 `store_needs_newer_app` when the item asks for a newer Ferrocast, 410 `store_item_pulled` when pulled.",
         "tags": [
           "Community Store"
         ],
@@ -25507,6 +25604,26 @@
             },
             "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first)."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_item_pulled`: the item or design was removed from the Community Store."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -25523,7 +25640,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Read a `ferrocast://` Store link into a preview. It never installs: the person confirms first (PC only).",
+        "summary": "Read a `ferrocast://` Store link into a preview. It never installs: the person confirms first (PC only). Returns 409 `store_needs_newer_app` for incompatible items and 410 `store_item_pulled` for pulled items.",
         "tags": [
           "Community Store"
         ],
@@ -25719,7 +25836,17 @@
                 }
               }
             },
-            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); also already installed (install) or up to date (update)."
+            "description": "`store_needs_newer_app`: the item asks for a newer Ferrocast (update Ferrocast first); `store_core_builtin`: core built-ins are already in Designs; also already installed (install) or up to date (update)."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`store_item_pulled`: the item was removed from the Community Store."
           },
           "429": {
             "content": {
@@ -25737,7 +25864,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast.",
+        "summary": "Update an installed item to the catalog's newer version (PC only, at this computer). 409 `store_needs_newer_app` when the newer version asks for a newer Ferrocast; 410 `store_item_pulled` when pulled.",
         "tags": [
           "Community Store"
         ],

@@ -33,20 +33,21 @@ fn settings_seeded(store: &Store) -> Result<bool> {
     Ok(super::settings::get::<bool>(store, "alert_rules_seeded")?.unwrap_or(false))
 }
 
-/// Validates then inserts or replaces a rule, keeping its position (new rules go last).
+/// Validates and canonicalizes, then inserts or replaces a rule, keeping its position (new rules go last).
 pub fn save(store: &Store, rule: &AlertRule) -> Result<()> {
-    rule.validate().map_err(|e| StoreError::Conflict(e.to_string()))?;
-    let json = serde_json::to_string(rule)?;
+    let mut canon = rule.clone();
+    canon.canonicalize().map_err(|e| StoreError::Conflict(e.to_string()))?;
+    let json = serde_json::to_string(&canon)?;
     store.write(|tx| {
         let pos: i64 = tx.query_row(
             "SELECT COALESCE((SELECT position FROM alert_rules WHERE id = ?1), (SELECT COALESCE(MAX(position), -1) + 1 FROM alert_rules))",
-            [&rule.id],
+            [&canon.id],
             |r| r.get(0),
         )?;
         tx.execute(
             "INSERT INTO alert_rules(id, position, rule, updated_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET rule = excluded.rule, updated_at = excluded.updated_at",
-            params![rule.id, pos, json, now_ms()],
+            params![canon.id, pos, json, now_ms()],
         )?;
         Ok(())
     })
@@ -207,7 +208,7 @@ fn build_created_rule(
         || requested_id.len() > 80
         || rule_id_exists(tx, &requested_id)?;
     created.id = if taken { next_platform_rule_id(tx, &parent.id, platform, None, None)? } else { requested_id };
-    created.validate().map_err(|e| StoreError::Conflict(e.to_string()))?;
+    created.canonicalize().map_err(|e| StoreError::Conflict(e.to_string()))?;
     Ok(created)
 }
 

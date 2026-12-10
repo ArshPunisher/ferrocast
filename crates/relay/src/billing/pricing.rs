@@ -29,8 +29,12 @@ CREATE INDEX IF NOT EXISTS pro_refunds_payment ON pro_refunds(payment_id);
 CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT NOT NULL);
 ";
 
-/// The lowest price Razorpay takes (₹1).
+/// The lowest price Razorpay takes (₹1), and the lowest USD price Pro allows (US$1).
 pub const MIN_AMOUNT: i64 = 100;
+/// The currencies Pro is sold in: INR through Razorpay, USD through Paddle.
+pub const CURRENCIES: [&str; 2] = ["INR", "USD"];
+/// The highest USD price (US$500), in cents.
+pub const MAX_USD_AMOUNT: i64 = 50_000;
 /// Sale and code discounts, in percent.
 pub const MAX_PERCENT: i64 = 90;
 /// The looks a sale banner can have (the Control Center's sale editor offers these).
@@ -50,6 +54,15 @@ pub fn discounted(list: i64, percent: i64) -> i64 {
 /// Is this a price Razorpay will charge without an OTP every renewal?
 pub fn amount_ok(amount: i64) -> bool {
     (MIN_AMOUNT..access::MANDATE_NO_OTP_LIMIT_PAISE).contains(&amount)
+}
+
+/// Is this a price Pro can charge in `currency` (minor units)?
+pub fn amount_ok_in(currency: &str, amount: i64) -> bool {
+    match currency {
+        "INR" => amount_ok(amount),
+        "USD" => (MIN_AMOUNT..=MAX_USD_AMOUNT).contains(&amount),
+        _ => false,
+    }
 }
 
 /// One price change (the history the Control Center shows).
@@ -84,6 +97,11 @@ pub struct SaleRow {
     pub updated_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Where the sale applies (`INR`, `USD`); a sale from before Paddle is INR's only.
+    pub currencies: Vec<String>,
+    /// A set price in minor units per currency, then [`key`]: `{"USD": {"pro_monthly": 900}}`.
+    /// INR's set prices stay in `prices`.
+    pub prices_by_currency: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
 impl SaleRow {
@@ -100,11 +118,30 @@ impl SaleRow {
         }
     }
 
-    /// The sale's price for `plan` when the list price is `list`; `None` if it isn't on sale
-    /// or the sale wouldn't make it cheaper.
+    /// Whether the sale applies in `currency`.
+    pub fn applies_in(&self, currency: &str) -> bool {
+        self.currencies.iter().any(|c| c == currency)
+    }
+
+    /// The set prices for `currency` (minor units per [`key`]).
+    fn set_prices(&self, currency: &str) -> Option<&BTreeMap<String, i64>> {
+        if currency == "INR" { Some(&self.prices) } else { self.prices_by_currency.get(currency) }
+    }
+
+    /// The sale's price for `plan` in INR when the list price is `list`; `None` if it isn't
+    /// on sale or the sale wouldn't make it cheaper.
     pub fn amount(&self, plan: Plan, list: i64) -> Option<i64> {
+        self.amount_in("INR", plan, list)
+    }
+
+    /// The same in any currency: a set price if the sale has one for it, else the percent off
+    /// (the discount applies to every currency the sale covers).
+    pub fn amount_in(&self, currency: &str, plan: Plan, list: i64) -> Option<i64> {
+        if !self.applies_in(currency) {
+            return None;
+        }
         let k = key(plan);
-        let a = match (self.prices.get(&k), self.discounts.get(&k)) {
+        let a = match (self.set_prices(currency).and_then(|m| m.get(&k)), self.discounts.get(&k)) {
             (Some(p), _) => *p,
             (None, Some(pct)) => discounted(list, *pct),
             (None, None) => return None,
@@ -114,8 +151,12 @@ impl SaleRow {
 
     /// The largest percent off ("up to"), set prices counted against `lists`.
     pub fn percent_off(&self, lists: &BTreeMap<String, i64>) -> i64 {
+        self.percent_off_in("INR", lists)
+    }
+
+    pub fn percent_off_in(&self, currency: &str, lists: &BTreeMap<String, i64>) -> i64 {
         let mut best = self.discounts.values().copied().max().unwrap_or(0);
-        for (k, p) in &self.prices {
+        for (k, p) in self.set_prices(currency).into_iter().flatten() {
             if let Some(l) = lists.get(k).filter(|l| **l > 0) {
                 best = best.max((l - p) * 100 / l);
             }
@@ -128,6 +169,8 @@ impl SaleRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quote {
     pub plan: Plan,
+    /// `INR` (paise) or `USD` (cents).
+    pub currency: String,
     /// The price without a sale or code.
     pub list: i64,
     /// What they pay.
@@ -157,11 +200,16 @@ fn sale_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SaleRow> {
         updated_by: r.get(13)?,
         created_at: r.get(14)?,
         updated_at: r.get(15)?,
+        currencies: {
+            let c: Vec<String> = serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default();
+            if c.is_empty() { vec!["INR".into()] } else { c }
+        },
+        prices_by_currency: serde_json::from_str(&r.get::<_, String>(17)?).unwrap_or_default(),
     })
 }
 
 const SALE_COLS: &str = "id, name, headline, message, discounts, prices, starts_at, ends_at, stopped_at, show_countdown, \
-                         show_banner, theme, created_by, updated_by, created_at, updated_at";
+                         show_banner, theme, created_by, updated_by, created_at, updated_at, currencies, prices_by_currency";
 
 fn price_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceRow> {
     Ok(PriceRow {
@@ -174,63 +222,112 @@ fn price_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceRow> {
     })
 }
 
+/// The price in force on this connection (or transaction): see [`Db::list_price_in`].
+fn list_price_on(c: &rusqlite::Connection, plan: Plan, currency: &str) -> rusqlite::Result<(i64, Option<PriceRow>)> {
+    let row = c
+        .query_row(
+            "SELECT id, period, amount, created_by, created_at, retired_at FROM pro_prices
+               WHERE period = ?1 AND currency = ?2 AND retired_at IS NULL
+               ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![plan.key(), currency],
+            price_row,
+        )
+        .optional()?;
+    Ok((row.as_ref().map_or_else(|| plan.default_amount(currency).unwrap_or(0), |r| r.amount), row))
+}
+
 impl Db {
     /// The price in force for `plan` (paise) and the change that set it (`None`: the default).
     pub fn list_price(&self, plan: Plan) -> rusqlite::Result<(i64, Option<PriceRow>)> {
-        let row = self
-            .c()
-            .query_row(
-                "SELECT id, period, amount, created_by, created_at, retired_at FROM pro_prices
-                   WHERE period = ?1 AND retired_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                [plan.key()],
-                price_row,
-            )
-            .optional()?;
-        Ok((row.as_ref().map_or(plan.amount_paise(), |r| r.amount), row))
+        self.list_price_in(plan, "INR")
+    }
+
+    /// The same in any currency (minor units); an unknown currency has no default, so 0.
+    pub fn list_price_in(&self, plan: Plan, currency: &str) -> rusqlite::Result<(i64, Option<PriceRow>)> {
+        list_price_on(&self.c(), plan, currency)
     }
 
     /// Both list prices, by [`key`].
     pub fn list_prices(&self) -> rusqlite::Result<BTreeMap<String, i64>> {
+        self.list_prices_in("INR")
+    }
+
+    pub fn list_prices_in(&self, currency: &str) -> rusqlite::Result<BTreeMap<String, i64>> {
         let mut m = BTreeMap::new();
         for p in Plan::ALL {
-            m.insert(key(p), self.list_price(p)?.0);
+            m.insert(key(p), self.list_price_in(p, currency)?.0);
         }
         Ok(m)
     }
 
-    /// Every price change, newest first.
+    /// Every INR price change, newest first.
     pub fn price_history(&self) -> rusqlite::Result<Vec<PriceRow>> {
         let c = self.c();
         let mut q = c.prepare(
             "SELECT id, period, amount, created_by, created_at, retired_at FROM pro_prices
-               ORDER BY created_at DESC, rowid DESC LIMIT 200",
+               WHERE currency = 'INR' ORDER BY created_at DESC, rowid DESC LIMIT 200",
         )?;
         let rows = q.query_map([], price_row)?;
         rows.collect()
     }
 
-    /// A new list price for `plan` (the one before is retired).
+    /// A new INR list price for `plan` (the one before is retired).
     pub fn set_price(&self, plan: Plan, amount: i64, actor: &str, now: i64) -> rusqlite::Result<PriceRow> {
+        self.set_price_in(plan, "INR", amount, actor, now)
+    }
+
+    /// A new list price in `currency` (the one before, in that currency, is retired).
+    pub fn set_price_in(
+        &self,
+        plan: Plan,
+        currency: &str,
+        amount: i64,
+        actor: &str,
+        now: i64,
+    ) -> rusqlite::Result<PriceRow> {
+        // Without an expected price the save always happens.
+        self.set_price_if(plan, currency, amount, None, actor, now)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// [`Db::set_price_in`] only if the price in force still is the revision the editor saw
+    /// (checked in the same transaction that saves, so a price saved meanwhile is never
+    /// overwritten, even one saved and then changed back to the same amount): `Ok(None)` if it
+    /// changed. `expected` is `None` to save unconditionally, `Some(None)` when the default price
+    /// was in force, or `Some(Some(id))` for the saved price [`PriceRow::id`] that was.
+    pub fn set_price_if(
+        &self,
+        plan: Plan,
+        currency: &str,
+        amount: i64,
+        expected: Option<Option<&str>>,
+        actor: &str,
+        now: i64,
+    ) -> rusqlite::Result<Option<PriceRow>> {
         let mut c = self.c();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(want) = expected
+            && list_price_on(&tx, plan, currency)?.1.as_ref().map(|r| r.id.as_str()) != want
+        {
+            return Ok(None);
+        }
         tx.execute(
-            "UPDATE pro_prices SET retired_at = ?2 WHERE period = ?1 AND retired_at IS NULL",
-            params![plan.key(), now],
+            "UPDATE pro_prices SET retired_at = ?2 WHERE period = ?1 AND currency = ?3 AND retired_at IS NULL",
+            params![plan.key(), now, currency],
         )?;
         let id = format!("price_{}", crate::random(9));
         tx.execute(
-            "INSERT INTO pro_prices(id, period, amount, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, plan.key(), amount, actor, now],
+            "INSERT INTO pro_prices(id, period, amount, created_by, created_at, currency) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, plan.key(), amount, actor, now, currency],
         )?;
         tx.commit()?;
-        Ok(PriceRow {
+        Ok(Some(PriceRow {
             id,
             period: plan.key().into(),
             amount,
             created_by: actor.into(),
             created_at: now,
             retired_at: None,
-        })
+        }))
     }
 
     /// The Razorpay plan made for this amount, if there is one.
@@ -248,6 +345,39 @@ impl Db {
         self.c().execute(
             "INSERT OR IGNORE INTO pro_rzp_plans(period, amount, plan_id, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![plan.key(), amount, plan_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The Paddle price made for this amount, if there is one.
+    pub fn paddle_price(&self, plan: Plan, currency: &str, amount: i64) -> rusqlite::Result<Option<String>> {
+        self.c()
+            .query_row(
+                "SELECT price_id FROM pro_paddle_prices WHERE period = ?1 AND currency = ?2 AND amount = ?3",
+                params![plan.key(), currency, amount],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Is this one of the Paddle prices the relay made?
+    pub fn paddle_price_known(&self, price_id: &str) -> rusqlite::Result<bool> {
+        self.c()
+            .query_row("SELECT EXISTS(SELECT 1 FROM pro_paddle_prices WHERE price_id = ?1)", [price_id], |r| r.get(0))
+    }
+
+    pub fn put_paddle_price(
+        &self,
+        plan: Plan,
+        currency: &str,
+        amount: i64,
+        price_id: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        self.c().execute(
+            "INSERT OR IGNORE INTO pro_paddle_prices(period, currency, amount, price_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![plan.key(), currency, amount, price_id, now],
         )?;
         Ok(())
     }
@@ -284,8 +414,9 @@ impl Db {
         let j = |m: &BTreeMap<String, i64>| serde_json::to_string(m).unwrap_or_else(|_| "{}".into());
         self.c().execute(
             &format!(
-                "INSERT INTO pro_sales({SALE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, headline = excluded.headline,
+                "INSERT INTO pro_sales({SALE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(id) DO UPDATE SET currencies = excluded.currencies,
+                   prices_by_currency = excluded.prices_by_currency, name = excluded.name, headline = excluded.headline,
                    message = excluded.message, discounts = excluded.discounts, prices = excluded.prices,
                    starts_at = excluded.starts_at, ends_at = excluded.ends_at, stopped_at = excluded.stopped_at,
                    show_countdown = excluded.show_countdown, show_banner = excluded.show_banner,
@@ -307,19 +438,26 @@ impl Db {
                 s.created_by,
                 s.updated_by,
                 s.created_at,
-                s.updated_at
+                s.updated_at,
+                serde_json::to_string(&s.currencies).unwrap_or_else(|_| "[\"INR\"]".into()),
+                serde_json::to_string(&s.prices_by_currency).unwrap_or_else(|_| "{}".into())
             ],
         )?;
         Ok(())
     }
 
-    /// What `plan` costs now, with the live sale and (if given and better) a discount code's
-    /// percent off the list price.
+    /// What `plan` costs now in INR, with the live sale and (if given and better) a discount
+    /// code's percent off the list price.
     pub fn quote(&self, plan: Plan, now: i64, code: Option<(&str, i64)>) -> rusqlite::Result<Quote> {
-        let (list, _) = self.list_price(plan)?;
-        let mut q = Quote { plan, list, amount: list, sale: None, code: None };
+        self.quote_in(plan, "INR", now, code)
+    }
+
+    /// The same in any currency. A code's percent applies in every currency.
+    pub fn quote_in(&self, plan: Plan, currency: &str, now: i64, code: Option<(&str, i64)>) -> rusqlite::Result<Quote> {
+        let (list, _) = self.list_price_in(plan, currency)?;
+        let mut q = Quote { plan, currency: currency.to_string(), list, amount: list, sale: None, code: None };
         if let Some(s) = self.live_sale(now)?
-            && let Some(a) = s.amount(plan, list)
+            && let Some(a) = s.amount_in(currency, plan, list)
         {
             q.amount = a;
             q.sale = Some(s.id);
@@ -347,9 +485,9 @@ impl Db {
 
     pub fn put_sub_price(&self, sub: &str, q: &Quote, plan_id: &str, now: i64) -> rusqlite::Result<()> {
         self.c().execute(
-            "INSERT OR REPLACE INTO pro_sub_prices(sub_id, period, amount, list_amount, plan_id, code, sale_id, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![sub, q.plan.key(), q.amount, q.list, plan_id, q.code, q.sale, now],
+            "INSERT OR REPLACE INTO pro_sub_prices(sub_id, period, amount, list_amount, plan_id, code, sale_id, at, currency)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![sub, q.plan.key(), q.amount, q.list, plan_id, q.code, q.sale, now, q.currency],
         )?;
         Ok(())
     }
@@ -365,15 +503,21 @@ pub struct SubPrice {
 }
 
 /// The prices the app and the website show: `{currency, monthly, yearly}` as a buyer pays
-/// them now (the sale applied), the list prices, and the sale (or `null`).
+/// them now (the sale applied), the list prices, and the sale (or `null`). In INR, the shape
+/// every shipped app reads.
 pub fn public_prices(db: &Db, now: i64) -> rusqlite::Result<Value> {
-    let lists = db.list_prices()?;
-    let sale = db.live_sale(now)?;
-    let mut prices = json!({ "currency": "INR" });
+    public_prices_in(db, now, "INR")
+}
+
+/// The same for one currency.
+pub fn public_prices_in(db: &Db, now: i64, currency: &str) -> rusqlite::Result<Value> {
+    let lists = db.list_prices_in(currency)?;
+    let sale = db.live_sale(now)?.filter(|s| s.applies_in(currency));
+    let mut prices = json!({ "currency": currency });
     let mut was = serde_json::Map::new();
     for p in Plan::ALL {
-        let list = lists.get(&key(p)).copied().unwrap_or(p.amount_paise());
-        let now_price = sale.as_ref().and_then(|s| s.amount(p, list));
+        let list = lists.get(&key(p)).copied().unwrap_or_else(|| p.default_amount(currency).unwrap_or(0));
+        let now_price = sale.as_ref().and_then(|s| s.amount_in(currency, p, list));
         prices[p.key()] = json!(now_price.unwrap_or(list));
         if now_price.is_some() {
             was.insert(p.key().into(), json!(list));
@@ -389,13 +533,13 @@ pub fn public_prices(db: &Db, now: i64) -> rusqlite::Result<Value> {
             "show_countdown": s.show_countdown,
             "show_banner": s.show_banner,
             "theme": s.theme,
-            "percent_off": s.percent_off(&lists),
+            "percent_off": s.percent_off_in(currency, &lists),
             "was": Value::Object(was),
         })
     });
     Ok(json!({
         "prices": prices,
-        "list_prices": { "currency": "INR", "monthly": lists.get("pro_monthly"), "yearly": lists.get("pro_yearly") },
+        "list_prices": { "currency": currency, "monthly": lists.get("pro_monthly"), "yearly": lists.get("pro_yearly") },
         "sale": sale,
     }))
 }
@@ -429,6 +573,8 @@ mod tests {
             updated_by: "o@x.co".into(),
             created_at: starts,
             updated_at: starts,
+            currencies: vec!["INR".into()],
+            prices_by_currency: BTreeMap::new(),
         }
     }
 
@@ -445,12 +591,12 @@ mod tests {
     #[test]
     fn prices_default_until_changed_and_keep_their_history() {
         let (_d, db) = db();
-        assert_eq!(db.list_price(Plan::Monthly).unwrap(), (19_900, None));
-        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 199_900);
+        assert_eq!(db.list_price(Plan::Monthly).unwrap(), (39_900, None));
+        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 399_900);
         let r = db.set_price(Plan::Monthly, 24_900, "o@x.co", 1).unwrap();
         db.set_price(Plan::Monthly, 29_900, "o@x.co", 2).unwrap();
         assert_eq!(db.list_price(Plan::Monthly).unwrap().0, 29_900);
-        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 199_900, "the other plan is untouched");
+        assert_eq!(db.list_price(Plan::Yearly).unwrap().0, 399_900, "the other plan is untouched");
         let h = db.price_history().unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!(h.iter().find(|p| p.id == r.id).unwrap().retired_at, Some(2));
@@ -462,15 +608,15 @@ mod tests {
         let now = now_ms();
         db.put_sale(&sale("sale_a", now - 1000, Some(now + 60_000), 30)).unwrap();
         let q = db.quote(Plan::Monthly, now, None).unwrap();
-        assert_eq!((q.list, q.amount, q.sale.as_deref()), (19_900, 13_900, Some("sale_a")));
-        assert_eq!(db.quote(Plan::Yearly, now, None).unwrap().amount, 199_900, "not on sale");
+        assert_eq!((q.list, q.amount, q.sale.as_deref()), (39_900, 27_900, Some("sale_a")));
+        assert_eq!(db.quote(Plan::Yearly, now, None).unwrap().amount, 399_900, "not on sale");
         let worse = db.quote(Plan::Monthly, now, Some(("TEN", 10))).unwrap();
-        assert_eq!((worse.amount, worse.code), (13_900, None), "the sale is cheaper");
+        assert_eq!((worse.amount, worse.code), (27_900, None), "the sale is cheaper");
         let better = db.quote(Plan::Monthly, now, Some(("HALF", 50))).unwrap();
-        assert_eq!((better.amount, better.code.as_deref(), better.sale), (9_900, Some("HALF"), None));
+        assert_eq!((better.amount, better.code.as_deref(), better.sale), (19_900, Some("HALF"), None));
         // Before it starts and after it ends: list price.
-        assert_eq!(db.quote(Plan::Monthly, now - 5000, None).unwrap().amount, 19_900);
-        assert_eq!(db.quote(Plan::Monthly, now + 60_000, None).unwrap().amount, 19_900);
+        assert_eq!(db.quote(Plan::Monthly, now - 5000, None).unwrap().amount, 39_900);
+        assert_eq!(db.quote(Plan::Monthly, now + 60_000, None).unwrap().amount, 39_900);
     }
 
     #[test]
@@ -478,22 +624,22 @@ mod tests {
         let (_d, db) = db();
         let now = now_ms();
         let none = public_prices(&db, now).unwrap();
-        assert_eq!(none["prices"], json!({ "currency": "INR", "monthly": 19_900, "yearly": 199_900 }));
+        assert_eq!(none["prices"], json!({ "currency": "INR", "monthly": 39_900, "yearly": 399_900 }));
         assert_eq!(none["sale"], Value::Null);
         let mut s = sale("sale_b", now - 1, Some(now + 1000), 30);
-        s.prices.insert("pro_yearly".into(), 149_900);
+        s.prices.insert("pro_yearly".into(), 299_900);
         db.put_sale(&s).unwrap();
         let on = public_prices(&db, now).unwrap();
-        assert_eq!(on["prices"], json!({ "currency": "INR", "monthly": 13_900, "yearly": 149_900 }));
-        assert_eq!(on["sale"]["was"], json!({ "monthly": 19_900, "yearly": 199_900 }));
+        assert_eq!(on["prices"], json!({ "currency": "INR", "monthly": 27_900, "yearly": 299_900 }));
+        assert_eq!(on["sale"]["was"], json!({ "monthly": 39_900, "yearly": 399_900 }));
         assert_eq!(on["sale"]["ends_at"], now + 1000);
         assert_eq!(on["sale"]["percent_off"], 30);
-        assert_eq!(on["list_prices"]["monthly"], 19_900);
+        assert_eq!(on["list_prices"]["monthly"], 39_900);
         // A set price above the list price isn't a sale.
         let mut odd = sale("sale_c", now, None, 0);
         odd.discounts.clear();
         odd.prices.insert("pro_monthly".into(), 50_000);
-        assert_eq!(odd.amount(Plan::Monthly, 19_900), None);
+        assert_eq!(odd.amount(Plan::Monthly, 39_900), None);
         assert_eq!(odd.state(now), "live");
         odd.stopped_at = Some(now);
         assert_eq!(odd.state(now), "stopped");

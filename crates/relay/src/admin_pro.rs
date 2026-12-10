@@ -20,8 +20,22 @@ use crate::billing::pricing::{self, SaleRow};
 use crate::{ApiError, AppState, now_ms};
 
 const DAY_MS: i64 = 86_400_000;
-const STATUSES: [&str; 9] =
-    ["created", "authenticated", "active", "pending", "halted", "paused", "cancelled", "completed", "expired"];
+/// Razorpay's statuses plus Paddle's `past_due` (a renewal Paddle is retrying; Paddle's
+/// `canceled` is stored as `cancelled`).
+const STATUSES: [&str; 10] = [
+    "created",
+    "authenticated",
+    "active",
+    "pending",
+    "past_due",
+    "halted",
+    "paused",
+    "cancelled",
+    "completed",
+    "expired",
+];
+/// Who bills a subscription (`pro_subs.gateway`); `comp` is a free grant.
+const GATEWAYS: [&str; 3] = ["razorpay", "paddle", "comp"];
 
 pub(crate) fn routes() -> axum::Router<AppState> {
     use axum::routing::{get, post, put};
@@ -222,6 +236,10 @@ struct Sub {
     list_amount: Option<i64>,
     code: Option<String>,
     sale_id: Option<String>,
+    /// `razorpay`, `paddle` or `comp` (a free grant).
+    gateway: String,
+    /// What it is billed in: `INR` (paise) or `USD` (cents).
+    currency: String,
     /// The account it belongs to (signed in to buy it, matched by email, or given to it),
     /// with its email and name: who it is, in the Control Center's lists. None for a
     /// subscription only an install has (bought before accounts).
@@ -231,8 +249,8 @@ struct Sub {
 const SUB_COLS: &str = "s.id, s.plan, s.status, s.current_end, s.cancel_at_end, s.refunded_at, s.created_at,
     s.email_hash <> '', (SELECT COUNT(*) FROM pro_installs i WHERE i.sub_id = s.id),
     p.amount, p.list_amount, p.code, p.sale_id,
-    (SELECT amount FROM pro_payments x WHERE x.sub_id = s.id ORDER BY x.at LIMIT 1),
-    acc.id, acc.email, acc.name";
+    (SELECT x.amount - x.tax FROM pro_payments x WHERE x.sub_id = s.id ORDER BY x.at LIMIT 1),
+    acc.id, acc.email, acc.name, s.gateway, s.currency";
 const SUB_FROM: &str = "FROM pro_subs s LEFT JOIN pro_sub_prices p ON p.sub_id = s.id
     LEFT JOIN account_subs acs ON acs.sub_id = s.id LEFT JOIN accounts acc ON acc.id = acs.account_id";
 
@@ -240,7 +258,8 @@ fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sub> {
     let plan: String = r.get(1)?;
     let stored: Option<i64> = r.get(9)?;
     let first_paid: Option<i64> = r.get(13)?;
-    let default = Plan::parse(&plan).map(Plan::amount_paise);
+    let currency: String = r.get(18)?;
+    let default = Plan::parse(&plan).and_then(|p| p.default_amount(&currency));
     Ok(Sub {
         id: r.get(0)?,
         status: r.get(2)?,
@@ -258,6 +277,8 @@ fn sub_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sub> {
             (Some(id), Some(email)) => Some((id, email, r.get(16)?)),
             _ => None,
         },
+        gateway: r.get(17)?,
+        currency,
         plan,
     })
 }
@@ -293,11 +314,11 @@ impl Sub {
         json!({
             "id": self.id, "email": email, "email_on_file": self.email_on_file, "display_name": name,
             "account_id": account_id, "forever": self.grant() && comp::is_forever(self.current_end),
-            "auth_provider": if self.grant() { "grant" } else { "razorpay" },
-            "source": if self.grant() { "grant" } else { "paid" },
+            "auth_provider": if self.grant() { "grant" } else { self.gateway.as_str() },
+            "gateway": self.gateway, "source": if self.grant() { "grant" } else { "paid" },
             "plan": if pro { "pro" } else { "free" }, "pro": pro,
             "period": self.period(), "status": self.status,
-            "amount": if self.grant() { None } else { self.amount }, "currency": "INR",
+            "amount": if self.grant() { None } else { self.amount }, "currency": self.currency,
             "current_end": iso_opt(self.current_end), "access_until": iso_opt(access::access_until(&a)),
             "cancel_at_period_end": self.cancel_at_end, "refunded_at": iso_opt(self.refunded_at),
             "created_at": iso(self.created_at), "jobs": 0, "accounts": self.installs, "installs": self.installs,
@@ -308,8 +329,8 @@ impl Sub {
         let (account_id, email, name) = self.who();
         json!({
             "email": email, "name": name, "account_id": account_id,
-            "gateway_subscription_id": self.id, "plan": "pro", "period": self.period(), "status": self.status,
-            "amount": self.amount, "list_amount": self.list_amount, "currency": "INR",
+            "gateway": self.gateway, "gateway_subscription_id": self.id, "plan": "pro", "period": self.period(),
+            "status": self.status, "amount": self.amount, "list_amount": self.list_amount, "currency": self.currency,
             "current_end": iso_opt(self.current_end), "access_until": iso_opt(access::access_until(&self.state())),
             "cancel_at_period_end": self.cancel_at_end, "refunded_at": iso_opt(self.refunded_at),
             "code": self.code, "sale_id": self.sale_id, "installs": self.installs, "created_at": iso(self.created_at),
@@ -335,7 +356,18 @@ pub(crate) fn page_arg(
     }
 }
 
-/// `GET /admin/v1/users?q=&source=&page=&per_page=`
+/// ` AND s.gateway = '…'` for `?gateway=razorpay|paddle|comp`, else nothing. The value is one of
+/// [`GATEWAYS`], so it is safe to put in the SQL.
+fn gateway_filter(q: &HashMap<String, String>) -> Result<String, ApiError> {
+    match q.get("gateway").map(|g| g.trim()).filter(|g| !g.is_empty()) {
+        None => Ok(String::new()),
+        Some(g) => GATEWAYS.iter().find(|k| **k == g).map(|k| format!(" AND s.gateway = '{k}'")).ok_or_else(|| {
+            e(StatusCode::BAD_REQUEST, "bad_query", format!("gateway must be one of: {}.", GATEWAYS.join(", ")))
+        }),
+    }
+}
+
+/// `GET /admin/v1/users?q=&source=&gateway=&page=&per_page=`
 async fn users(State(st): State<AppState>, peer: Peer, headers: HeaderMap, Query(q): Q) -> Result<Response, ApiError> {
     let now = reader(&st, peer, &headers)?;
     let page = page_arg(&q, "page", 1, 1..=100_000)?;
@@ -347,8 +379,9 @@ async fn users(State(st): State<AppState>, peer: Peer, headers: HeaderMap, Query
         Some("grant") => " AND s.id LIKE 'comp\\_%' ESCAPE '\\'",
         Some(_) => return Err(e(StatusCode::BAD_REQUEST, "bad_query", "source must be paid or grant.")),
     };
+    let gateway = gateway_filter(&q)?;
     let filter = format!(
-        "WHERE s.status <> 'created'{source} AND (?1 IS NULL OR instr(lower(s.id), lower(?1)) > 0
+        "WHERE s.status <> 'created'{source}{gateway} AND (?1 IS NULL OR instr(lower(s.id), lower(?1)) > 0
            OR instr(lower(acc.email), lower(?1)) > 0 OR instr(lower(COALESCE(acc.name, '')), lower(?1)) > 0
            OR s.id IN (SELECT sub_id FROM pro_install_subs WHERE install_id = ?1))"
     );
@@ -426,24 +459,27 @@ async fn user(
     let read = || -> rusqlite::Result<Value> {
         let mut q = c.prepare(
             "SELECT p.payment_id, p.amount, p.at,
-                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'processed'), 0),
-                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'pending')
+                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('processed', 'approved')), 0),
+                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('pending', 'pending_approval')),
+                p.gateway, p.currency, p.tax
                FROM pro_payments p WHERE p.sub_id = ?1 ORDER BY p.at DESC",
         )?;
         let payments = q
             .query_map([&s.id], |r| {
-                Ok(json!({ "payment_id": r.get::<_, String>(0)?, "amount": r.get::<_, i64>(1)?, "currency": "INR",
+                Ok(json!({ "payment_id": r.get::<_, String>(0)?, "gateway": r.get::<_, String>(5)?,
+                           "amount": r.get::<_, i64>(1)?, "tax": r.get::<_, i64>(7)?, "currency": r.get::<_, String>(6)?,
                            "paid_at": iso(r.get(2)?), "refunded": r.get::<_, i64>(3)?, "pending_refunds": r.get::<_, i64>(4)? }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut q = c.prepare(
-            "SELECT r.refund_id, r.payment_id, r.amount, r.status, r.at FROM pro_refunds r
+            "SELECT r.refund_id, r.payment_id, r.amount, r.status, r.at, p.currency FROM pro_refunds r
                JOIN pro_payments p ON p.payment_id = r.payment_id WHERE p.sub_id = ?1 ORDER BY r.at DESC",
         )?;
         let refunds = q
             .query_map([&s.id], |r| {
                 Ok(json!({ "refund_id": r.get::<_, String>(0)?, "payment_id": r.get::<_, String>(1)?,
-                           "amount": r.get::<_, i64>(2)?, "status": r.get::<_, String>(3)?, "refunded_at": iso(r.get(4)?) }))
+                           "amount": r.get::<_, i64>(2)?, "currency": r.get::<_, String>(5)?,
+                           "status": r.get::<_, String>(3)?, "refunded_at": iso(r.get(4)?) }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut q = c.prepare(
@@ -474,10 +510,11 @@ async fn user(
         Ok(json!({
             "user": user,
             "subscription": {
-                "id": s.id, "source": if s.grant() { "grant" } else { "paid" }, "pro": access::is_pro(&a, now),
+                "id": s.id, "gateway": s.gateway, "source": if s.grant() { "grant" } else { "paid" },
+                "pro": access::is_pro(&a, now),
                 "period": s.period(), "status": s.status,
                 "amount": if s.grant() { None } else { s.amount }, "list_amount": if s.grant() { None } else { s.list_amount },
-                "currency": "INR", "code": s.code, "sale_id": s.sale_id,
+                "currency": s.currency, "code": s.code, "sale_id": s.sale_id,
                 "current_end": iso_opt(s.current_end), "access_until": iso_opt(access::access_until(&a)),
                 "cancel_at_period_end": s.cancel_at_end, "refunded_at": iso_opt(s.refunded_at), "created_at": iso(s.created_at),
             },
@@ -494,7 +531,7 @@ async fn user(
     ok(v)
 }
 
-/// `GET /admin/v1/subscriptions?status=`
+/// `GET /admin/v1/subscriptions?status=&gateway=`
 async fn subscriptions(
     State(st): State<AppState>,
     peer: Peer,
@@ -502,6 +539,7 @@ async fn subscriptions(
     Query(q): Q,
 ) -> Result<Response, ApiError> {
     reader(&st, peer, &headers)?;
+    let gateway = gateway_filter(&q)?;
     let status = q.get("status").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(s) = &status
         && !STATUSES.contains(&s.as_str())
@@ -515,7 +553,7 @@ async fn subscriptions(
     let c = st.db.c();
     let mut stmt = c
         .prepare(&format!(
-            "SELECT {SUB_COLS} {SUB_FROM} WHERE s.id NOT LIKE 'comp\\_%' ESCAPE '\\'
+            "SELECT {SUB_COLS} {SUB_FROM} WHERE s.id NOT LIKE 'comp\\_%' ESCAPE '\\'{gateway}
                AND (CASE WHEN ?1 IS NULL THEN s.status <> 'created' ELSE s.status = ?1 END)
              ORDER BY s.created_at DESC LIMIT 500"
         ))
@@ -524,7 +562,7 @@ async fn subscriptions(
     ok(Value::Array(rows.iter().map(Sub::subscription_row).collect()))
 }
 
-/// `GET /admin/v1/payments?days=&refunded_only=`
+/// `GET /admin/v1/payments?days=&refunded_only=&gateway=`
 async fn payments(
     State(st): State<AppState>,
     peer: Peer,
@@ -534,37 +572,53 @@ async fn payments(
     let now = reader(&st, peer, &headers)?;
     let days = page_arg(&q, "days", 30, 1..=3650)?;
     let refunded_only = matches!(q.get("refunded_only").map(String::as_str), Some("1" | "true" | "yes"));
+    let gateway = match q.get("gateway").map(|g| g.trim()).filter(|g| !g.is_empty()) {
+        None => None,
+        Some(g) if ["razorpay", "paddle"].contains(&g) => Some(g.to_string()),
+        Some(_) => return Err(e(StatusCode::BAD_REQUEST, "bad_query", "gateway must be razorpay or paddle.")),
+    };
     let since = now - days * DAY_MS;
     let c = st.db.c();
     let read = || -> rusqlite::Result<Value> {
         let mut stmt = c.prepare(
             "SELECT p.payment_id, p.sub_id, s.plan, p.amount, p.at, s.refunded_at,
-                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'processed'), 0),
-                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status = 'pending'),
-                (SELECT MAX(at) FROM pro_refunds r WHERE r.payment_id = p.payment_id)
-               FROM pro_payments p LEFT JOIN pro_subs s ON s.id = p.sub_id WHERE p.at > ?1 ORDER BY p.at DESC",
+                COALESCE((SELECT SUM(amount) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('processed', 'approved')), 0),
+                (SELECT COUNT(*) FROM pro_refunds r WHERE r.payment_id = p.payment_id AND r.status IN ('pending', 'pending_approval')),
+                (SELECT MAX(at) FROM pro_refunds r WHERE r.payment_id = p.payment_id),
+                p.gateway, p.currency, p.tax
+               FROM pro_payments p LEFT JOIN pro_subs s ON s.id = p.sub_id
+              WHERE p.at > ?1 AND (?2 IS NULL OR p.gateway = ?2) ORDER BY p.at DESC",
         )?;
         let all = stmt
-            .query_map([since], |r| {
+            .query_map(params![since, gateway], |r| {
                 let plan: Option<String> = r.get(2)?;
                 Ok(json!({
-                    "payment_id": r.get::<_, String>(0)?, "gateway": "razorpay", "email": null,
+                    "payment_id": r.get::<_, String>(0)?, "gateway": r.get::<_, String>(9)?, "email": null,
                     "subscription_id": r.get::<_, String>(1)?, "plan": "pro",
                     "period": plan.as_deref().and_then(Plan::parse).map(Plan::key),
-                    "amount": r.get::<_, i64>(3)?, "currency": "INR", "paid_at": iso(r.get(4)?),
+                    "amount": r.get::<_, i64>(3)?, "tax": r.get::<_, i64>(11)?, "currency": r.get::<_, String>(10)?,
+                    "paid_at": iso(r.get(4)?),
                     "refunded": r.get::<_, i64>(6)?, "pending_refunds": r.get::<_, i64>(7)?,
                     "last_refund_at": iso_opt(r.get(8)?), "plan_ended_at": iso_opt(r.get(5)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let gross: i64 = all.iter().filter_map(|p| p["amount"].as_i64()).sum();
-        let refunded: i64 = all.iter().filter_map(|p| p["refunded"].as_i64()).sum();
-        let totals = if all.is_empty() {
-            vec![]
-        } else {
-            vec![json!({ "currency": "INR", "payments": all.len(), "gross": gross, "refunded": refunded,
-                         "net": gross - refunded })]
-        };
+        // One row per currency: rupees and dollars are never added together.
+        let mut by_currency: BTreeMap<String, [i64; 4]> = BTreeMap::new();
+        for p in &all {
+            let t = by_currency.entry(p["currency"].as_str().unwrap_or("INR").to_string()).or_default();
+            t[0] += 1;
+            t[1] += p["amount"].as_i64().unwrap_or(0);
+            t[2] += p["refunded"].as_i64().unwrap_or(0);
+            t[3] += p["tax"].as_i64().unwrap_or(0);
+        }
+        let totals: Vec<Value> = by_currency
+            .into_iter()
+            .map(|(currency, t)| {
+                json!({ "currency": currency, "payments": t[0], "gross": t[1], "tax": t[3], "refunded": t[2],
+                        "net": t[1] - t[2] })
+            })
+            .collect();
         let shown: Vec<Value> = all
             .into_iter()
             .filter(|p| !refunded_only || p["refunded"].as_i64() > Some(0) || p["pending_refunds"].as_i64() > Some(0))
@@ -771,13 +825,14 @@ async fn create_code(
         created_at: now,
         used: 0,
     };
-    // A discount gets its Razorpay plans now, so the first buyer doesn't wait on it.
-    if let Some(pct) = percent_off
-        && let Ok(rzp) = crate::billing::client(&st)
-    {
+    // A discount gets its Razorpay plans and its Paddle prices now, so the first buyer doesn't
+    // wait on them (each is made only where that gateway is set up).
+    if let Some(pct) = percent_off {
         for p in Plan::ALL.into_iter().filter(|p| row.applies_to(p.key())) {
-            let (list, _) = st.db.list_price(p).map_err(db)?;
-            crate::billing::plan_for(&st, rzp, p, pricing::discounted(list, pct)).await?;
+            for currency in pricing::CURRENCIES {
+                let (list, _) = st.db.list_price_in(p, currency).map_err(db)?;
+                make_gateway_price(&st, p, currency, pricing::discounted(list, pct)).await?;
+            }
         }
     }
     if !st.db.add_code(&row).map_err(db)? {
@@ -813,25 +868,77 @@ async fn disable_code(
 
 // ── Prices and sales ─────────────────────────────────────────────────────────────────
 
-fn gateway_ready(st: &AppState, plan: Plan, amount: i64) -> bool {
-    (amount == plan.amount_paise() && st.billing_cfg_plan(plan))
-        || st.db.rzp_plan(plan, amount).ok().flatten().is_some()
+/// A Razorpay plan (INR) or Paddle price (USD) exists for this amount, or is configured as the
+/// default one. Otherwise the gateway makes it at the first checkout.
+fn gateway_ready(st: &AppState, plan: Plan, currency: &str, amount: i64) -> bool {
+    match currency {
+        "INR" => {
+            (amount == plan.amount_paise() && st.billing_cfg_plan(plan))
+                || st.db.rzp_plan(plan, amount).ok().flatten().is_some()
+        }
+        "USD" => {
+            (amount == plan.amount_usd_cents() && st.paddle_cfg.price_id(plan).is_some())
+                || st.db.paddle_price(plan, "USD", amount).ok().flatten().is_some()
+        }
+        _ => false,
+    }
 }
 
-fn sale_json(s: &SaleRow, lists: &BTreeMap<String, i64>, now: i64) -> Value {
-    let mut amounts = serde_json::Map::new();
-    let mut periods = vec![];
-    for p in Plan::ALL {
-        let list = lists.get(&pricing::key(p)).copied().unwrap_or(p.amount_paise());
-        if let Some(a) = s.amount(p, list) {
-            amounts.insert(pricing::key(p), json!(a));
-            periods.push(p.key());
+/// Makes the gateway's own plan or price for `amount` now (Razorpay for INR, Paddle for USD) so
+/// the first buyer doesn't wait on it. A gateway that isn't set up is skipped (its price is made
+/// at checkout); one that is set up but fails is 502 `razorpay_unavailable` / `paddle_unavailable`
+/// and the caller saves nothing.
+async fn make_gateway_price(st: &AppState, plan: Plan, currency: &str, amount: i64) -> Result<(), ApiError> {
+    match currency {
+        "INR" => {
+            if let Ok(rzp) = crate::billing::client(st) {
+                crate::billing::plan_for(st, rzp, plan, amount).await?;
+            }
         }
+        "USD" => {
+            // The same price-making the checkout uses (one at a time, cached, validated).
+            if let Ok(pdl) = crate::billing::paddle_flow::client(st) {
+                crate::billing::paddle_flow::price_for(st, pdl, plan, currency, amount).await?;
+            }
+        }
+        _ => {}
     }
+    Ok(())
+}
+
+/// The gateway that bills a currency.
+fn gateway_of(currency: &str) -> &'static str {
+    if currency == "USD" { "paddle" } else { "razorpay" }
+}
+
+fn sale_json(s: &SaleRow, lists: &BTreeMap<String, BTreeMap<String, i64>>, now: i64) -> Value {
+    let default_list = |c: &str, p: Plan| p.default_amount(c).unwrap_or(0);
+    let mut by_currency = serde_json::Map::new();
+    let mut periods = vec![];
+    for c in &s.currencies {
+        let mut amounts = serde_json::Map::new();
+        for p in Plan::ALL {
+            let list =
+                lists.get(c).and_then(|m| m.get(&pricing::key(p))).copied().unwrap_or_else(|| default_list(c, p));
+            if let Some(a) = s.amount_in(c, p, list) {
+                amounts.insert(pricing::key(p), json!(a));
+                if !periods.contains(&p.key()) {
+                    periods.push(p.key());
+                }
+            }
+        }
+        by_currency.insert(c.clone(), Value::Object(amounts));
+    }
+    // The largest percent off in any currency the sale covers.
+    let percent_off =
+        s.currencies.iter().map(|c| s.percent_off_in(c, lists.get(c).unwrap_or(&BTreeMap::new()))).max().unwrap_or(0);
     json!({
         "id": s.id, "name": s.name, "headline": s.headline, "message": s.message,
-        "percent_off": s.percent_off(lists), "discounts": s.discounts, "prices": s.prices, "amounts": amounts,
-        "plans": ["pro"], "periods": periods, "currencies": ["INR"],
+        "percent_off": percent_off, "discounts": s.discounts, "prices": s.prices,
+        "prices_by_currency": s.prices_by_currency,
+        // INR's amounts stay under `amounts` for readers from before Paddle; every currency is in `amounts_by_currency`.
+        "amounts": by_currency.get("INR").cloned().unwrap_or_else(|| json!({})), "amounts_by_currency": by_currency,
+        "plans": ["pro"], "periods": periods, "currencies": s.currencies,
         "starts_at": iso(s.starts_at), "ends_at": iso_opt(s.ends_at), "stopped_at": iso_opt(s.stopped_at),
         "show_countdown": s.show_countdown, "show_banner": s.show_banner, "theme": s.theme,
         "state": s.state(now), "created_by": s.created_by, "updated_by": s.updated_by,
@@ -839,41 +946,59 @@ fn sale_json(s: &SaleRow, lists: &BTreeMap<String, i64>, now: i64) -> Value {
     })
 }
 
+/// Every currency's list prices, by [`pricing::key`].
+fn all_lists(st: &AppState) -> rusqlite::Result<BTreeMap<String, BTreeMap<String, i64>>> {
+    pricing::CURRENCIES.iter().map(|c| Ok(((*c).to_string(), st.db.list_prices_in(c)?))).collect()
+}
+
 /// `GET /admin/v1/pricing`
 async fn get_pricing(State(st): State<AppState>, peer: Peer, headers: HeaderMap) -> Result<Response, ApiError> {
     let now = reader(&st, peer, &headers)?;
-    let lists = st.db.list_prices().map_err(db)?;
+    let lists = all_lists(&st).map_err(db)?;
     let live = st.db.live_sale(now).map_err(db)?;
     let mut prices = vec![];
-    for p in Plan::ALL {
-        let (amount, row) = st.db.list_price(p).map_err(db)?;
-        prices.push(json!({
-            "plan": "pro", "period": p.key(), "currency": "INR", "amount": amount, "default": row.is_none(),
-            "gateway_ready": gateway_ready(&st, p, amount),
-            "changed_by": row.as_ref().map(|r| r.created_by.clone()), "changed_at": iso_opt(row.map(|r| r.created_at)),
-            "sale_amount": live.as_ref().and_then(|s| s.amount(p, amount)),
-        }));
+    for currency in pricing::CURRENCIES {
+        for p in Plan::ALL {
+            let (amount, row) = st.db.list_price_in(p, currency).map_err(db)?;
+            prices.push(json!({
+                "plan": "pro", "period": p.key(), "currency": currency, "gateway": gateway_of(currency),
+                "amount": amount, "default": row.is_none(),
+                "gateway_ready": gateway_ready(&st, p, currency, amount),
+                "changed_by": row.as_ref().map(|r| r.created_by.clone()), "changed_at": iso_opt(row.map(|r| r.created_at)),
+                "sale_amount": live.as_ref().and_then(|s| s.amount_in(currency, p, amount)),
+            }));
+        }
     }
-    let history: Vec<Value> = st
-        .db
-        .price_history()
-        .map_err(db)?
-        .iter()
-        .map(|r| {
-            json!({ "id": r.id, "plan": "pro", "period": r.period, "currency": "INR", "amount": r.amount,
-                    "active": r.retired_at.is_none(), "created_by": r.created_by, "created_at": iso(r.created_at),
-                    "retired_at": iso_opt(r.retired_at) })
+    // Every change in every currency, newest first.
+    let history: Vec<Value> = {
+        let c = st.db.c();
+        let mut q = c
+            .prepare(
+                "SELECT id, period, amount, created_by, created_at, retired_at, currency FROM pro_prices
+                  ORDER BY created_at DESC, rowid DESC LIMIT 200",
+            )
+            .map_err(db)?;
+        q.query_map([], |r| {
+            let retired: Option<i64> = r.get(5)?;
+            Ok(json!({ "id": r.get::<_, String>(0)?, "plan": "pro", "period": r.get::<_, String>(1)?,
+                       "currency": r.get::<_, String>(6)?, "amount": r.get::<_, i64>(2)?, "active": retired.is_none(),
+                       "created_by": r.get::<_, String>(3)?, "created_at": iso(r.get(4)?), "retired_at": iso_opt(retired) }))
         })
-        .collect();
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(db)?
+    };
     let sales: Vec<Value> = st.db.sales().map_err(db)?.iter().map(|s| sale_json(s, &lists, now)).collect();
-    let gateway = crate::billing::client(&st).is_ok();
+    let gateways = json!({
+        "INR": crate::billing::client(&st).is_ok(),
+        "USD": crate::billing::paddle_flow::available(&st),
+    });
     ok(json!({
-        "prices": prices, "history": history, "gateways": { "INR": gateway },
+        "prices": prices, "history": history, "gateways": gateways,
         "sales_open": st.billing_cfg.sales_open, "sales": sales, "themes": pricing::THEMES, "now": iso(now),
     }))
 }
 
-/// `PUT /admin/v1/prices/pro/{period}/INR {amount, expected_amount?}`
+/// `PUT /admin/v1/prices/pro/{period}/{INR|USD} {amount, expected_amount?}`
 async fn put_price(
     State(st): State<AppState>,
     peer: Peer,
@@ -882,29 +1007,45 @@ async fn put_price(
     raw: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let (now, actor) = writer(&st, peer, &headers)?;
-    let Some(p) = Plan::parse(&period).filter(|_| plan == "pro" && currency.eq_ignore_ascii_case("INR")) else {
+    let currency = currency.to_ascii_uppercase();
+    let Some(p) = Plan::parse(&period).filter(|_| plan == "pro" && pricing::CURRENCIES.contains(&currency.as_str()))
+    else {
         return Err(e(
             StatusCode::NOT_FOUND,
             "unknown_price",
-            "Ferrocast has pro/monthly/INR and pro/yearly/INR only.",
+            "Ferrocast has pro/monthly and pro/yearly in INR and USD only.",
         ));
     };
+    let currency = currency.as_str();
     let b = body(&headers, &raw)?;
-    let range = pricing::MIN_AMOUNT..=access::MANDATE_NO_OTP_LIMIT_PAISE - 1;
-    let amount = int(&b["amount"], "amount", "invalid_amount", range.clone())?.ok_or_else(|| {
-        bad("invalid_amount", "amount (paise) is required: from 100 (₹1) to 1,499,999 (under ₹15,000).")
-    })?;
-    let (current, row) = st.db.list_price(p).map_err(db)?;
-    if let Some(expected) = int(&b["expected_amount"], "expected_amount", "invalid_amount", 0..=i64::MAX)?
+    let invalid = || {
+        if currency == "USD" {
+            bad("invalid_amount", "amount (cents) is required: from 100 (US$1) to 50,000 (US$500).")
+        } else {
+            bad("invalid_amount", "amount (paise) is required: from 100 (₹1) to 1,499,999 (under ₹15,000).")
+        }
+    };
+    let top = if currency == "USD" { pricing::MAX_USD_AMOUNT } else { access::MANDATE_NO_OTP_LIMIT_PAISE - 1 };
+    let amount = int(&b["amount"], "amount", "invalid_amount", pricing::MIN_AMOUNT..=top)
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    let (current, row) = st.db.list_price_in(p, currency).map_err(db)?;
+    let expected = int(&b["expected_amount"], "expected_amount", "invalid_amount", 0..=i64::MAX)?;
+    let changed = |now_at: i64| {
+        e(StatusCode::CONFLICT, "price_changed", "The price changed since you opened it.").hint(format!(
+            "It is {now_at} {} now. Reload and try again.",
+            if currency == "USD" { "cents" } else { "paise" }
+        ))
+    };
+    if let Some(expected) = expected
         && expected != current
     {
-        return Err(e(StatusCode::CONFLICT, "price_changed", "The price changed since you opened it.")
-            .hint(format!("It is {current} paise now. Reload and try again.")));
+        return Err(changed(current));
     }
     let row_json = |r: &pricing::PriceRow| {
-        json!({ "id": r.id, "plan": "pro", "period": r.period, "currency": "INR", "amount": r.amount, "active": true,
-                "gateway_ready": gateway_ready(&st, p, r.amount), "created_by": r.created_by,
-                "created_at": iso(r.created_at), "retired_at": null })
+        json!({ "id": r.id, "plan": "pro", "period": r.period, "currency": currency, "gateway": gateway_of(currency),
+                "amount": r.amount, "active": true, "gateway_ready": gateway_ready(&st, p, currency, r.amount),
+                "created_by": r.created_by, "created_at": iso(r.created_at), "retired_at": null })
     };
     if amount == current {
         let r = row.unwrap_or(pricing::PriceRow {
@@ -917,11 +1058,29 @@ async fn put_price(
         });
         return ok(row_json(&r));
     }
-    if let Ok(rzp) = crate::billing::client(&st) {
-        crate::billing::plan_for(&st, rzp, p, amount).await?;
-    }
-    let r = st.db.set_price(p, amount, &actor, now).map_err(db)?;
-    audit_log(&st, now, &actor, "price.set", &pricing::key(p), json!({ "amount": amount, "was": current }));
+    // The gateway's plan or price first: if it refuses, nothing is saved.
+    make_gateway_price(&st, p, currency, amount).await?;
+    // The check above was before the gateway's answer; the save checks again, in the same
+    // transaction, so a price another admin saved meanwhile is never overwritten.
+    // Stamped now, after the gateway's (possibly slow) answer: a price another admin saved while
+    // this request waited is older than this save, so the last write is the one that stands.
+    let saved_at = now_ms();
+    // Only an editor who sent the price they saw is held to it, and to the revision that was in
+    // force when it was checked above: another save and a change back in between still counts.
+    let revision = expected.map(|_| row.as_ref().map(|r| r.id.as_str()));
+    let Some(r) = st.db.set_price_if(p, currency, amount, revision, &actor, saved_at).map_err(db)? else {
+        let now_at = st.db.list_price_in(p, currency).map_err(db)?.0;
+        return Err(changed(now_at));
+    };
+    let target = if currency == "INR" { pricing::key(p) } else { format!("{}:{currency}", pricing::key(p)) };
+    audit_log(
+        &st,
+        now,
+        &actor,
+        "price.set",
+        &target,
+        json!({ "amount": amount, "was": current, "currency": currency }),
+    );
     ok(row_json(&r))
 }
 
@@ -934,8 +1093,24 @@ fn sale_from(b: &Value, base: SaleRow, now: i64) -> Result<SaleRow, ApiError> {
     if b["plans"].as_array().is_some_and(|a| a.iter().any(|p| p != "pro")) {
         return Err(bad("unsupported", "Ferrocast has one plan: pro."));
     }
-    if b["currencies"].as_array().is_some_and(|a| a.iter().any(|c| c != "INR")) {
-        return Err(bad("unsupported_currency", "Ferrocast sells in INR only."));
+    // Where it applies: INR (Razorpay), USD (Paddle) or both. Left out: a new sale is INR's, an
+    // updated one keeps what it had.
+    if !b["currencies"].is_null() {
+        let Some(list) = b["currencies"].as_array().filter(|a| !a.is_empty()) else {
+            return Err(bad("unsupported_currency", "currencies must be INR, USD or both."));
+        };
+        let mut cs = Vec::new();
+        for c in list {
+            let c = c.as_str().map(str::to_ascii_uppercase).unwrap_or_default();
+            if !pricing::CURRENCIES.contains(&c.as_str()) {
+                return Err(bad("unsupported_currency", "Ferrocast sells in INR and USD only."));
+            }
+            if !cs.contains(&c) {
+                cs.push(c);
+            }
+        }
+        cs.sort_by_key(|c| pricing::CURRENCIES.iter().position(|k| k == c));
+        s.currencies = cs;
     }
     let keys: Vec<String> = Plan::ALL.iter().map(|p| pricing::key(*p)).collect();
     let pct_msg =
@@ -962,8 +1137,23 @@ fn sale_from(b: &Value, base: SaleRow, now: i64) -> Result<SaleRow, ApiError> {
             }
         }
     }
-    let mut prices = BTreeMap::new();
-    if let Some(m) = b["prices"].as_object() {
+    // A set price per plan: `prices` is INR's (paise), as before; `prices_by_currency` has any
+    // currency's (`{"USD": {"pro_yearly": 10900}}`, cents). INR in both: `prices` wins.
+    let sale_price = |currency: &str, v: &Value| -> Result<i64, ApiError> {
+        v.as_i64().filter(|x| pricing::amount_ok_in(currency, *x)).ok_or_else(|| {
+            if currency == "USD" {
+                bad("invalid_amount", "A US$ sale price is cents from 100 (US$1) to 50,000 (US$500).")
+            } else {
+                bad("invalid_amount", "A sale price is paise from 100 (₹1) to 1,499,999 (under ₹15,000).")
+            }
+        })
+    };
+    let mut by_currency: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let covers = s.currencies.clone();
+    let read_prices = |into: &mut BTreeMap<String, BTreeMap<String, i64>>,
+                       currency: &str,
+                       m: &serde_json::Map<String, Value>|
+     -> Result<(), ApiError> {
         for (k, v) in m {
             if !keys.contains(k) {
                 return Err(bad("unsupported", format!("{k} isn't a Ferrocast plan; use pro_monthly or pro_yearly.")));
@@ -971,15 +1161,39 @@ fn sale_from(b: &Value, base: SaleRow, now: i64) -> Result<SaleRow, ApiError> {
             if v.is_null() {
                 continue;
             }
-            let x = v.as_i64().filter(|x| pricing::amount_ok(*x)).ok_or_else(|| {
-                bad("invalid_amount", "A sale price is paise from 100 (₹1) to 1,499,999 (under ₹15,000).")
-            })?;
-            prices.insert(k.clone(), x);
+            if !covers.iter().any(|c| c == currency) {
+                return Err(bad(
+                    "unsupported_currency",
+                    format!("A {currency} price is set but the sale doesn't cover {currency}; add it to currencies."),
+                ));
+            }
+            into.entry(currency.to_string()).or_default().insert(k.clone(), sale_price(currency, v)?);
+        }
+        Ok(())
+    };
+    if let Some(m) = b["prices_by_currency"].as_object() {
+        for (c, v) in m {
+            let c = c.to_ascii_uppercase();
+            if !pricing::CURRENCIES.contains(&c.as_str()) {
+                return Err(bad("unsupported_currency", "Ferrocast sells in INR and USD only."));
+            }
+            if let Some(m) = v.as_object() {
+                read_prices(&mut by_currency, &c, m)?;
+            } else if !v.is_null() {
+                return Err(bad("invalid_amount", "prices_by_currency holds a set price per plan for each currency."));
+            }
         }
     }
-    if discounts.is_empty() && prices.is_empty() {
+    if let Some(m) = b["prices"].as_object() {
+        by_currency.remove("INR");
+        read_prices(&mut by_currency, "INR", m)?;
+    }
+    let prices = by_currency.remove("INR").unwrap_or_default();
+    by_currency.retain(|_, m| !m.is_empty());
+    if discounts.is_empty() && prices.is_empty() && by_currency.is_empty() {
         return Err(bad("nothing_on_sale", "Put at least one plan on sale."));
     }
+    s.prices_by_currency = by_currency;
     s.discounts = discounts;
     s.prices = prices;
     let bad_time = |_| bad("invalid_dates", "starts_at and ends_at must be times like 2026-10-28T00:00:00Z.");
@@ -1001,7 +1215,8 @@ fn sale_from(b: &Value, base: SaleRow, now: i64) -> Result<SaleRow, ApiError> {
     Ok(s)
 }
 
-/// Saves a sale after checking it doesn't overlap another and making its Razorpay plans.
+/// Saves a sale after checking it doesn't overlap another and making its Razorpay plans and
+/// Paddle prices.
 async fn save_sale(st: &AppState, s: &SaleRow, now: i64) -> Result<(), ApiError> {
     for other in st.db.sales().map_err(db)? {
         if other.id == s.id || other.stopped_at.is_some() || other.ends_at.is_some_and(|e| e <= now) {
@@ -1014,11 +1229,12 @@ async fn save_sale(st: &AppState, s: &SaleRow, now: i64) -> Result<(), ApiError>
                 .hint("Change the dates, or stop the other sale first."));
         }
     }
-    if let Ok(rzp) = crate::billing::client(st) {
+    // The gateways' own plans and prices for every sale price, before anything is saved.
+    for currency in &s.currencies {
         for p in Plan::ALL {
-            let (list, _) = st.db.list_price(p).map_err(db)?;
-            if let Some(a) = s.amount(p, list) {
-                crate::billing::plan_for(st, rzp, p, a).await?;
+            let (list, _) = st.db.list_price_in(p, currency).map_err(db)?;
+            if let Some(a) = s.amount_in(currency, p, list) {
+                make_gateway_price(st, p, currency, a).await?;
             }
         }
     }
@@ -1051,6 +1267,8 @@ async fn create_sale(
         updated_by: actor.clone(),
         created_at: now,
         updated_at: now,
+        currencies: vec!["INR".into()],
+        prices_by_currency: BTreeMap::new(),
     };
     let s = sale_from(&b, base, now)?;
     save_sale(&st, &s, now).await?;
@@ -1060,10 +1278,10 @@ async fn create_sale(
         &actor,
         "sale.create",
         &s.id,
-        json!({ "name": s.name, "discounts": s.discounts,
-                                                             "prices": s.prices, "starts_at": s.starts_at, "ends_at": s.ends_at }),
+        json!({ "name": s.name, "discounts": s.discounts, "prices": s.prices, "currencies": s.currencies,
+                "prices_by_currency": s.prices_by_currency, "starts_at": s.starts_at, "ends_at": s.ends_at }),
     );
-    let lists = st.db.list_prices().map_err(db)?;
+    let lists = all_lists(&st).map_err(db)?;
     Ok(reply(StatusCode::CREATED, sale_json(&s, &lists, now)))
 }
 
@@ -1100,10 +1318,10 @@ async fn update_sale(
         &actor,
         "sale.update",
         &s.id,
-        json!({ "name": s.name, "discounts": s.discounts,
-                                                             "prices": s.prices, "starts_at": s.starts_at, "ends_at": s.ends_at }),
+        json!({ "name": s.name, "discounts": s.discounts, "prices": s.prices, "currencies": s.currencies,
+                "prices_by_currency": s.prices_by_currency, "starts_at": s.starts_at, "ends_at": s.ends_at }),
     );
-    let lists = st.db.list_prices().map_err(db)?;
+    let lists = all_lists(&st).map_err(db)?;
     ok(sale_json(&s, &lists, now))
 }
 
@@ -1124,7 +1342,7 @@ async fn stop_sale(
     s.updated_at = now;
     st.db.put_sale(&s).map_err(db)?;
     audit_log(&st, now, &actor, "sale.stop", &s.id, json!({}));
-    let lists = st.db.list_prices().map_err(db)?;
+    let lists = all_lists(&st).map_err(db)?;
     ok(sale_json(&s, &lists, now))
 }
 

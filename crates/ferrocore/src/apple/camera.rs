@@ -4,7 +4,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dispatch2::{DispatchQueue, DispatchQueueAttr};
@@ -190,6 +190,14 @@ struct Shared {
     surface: Mutex<Option<(super::screen::Surface, u64)>>,
     sound: Mutex<VecDeque<(Vec<f32>, u64)>>,
     count: AtomicU64,
+    /// Video frames AVFoundation dropped before they reached the delegate (the output discards a
+    /// frame when the delegate is still busy or its buffers are all held; reported by
+    /// `captureOutput:didDropSampleBuffer:`).
+    dropped: AtomicU64,
+    /// Presentation times (host clock, ns) of the first and the newest video frame: the camera's
+    /// own spacing, to tell a device that sends fewer frames from frames lost on the way.
+    first_pts: AtomicU64,
+    last_pts: AtomicU64,
     /// The size of the newest picture the camera delivered (width << 32 | height; 0: none yet)
     /// and its pixel format (a FourCC), as the camera holds it.
     delivered: AtomicU64,
@@ -314,6 +322,10 @@ define_class!(
             // Video frames carry an image; sound pieces don't.
             // SAFETY: the sample buffer is live for this call.
             if let Some(image) = unsafe { sample.image_buffer() } {
+                if ts != 0 {
+                    let _ = self.ivars().first_pts.compare_exchange(0, ts, Ordering::Relaxed, Ordering::Relaxed);
+                    self.ivars().last_pts.store(ts, Ordering::Relaxed);
+                }
                 self.ivars().delivered.store(
                     ((CVPixelBufferGetWidth(&image) as u64) << 32) | CVPixelBufferGetHeight(&image) as u64,
                     Ordering::Release,
@@ -358,6 +370,13 @@ define_class!(
                 }
             }
             self.ivars().count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        /// A frame AVFoundation threw away (it was late, or no buffer was free): only counted,
+        /// this runs on the capture queue.
+        #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
+        fn did_drop(&self, _output: &AVCaptureOutput, _sample: &CMSampleBuffer, _conn: &AVCaptureConnection) {
+            self.ivars().dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -706,6 +725,36 @@ struct CameraMode {
     watch: Mutex<ModeWatch>,
     /// Last logged delivery time and frame count, and when the next log is due.
     log: Mutex<DeliveryLog>,
+    /// The frame rate the camera is set to now (0: its own): `spec.fps`, or lower after a card
+    /// that did not send its listed rate was stepped down (see [`RateWatch`]).
+    fps: AtomicU32,
+    /// The rate the device is configured to send (0: not watched): what [`RateWatch`] judges the
+    /// camera by. It differs from `fps` when the format can't reach the rate asked (the device
+    /// is then set to the most it has and that is not a shortfall).
+    set_fps: AtomicU32,
+    rate: Mutex<RateWatch>,
+}
+
+impl CameraMode {
+    /// Reads the rate the device is set to now, for a rate that was asked for (see `set_fps`).
+    fn sync_set_fps(&self, device: &AVCaptureDevice) {
+        let asked = self.fps.load(Ordering::Relaxed);
+        if asked != 0 {
+            // SAFETY: reading the active frame duration of a live device.
+            let set = configured_fps(fps_of(unsafe { device.activeVideoMinFrameDuration() }), asked);
+            self.set_fps.store(set, Ordering::Relaxed);
+        }
+    }
+
+    /// The spec a re-request asks for: the one opened with, at the rate it is set to now.
+    fn asked_spec(&self) -> CameraSpec {
+        let mut spec = self.spec.clone();
+        match self.fps.load(Ordering::Relaxed) {
+            0 => {}
+            fps => spec.fps = Some(fps),
+        }
+        spec
+    }
 }
 
 /// Tracks actual elapsed time between delivery rate logs so sleep/watchdog stalls or a 0-frame
@@ -715,11 +764,47 @@ struct DeliveryLog {
     last_at: u64,
     next_at: u64,
     frames: u64,
+    /// Frames dropped as of the last line.
+    dropped: u64,
+    /// The newest frame time and frame count as of the last line (0: none yet).
+    pts_at: u64,
+    pts_frames: u64,
 }
 
 impl DeliveryLog {
     fn new(opened_at: u64) -> Self {
-        Self { last_at: opened_at, next_at: opened_at.saturating_add(FIRST_LOG_NS), frames: 0 }
+        Self {
+            last_at: opened_at,
+            next_at: opened_at.saturating_add(FIRST_LOG_NS),
+            frames: 0,
+            dropped: 0,
+            pts_at: 0,
+            pts_frames: 0,
+        }
+    }
+
+    /// How many frames were dropped since the last time this was asked, given the running total.
+    fn dropped_since_last(&mut self, total: u64) -> u64 {
+        let new = total.saturating_sub(self.dropped);
+        self.dropped = total;
+        new
+    }
+
+    /// The frame rate the camera's own frame times say since the last line (the first line: since
+    /// its first frame): frames over the span of their times. A device that sends 25 a second says
+    /// 25 here with no drops; frames lost on the way say the device's rate here and less above.
+    fn rate_by_frame_times(&mut self, frames: u64, first_pts: u64, newest_pts: u64) -> Option<f64> {
+        if self.pts_at == 0 {
+            self.pts_at = first_pts;
+            self.pts_frames = u64::from(first_pts != 0);
+        }
+        let (span, count) = (newest_pts.saturating_sub(self.pts_at), frames.saturating_sub(self.pts_frames));
+        if self.pts_at == 0 || span == 0 || count == 0 {
+            return None;
+        }
+        self.pts_at = newest_pts;
+        self.pts_frames = frames;
+        Some(count as f64 * 1e9 / span as f64)
     }
 
     fn step(&mut self, now: u64, frames: u64) -> Option<f64> {
@@ -752,6 +837,85 @@ struct ReaskJob {
 // SAFETY: as `Capture`: an AVCaptureSession and its device may be configured from any thread
 // (Apple asks for it to be off the main one); the rest is behind mutexes and atomics.
 unsafe impl Send for ReaskJob {}
+
+/// Asking a card that does not send the rate it lists for the next lower one it lists.
+struct RateJob {
+    session: Retained<AVCaptureSession>,
+    device: Retained<AVCaptureDevice>,
+    mode: Arc<CameraMode>,
+    shared: Arc<Shared>,
+}
+
+// SAFETY: as `ReaskJob`.
+unsafe impl Send for RateJob {}
+
+/// What the rate job did inside the configuration transaction.
+enum RateWrite {
+    /// The lower rate's duration was written.
+    Wrote,
+    /// The active format lists no lower fixed rate.
+    NothingLower,
+    /// Nothing was written (another app has the camera).
+    Skipped,
+}
+
+impl RateJob {
+    fn run(self) {
+        // What was published inside the transaction, to put back if it does not commit.
+        let published: std::cell::Cell<Option<(u32, u32)>> = std::cell::Cell::new(None);
+        let done = in_config_transaction(
+            &self.shared,
+            || DeviceLock::acquire(&self.device),
+            // SAFETY: the session is live (`self` retains it); paired with `commitConfiguration`.
+            || unsafe { self.session.beginConfiguration() },
+            || {
+                // The rate and the active format are read here, under the configuration lock: a
+                // size re-request may have changed both since the watch looked.
+                let set = self.mode.set_fps.load(Ordering::Relaxed);
+                // SAFETY: live device, locked for configuration by `DeviceLock`.
+                unsafe {
+                    if self.device.isInUseByAnotherApplication() {
+                        tracing::warn!("another app has the camera open: its rate is left as it is for now");
+                        return RateWrite::Skipped;
+                    }
+                    let ranges = rate_ranges(&self.device.activeFormat());
+                    let pairs: Vec<(f64, f64)> = ranges.iter().map(|r| (r.min, r.max)).collect();
+                    let Some(to) = next_rate_down(&pairs, f64::from(set)) else { return RateWrite::NothingLower };
+                    let Some(t) = frame_duration_for(&ranges, to) else { return RateWrite::NothingLower };
+                    self.device.setActiveVideoMinFrameDuration(t);
+                    self.device.setActiveVideoMaxFrameDuration(t);
+                    // Published while the configuration is still serialized, so a size re-request
+                    // waiting for it asks for the rate the device has.
+                    published.set(Some((self.mode.fps.load(Ordering::Relaxed), set)));
+                    self.mode.fps.store(to, Ordering::Relaxed);
+                    self.mode.set_fps.store(to, Ordering::Relaxed);
+                    tracing::warn!(
+                        from = set,
+                        to,
+                        "the camera does not send the frame rate it lists: asked for the next lower one"
+                    );
+                    RateWrite::Wrote
+                }
+            },
+            // SAFETY: paired 1-to-1 with `beginConfiguration` after it succeeded.
+            || unsafe { self.session.commitConfiguration() },
+        );
+        let outcome = match done {
+            Some((RateWrite::Wrote, true)) => RateOutcome::Applied,
+            Some((RateWrite::NothingLower, _)) => RateOutcome::NothingLower,
+            _ => {
+                if let Some((fps, set_fps)) = published.get() {
+                    self.mode.fps.store(fps, Ordering::Relaxed);
+                    self.mode.set_fps.store(set_fps, Ordering::Relaxed);
+                }
+                RateOutcome::Failed
+            }
+        };
+        if let Ok(mut w) = self.mode.rate.lock() {
+            w.finish(now_ns(), outcome);
+        }
+    }
+}
 
 fn try_objc<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
     match objc2::exception::catch(std::panic::AssertUnwindSafe(f)) {
@@ -807,6 +971,36 @@ impl Drop for ReaskInFlightGuard<'_> {
     }
 }
 
+/// Runs `apply` inside the camera's configuration transaction: not once the capture is being
+/// torn down, with the device locked and the session's configuration serialized with teardown.
+/// Gives what `apply` made and whether the configuration committed; None when it could not run.
+fn in_config_transaction<L, R>(
+    shared: &Shared,
+    acquire_lock: impl FnOnce() -> Option<L>,
+    begin_config: impl FnOnce(),
+    apply: impl FnOnce() -> R,
+    commit_config: impl FnOnce(),
+) -> Option<(R, bool)> {
+    if shared.dropping.load(Ordering::Acquire) {
+        return None;
+    }
+    let lock = acquire_lock()?;
+    let cfg_guard = shared.config_lock.lock().ok()?;
+    if shared.dropping.load(Ordering::Acquire) {
+        return None;
+    }
+    try_objc("the camera wouldn't begin configuration", begin_config)?;
+    let commit = CommitGuard(Some(commit_config));
+    if shared.dropping.load(Ordering::Acquire) {
+        return None;
+    }
+    let applied = try_objc("the camera wouldn't take its mode again", apply);
+    let committed = commit.commit();
+    drop(cfg_guard);
+    drop(lock);
+    applied.map(|r| (r, committed))
+}
+
 fn run_reask<L>(
     shared: &Shared,
     mode: &CameraMode,
@@ -817,35 +1011,11 @@ fn run_reask<L>(
     commit_config: impl FnOnce(),
 ) {
     let guard = ReaskInFlightGuard::new(mode);
-    if shared.dropping.load(Ordering::Acquire) {
-        return;
-    }
-    let Some(lock) = acquire_lock() else {
-        return;
-    };
-    let Ok(cfg_guard) = shared.config_lock.lock() else {
+    let Some(((notice, Some(size)), true)) =
+        in_config_transaction(shared, acquire_lock, begin_config, apply, commit_config)
+    else {
         return;
     };
-    if shared.dropping.load(Ordering::Acquire) {
-        return;
-    }
-    if try_objc("the camera wouldn't begin configuration", begin_config).is_none() {
-        return;
-    }
-    let commit = CommitGuard(Some(commit_config));
-    if shared.dropping.load(Ordering::Acquire) {
-        return;
-    }
-    let applied = try_objc("the camera wouldn't take its mode again", apply);
-    let committed = commit.commit();
-    drop(cfg_guard);
-    drop(lock);
-    let Some((notice, Some(size))) = applied else {
-        return;
-    };
-    if !committed {
-        return;
-    }
     let count_after = shared.count.load(Ordering::Acquire);
     tracing::warn!(
         delivered = ?delivered,
@@ -876,7 +1046,15 @@ impl ReaskJob {
                         self.session.setSessionPreset(AVCaptureSessionPresetInputPriority);
                     }
                 }
-                apply_format_with_own(&self.device, &self.mode.spec, self.mode.preferred_size)
+                let applied = apply_format_with_own(&self.device, &self.mode.asked_spec(), self.mode.preferred_size);
+                if applied.1.is_some() {
+                    // A new format: the rate it is set to, and what a rate watch settled on, are new too.
+                    self.mode.sync_set_fps(&self.device);
+                    if let Ok(mut w) = self.mode.rate.lock() {
+                        w.reset(now_ns());
+                    }
+                }
+                applied
             },
             // SAFETY: paired 1-to-1 with `beginConfiguration` after it succeeded.
             || unsafe { self.session.commitConfiguration() },
@@ -979,6 +1157,169 @@ impl ModeWatch {
             self.asked_at = None;
         }
     }
+}
+
+/// One frame-rate range of a format as the device reports it (rates and the matching durations).
+#[derive(Clone, Copy)]
+struct RateRange {
+    min: f64,
+    max: f64,
+    min_dur: CMTime,
+    max_dur: CMTime,
+}
+
+/// The frame duration to set on a format for `want_fps`, from its ranges: a fixed rate (a range
+/// of one rate, as capture cards list them) takes its own duration; a continuous range is clamped;
+/// a rate no range holds takes the nearest range's end.
+fn frame_duration_for(ranges: &[RateRange], want_fps: u32) -> Option<CMTime> {
+    let want = f64::from(want_fps);
+    // The nearest range that holds the rate (30 and 29.97 may both be listed).
+    let off = |r: &RateRange| if want < r.min { r.min - want } else { (want - r.max).max(0.0) };
+    let holds = |r: &&RateRange| r.min - 0.5 <= want && want <= r.max + 0.5;
+    match ranges.iter().filter(holds).min_by(|a, b| off(a).total_cmp(&off(b))) {
+        Some(r) if (r.max - r.min).abs() < 0.01 => Some(r.min_dur),
+        Some(r) => Some(clamp_frame_duration(want_fps, r.min_dur, r.max_dur)),
+        None => {
+            let gap = |r: &RateRange| if want > r.max { want - r.max } else { r.min - want };
+            ranges
+                .iter()
+                .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+                .map(|r| if want > r.max { r.min_dur } else { r.max_dur })
+        }
+    }
+}
+
+/// The frame rates (min, max) of a format's ranges.
+fn rate_ranges(format: &objc2_av_foundation::AVCaptureDeviceFormat) -> Vec<RateRange> {
+    // SAFETY: reading the frame rate ranges of a live device format.
+    unsafe {
+        format
+            .videoSupportedFrameRateRanges()
+            .iter()
+            .map(|r| RateRange {
+                min: r.minFrameRate(),
+                max: r.maxFrameRate(),
+                min_dur: r.minFrameDuration(),
+                max_dur: r.maxFrameDuration(),
+            })
+            .collect()
+    }
+}
+
+/// The lowest rate a card is stepped down to (never to a slideshow).
+const MIN_STEP_FPS: f64 = 15.0;
+
+/// The next fixed rate below `asked` (highest first) a format lists: the one to try when the
+/// device does not really send the rate it advertises. None when there is no such rate.
+fn next_rate_down(ranges: &[(f64, f64)], asked: f64) -> Option<u32> {
+    ranges
+        .iter()
+        .filter(|(lo, hi)| (hi - lo).abs() < 0.01)
+        .map(|&(_, hi)| hi)
+        .filter(|&r| r + 0.5 < asked && r >= MIN_STEP_FPS)
+        .max_by(f64::total_cmp)
+        .map(|r| r.round() as u32)
+}
+
+/// Rates this far up and over are fixed-rate cards listing more than USB 2.0 carries; a webcam's
+/// 30 that halves in a dim room is not stepped down (it would stay slow after the light came back).
+const RATE_WATCH_MIN_FPS: u32 = 48;
+/// What the camera sends, as a share of what it was set to, below which it "does not send it".
+const RATE_LOW_SHARE: f64 = 0.75;
+/// Below this share it is a stall (the watchdog's), not a slow device.
+const RATE_STALL_SHARE: f64 = 0.2;
+/// After a camera opens, or is set to a rate again, before its rate is judged.
+const RATE_WARMUP_NS: u64 = 5_000_000_000;
+/// How long it must send less, look after look, before it is asked for a lower rate.
+const RATE_BELOW_FOR_NS: u64 = 6_000_000_000;
+/// The least time one rate look covers.
+const RATE_WINDOW_NS: u64 = 1_000_000_000;
+
+/// Whether a camera set to a fixed rate really sends it (see `Capture::watch_mode`). A card can
+/// list 1080p50 and send 25; when it does, for long and with no frames dropped on our side, the
+/// next listed rate is asked for instead of leaving it paced at a rate it can't keep.
+#[derive(Debug, Default)]
+struct RateWatch {
+    warm_until: u64,
+    /// The start of the look in progress: (time, frame count, frames dropped).
+    window: Option<(u64, u64, u64)>,
+    below_since: Option<u64>,
+    in_flight: bool,
+    settled: bool,
+}
+
+impl RateWatch {
+    fn new(opened_at: u64) -> Self {
+        Self { warm_until: opened_at.saturating_add(RATE_WARMUP_NS), ..Self::default() }
+    }
+
+    /// True when the rate asked should be stepped down now (the caller then runs the job and ends
+    /// it with [`RateWatch::finish`]). `count` and `dropped` are running totals.
+    fn step(&mut self, now: u64, count: u64, dropped: u64, asked: f64) -> bool {
+        if self.in_flight || self.settled || asked < f64::from(RATE_WATCH_MIN_FPS) {
+            return false;
+        }
+        if now < self.warm_until {
+            self.window = None;
+            self.below_since = None;
+            return false;
+        }
+        let Some((at, frames, drops)) = self.window else {
+            self.window = Some((now, count, dropped));
+            return false;
+        };
+        let elapsed = now.saturating_sub(at);
+        if elapsed < RATE_WINDOW_NS {
+            return false;
+        }
+        self.window = Some((now, count, dropped));
+        let seconds = elapsed as f64 / 1e9;
+        let fps = count.saturating_sub(frames) as f64 / seconds;
+        let dropped_fps = dropped.saturating_sub(drops) as f64 / seconds;
+        // Frames lost on our side (late or no buffer) explain a low count: that is not the card.
+        let ours = dropped_fps >= asked * 0.05;
+        if fps >= asked * RATE_LOW_SHARE || fps < asked * RATE_STALL_SHARE || ours {
+            self.below_since = None;
+            return false;
+        }
+        let since = *self.below_since.get_or_insert(now);
+        if now.saturating_sub(since) < RATE_BELOW_FOR_NS {
+            return false;
+        }
+        self.below_since = None;
+        self.in_flight = true;
+        true
+    }
+
+    /// The camera was set to another format: what was learnt about the last one is dropped.
+    fn reset(&mut self, now: u64) {
+        self.window = None;
+        self.below_since = None;
+        self.settled = false;
+        self.warm_until = now.saturating_add(RATE_WARMUP_NS);
+    }
+
+    /// The step-down job is over.
+    fn finish(&mut self, now: u64, outcome: RateOutcome) {
+        self.in_flight = false;
+        self.window = None;
+        self.below_since = None;
+        match outcome {
+            RateOutcome::NothingLower => self.settled = true,
+            RateOutcome::Applied | RateOutcome::Failed => self.warm_until = now.saturating_add(RATE_WARMUP_NS),
+        }
+    }
+}
+
+/// How a step-down ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateOutcome {
+    /// A lower rate was set: judge the camera again once it has warmed up.
+    Applied,
+    /// The format lists no lower fixed rate: leave it as it is.
+    NothingLower,
+    /// The device could not be configured now (busy, or used by another app): try again later.
+    Failed,
 }
 
 fn fourcc_text(f: u32) -> String {
@@ -1391,6 +1732,37 @@ fn device_formats(
     }
 }
 
+/// The frame rate a duration stands for (0 when it is not a real duration).
+fn fps_of(t: CMTime) -> f64 {
+    if t.value <= 0 || t.timescale <= 0 { 0.0 } else { f64::from(t.timescale) / t.value as f64 }
+}
+
+/// The rate a device is configured to send: the one its frame duration stands for (rounded), or
+/// the one asked when it has none.
+fn configured_fps(duration_fps: f64, asked: u32) -> u32 {
+    if duration_fps >= 0.5 { duration_fps.round() as u32 } else { asked }
+}
+
+/// What the device is set to right now, for the log: size, pixel format, the rates its frame
+/// durations stand for and whether another app has it open (a card shared with another app is
+/// paced by both).
+fn active_setting(device: &AVCaptureDevice) -> String {
+    // SAFETY: reading the active format and durations of a live device.
+    unsafe {
+        let format = device.activeFormat();
+        let d = CMVideoFormatDescriptionGetDimensions(&format.formatDescription());
+        format!(
+            "{}x{} {} min_duration_fps={:.2} max_duration_fps={:.2} in_use_by_another_app={}",
+            d.width,
+            d.height,
+            fourcc_text(format.formatDescription().media_sub_type()),
+            fps_of(device.activeVideoMinFrameDuration()),
+            fps_of(device.activeVideoMaxFrameDuration()),
+            device.isInUseByAnotherApplication(),
+        )
+    }
+}
+
 fn active_top_fps(device: &AVCaptureDevice) -> f64 {
     // SAFETY: reading active format frame rate ranges of live device.
     unsafe {
@@ -1418,6 +1790,10 @@ fn watch_mode_for_open(
         preferred_size: picked,
         watch: Mutex::new(ModeWatch { picked, ..ModeWatch::default() }),
         log: Mutex::new(DeliveryLog::new(opened_at)),
+        // Only a rate the owner asked for is watched: "its own" is whatever the camera does.
+        fps: AtomicU32::new(spec.fps.unwrap_or(0)),
+        set_fps: AtomicU32::new(spec.fps.unwrap_or(0)),
+        rate: Mutex::new(RateWatch::new(opened_at)),
     }
 }
 
@@ -1513,22 +1889,7 @@ fn apply_format_with_own(
         unsafe {
             device.setActiveFormat(&format);
             if let Some(want_fps) = spec.fps {
-                let want = f64::from(want_fps);
-                let ranges = format.videoSupportedFrameRateRanges();
-                let inside = ranges.iter().find(|r| r.minFrameRate() - 0.5 <= want && want <= r.maxFrameRate() + 0.5);
-                let time = match inside {
-                    Some(r) if (r.maxFrameRate() - r.minFrameRate()).abs() < 0.01 => Some(r.minFrameDuration()),
-                    Some(r) => Some(clamp_frame_duration(want_fps, r.minFrameDuration(), r.maxFrameDuration())),
-                    None => {
-                        let gap = |r: &objc2_av_foundation::AVFrameRateRange| {
-                            if want > r.maxFrameRate() { want - r.maxFrameRate() } else { r.minFrameRate() - want }
-                        };
-                        ranges
-                            .iter()
-                            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
-                            .map(|r| if want > r.maxFrameRate() { r.minFrameDuration() } else { r.maxFrameDuration() })
-                    }
-                };
+                let time = frame_duration_for(&rate_ranges(&format), want_fps);
                 if let Some(t) = time {
                     device.setActiveVideoMinFrameDuration(t);
                     device.setActiveVideoMaxFrameDuration(t);
@@ -1585,6 +1946,15 @@ impl Capture {
         let delivered = ((d >> 32) as u32, d as u32);
         let now = now_ns();
         self.log_delivery(mode, delivered, now);
+        let asked = mode.set_fps.load(Ordering::Relaxed);
+        if asked >= RATE_WATCH_MIN_FPS {
+            let dropped = self.shared.dropped.load(Ordering::Relaxed);
+            let go = mode.rate.lock().ok().is_some_and(|mut r| r.step(now, frames, dropped, f64::from(asked)));
+            if go {
+                self.step_rate_down(av, mode, asked, now);
+                return None;
+            }
+        }
         let step = mode.watch.lock().ok()?.step(now, delivered, frames);
         match step {
             ModeStep::Fine => None,
@@ -1617,6 +1987,33 @@ impl Capture {
         }
     }
 
+    /// The camera has sent far less than the rate it was set to, for long: asks for the next lower
+    /// rate its format lists (on a thread of its own, as a mode re-request), or says it lists none.
+    fn step_rate_down(&self, av: &AvParts, mode: &Arc<CameraMode>, asked: u32, now: u64) {
+        // SAFETY: reading the frame rate ranges of the live device's active format.
+        let ranges: Vec<(f64, f64)> =
+            rate_ranges(&*unsafe { av.device.activeFormat() }).iter().map(|r| (r.min, r.max)).collect();
+        if next_rate_down(&ranges, f64::from(asked)).is_none() {
+            tracing::info!(asked_fps = asked, "the camera sends less than it was set to and lists no lower fixed rate");
+            if let Ok(mut w) = mode.rate.lock() {
+                w.finish(now, RateOutcome::NothingLower);
+            }
+            return;
+        }
+        let job = RateJob {
+            session: av.session.clone(),
+            device: av.device.clone(),
+            mode: Arc::clone(mode),
+            shared: Arc::clone(&self.shared),
+        };
+        if let Err(e) = std::thread::Builder::new().name("ferrocast-camera-rate".into()).spawn(move || job.run()) {
+            tracing::warn!("couldn't spawn camera rate thread: {e}");
+            if let Ok(mut w) = mode.rate.lock() {
+                w.finish(now, RateOutcome::Failed);
+            }
+        }
+    }
+
     /// The rate and pixel format the camera really delivers, in the log: 10 s after it opens, then
     /// every minute (what was asked for and what comes can differ: a card that says 1080p50 and
     /// sends 30, or a format that costs a conversion).
@@ -1624,9 +2021,20 @@ impl Capture {
         let Ok(mut log) = mode.log.lock() else { return };
         let frames = self.shared.count.load(Ordering::Relaxed);
         let Some(fps) = log.step(now, frames) else { return };
+        let dropped = log.dropped_since_last(self.shared.dropped.load(Ordering::Relaxed));
+        let by_times = log.rate_by_frame_times(
+            frames,
+            self.shared.first_pts.load(Ordering::Relaxed),
+            self.shared.last_pts.load(Ordering::Relaxed),
+        );
+        let set = self.av.as_ref().map(|av| active_setting(&av.device));
         tracing::info!(
             delivered_fps = format_args!("{fps:.1}"),
-            asked_fps = ?mode.spec.fps,
+            fps_by_frame_times = format_args!("{:.1}", by_times.unwrap_or(0.0)),
+            dropped_frames = dropped,
+            dropped_total = self.shared.dropped.load(Ordering::Relaxed),
+            asked_fps = ?mode.asked_spec().fps,
+            device_set = set.as_deref().unwrap_or(""),
             width = delivered.0,
             height = delivered.1,
             pixel_format = %fourcc_text(self.shared.delivered_format.load(Ordering::Relaxed)),
@@ -1697,7 +2105,13 @@ impl Capture {
                 active_top_fps(&device),
                 now_ns(),
             ));
+            mode.sync_set_fps(&device);
             session.startRunning();
+            tracing::info!(
+                asked = ?(spec.size, spec.fps),
+                device_set = active_setting(&device),
+                "the camera was started"
+            );
             Ok(Self {
                 av: Some(AvParts { session, device, _observer: observer, _output: delegate, _queue: queue }),
                 au: None,
@@ -2889,6 +3303,9 @@ mod tests {
             preferred_size: Some((1920, 1080)),
             watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
             log: Mutex::new(DeliveryLog::new(0)),
+            fps: Default::default(),
+            set_fps: Default::default(),
+            rate: Default::default(),
         };
 
         // 1. Stopping when dropping is set before DeviceLock::acquire.
@@ -3006,6 +3423,14 @@ mod tests {
         let mode = watch_mode_for_open(&spec, effective, None, Some((1920, 1080)), 59.94, 0);
         assert_eq!(mode.spec, CameraSpec { id: "cam-own".into(), size: None, fps: Some(60) });
         assert_eq!(mode.preferred_size, Some((1920, 1080)));
+        // Its own rate is not a rate asked for: the rate watch stays off (no re-pacing at 60).
+        assert_eq!(mode.fps.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(mode.asked_spec().fps, Some(60), "a size re-request still asks for the active rate");
+        let asked_50 = CameraSpec { id: "cam-50".into(), size: None, fps: Some(50) };
+        let mode_50 = watch_mode_for_open(&asked_50, Some(asked_50.clone()), None, Some((1920, 1080)), 50.0, 0);
+        assert_eq!(mode_50.fps.load(std::sync::atomic::Ordering::Relaxed), 50);
+        mode_50.fps.store(30, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(mode_50.asked_spec().fps, Some(30), "a re-request keeps the stepped-down rate");
         let mut w = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(w.picked, Some((1920, 1080)));
         assert_eq!(w.step(10 * SEC, (640, 480), 1), ModeStep::Fine);
@@ -3125,6 +3550,9 @@ mod tests {
             preferred_size: Some((1920, 1080)),
             watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
             log: Mutex::new(DeliveryLog::new(0)),
+            fps: Default::default(),
+            set_fps: Default::default(),
+            rate: Default::default(),
         });
 
         let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
@@ -3191,6 +3619,9 @@ mod tests {
                 ..ModeWatch::default()
             }),
             log: Mutex::new(DeliveryLog::new(0)),
+            fps: Default::default(),
+            set_fps: Default::default(),
+            rate: Default::default(),
         });
 
         let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
@@ -3284,6 +3715,9 @@ mod tests {
                 preferred_size: Some((1920, 1080)),
                 watch: Mutex::new(ModeWatch { picked: Some((1920, 1080)), ..ModeWatch::default() }),
                 log: Mutex::new(DeliveryLog::new(0)),
+                fps: Default::default(),
+                set_fps: Default::default(),
+                rate: Default::default(),
             };
             {
                 let mut mw = mode.watch.lock().unwrap_or_else(|e| e.into_inner());
@@ -3353,6 +3787,256 @@ mod tests {
         assert_eq!(first_zero, 0.0);
         let next = log_zero.step(200 * SEC + FIRST_LOG_NS + LOG_EVERY_NS, 1800).expect("second log");
         assert!((next - 30.0).abs() < 1e-6, "must not reuse FIRST_LOG_NS when first look had 0 frames, got {next}");
+    }
+
+    /// 5 Dec: the owner's "USB2 Video" HDMI capture card (USB 2.0, behind a hub), as AVFoundation
+    /// lists it. 1080p/1200p/1600x1200 lists a fixed 50 fps; asked for it, Ferrocast's log says 25.0 in
+    /// 100+ lines, then 30.0 from 21:55Z on 4 Dec with nothing changed in the app (the owner's probe got 30).
+    fn usb2_video_formats() -> Vec<super::Format> {
+        use objc2_core_video::{
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as nv12, kCVPixelFormatType_422YpCbCr8_yuvs as yuvs,
+        };
+        let f = |width, height, max_fps, fourcc| super::Format { width, height, max_fps, fourcc };
+        vec![
+            f(640, 480, 60.0, yuvs),
+            f(640, 480, 60.0, nv12),
+            f(720, 480, 60.0, yuvs),
+            f(720, 480, 60.0, nv12),
+            f(1024, 768, 60.0, nv12),
+            f(1024, 768, 20.0, yuvs),
+            f(1280, 720, 60.0, nv12),
+            f(1280, 720, 15.0, yuvs),
+            f(1280, 960, 60.0, nv12),
+            f(1280, 1024, 60.0, nv12),
+            f(1360, 768, 60.0, nv12),
+            f(1600, 1200, 50.0, nv12),
+            f(1600, 1200, 10.0, yuvs),
+            f(1920, 1080, 50.0, nv12),
+            f(1920, 1080, 10.0, yuvs),
+            f(1920, 1200, 50.0, nv12),
+            f(1920, 1200, 10.0, yuvs),
+            f(1920, 2160, 30.0, nv12),
+            f(2048, 1080, 30.0, nv12),
+            f(2048, 1152, 30.0, nv12),
+            f(2560, 1440, 30.0, nv12),
+            f(2560, 1600, 30.0, nv12),
+        ]
+    }
+
+    /// The fixed rates of that card's 1080p mode, as (min, max) pairs.
+    const USB2_VIDEO_1080P_RATES: [(f64, f64); 5] =
+        [(50.0, 50.0), (30.00003, 30.00003), (25.0, 25.0), (20.0, 20.0), (10.0, 10.0)];
+
+    #[test]
+    fn the_usb2_video_card_asked_for_50_gets_its_1080p_mode_on_the_raw_list() {
+        use super::pick_format_for;
+        let list = usb2_video_formats();
+        for (fps, own) in [(50, (1920, 1080)), (50, (640, 480)), (30, (1920, 1080))] {
+            let i = pick_format_for(&list, None, Some(fps), Some(own), true, TEST_FLOOR).expect("a mode");
+            assert_eq!((list[i].width, list[i].height), (1920, 1080), "asked {fps} on {own:?}");
+            assert_eq!(list[i].max_fps, 50.0, "the 420v 1080p mode, not the 10 fps yuvs one");
+        }
+    }
+
+    fn range(
+        min: f64,
+        max: f64,
+        min_dur: objc2_core_media::CMTime,
+        max_dur: objc2_core_media::CMTime,
+    ) -> super::RateRange {
+        super::RateRange { min, max, min_dur, max_dur }
+    }
+
+    #[test]
+    fn a_fixed_rate_takes_that_ranges_own_duration() {
+        use super::frame_duration_for;
+        use objc2_core_media::CMTime;
+        // SAFETY: constructing and comparing valid CoreMedia CMTimes for unit tests.
+        unsafe {
+            let ranges = [
+                range(50.0, 50.0, CMTime::new(1_000_000, 50_000_000), CMTime::new(1_000_000, 50_000_000)),
+                range(30.00003, 30.00003, CMTime::new(1_000_000, 30_000_030), CMTime::new(1_000_000, 30_000_030)),
+                range(25.0, 25.0, CMTime::new(1_000_000, 25_000_000), CMTime::new(1_000_000, 25_000_000)),
+            ];
+            let at = |fps| frame_duration_for(&ranges, fps).expect("a duration");
+            assert_eq!(at(50).compare(CMTime::new(1_000_000, 50_000_000)), 0);
+            assert_eq!(at(30).compare(CMTime::new(1_000_000, 30_000_030)), 0, "30 is the 30.00003 range");
+            assert_eq!(at(25).compare(CMTime::new(1_000_000, 25_000_000)), 0);
+            // A rate between two fixed ones takes the nearer range, never an invented duration.
+            assert_eq!(at(60).compare(CMTime::new(1_000_000, 50_000_000)), 0);
+            assert_eq!(at(10).compare(CMTime::new(1_000_000, 25_000_000)), 0);
+            assert!(frame_duration_for(&[], 30).is_none());
+            // A continuous range is clamped as before.
+            let cont = [range(1.0, 60.0, CMTime::new(1, 60), CMTime::new(1, 1))];
+            assert_eq!(frame_duration_for(&cont, 30).expect("duration").compare(CMTime::new(1, 30)), 0);
+            assert_eq!(frame_duration_for(&cont, 120).expect("duration").compare(CMTime::new(1, 60)), 0);
+        }
+    }
+
+    #[test]
+    fn the_nearest_listed_range_wins_when_two_hold_the_rate() {
+        use super::frame_duration_for;
+        use objc2_core_media::CMTime;
+        // SAFETY: constructing and comparing valid CoreMedia CMTimes for unit tests.
+        unsafe {
+            let ranges = [
+                range(60.0, 60.0, CMTime::new(1, 60), CMTime::new(1, 60)),
+                range(29.97, 29.97, CMTime::new(1001, 30000), CMTime::new(1001, 30000)),
+                range(30.0, 30.0, CMTime::new(1, 30), CMTime::new(1, 30)),
+            ];
+            let at = |fps| frame_duration_for(&ranges, fps).expect("a duration");
+            assert_eq!(at(30).compare(CMTime::new(1, 30)), 0, "30 is the 30 range, not 29.97");
+            assert_eq!(at(60).compare(CMTime::new(1, 60)), 0);
+        }
+    }
+
+    #[test]
+    fn the_rate_watched_is_the_one_the_device_is_set_to() {
+        use super::configured_fps;
+        // Asked 60 on a format that tops out at 30: set to 30, and 30 delivered is no shortfall.
+        assert_eq!(configured_fps(30.00003, 60), 30);
+        assert_eq!(configured_fps(50.0, 50), 50);
+        assert_eq!(configured_fps(0.0, 50), 50, "a device with no frame duration keeps the ask");
+    }
+
+    #[test]
+    fn a_new_format_clears_what_was_settled_for_the_last_one() {
+        use super::{RateOutcome, RateWatch};
+        let mut w = RateWatch::new(0);
+        let first = drive_rate_watch(&mut w, 0, 60, 25, 0, 50.0).expect("asked");
+        w.finish(first * SEC, RateOutcome::NothingLower);
+        assert_eq!(drive_rate_watch(&mut w, first + 1, first + 100, 25, 0, 50.0), None);
+        // A size re-request restored a format that lists lower rates: judged again, after a warm-up.
+        w.reset((first + 100) * SEC);
+        let again = drive_rate_watch(&mut w, first + 101, first + 300, 25, 0, 50.0).expect("asked again");
+        assert!(again >= first + 100 + 11, "after a warm-up and a sustained shortfall: {again}");
+    }
+
+    #[test]
+    fn a_rate_the_card_does_not_send_steps_down_one_listed_rate_at_a_time() {
+        use super::next_rate_down;
+        let r = USB2_VIDEO_1080P_RATES;
+        assert_eq!(next_rate_down(&r, 50.0), Some(30), "50 -> 30 (the probe saw 30 at 1/50)");
+        assert_eq!(next_rate_down(&r, 30.0), Some(25));
+        assert_eq!(next_rate_down(&r, 25.0), Some(20));
+        // Never down to a slideshow.
+        assert_eq!(next_rate_down(&r, 20.0), None);
+        // A rate a hair over what was asked (59.94/60.00024) is the same rate, not a step.
+        let seven20 = [(60.00024, 60.00024), (50.0, 50.0), (30.00003, 30.00003)];
+        assert_eq!(next_rate_down(&seven20, 60.0), Some(50));
+        // A continuous range (a phone over the air) has no listed rate to step to.
+        assert_eq!(next_rate_down(&[(1.0, 60.0)], 60.0), None);
+        assert_eq!(next_rate_down(&[], 60.0), None);
+    }
+
+    /// Drives a `RateWatch` the way the watchdog does: one look a second, `fps` frames and
+    /// `dropped_per_s` drops each.
+    fn drive_rate_watch(
+        w: &mut super::RateWatch,
+        from_s: u64,
+        to_s: u64,
+        fps: u64,
+        dropped_per_s: u64,
+        asked: f64,
+    ) -> Option<u64> {
+        (from_s..=to_s).find(|&s| w.step(s * SEC, s * fps, s * dropped_per_s, asked))
+    }
+
+    #[test]
+    fn a_card_that_sends_half_the_rate_it_was_set_to_is_stepped_down_after_a_warm_up() {
+        use super::{RateOutcome, RateWatch};
+        // The owner's log, 4 Dec: asked 50, 25.0 delivered, from the first look on.
+        let mut w = RateWatch::new(0);
+        let at = drive_rate_watch(&mut w, 0, 60, 25, 0, 50.0).expect("asked again");
+        assert!((10..=20).contains(&at), "after the warm-up and a sustained shortfall, not at once: {at}");
+        // While the job runs there is no second request.
+        assert_eq!(drive_rate_watch(&mut w, at + 1, at + 60, 25, 0, 50.0), None);
+        // The lower rate was set: it is judged afresh after a warm-up, and 30 at 30 is not judged.
+        w.finish(at * SEC, RateOutcome::Applied);
+        assert_eq!(drive_rate_watch(&mut w, at + 1, at + 60, 30, 0, 30.0), None);
+    }
+
+    #[test]
+    fn a_rate_that_is_kept_a_stall_a_webcam_in_a_dim_room_or_our_own_drops_are_left_alone() {
+        use super::RateWatch;
+        let mut full = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut full, 0, 120, 50, 0, 50.0), None, "50 at 50");
+        let mut a_bit_short = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut a_bit_short, 0, 120, 40, 0, 50.0), None, "40 at 50 is close enough");
+        // A 30 fps webcam that halves in a dim room: fixed-rate cards listing 50+ are the case.
+        let mut dim = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut dim, 0, 120, 15, 0, 30.0), None, "15 at 30 is the room");
+        let mut stalled = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut stalled, 0, 120, 0, 0, 50.0), None, "a stall is the watchdog's");
+        // Frames lost on our side (the output discarded them) are not the card's doing.
+        let mut ours = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut ours, 0, 120, 25, 25, 50.0), None, "25 got through, 25 dropped");
+        // 3 s at half, then back to full: no request.
+        let mut blip = RateWatch::new(0);
+        assert_eq!(drive_rate_watch(&mut blip, 0, 30, 50, 0, 50.0), None);
+        let mut count = 30 * 50;
+        for s in 31..=33 {
+            count += 25;
+            assert!(!blip.step(s * SEC, count, 0, 50.0));
+        }
+        for s in 34..=120 {
+            count += 50;
+            assert!(!blip.step(s * SEC, count, 0, 50.0));
+        }
+    }
+
+    #[test]
+    fn a_format_with_no_lower_rate_is_settled_and_a_busy_device_is_tried_again_later() {
+        use super::{RateOutcome, RateWatch};
+        let mut w = RateWatch::new(0);
+        let first = drive_rate_watch(&mut w, 0, 60, 25, 0, 50.0).expect("asked");
+        w.finish(first * SEC, RateOutcome::NothingLower);
+        assert_eq!(drive_rate_watch(&mut w, first + 1, first + 300, 25, 0, 50.0), None, "settled: never asked again");
+
+        let mut busy = RateWatch::new(0);
+        let first = drive_rate_watch(&mut busy, 0, 60, 25, 0, 50.0).expect("asked");
+        busy.finish(first * SEC, RateOutcome::Failed);
+        let again = drive_rate_watch(&mut busy, first + 1, first + 120, 25, 0, 50.0).expect("asked again");
+        assert!(again >= first + 11, "after another warm-up and a sustained shortfall: {first} then {again}");
+    }
+
+    #[test]
+    fn a_frame_rate_from_the_camera_s_own_frame_times() {
+        use super::DeliveryLog;
+        // 25 frames a second by their times, 300 frames in the first 12 s, none dropped.
+        let mut log = DeliveryLog::new(0);
+        let first = 5 * SEC;
+        let r = log.rate_by_frame_times(300, first, first + 299 * SEC / 25).expect("rate");
+        assert!((r - 25.0).abs() < 0.01, "got {r}");
+        // The next line: 60 s later, 1500 more frames.
+        let r = log.rate_by_frame_times(1800, first, first + 299 * SEC / 25 + 1500 * SEC / 25).expect("rate");
+        assert!((r - 25.0).abs() < 0.01, "got {r}");
+        // No new frame: nothing to say, not a divide by zero.
+        assert_eq!(log.rate_by_frame_times(1800, first, first + 299 * SEC / 25 + 1500 * SEC / 25), None);
+        // Nothing yet.
+        assert_eq!(DeliveryLog::new(0).rate_by_frame_times(0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_duration_stands_for_its_frame_rate() {
+        use super::fps_of;
+        use objc2_core_media::CMTime;
+        // SAFETY: constructing valid CoreMedia CMTimes for unit tests.
+        unsafe {
+            assert_eq!(fps_of(CMTime::new(1, 50)), 50.0);
+            assert!((fps_of(CMTime::new(1_000_000, 30_000_030)) - 30.00003).abs() < 1e-6);
+            assert_eq!(fps_of(CMTime::new(0, 30)), 0.0);
+            assert_eq!(fps_of(CMTime::new(1, 0)), 0.0);
+        }
+    }
+
+    #[test]
+    fn dropped_frames_are_counted_per_log_line() {
+        use super::DeliveryLog;
+        let mut log = DeliveryLog::new(0);
+        assert_eq!(log.dropped_since_last(7), 7);
+        assert_eq!(log.dropped_since_last(7), 0);
+        assert_eq!(log.dropped_since_last(12), 5);
     }
 
     #[test]

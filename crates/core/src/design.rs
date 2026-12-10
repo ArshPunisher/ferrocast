@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::{Condition, MAX_DURATION_MS, MIN_DURATION_MS, RenderedAlert, amount_of};
 use crate::event::{Event, EventKind, Platform};
-use crate::layer::{self, Check, check_css, color, font_family, media_ref};
+use crate::layer::{self, Check, check_css, check_css_canonical, color, font_family, media_ref};
 use crate::money::ValueUnit;
 use crate::overlay::{Overlay, Widget, WidgetKind};
 use crate::template::{Template, TextPart, event_vars, with_plurals};
@@ -23,8 +23,60 @@ use crate::template::{Template, TextPart, event_vars, with_plurals};
 pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
 /// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
-/// lets a streamer's own alert keep one of the app's characters.
-pub const MAX_SCHEMA: u32 = 4;
+/// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
+/// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs.
+pub const MAX_SCHEMA: u32 = 5;
+pub const MAX_ABILITIES: usize = 16;
+pub const MAX_ABILITY_LEN: usize = 40;
+/// Feature capabilities supported by this Ferrocast build. Catalog items or `.ferrodesign`
+/// manifests requiring any slug outside this list are hidden / refused as needing a newer app.
+pub const SUPPORTED_ABILITIES: &[&str] = &[
+    "design.v1",
+    "design.v2",
+    "design.v3",
+    "design.v4",
+    "design.v5",
+    "alert.sandbox.v1",
+    "plugin.wgsl.v1",
+    "plugin.wasm.v1",
+    "plugin.panel.v1",
+    "character.builtin.v1",
+];
+
+/// Returns `true` when `s` is a valid ability slug (`[a-z0-9_.-]{1,40}`).
+pub fn valid_ability_slug(s: &str) -> bool {
+    (1..=MAX_ABILITY_LEN).contains(&s.len())
+        && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Returns `true` when `s` is supported by this build.
+pub fn supported_ability(s: &str) -> bool {
+    SUPPORTED_ABILITIES.contains(&s)
+}
+
+/// Default signed Community Store catalog endpoint (companion `.sig` lives beside it).
+pub const STORE_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/ArshPunisher/ferrocast-store/main/store-catalog.json";
+/// File name the Store catalog is signed under (minisign trusted comment `file:<name>`).
+pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
+/// Primary public key baked into Ferrocast for Store catalog verification.
+pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
+/// Cold-storage backup public key (minisign 145B2C06B221DF74). Its private half is kept offline;
+/// it signs the catalog only if the primary key is lost or must be revoked.
+pub const STORE_CATALOG_BACKUP_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NUIyQzA2QjIyMURGNzQKUldSMDN5R3lCaXhiRk9vMVk0MWhwNEJ6S29sVFdFNVp5WFpBakNKeG5iVlZoVFNIUm5QMlBDMFAK";
+/// All baked Store catalog public keys (non-empty entries are tried).
+pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
+/// Hard byte caps for the signed Store catalog JSON and companion signature.
+pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SIG_BYTES: usize = 4 * 1024;
+pub const MAX_CREATORS: usize = 500;
+pub const MAX_ITEMS: usize = 1_000;
+
+/// Non-empty trimmed public keys baked into this build for Store catalog verification.
+pub fn baked_catalog_keys() -> Vec<String> {
+    STORE_CATALOG_KEYS.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(str::to_string).collect()
+}
+
 pub const MAX_NAME: usize = 60;
 pub const MAX_DESCRIPTION: usize = 200;
 pub const MAX_VARIATIONS: usize = 10;
@@ -861,6 +913,37 @@ pub enum BrandSpot {
 
 pub const BRAND_SPOT_NAMES: [&str; 6] = ["corner", "divider", "watermark", "notch", "badge", "edge"];
 
+/// How wide the alert text block grows before wrapping or auto-shrinking (`narrow` | `normal` |
+/// `wide`). Absent on the wire means `Normal`; any other value makes the design schema 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextWidth {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl TextWidth {
+    pub fn is_normal(&self) -> bool {
+        *self == TextWidth::Normal
+    }
+}
+
+/// All `TextWidth` variant names in wire snake_case order.
+pub const TEXT_WIDTH_NAMES: [&str; 3] = ["narrow", "normal", "wide"];
+pub const MIN_TEXT_LINES: u8 = 1;
+pub const MAX_TEXT_LINES: u8 = 3;
+pub const DEFAULT_TEXT_LINES: u8 = 2;
+
+fn default_text_lines() -> u8 {
+    DEFAULT_TEXT_LINES
+}
+
+fn is_default_text_lines(lines: &u8) -> bool {
+    *lines == DEFAULT_TEXT_LINES
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertLook {
     pub frame: Frame,
@@ -872,6 +955,12 @@ pub struct AlertLook {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// Width of the text block (`narrow`, `normal`, `wide`; absent = `normal`).
+    #[serde(default, skip_serializing_if = "TextWidth::is_normal")]
+    pub text_width: TextWidth,
+    /// Maximum lines for the alert text (`1`, `2`, `3`; absent = `2`).
+    #[serde(default = "default_text_lines", skip_serializing_if = "is_default_text_lines")]
+    pub text_lines: u8,
     pub font: Font,
     pub colors: Colors,
     pub plate: bool,
@@ -1015,6 +1104,18 @@ impl Design {
         }
     }
 
+    /// Validates the design and canonicalizes every CSS and custom HTML field in place so stored
+    /// designs match what the browser renders.
+    pub fn canonicalize(&mut self) -> Result<(), DesignError> {
+        self.validate()?;
+        match &mut self.content {
+            DesignContent::Alert(a) => a.canonicalize().map_err(invalid),
+            DesignContent::Theme(t) => t.canonicalize().map_err(invalid),
+            DesignContent::Scene(s) => s.canonicalize("content").map_err(invalid),
+            DesignContent::Widget(w) => w.canonicalize().map_err(invalid),
+        }
+    }
+
     pub fn kind(&self) -> DesignKind {
         self.content.kind()
     }
@@ -1038,6 +1139,24 @@ impl Design {
             DesignContent::Theme(t) => t.scenes.iter().any(|s| layers_use_v2(&s.layers)),
             DesignContent::Scene(s) => layers_use_v2(&s.layers),
             DesignContent::Widget(_) => false,
+        }
+    }
+
+    /// True if this design uses a format-5 feature: a non-default `text_width` or `text_lines` on
+    /// an alert look, or `config.custom` enabled or carrying non-empty `html`/`css` on a scene,
+    /// theme, or widget design. Older engines would drop these, so format 5 makes them say "made
+    /// by a newer Ferrocast".
+    pub fn uses_v5_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => a
+                .events
+                .values()
+                .chain(a.platform_events.values().flat_map(|m| m.values()))
+                .flat_map(|looks| &looks.variations)
+                .any(|v| !v.look.text_width.is_normal() || v.look.text_lines != DEFAULT_TEXT_LINES),
+            DesignContent::Theme(t) => t.scenes.iter().any(|s| s.layers.iter().any(|w| config_uses_custom(&w.config))),
+            DesignContent::Scene(s) => s.layers.iter().any(|w| config_uses_custom(&w.config)),
+            DesignContent::Widget(w) => config_uses_custom(&w.config),
         }
     }
 
@@ -1067,9 +1186,13 @@ impl Design {
     }
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
-    /// `3` when 4.1-only fields are used, or `4` when a streamer's alert draws a character.
+    /// `3` when 4.1-only fields are used, `4` when a streamer's alert draws a character, or `5`
+    /// when an alert look sets a non-default `text_width` or `text_lines`, or a scene, theme, or
+    /// widget design carries active/non-empty `config.custom`.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v4_features() {
+        if self.uses_v5_features() {
+            5
+        } else if self.uses_v4_features() {
             4
         } else if self.uses_v3_features() {
             3
@@ -1249,6 +1372,24 @@ impl AlertContent {
             .any(|v| v.look.media.kind == MediaKind::Graphic)
     }
 
+    fn canonicalize(&mut self) -> Check {
+        for (key, looks) in &mut self.events {
+            let base = format!("content.events.{}", key.key());
+            for (i, v) in looks.variations.iter_mut().enumerate() {
+                v.look.canonicalize(&format!("{base}.variations[{i}].look"))?;
+            }
+        }
+        for (platform, map) in &mut self.platform_events {
+            for (key, looks) in map {
+                let base = format!("content.platform_events.{}.{}", platform.key(), key.key());
+                for (i, v) in looks.variations.iter_mut().enumerate() {
+                    v.look.canonicalize(&format!("{base}.variations[{i}].look"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Check {
         if self.events.is_empty() && self.platform_events.values().all(BTreeMap::is_empty) {
             return Err("content.events: add a look for at least one event.".into());
@@ -1279,6 +1420,17 @@ fn layers_use_v2(layers: &[Widget]) -> bool {
         w.config.get("countdown_look").and_then(|v| v.as_str()) == Some("roll")
             || w.config.pointer("/anim/loop").and_then(|v| v.as_str()) == Some("drift")
     })
+}
+
+/// True when a widget config carries `config.custom` that is enabled or has non-empty `html`/`css`.
+fn config_uses_custom(config: &serde_json::Value) -> bool {
+    let Some(custom) = config.get("custom").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let enabled = custom.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let has_html = custom.get("html").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_css = custom.get("css").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+    enabled || has_html || has_css
 }
 
 /// True when a widget config names a 4.1-only text entrance or a `text_loop`.
@@ -1394,6 +1546,13 @@ impl AlertLook {
         }
         template(&format!("{path}.title"), &self.title, MAX_TITLE)?;
         template(&format!("{path}.body"), &self.body, MAX_BODY)?;
+        within(
+            &format!("{path}.text_lines"),
+            u32::from(self.text_lines),
+            u32::from(MIN_TEXT_LINES),
+            u32::from(MAX_TEXT_LINES),
+            "",
+        )?;
         font_family(&format!("{path}.font.family"), &self.font.family)?;
         within(&format!("{path}.font.size"), self.font.size, 10, 160, " px")?;
         within(&format!("{path}.font.weight"), self.font.weight, 100, 900, "")?;
@@ -1428,9 +1587,23 @@ impl AlertLook {
         }
         check_css(&format!("{path}.css"), &self.css)
     }
+
+    fn canonicalize(&mut self, path: &str) -> Check {
+        self.validate(path)?;
+        self.css = check_css_canonical(&format!("{path}.css"), &self.css)?;
+        Ok(())
+    }
 }
 
 impl ThemeContent {
+    fn canonicalize(&mut self) -> Check {
+        self.validate()?;
+        for (i, s) in self.scenes.iter_mut().enumerate() {
+            s.canonicalize(&format!("content.scenes[{i}]"))?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Check {
         if self.scenes.is_empty() || self.scenes.len() > MAX_SCENES {
             return Err(format!("content.scenes: a theme has 1 to {MAX_SCENES} scenes."));
@@ -1471,6 +1644,14 @@ impl Scene {
         as_overlay.validate().map_err(|e| format!("{path}.layers: {e}."))
     }
 
+    fn canonicalize(&mut self, path: &str) -> Check {
+        self.validate(path)?;
+        let mut as_overlay = self.as_overlay("scene", None);
+        as_overlay.canonicalize().map_err(|e| format!("{path}.layers: {e}."))?;
+        self.layers = as_overlay.widgets;
+        Ok(())
+    }
+
     /// The overlay this scene becomes (also how its layers are checked).
     pub fn as_overlay(&self, id: &str, design: Option<crate::overlay::DesignRef>) -> Overlay {
         Overlay {
@@ -1502,6 +1683,16 @@ impl WidgetContent {
         layer::validate_widget_style(&self.style).map_err(|e| e.replacen("config.style", "content.style", 1))?;
         crate::overlay::validate_widget_config(self.widget, &self.config)
             .map_err(|e| e.replacen("config.", "content.config.", 1))
+    }
+
+    fn canonicalize(&mut self) -> Check {
+        self.validate()?;
+        crate::overlay::canonicalize_widget_config(self.widget, &mut self.config)
+            .map_err(|e| e.replacen("config.", "content.config.", 1))?;
+        if serde_json::to_string(&self.config).map(|s| s.len()).unwrap_or(usize::MAX) > 16 * 1024 {
+            return Err("content.config: the settings are too big.".into());
+        }
+        Ok(())
     }
 
     /// The widget config with the style folded in, as an overlay stores it.
@@ -1700,13 +1891,16 @@ pub fn render_onto(alert: &mut RenderedAlert, design: &Design, key: EventKey, v:
     alert.volume = look.sound.volume.min(100);
     alert.duration_ms = look.duration_ms.clamp(MIN_DURATION_MS, MAX_DURATION_MS);
     alert.layout = "design".into();
-    alert.css = look.css.clone();
+    let safe_css = layer::render_safe_css(&look.css);
+    let mut view_look = look.clone();
+    view_look.css = safe_css.clone();
+    alert.css = safe_css;
     alert.design = Some(AlertDesignView {
         design_id: design.id.clone(),
         variation_id: v.id.clone(),
         event_key: key,
         branded: design.branded,
-        look: look.clone(),
+        look: view_look,
         title_parts,
         body_parts,
         intensity: intensity_of(event),
@@ -1721,6 +1915,20 @@ pub(crate) mod tests {
     use crate::money::{Money, PlatformValue};
     use crate::sample::{any_sample, sample};
     use serde_json::json;
+
+    #[test]
+    fn ability_slugs_and_supported_set_are_checked() {
+        for ok in SUPPORTED_ABILITIES {
+            assert!(valid_ability_slug(ok), "{ok}");
+            assert!(supported_ability(ok), "{ok}");
+        }
+        assert!(valid_ability_slug("character.data.v1"));
+        assert!(!supported_ability("character.data.v1"));
+        for bad in ["", "Bad.Cap", "has space", "a/b", &"x".repeat(41)] {
+            assert!(!valid_ability_slug(bad), "{bad}");
+            assert!(!supported_ability(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn a_removed_built_in_alert_plays_as_the_default_and_nothing_else_changes() {
@@ -1776,6 +1984,8 @@ pub(crate) mod tests {
             offsets: Offsets::default(),
             title: title.into(),
             body: "{message}".into(),
+            text_width: TextWidth::Normal,
+            text_lines: DEFAULT_TEXT_LINES,
             font: Font {
                 family: "Bricolage Grotesque".into(),
                 source: FontSource::Bundled,
@@ -2183,6 +2393,8 @@ pub(crate) mod tests {
             (Box::new(|l| l.title = "{name".into()), "look.title"),
             (Box::new(|l| l.title = "x".repeat(MAX_TITLE + 1)), "look.title"),
             (Box::new(|l| l.body = "x".repeat(MAX_BODY + 1)), "look.body"),
+            (Box::new(|l| l.text_lines = 0), "look.text_lines"),
+            (Box::new(|l| l.text_lines = 4), "look.text_lines"),
             (Box::new(|l| l.font.family = "Comic;}body{".into()), "look.font.family"),
             (Box::new(|l| l.font.size = 2), "look.font.size"),
             (Box::new(|l| l.font.weight = 1000), "look.font.weight"),
@@ -3376,7 +3588,116 @@ pub(crate) mod tests {
         let mut d = alert_design("d");
         d.schema = MAX_SCHEMA + 1;
         assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
-        assert_eq!(MAX_SCHEMA, 4);
+        assert_eq!(MAX_SCHEMA, 5);
+    }
+
+    #[test]
+    fn text_width_and_lines_default_validate_round_trip_and_bump_schema() {
+        // Older looks (no `text_width` / `text_lines`) default to `normal` and `2`, keep
+        // schema 1, and never write the defaults on the wire.
+        let mut old_look = serde_json::to_value(look("{name} tipped")).unwrap();
+        assert!(old_look.get("text_width").is_none());
+        assert!(old_look.get("text_lines").is_none());
+        let parsed_old: AlertLook = serde_json::from_value(old_look.clone()).unwrap();
+        assert_eq!(parsed_old.text_width, TextWidth::Normal);
+        assert_eq!(parsed_old.text_lines, 2);
+
+        // Explicit defaults parse cleanly and still write nothing extra, keeping schema 1.
+        old_look["text_width"] = json!("normal");
+        old_look["text_lines"] = json!(2);
+        let parsed_explicit_defaults: AlertLook = serde_json::from_value(old_look).unwrap();
+        assert_eq!(parsed_explicit_defaults, parsed_old);
+        let plain = alert_design("plain");
+        assert_eq!(plain.required_schema(), SCHEMA);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("text_width"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("text_lines"));
+
+        // Every allowed `text_width` and `text_lines` bound (`1..=3`) validates and round-trips.
+        for width_name in TEXT_WIDTH_NAMES {
+            let width: TextWidth = serde_json::from_value(json!(width_name)).unwrap();
+            assert_eq!(serde_json::to_value(width).unwrap(), json!(width_name));
+        }
+        for width in [TextWidth::Narrow, TextWidth::Normal, TextWidth::Wide] {
+            for lines in MIN_TEXT_LINES..=MAX_TEXT_LINES {
+                let mut d = with_tip_look(|l| {
+                    l.text_width = width;
+                    l.text_lines = lines;
+                });
+                d.validate().unwrap();
+                let wants_v5 = width != TextWidth::Normal || lines != DEFAULT_TEXT_LINES;
+                assert_eq!(d.required_schema(), if wants_v5 { 5 } else { 1 });
+                d.schema = d.required_schema();
+                let j = serde_json::to_value(&d).unwrap();
+                let back: Design = serde_json::from_value(j).unwrap();
+                assert_eq!(back, d);
+            }
+        }
+
+        // Platform-specific looks with non-default text_width / text_lines also require schema 5.
+        let mut plat = alert_design("plat-v5");
+        if let DesignContent::Alert(a) = &mut plat.content {
+            let mut l = look("{name} subbed");
+            l.text_width = TextWidth::Wide;
+            l.text_lines = 3;
+            a.platform_events.insert(
+                Platform::Kick,
+                BTreeMap::from([(
+                    EventKey::Sub,
+                    EventLooks {
+                        variations: vec![DesignVariation {
+                            id: "kick-sub".into(),
+                            name: "Kick sub".into(),
+                            condition: None,
+                            priority: 0,
+                            weight: 1,
+                            look: l,
+                        }],
+                    },
+                )]),
+            );
+        }
+        assert_eq!(plat.required_schema(), 5);
+        let user = plat.into_user("u5".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 5);
+        user.validate().unwrap();
+
+        // Bounds and invalid inputs are rejected.
+        for bad_lines in [0u8, 4, 255] {
+            let msg = err(&with_tip_look(|l| l.text_lines = bad_lines));
+            assert!(msg.contains("look.text_lines: must be 1 to 3."), "{msg}");
+        }
+        for bad_width in [json!("extra_wide"), json!("Narrow"), json!(""), json!(1), json!(null)] {
+            let mut v = serde_json::to_value(look("x")).unwrap();
+            v["text_width"] = bad_width.clone();
+            assert!(serde_json::from_value::<AlertLook>(v).is_err(), "{bad_width}");
+        }
+        for bad_lines in [json!(-1), json!(2.5), json!("2"), json!(null)] {
+            let mut v = serde_json::to_value(look("x")).unwrap();
+            v["text_lines"] = bad_lines.clone();
+            assert!(serde_json::from_value::<AlertLook>(v).is_err(), "{bad_lines}");
+        }
+    }
+
+    #[test]
+    fn text_width_and_lines_pass_through_to_rendered_alert_payload() {
+        let rules = crate::alert::default_rules();
+        let e = live("tip", Platform::Twitch);
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a1", rule, var, &e);
+        let mut d = with_tip_look(|l| {
+            l.text_width = TextWidth::Narrow;
+            l.text_lines = 1;
+        });
+        d.schema = d.required_schema();
+        let (key, v) = pick(&d, &e).unwrap();
+        render_onto(&mut a, &d, key, v, &e);
+        let payload = serde_json::to_value(&a).unwrap();
+        assert_eq!(payload["design"]["look"]["text_width"], "narrow");
+        assert_eq!(payload["design"]["look"]["text_lines"], 1);
+        let back: RenderedAlert = serde_json::from_value(payload).unwrap();
+        let look_out = &back.design.unwrap().look;
+        assert_eq!(look_out.text_width, TextWidth::Narrow);
+        assert_eq!(look_out.text_lines, 1);
     }
 
     #[test]
@@ -3429,5 +3750,236 @@ pub(crate) mod tests {
             a.platform_events.insert(Platform::Kick, BTreeMap::new());
         }
         assert_eq!(d_plat.required_schema(), 2);
+    }
+
+    #[test]
+    fn scene_and_widget_design_validate_custom_code_with_schema_bump() {
+        let mut scene = alert_design("scene-custom");
+        scene.content = DesignContent::Scene(Scene {
+            key: "in_game".into(),
+            name: "In game".into(),
+            width: 1920,
+            height: 1080,
+            background: None,
+            layers: vec![Widget::new(
+                "goal-1",
+                WidgetKind::Goal,
+                (40, 40, 400, 100),
+                json!({
+                    "goal_id": "",
+                    "theme": "molten",
+                    "custom": {
+                        "enabled": true,
+                        "html": "<div class=\"goal\">{title}: {current}/{target}</div>",
+                        "css": ".goal { color: #eef0f4; }",
+                        "fields": [{ "key": "bar_color", "label": "Bar", "type": "color", "default": "#33d4ff" }],
+                        "field_values": { "bar_color": "#ffa424" }
+                    }
+                }),
+            )],
+        });
+        assert_eq!(scene.required_schema(), 5);
+        scene.validate().unwrap();
+
+        if let DesignContent::Scene(ref mut s) = scene.content {
+            s.layers[0].config["custom"]["html"] = json!("<script>alert(1)</script>");
+        }
+        assert!(scene.validate().is_err());
+
+        let mut widget = alert_design("widget-custom");
+        widget.content = DesignContent::Widget(WidgetContent {
+            widget: WidgetKind::Counter,
+            w: 320,
+            h: 96,
+            config: json!({
+                "preset": "followers",
+                "custom": {
+                    "enabled": true,
+                    "html": "<div>{label}: {count}</div>",
+                    "css": "",
+                    "fields": [],
+                    "field_values": {}
+                }
+            }),
+            style: json!({}),
+        });
+        assert_eq!(widget.required_schema(), 5);
+        widget.validate().unwrap();
+
+        if let DesignContent::Widget(ref mut w) = widget.content {
+            w.config["custom"]["field_values"] = json!({ "undeclared": 1 });
+        }
+        let err = widget.validate().unwrap_err().to_string();
+        assert!(err.starts_with("content.config.custom.field_values:"), "{err}");
+    }
+
+    #[test]
+    fn custom_code_requires_schema_5_across_scene_theme_and_widget_designs() {
+        assert_eq!(MAX_SCHEMA, 5);
+        let mk_scene = |custom: serde_json::Value| {
+            let mut d = alert_design("sc");
+            d.content = DesignContent::Scene(Scene {
+                key: "in_game".into(),
+                name: "In game".into(),
+                width: 1920,
+                height: 1080,
+                background: None,
+                layers: vec![Widget::new("g", WidgetKind::Goal, (0, 0, 400, 100), json!({ "custom": custom }))],
+            });
+            d
+        };
+        let mk_theme = |custom: serde_json::Value| {
+            let mut d = alert_design("th");
+            d.content = DesignContent::Theme(ThemeContent {
+                scenes: vec![Scene {
+                    key: "in_game".into(),
+                    name: "In game".into(),
+                    width: 1920,
+                    height: 1080,
+                    background: None,
+                    layers: vec![Widget::new(
+                        "l",
+                        WidgetKind::Label,
+                        (0, 0, 300, 80),
+                        json!({ "source": "latest_follower", "custom": custom }),
+                    )],
+                }],
+                alert_design: None,
+            });
+            d
+        };
+        let mk_widget = |custom: serde_json::Value| {
+            let mut d = alert_design("wg");
+            d.content = DesignContent::Widget(WidgetContent {
+                widget: WidgetKind::Goal,
+                w: 400,
+                h: 100,
+                config: json!({ "custom": custom }),
+                style: json!({}),
+            });
+            d
+        };
+
+        for custom in [
+            json!({ "enabled": true }),
+            json!({ "enabled": false, "html": "<p>{title}</p>" }),
+            json!({ "enabled": false, "css": ".w{color:#fff}" }),
+        ] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert_eq!(d.required_schema(), 5, "custom={custom}");
+                let u = d.into_user("u".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+                assert_eq!(u.schema, 5);
+            }
+        }
+
+        for custom in [json!(null), json!({}), json!({ "enabled": false, "html": "", "css": "" })] {
+            for d in [mk_scene(custom.clone()), mk_theme(custom.clone()), mk_widget(custom.clone())] {
+                assert!(d.required_schema() <= 4, "custom={custom} got {}", d.required_schema());
+            }
+        }
+    }
+
+    fn release_env_enabled() -> bool {
+        std::env::var("FERROCAST_RELEASE").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+    }
+
+    fn validate_backup_key_for_release(
+        require_backup: bool,
+        primary: &str,
+        backup: &str,
+        baked: &[String],
+    ) -> std::result::Result<(), &'static str> {
+        if primary.trim().is_empty() {
+            return Err("primary STORE_CATALOG_KEY must be baked");
+        }
+        if require_backup {
+            if backup.trim().is_empty() {
+                return Err("STORE_CATALOG_BACKUP_KEY must be baked before release");
+            }
+            if baked.len() < 2 {
+                return Err("release builds must bake both primary and backup Store catalog keys");
+            }
+            if primary.trim() == backup.trim() {
+                return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+            }
+        } else if !backup.trim().is_empty() && primary.trim() == backup.trim() {
+            return Err("STORE_CATALOG_BACKUP_KEY must differ from STORE_CATALOG_KEY");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_build_requires_baked_store_catalog_backup_key() {
+        assert!(validate_backup_key_for_release(false, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_ok());
+        assert!(validate_backup_key_for_release(true, STORE_CATALOG_KEY, "", &[STORE_CATALOG_KEY.into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyA", &["keyA".into(), "keyA".into()]).is_err());
+        assert!(validate_backup_key_for_release(true, "keyA", "keyB", &["keyA".into(), "keyB".into()]).is_ok());
+
+        let require_backup = cfg!(not(debug_assertions)) || release_env_enabled();
+        assert_eq!(
+            validate_backup_key_for_release(
+                require_backup,
+                STORE_CATALOG_KEY,
+                STORE_CATALOG_BACKUP_KEY,
+                &baked_catalog_keys(),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn canonicalizable_and_41_css_render_kept_while_unsafe_css_drops_on_render() {
+        let mut builtin = alert_design("builtin.plain");
+        builtin.built_in = true;
+        builtin.branded = true;
+        if let DesignContent::Alert(ref mut a) = builtin.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+                "/* v4.1 */ .fa-plate{border-radius:12px} .fa-text::before{content:\"PLAY \\25B6\\00a0\\00a0SP 00:00:12\"}".into();
+        }
+        builtin.canonicalize().unwrap();
+        if let DesignContent::Alert(ref a) = builtin.content {
+            let tip_css = &a.events.get(&EventKey::Tip).unwrap().variations[0].look.css;
+            assert_eq!(
+                tip_css,
+                " .fa-plate{border-radius:12px} .fa-text::before{content:\"PLAY ▶\u{00a0}\u{00a0}SP 00:00:12\"}"
+            );
+        }
+
+        // Uncanonicalized 4.1 neon-kanban CSS still renders cleanly via render-time canonicalization.
+        let mut kanban = alert_design("saved.neon_kanban");
+        if let DesignContent::Alert(ref mut a) = kanban.content {
+            a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css =
+                ".fa-text::before{content:\"L\\A I\\A V\\A E\"}".into();
+        }
+        kanban.validate().unwrap();
+        let e = live("tip", Platform::Twitch);
+        let (k_key, k_dv) = pick(&kanban, &e).unwrap();
+        let rules = crate::alert::default_rules();
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut rendered_kanban = render("a-kanban", rule, var, &e);
+        render_onto(&mut rendered_kanban, &kanban, k_key, k_dv, &e);
+        assert_eq!(rendered_kanban.css, ".fa-text::before{content:\"L\\A I\\A V\\A E\"}");
+        assert_eq!(rendered_kanban.design.unwrap().look.css, ".fa-text::before{content:\"L\\A I\\A V\\A E\"}");
+
+        let mut bad = builtin.clone();
+        for unsafe_css in [
+            "a{background:u\\72l(https://evil.test/p.png)}",
+            "url(data:image/png;/*);background:url(https://x);b:url(*/)",
+        ] {
+            if let DesignContent::Alert(ref mut a) = bad.content {
+                a.events.get_mut(&EventKey::Tip).unwrap().variations[0].look.css = unsafe_css.into();
+            }
+            assert!(bad.validate().is_err(), "{unsafe_css}");
+
+            // Saved user design with blocked URL drops cleanly on render.
+            let (key, dv) = pick(&bad, &e).unwrap();
+            let mut a = render("a-saved", rule, var, &e);
+            render_onto(&mut a, &bad, key, dv, &e);
+            assert_eq!(a.css, "");
+            assert_eq!(a.design.unwrap().look.css, "");
+        }
     }
 }

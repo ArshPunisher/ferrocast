@@ -101,9 +101,12 @@ pub fn generate(prefix: &str) -> String {
 const COLS: &str = "c.code, c.kind, c.days, c.percent_off, c.applies_period, c.max_uses, c.valid_until, c.active, c.note, \
                     c.created_by, c.created_at";
 
-/// How many times a code counts as used (see [`CodeRow::used`]).
+/// How many times a code counts as used (see [`CodeRow::used`]): Razorpay checkouts by their
+/// subscription, Paddle's by their transaction until it becomes one.
 const USED: &str = "(SELECT COUNT(*) FROM pro_code_uses u WHERE u.code = c.code AND (c.kind = 'grant' OR EXISTS (
-      SELECT 1 FROM pro_subs s WHERE s.id = u.sub_id AND (s.status <> 'created' OR s.created_at > ?1))))";
+      SELECT 1 FROM pro_subs s WHERE s.id = u.sub_id AND (s.status <> 'created' OR s.created_at > ?1))
+    OR EXISTS (SELECT 1 FROM paddle_checkouts p WHERE p.txn_id = u.sub_id
+                 AND (p.status = 'completed' OR (p.status = 'ready' AND p.created_at > ?1)))))";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CodeRow> {
     Ok(CodeRow {

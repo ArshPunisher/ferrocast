@@ -38,12 +38,6 @@ ignore = [
   # Unmaintained, not a known vulnerability (all versions; no maintained release to move to):
   # dates and times for logs, file names and schedules. Revisit when jiff or time replaces it.
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known vulnerability; no maintained release yet" },
-  # zip 4 inside tauri-plugin-updater: the extract() flaws need an attacker-made archive, and
-  # the updater only unpacks an update after checking our minisign signature. Ferrocast's
-  # own code uses zip 9 and never calls extract(). Revisit when the updater moves to zip 9.
-  { id = "RUSTSEC-2026-0367", reason = "zip 4 via tauri-plugin-updater; archives are signature-checked first" },
-  { id = "RUSTSEC-2026-0368", reason = "zip 4 via tauri-plugin-updater; archives are signature-checked first" },
-  { id = "RUSTSEC-2026-0369", reason = "zip 4 via tauri-plugin-updater; archives are signature-checked first" },
   # zbus's zvariant crates, marked unmaintained, not vulnerable: Linux notifications and the
   # keyring use them, and there is no replacement yet. Revisit with the next Tauri release.
   { id = "RUSTSEC-2026-0370", reason = "unmaintained, transitive via zbus (Linux notifications, keyring)" },

@@ -209,7 +209,7 @@ async fn the_catalog_is_closed_without_its_key() {
     // A build without the catalog key (nothing is fetched: the key is checked first).
     ferrocast_engine::plugin_catalog::set_source(ferrocast_engine::plugin_catalog::Source {
         url: "http://127.0.0.1:9/catalog.json".into(),
-        key: String::new(),
+        keys: Vec::new(),
         local: true,
     });
     let s = start().await;
@@ -228,4 +228,300 @@ async fn the_catalog_is_closed_without_its_key() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(s.get("/plugins").await.json::<Value>().await.unwrap().as_array().is_some_and(|a| a.is_empty()));
+}
+
+/// Custom alert sandbox CSS canonicalizes comments and escapes before checking rules/fetches and drops bad blocks at render time.
+#[test]
+fn alert_sandbox_bootstrap_css_checks_and_drops_disallowed_blocks() {
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let bootstrap = include_str!("../assets/alert-sandbox-bootstrap.js");
+    let probe = r#"
+const fs = require('node:fs');
+const src = fs.readFileSync(0, 'utf8');
+const start = src.indexOf('function isHexDigit');
+const end = src.indexOf('function fillTokens');
+if (start === -1 || end === -1) throw new Error('missing CSS sanitizer block');
+const MAX_CSS = 80000;
+const BANNED_TAGS = { script: 1 };
+const BANNED_ATTRS = { srcdoc: 1 };
+const CSS_VALUE_ATTRS = {
+  mask: 1,
+  'mask-image': 1,
+  filter: 1,
+  'clip-path': 1,
+  fill: 1,
+  stroke: 1,
+  marker: 1,
+  'marker-start': 1,
+  'marker-mid': 1,
+  'marker-end': 1,
+  cursor: 1,
+  'shape-outside': 1,
+  'offset-path': 1,
+  color: 1,
+  'stop-color': 1,
+  'flood-color': 1,
+  'lighting-color': 1,
+};
+const URL_ATTRS = { href: 1, src: 1 };
+const HOSTS = ['cdn.discordapp.com'];
+const fnBody =
+  src.slice(start, end) +
+  '\nreturn { stripCssComments, decodeCssEscapes, canonicalizeCss, checkAndCanonicalizeCss, sanitize };';
+const {
+  stripCssComments,
+  decodeCssEscapes,
+  canonicalizeCss,
+  checkAndCanonicalizeCss,
+  sanitize,
+} = new Function(
+  'MAX_CSS', 'BANNED_TAGS', 'BANNED_ATTRS', 'CSS_VALUE_ATTRS', 'URL_ATTRS', 'HOSTS', fnBody
+)(MAX_CSS, BANNED_TAGS, BANNED_ATTRS, CSS_VALUE_ATTRS, URL_ATTRS, HOSTS);
+
+function assertNoUnsafeOutput(label, input, out) {
+  if (out === null) return;
+  const l = out.toLowerCase();
+  // Only the four string escapes (\\A , \\22 , \\27 , \\5C ) may remain.
+  if (l.includes('evil.test') || l.includes('/*') || out.replace(/\\(?:A|22|27|5C) /g, '').includes('\\')) {
+    throw new Error(`${label} kept unsafe marker for ${input} => ${out}`);
+  }
+  let at = l.indexOf('url(');
+  while (at !== -1) {
+    const inner = l.slice(at + 4).replace(/^[ \t\n\r\f]+/, '').replace(/^["']/, '');
+    if (!inner.startsWith('data:image/')) {
+      throw new Error(`${label} kept non-data:image url( for ${input} => ${out}`);
+    }
+    at = l.indexOf('url(', at + 4);
+  }
+}
+
+// All attack payloads: after canonicalization they must be rejected or leave no url( to an outside host.
+const attackPayloads = [
+  // Round-1 payloads
+  "body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{content:"/*";background:url("https://evil.test/ping.png");content:"*/"}',
+  'body{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}',
+  'body{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}',
+  "body{content:'a\r';/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{background:\\75rl(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{background:u\\72l(data:image/png;base64,AA/*);background:url(https://evil.test/p)/* */}',
+  'body{x:\\/*;background:url(https://evil.test/ping.png);y:*/}',
+  'body{x:#url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+  'body{x:@url(data:image/png;base64,AAA")/*");background:url(https://evil.test/ping.png);y:/**/}',
+  // Round-2 payloads
+  'body{x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  '<!--url(data:image/png;base64,AAA/*){}body{background:url(https://evil.test/ping.png)}a{x:*/}',
+  'body{x:\u00a0url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  'body{x:\u00a9url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)}',
+  'body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\a\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\x0c/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{x:\\\\/*;background:url(https://evil.test/ping.png);y:*/}',
+];
+for (const c of attackPayloads) {
+  assertNoUnsafeOutput('attackPayload', c, checkAndCanonicalizeCss(c, true));
+}
+
+// Cases that must be strictly rejected (null) even after canonicalization.
+const mustRejectCases = [
+  "body{content:'/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{content:"/*";background:url("https://evil.test/ping.png");content:"*/"}',
+  'body{background:url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png)*/}',
+  'body{background:url(data:image/png;base64,AAA /* ) ; background: url(https://evil.test/ping.png) */)}',
+  "body{content:'a\r';/*';background:url('https://evil.test/ping.png');content:'*/'}",
+  'body{content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\r\n/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  'body{content:"\\61\x0c/*";background:url(https://evil.test/ping.png);content:"*/"}',
+  // Residual /* or \ after canonicalization
+  '.x{content:"/* not a comment */"}',
+  '/* unclosed',
+  'a{x:\\',
+  'a{x:\\\\\\\\\\\\\\\\',
+  // Escape-assembled unsafe directives/URLs
+  'div{background:u\\72l(https://evil.test/ping.png)}',
+  'div{background:\\69mage-set("https://evil.test/a.png" 1x)}',
+  // Case-insensitive blocklist checks
+  '@IMPORT "x.css";',
+  'div{background:URL(https://evil.test/ping.png)}',
+  'div{background:ImAgE-sEt("https://evil.test/a.png" 1x)}',
+  'div{src:SrC("https://evil.test/a.woff2")}',
+  'div{width:ExPrEsSiOn(alert(1))}',
+  'div{background:url(JaVaScRiPt:alert(1))}',
+  'div{-MoZ-bInDiNg:url(data:image/png;base64,AAA)}',
+  'div{BeHaViOr:url(data:image/png;base64,AAA)}',
+  'div{background:ImAgE("https://evil.test/a.png")}',
+  // A run of quotes before data:image/ is not a data:image/ url (same-origin relative fetch).
+  "a{background:url('\"data:image/x')}",
+  'a{background:url("\'data:image/../../api/v1/x")}',
+  'a{background:url(""data:image/x")}',
+  // A comment can't hide a blocked word.
+  'a{background:u/**/rl(https://evil.test/a.png)}',
+  'a{background:image/**/-set(x 1x)}',
+  // Escapes that close a string early and hide a comment can't smuggle a live url( through.
+  'a{x:"\\22 \\5C 2f\\5C 2a ";background:url(https://evil.test/p);y:"*/"}',
+  "a{x:'\\27 \\5C 2f\\5C 2a ';background:url(https://evil.test/p);y:'*/'}",
+  // An unquoted url( ends at ) and never opens a string: a quote, backslash or inner space is a bad url.
+  'a{x:url(data:image/");background:url(\\22 data:image/../../api/v1/x)}',
+  "a{x:url(data:image/');background:url(\\27 data:image/../../api/v1/x)}",
+  'a{background:url(data:image/png;base64,AA BB)}',
+  'a{background:url("data:image/png;base64,AA" x)}',
+  // Escaped backslash can't hide a blocked word.
+  'a{content:"\\5C 75 rl(https://evil.test/a.png)"}',
+];
+for (const c of mustRejectCases) {
+  if (checkAndCanonicalizeCss(c, true) !== null) {
+    throw new Error('expected checkAndCanonicalizeCss to reject: ' + c);
+  }
+}
+
+// Disallow data:image/ url() when allowDataImageUrl is false (presentation attrs).
+if (checkAndCanonicalizeCss('url(data:image/png;base64,AAA)', false) !== null) {
+  throw new Error('expected allowDataImageUrl=false to reject data:image url');
+}
+
+// Canonicalized-and-kept cases: plain CSS, safe comments/escapes, and 4.1 shipped designs.
+const keptCases = [
+  ['.card { color: #eef0f4; content: "•"; }', '.card { color: #eef0f4; content: "•"; }'],
+  ['a{background:url("data:image/png;base64,AAA")}', 'a{background:url("data:image/png;base64,AAA")}'],
+  ['a{/* hi */color:red}', 'a{color:red}'],
+  ['.x{content:"\\2022"}', '.x{content:"•"}'],
+  ['a{background:url("data:image/png;base64,AAA" /* comment */)}', 'a{background:url("data:image/png;base64,AAA" )}'],
+  // 4.1 rewind-vhs & neon-kanban
+  ['.fa-text::before{content:"PLAY \\25B6\\00a0\\00a0SP 00:00:12"}', '.fa-text::before{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}'],
+  ['/* v4.1 */ .fa-text::before{content:"PLAY \\25B6\\00a0\\00a0SP 00:00:12"}', ' .fa-text::before{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}'],
+  // A string keeps newline, quote and backslash as hex escapes (a raw newline breaks the string).
+  ['.fa-text::before{content:"L\\A I\\A V\\A E"}', '.fa-text::before{content:"L\\A I\\A V\\A E"}'],
+  ['a{content:"\\""}', 'a{content:"\\22 "}'],
+  ['a{content:"\\\\"}', 'a{content:"\\5C "}'],
+  ["a{content:'\\''}", "a{content:'\\27 '}"],
+  // A comment is a space only where two tokens would merge.
+  ['a/**/b{x:y}', 'a b{x:y}'],
+  ['div/**/.card{x:y}', 'div.card{x:y}'],
+  ['div/**/#id{x:y}', 'div#id{x:y}'],
+  ['@media screen and/**/(min-width:600px){a{x:y}}', '@media screen and (min-width:600px){a{x:y}}'],
+  ['a{x:\\5c 5c d }', 'a{x:\n}'],
+  ['a/**/:hover{x:y}', 'a:hover{x:y}'],
+  ["a{background:url('data:image/png;base64,AA')}", "a{background:url('data:image/png;base64,AA')}"],
+];
+for (const [input, want] of keptCases) {
+  const got = checkAndCanonicalizeCss(input, true);
+  if (got !== want) {
+    throw new Error(`expected canonicalized CSS ${JSON.stringify(want)} for ${JSON.stringify(input)}, got ${JSON.stringify(got)}`);
+  }
+}
+
+// Helper sanity checks.
+if (stripCssComments('.x{content:"/* not a comment */"}') !== '.x{content:"/* not a comment */"}') {
+  throw new Error('stripCssComments must preserve quoted /* */');
+}
+if (decodeCssEscapes('.x{content:"\\2022"}') !== '.x{content:"•"}') {
+  throw new Error('decodeCssEscapes must decode hex escape');
+}
+if (canonicalizeCss('/* c */a{\\63olor:red}') !== 'a{color:red}') {
+  throw new Error('canonicalizeCss must strip comments and decode escapes');
+}
+
+if (
+  !src.includes('var canonCss = checkAndCanonicalizeCss(p.css, true)') ||
+  !src.includes("styleEl.textContent = canonCss !== null ? canonCss : ''")
+) {
+  throw new Error('render must canonicalize or drop disallowed top-level CSS block');
+}
+
+// Verify sanitize canonicalizes safe <style>/style="" blocks and drops disallowed ones.
+function makeEl(name, attrs, text, children, ns) {
+  const el = {
+    nodeType: 1,
+    localName: name,
+    namespaceURI: ns || 'http://www.w3.org/1999/xhtml',
+    textContent: text || '',
+    attributes: attrs.map(([k, v]) => ({ name: k, value: v })),
+    childNodes: children || [],
+    removeChild(c) { this.childNodes = this.childNodes.filter(x => x !== c); },
+    setAttribute(k, v) {
+      const found = this.attributes.find(a => a.name === k);
+      if (found) found.value = v;
+      else this.attributes.push({ name: k, value: v });
+    },
+    removeAttribute(k) { this.attributes = this.attributes.filter(a => a.name !== k); },
+  };
+  return el;
+}
+const badUrlStyleEl = makeEl('style', [], '.a{background:url(https://evil.test/ping.png)}', []);
+const badCommentStyleEl = makeEl('style', [], '.a{content:"/*"}', []);
+const badSpliceStyleEl = makeEl('style', [], '.a{content:"\\3cscript>"}', []);
+const svgStyleEl = makeEl('style', [], '.a{color:#fff}', [], 'http://www.w3.org/2000/svg');
+const nestedStyleEl = makeEl('style', [], '.a{color:#fff}', []);
+const nestedStyleParent = makeEl('div', [], '', [nestedStyleEl]);
+const canonStyleEl = makeEl('style', [], '/* ok */ .a{content:"PLAY \\25B6\\00a0\\00a0SP 00:00:12"}', []);
+const goodStyleEl = makeEl('style', [], '.a{color:#fff}', []);
+const smuggleStyleAttrDiv = makeEl('div', [['style', 'x:<!--url(data:image/png;base64,AAA/*);background:url(https://evil.test/ping.png);y:*/)'], ['class', 'ok']], '', []);
+const badHexStyleAttrDiv = makeEl('div', [['style', 'content:"\\61\n/*";background:url(https://evil.test/ping.png);content:"*/"']], '', []);
+const canonStyleAttrDiv = makeEl('div', [['style', '/* c */content:"L\\A I\\A V\\A E";color:#33d4ff']], '', []);
+const goodStyleAttrDiv = makeEl('div', [['style', 'color:#33d4ff']], '', []);
+const presAttrSvg = makeEl('rect', [['filter', 'u\\72l(https://evil.test/x)'], ['clip-path', 'url(#c1)'], ['color', '/* c */red']], '', []);
+const root = makeEl('body', [], '', [
+  badUrlStyleEl,
+  badCommentStyleEl,
+  badSpliceStyleEl,
+  svgStyleEl,
+  nestedStyleParent,
+  canonStyleEl,
+  goodStyleEl,
+  smuggleStyleAttrDiv,
+  badHexStyleAttrDiv,
+  canonStyleAttrDiv,
+  goodStyleAttrDiv,
+  presAttrSvg,
+]);
+sanitize(root, true);
+if (root.childNodes.includes(badUrlStyleEl)) throw new Error('expected external url <style> to be dropped');
+if (root.childNodes.includes(badCommentStyleEl)) throw new Error('expected residual /* <style> to be dropped');
+if (root.childNodes.includes(badSpliceStyleEl)) throw new Error('expected decoded-< <style> to be dropped');
+if (root.childNodes.includes(svgStyleEl)) throw new Error('expected non-HTML namespace <style> to be dropped');
+if (nestedStyleParent.childNodes.includes(nestedStyleEl)) throw new Error('expected nested <style> to be dropped');
+if (!root.childNodes.includes(canonStyleEl) || canonStyleEl.textContent !== ' .a{content:"PLAY ▶\u00a0\u00a0SP 00:00:12"}') {
+  throw new Error('expected canonicalized <style> to stay with canonical text: ' + canonStyleEl.textContent);
+}
+if (!root.childNodes.includes(goodStyleEl)) throw new Error('expected good <style> to stay');
+const smuggleStyleAttr = smuggleStyleAttrDiv.attributes.find(a => a.name === 'style');
+if (smuggleStyleAttr) assertNoUnsafeOutput('sanitize style attr', 'cdo-smuggle', smuggleStyleAttr.value);
+if (!smuggleStyleAttrDiv.attributes.some(a => a.name === 'class')) throw new Error('expected safe class attr to stay');
+if (badHexStyleAttrDiv.attributes.some(a => a.name === 'style')) throw new Error('expected bad hex-nl style attr to be dropped');
+const canonAttrVal = canonStyleAttrDiv.attributes.find(a => a.name === 'style')?.value;
+if (canonAttrVal !== 'content:"L\\A I\\A V\\A E";color:#33d4ff') {
+  throw new Error('expected canonicalized style attr, got: ' + canonAttrVal);
+}
+if (goodStyleAttrDiv.attributes.find(a => a.name === 'style')?.value !== 'color:#33d4ff') {
+  throw new Error('expected safe style attr to stay');
+}
+if (presAttrSvg.attributes.some(a => a.name === 'filter')) throw new Error('expected unsafe SVG filter attr to be dropped');
+if (presAttrSvg.attributes.find(a => a.name === 'clip-path')?.value !== 'url(#c1)') {
+  throw new Error('expected fragment url(#c1) clip-path attr to stay');
+}
+if (presAttrSvg.attributes.find(a => a.name === 'color')?.value !== 'red') {
+  throw new Error('expected canonicalized color attr to stay');
+}
+"#;
+    let mut child = std::process::Command::new("node")
+        .args(["-e", probe])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(bootstrap.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "node check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
