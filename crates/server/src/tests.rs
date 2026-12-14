@@ -959,19 +959,45 @@ async fn a_dashboard_that_reconnects_catches_up_on_missed_events() {
 #[tokio::test]
 async fn held_tts_shows_who_and_what_even_for_test_events() {
     let r = start().await;
-    r.put("/api/v1/tts", json!({ "enabled": true, "min_amount": 0, "hold_for_approval": true })).await;
+    // Set an explicit alert design with Bits TTS enabled so this test does not depend on whether
+    // the build embedded the placeholder page (no built-in designs) or a real web dist.
+    let mut design: Value =
+        serde_json::from_str(include_str!("../../core/fixtures/designs/alert-design.json")).unwrap();
+    let mut bits_var = design["content"]["events"]["tip"]["variations"][0].clone();
+    bits_var["id"] = json!("bits-0");
+    bits_var["name"] = json!("Every bits");
+    bits_var["look"]["title"] = json!("{name} cheered {value}!");
+    bits_var["look"]["tts"] = json!({ "enabled": true, "min_amount": 0 });
+    design["content"]["events"]["bits"] = json!({ "variations": [bits_var] });
+    let created = r.post("/api/v1/designs", design).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let design_id = created.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(r.put("/api/v1/designs/active-alert", json!({ "design_id": design_id })).await.status(), StatusCode::OK);
+
+    assert_eq!(
+        r.put("/api/v1/tts", json!({ "enabled": true, "min_amount": 0, "hold_for_approval": true })).await.status(),
+        StatusCode::OK
+    );
+    let ws_base = r.base.replace("http://", "ws://");
+    let (mut live, _) =
+        tokio_tungstenite::connect_async(format!("{ws_base}/api/v1/live?session={}", r.token)).await.unwrap();
+    assert_eq!(next_json(&mut live).await["type"], "hello");
     // A test tip has no message now (the alert shows no second line), so it has nothing to read; a
     // test platform gift still carries one.
-    r.post("/api/v1/test", json!({ "kind": "platform_gift" })).await;
-    let mut pending = Value::Null;
-    for _ in 0..100 {
-        pending = r.get("/api/v1/tts/pending").await.json().await.unwrap();
-        if !pending.as_array().unwrap().is_empty() {
+    assert_eq!(r.post("/api/v1/test", json!({ "kind": "platform_gift" })).await.status(), StatusCode::ACCEPTED);
+    loop {
+        let frame = next_json(&mut live).await;
+        if frame["type"] == "tts_pending" && !frame["data"].as_array().is_some_and(Vec::is_empty) {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if frame["type"] == "event" && frame["data"]["kind"]["type"] == "platform_gift" {
+            break;
+        }
     }
-    let item = &pending[0];
+    let pending: Value = r.get("/api/v1/tts/pending").await.json().await.unwrap();
+    let items = pending.as_array().expect("tts/pending response must be an array");
+    assert!(!items.is_empty(), "held TTS item never arrived");
+    let item = &items[0];
     assert_ne!(item["name"], "Someone", "{item}");
     assert!(item["platform"].is_string());
     assert!(item["amount"].as_str().is_some_and(|a| !a.is_empty()), "{item}");
