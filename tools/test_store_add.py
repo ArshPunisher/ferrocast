@@ -265,7 +265,7 @@ class StoreAddBoundsTest(unittest.TestCase):
         design_rs = DESIGN_RS.read_text("utf-8")
         max_schema = _rust_const(DESIGN_RS, "MAX_SCHEMA")
         self.assertEqual(store_add.MAX_DESIGN_SCHEMA, max_schema)
-        self.assertEqual(store_add.MAX_DESIGN_SCHEMA, 5)
+        self.assertEqual(store_add.MAX_DESIGN_SCHEMA, 6)
 
         m_gfx = re.search(r"pub const GRAPHIC_IDS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", design_rs)
         self.assertIsNotNone(m_gfx)
@@ -1763,8 +1763,8 @@ def _cargo_tauri_available() -> bool:
 
 
 class StoreSchemaCompactAndVerifyTest(StoreBase):
-    def test_accepts_design_schema_1_to_5_and_graphic_media_and_refuses_schema_6_or_bad_graphic(self) -> None:
-        for schema in range(1, 6):
+    def test_accepts_every_known_design_schema_and_graphic_media_and_refuses_newer_or_bad_graphic(self) -> None:
+        for schema in range(1, store_add.MAX_DESIGN_SCHEMA + 1):
             pack = _make_alert_design_bytes(
                 design_id=f"schema-{schema}",
                 schema=schema,
@@ -1776,7 +1776,7 @@ class StoreSchemaCompactAndVerifyTest(StoreBase):
             item = next(i for i in self.catalog()["items"] if i["id"] == f"schema-{schema}")
             self.assertEqual(item["schema_version"], schema)
 
-        for bad_schema in (0, 6, True):
+        for bad_schema in (0, store_add.MAX_DESIGN_SCHEMA + 1, True):
             pack = _patch_zip_entry(
                 _make_ferrodesign_bytes(design_id="bad-schema"),
                 "designs/1.json",
@@ -1920,9 +1920,9 @@ class StoreSchemaCompactAndVerifyTest(StoreBase):
         with self.assertRaises(store_add.ValidationError):
             store_add.validate_catalog(bad_core_id, store_dir=str(self.repo), verify_disk_files=False)
 
-        # Invalid schema_version (>5) or invalid ability slug refused.
+        # Invalid schema_version (above MAX_DESIGN_SCHEMA) or invalid ability slug refused.
         bad_sv = copy.deepcopy(cat)
-        bad_sv["items"][0]["schema_version"] = 6
+        bad_sv["items"][0]["schema_version"] = store_add.MAX_DESIGN_SCHEMA + 1
         with self.assertRaises(store_add.ValidationError):
             store_add.validate_catalog(bad_sv, store_dir=str(self.repo), verify_disk_files=False)
 
@@ -2649,7 +2649,7 @@ class StoreWorkflowAndVerifyEdgeCasesTest(StoreBase):
     def test_verify_enforces_schema_bounds_and_size_warning_threshold(self) -> None:
         self.assertEqual(self.add("p.ferrodesign", "schema-check", "1.0.0")[0], 0)
         cat = self.catalog()
-        cat["items"][0]["schema_version"] = 6
+        cat["items"][0]["schema_version"] = store_add.MAX_DESIGN_SCHEMA + 1
         (self.repo / "store-catalog.json").write_bytes(store_add.catalog_bytes(cat))
 
         out, err = io.StringIO(), io.StringIO()
