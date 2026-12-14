@@ -14,3 +14,6 @@ node_modules
 
 # The VST helper, built for the release bundle (release.yml).
 apps/desktop/binaries/
+
+tools/__pycache__/
+*.pyc
