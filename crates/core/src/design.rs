@@ -24,8 +24,9 @@ pub const SCHEMA: u32 = 1;
 /// Highest design format this build reads. A newer one is refused with "update Ferrocast", never
 /// half-read. Format 3 (4.1) adds the quick text entrances and the letters' `text_loop`; format 4
 /// lets a streamer's own alert keep one of the app's characters; format 5 adds `text_width` and
-/// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs.
-pub const MAX_SCHEMA: u32 = 5;
+/// `text_lines` on alert looks and `config.custom` on scene, theme, and widget designs; format 6
+/// adds `shadow_style` on alert looks.
+pub const MAX_SCHEMA: u32 = 6;
 pub const MAX_ABILITIES: usize = 16;
 pub const MAX_ABILITY_LEN: usize = 40;
 /// Feature capabilities supported by this Ferrocast build. Catalog items or `.ferrodesign`
@@ -36,6 +37,7 @@ pub const SUPPORTED_ABILITIES: &[&str] = &[
     "design.v3",
     "design.v4",
     "design.v5",
+    "design.v6",
     "alert.sandbox.v1",
     "plugin.wgsl.v1",
     "plugin.wasm.v1",
@@ -487,6 +489,17 @@ pub enum Shadow {
     Soft,
     Hard,
     Glow,
+}
+
+/// Custom alert text shadow parameters (format 6). Absent = use the preset in `shadow`.
+/// `shadow: Shadow::None` always means no shadow even when `shadow_style` is `Some`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowStyle {
+    pub color: String,
+    pub opacity: u8,
+    pub blur: f32,
+    pub distance: f32,
+    pub angle: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,6 +978,9 @@ pub struct AlertLook {
     pub colors: Colors,
     pub plate: bool,
     pub shadow: Shadow,
+    /// Format 6: custom shadow parameters (absent = use the preset in `shadow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_style: Option<ShadowStyle>,
     #[serde(default)]
     pub outline: f32,
     pub anim: Anim,
@@ -1049,7 +1065,11 @@ fn within<T: PartialOrd + std::fmt::Display + Copy>(path: &str, v: T, lo: T, hi:
 }
 
 fn within_f(path: &str, v: f32, lo: f32, hi: f32) -> Check {
-    if v.is_finite() && v >= lo && v <= hi { Ok(()) } else { Err(format!("{path}: must be {lo} to {hi}.")) }
+    within_f_unit(path, v, lo, hi, "")
+}
+
+fn within_f_unit(path: &str, v: f32, lo: f32, hi: f32, unit: &str) -> Check {
+    if v.is_finite() && v >= lo && v <= hi { Ok(()) } else { Err(format!("{path}: must be {lo} to {hi}{unit}.")) }
 }
 
 fn is_slug(s: &str, max: usize) -> bool {
@@ -1142,6 +1162,19 @@ impl Design {
         }
     }
 
+    /// True if this design uses a format-6 feature: `shadow_style` present on an alert look.
+    pub fn uses_v6_features(&self) -> bool {
+        match &self.content {
+            DesignContent::Alert(a) => a
+                .events
+                .values()
+                .chain(a.platform_events.values().flat_map(|m| m.values()))
+                .flat_map(|looks| &looks.variations)
+                .any(|v| v.look.shadow_style.is_some()),
+            DesignContent::Theme(_) | DesignContent::Scene(_) | DesignContent::Widget(_) => false,
+        }
+    }
+
     /// True if this design uses a format-5 feature: a non-default `text_width` or `text_lines` on
     /// an alert look, or `config.custom` enabled or carrying non-empty `html`/`css` on a scene,
     /// theme, or widget design. Older engines would drop these, so format 5 makes them say "made
@@ -1187,10 +1220,13 @@ impl Design {
 
     /// Returns `1` when compatible with Ferrocast 1.x–3.x, `2` when 4.0-only fields are used,
     /// `3` when 4.1-only fields are used, `4` when a streamer's alert draws a character, or `5`
-    /// when an alert look sets a non-default `text_width` or `text_lines`, or a scene, theme, or
-    /// widget design carries active/non-empty `config.custom`.
+    /// `5` when an alert look sets a non-default `text_width` or `text_lines`, or a scene, theme, or
+    /// widget design carries active/non-empty `config.custom`, or `6` when an alert look carries
+    /// `shadow_style`.
     pub fn required_schema(&self) -> u32 {
-        if self.uses_v5_features() {
+        if self.uses_v6_features() {
+            6
+        } else if self.uses_v5_features() {
             5
         } else if self.uses_v4_features() {
             4
@@ -1498,6 +1534,16 @@ fn check_condition(path: &str, c: &Condition, depth: usize) -> Check {
     Ok(())
 }
 
+impl ShadowStyle {
+    fn validate(&self, path: &str) -> Check {
+        color(&format!("{path}.color"), &self.color)?;
+        within(&format!("{path}.opacity"), u32::from(self.opacity), 0, 100, "")?;
+        within_f_unit(&format!("{path}.blur"), self.blur, 0.0, 40.0, " px")?;
+        within_f_unit(&format!("{path}.distance"), self.distance, 0.0, 40.0, " px")?;
+        within(&format!("{path}.angle"), u32::from(self.angle), 0, 359, " degrees")
+    }
+}
+
 impl AlertLook {
     fn validate(&self, path: &str) -> Check {
         within(&format!("{path}.media_size"), self.media_size, 24, 480, " px")?;
@@ -1568,6 +1614,9 @@ impl AlertLook {
             color(&format!("{path}.colors.{name}"), v)?;
         }
         within_f(&format!("{path}.outline"), self.outline, 0.0, 12.0)?;
+        if let Some(s) = &self.shadow_style {
+            s.validate(&format!("{path}.shadow_style"))?;
+        }
         within(&format!("{path}.anim.in_ms"), self.anim.in_ms, 0, 3000, " ms")?;
         within(&format!("{path}.anim.out_ms"), self.anim.out_ms, 0, 3000, " ms")?;
         within(&format!("{path}.anim.text_delay_ms"), self.anim.text_delay_ms, 0, 10_000, " ms")?;
@@ -2004,6 +2053,7 @@ pub(crate) mod tests {
             },
             plate: true,
             shadow: Shadow::Soft,
+            shadow_style: None,
             outline: 0.0,
             anim: Anim {
                 enter: AnimIn::Magnet,
@@ -2400,6 +2450,41 @@ pub(crate) mod tests {
             (Box::new(|l| l.font.weight = 1000), "look.font.weight"),
             (Box::new(|l| l.font.letter_spacing = f32::NAN), "look.font.letter_spacing"),
             (Box::new(|l| l.colors.highlight = "red".into()), "look.colors.highlight"),
+            (
+                Box::new(|l| {
+                    l.shadow_style =
+                        Some(ShadowStyle { color: "red".into(), opacity: 70, blur: 4.0, distance: 1.0, angle: 90 })
+                }),
+                "look.shadow_style.color",
+            ),
+            (
+                Box::new(|l| {
+                    l.shadow_style =
+                        Some(ShadowStyle { color: "#000000".into(), opacity: 101, blur: 4.0, distance: 1.0, angle: 90 })
+                }),
+                "look.shadow_style.opacity",
+            ),
+            (
+                Box::new(|l| {
+                    l.shadow_style =
+                        Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: 40.5, distance: 1.0, angle: 90 })
+                }),
+                "look.shadow_style.blur",
+            ),
+            (
+                Box::new(|l| {
+                    l.shadow_style =
+                        Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: 4.0, distance: -0.1, angle: 90 })
+                }),
+                "look.shadow_style.distance",
+            ),
+            (
+                Box::new(|l| {
+                    l.shadow_style =
+                        Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: 4.0, distance: 1.0, angle: 360 })
+                }),
+                "look.shadow_style.angle",
+            ),
             (Box::new(|l| l.outline = 13.0), "look.outline"),
             (Box::new(|l| l.anim.in_ms = 5000), "look.anim.in_ms"),
             (Box::new(|l| l.anim.text_delay_ms = 20_000), "look.anim.text_delay_ms"),
@@ -3588,7 +3673,7 @@ pub(crate) mod tests {
         let mut d = alert_design("d");
         d.schema = MAX_SCHEMA + 1;
         assert_eq!(d.validate(), Err(DesignError::TooNew(MAX_SCHEMA + 1)));
-        assert_eq!(MAX_SCHEMA, 5);
+        assert_eq!(MAX_SCHEMA, 6);
     }
 
     #[test]
@@ -3676,6 +3761,114 @@ pub(crate) mod tests {
             v["text_lines"] = bad_lines.clone();
             assert!(serde_json::from_value::<AlertLook>(v).is_err(), "{bad_lines}");
         }
+    }
+
+    #[test]
+    fn shadow_style_validates_round_trips_bumps_schema_and_keeps_older_looks_unchanged() {
+        // Older looks (no `shadow_style`) deserialize with `None`, serialize without the key,
+        // and keep schema 1.
+        let l_plain = look("{name} tipped");
+        let raw_plain = serde_json::to_string(&l_plain).unwrap();
+        assert!(!raw_plain.contains("shadow_style"));
+        let parsed_old: AlertLook = serde_json::from_str(&raw_plain).unwrap();
+        assert_eq!(parsed_old.shadow_style, None);
+        assert_eq!(serde_json::to_string(&parsed_old).unwrap(), raw_plain);
+
+        let plain = alert_design("plain");
+        assert_eq!(plain.required_schema(), SCHEMA);
+
+        // `shadow_style` present requires schema 6 (including with `shadow: none`), validates,
+        // round-trips, and passes through `into_user` and `render_onto`.
+        let style = ShadowStyle { color: "#112233".into(), opacity: 70, blur: 4.0, distance: 4.2, angle: 45 };
+        let mut d = with_tip_look(|l| {
+            l.shadow = Shadow::Soft;
+            l.shadow_style = Some(style.clone());
+        });
+        assert!(d.uses_v6_features());
+        assert_eq!(d.required_schema(), 6);
+        d.schema = d.required_schema();
+        d.validate().unwrap();
+        let j = serde_json::to_value(&d).unwrap();
+        let back: Design = serde_json::from_value(j).unwrap();
+        assert_eq!(back, d);
+
+        // Even with `shadow: none`, a present `shadow_style` bumps schema to 6 and round-trips.
+        let d_none = with_tip_look(|l| {
+            l.shadow = Shadow::None;
+            l.shadow_style = Some(style.clone());
+        });
+        assert_eq!(d_none.required_schema(), 6);
+        d_none.validate().unwrap();
+
+        // Platform-specific looks with `shadow_style` also require schema 6.
+        let mut plat = alert_design("plat-v6");
+        if let DesignContent::Alert(a) = &mut plat.content {
+            let mut l = look("{name} subbed");
+            l.shadow_style = Some(style.clone());
+            a.platform_events.insert(
+                Platform::Kick,
+                BTreeMap::from([(
+                    EventKey::Sub,
+                    EventLooks {
+                        variations: vec![DesignVariation {
+                            id: "kick-sub".into(),
+                            name: "Kick sub".into(),
+                            condition: None,
+                            priority: 0,
+                            weight: 1,
+                            look: l,
+                        }],
+                    },
+                )]),
+            );
+        }
+        assert_eq!(plat.required_schema(), 6);
+        let user = plat.into_user("u6".into(), Origin { kind: OriginKind::Scratch, from: None, source: None }, 1);
+        assert_eq!(user.schema, 6);
+        user.validate().unwrap();
+
+        // `render_onto` preserves `shadow_style` on the rendered alert payload.
+        let rules = crate::alert::default_rules();
+        let e = live("tip", Platform::Twitch);
+        let (rule, var) = select(&rules, &e).unwrap();
+        let mut a = render("a6", rule, var, &e);
+        let (key, v) = pick(&d, &e).unwrap();
+        render_onto(&mut a, &d, key, v, &e);
+        let payload = serde_json::to_value(&a).unwrap();
+        assert_eq!(payload["design"]["look"]["shadow_style"]["distance"], json!(4.2_f32));
+        let rendered_back: RenderedAlert = serde_json::from_value(payload).unwrap();
+        assert_eq!(rendered_back.design.unwrap().look.shadow_style, Some(style));
+
+        // Exact plain error texts for invalid fields.
+        let msg = err(&with_tip_look(|l| {
+            l.shadow_style =
+                Some(ShadowStyle { color: "nope".into(), opacity: 70, blur: 4.0, distance: 1.0, angle: 90 })
+        }));
+        assert!(msg.contains("look.shadow_style.color: \"nope\" isn't a colour; use #rrggbb."), "{msg}");
+        let msg = err(&with_tip_look(|l| {
+            l.shadow_style =
+                Some(ShadowStyle { color: "#000000".into(), opacity: 101, blur: 4.0, distance: 1.0, angle: 90 })
+        }));
+        assert!(msg.contains("look.shadow_style.opacity: must be 0 to 100."), "{msg}");
+        for bad_blur in [-0.1_f32, 40.1, f32::NAN, f32::INFINITY] {
+            let msg = err(&with_tip_look(|l| {
+                l.shadow_style =
+                    Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: bad_blur, distance: 1.0, angle: 90 })
+            }));
+            assert!(msg.contains("look.shadow_style.blur: must be 0 to 40 px."), "{msg}");
+        }
+        for bad_dist in [-0.1_f32, 40.1, f32::NAN] {
+            let msg = err(&with_tip_look(|l| {
+                l.shadow_style =
+                    Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: 4.0, distance: bad_dist, angle: 90 })
+            }));
+            assert!(msg.contains("look.shadow_style.distance: must be 0 to 40 px."), "{msg}");
+        }
+        let msg = err(&with_tip_look(|l| {
+            l.shadow_style =
+                Some(ShadowStyle { color: "#000000".into(), opacity: 70, blur: 4.0, distance: 1.0, angle: 360 })
+        }));
+        assert!(msg.contains("look.shadow_style.angle: must be 0 to 359 degrees."), "{msg}");
     }
 
     #[test]
@@ -3815,7 +4008,7 @@ pub(crate) mod tests {
 
     #[test]
     fn custom_code_requires_schema_5_across_scene_theme_and_widget_designs() {
-        assert_eq!(MAX_SCHEMA, 5);
+        assert_eq!(MAX_SCHEMA, 6);
         let mk_scene = |custom: serde_json::Value| {
             let mut d = alert_design("sc");
             d.content = DesignContent::Scene(Scene {

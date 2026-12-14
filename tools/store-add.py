@@ -81,7 +81,7 @@ STORE_CATALOG_BACKUP_KEY = (
 DEFAULT_PUBLIC_KEYS = tuple(k for k in (STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY) if k)
 
 # `.ferrodesign` archive bounds (`crates/store/src/designfile.rs`, `crates/core/src/design.rs`).
-MAX_DESIGN_SCHEMA = 5
+MAX_DESIGN_SCHEMA = 6
 MAX_DESIGN_ENTRIES = 300
 MAX_DESIGN_UNPACKED_BYTES = 400 * 1024 * 1024
 MAX_DESIGN_JSON_BYTES = 2 * 1024 * 1024

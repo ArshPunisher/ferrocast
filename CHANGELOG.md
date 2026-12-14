@@ -5,6 +5,25 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.3.0
+
+A calmer alert editor, your own shadows, and a quick way to change the alert design.
+
+- **Change design** on the Alerts page: pick another alert design even when a theme set it. You're
+  asked before unsaved changes are lost, and you can always go back to the one that's live.
+- **A calmer editor**: settings sit in clear cards instead of rows of buttons. "Follow art" is now
+  "Event icon", and Sparky's characters come first.
+- **Motion in a dropdown**: Entrance, Text, Letters and Exit each have a dropdown that plays each
+  choice when you point at it.
+- **Shadows your way**: set the shadow's colour, strength, blur, distance and angle. New alerts
+  start with a soft shadow and an outline, and white words stay readable on light scenes.
+- **Easier to tune**: type any value, font size in px, a sound list that plays on hover, and custom
+  CSS in one place under Advanced.
+- **Fixes**: alerts end on time, uploads check size and type first, and the app's own Reduce motion
+  setting is followed.
+
+Designs saved with 4.3.0 need 4.3.0 or later.
+
 ## 4.2.0
 
 Your own widget styles, cloud designs that keep working offline, and a calmer scene editor.

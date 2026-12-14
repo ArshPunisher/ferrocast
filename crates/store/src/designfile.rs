@@ -983,15 +983,17 @@ mod tests {
     #[test]
     fn manifest_schema_version_and_abilities_are_checked_before_design_parse() {
         let (_d, s) = store();
-        let future_design = br#"{"schema":6,"id":"x","name":"Future","kind":"character","content":{}}"#;
+        let too_new = ferrocast_core::design::MAX_SCHEMA + 1;
+        let future_design =
+            format!(r#"{{"schema":{too_new},"id":"x","name":"Future","kind":"character","content":{{}}}}"#);
         let m_schema = serde_json::to_vec(&serde_json::json!({
             "format": FORMAT, "version": 1, "app_version": "4.3.0", "created_at": 0,
-            "name": "Future", "kind": "alert", "designs": 1, "schema_version": 6,
+            "name": "Future", "kind": "alert", "designs": 1, "schema_version": too_new,
             "abilities": ["character.builtin.v1"], "extra_future_field": true, "files": {}
         }))
         .unwrap();
-        let f_schema = zip_of(&[("manifest.json", &m_schema), ("designs/1.json", future_design)]);
-        assert_eq!(file_err(&s, f_schema.path()), DesignFileError::TooNew(6));
+        let f_schema = zip_of(&[("manifest.json", &m_schema), ("designs/1.json", future_design.as_bytes())]);
+        assert_eq!(file_err(&s, f_schema.path()), DesignFileError::TooNew(too_new));
 
         let m_ability = serde_json::to_vec(&serde_json::json!({
             "format": FORMAT, "version": 1, "app_version": "4.3.0", "created_at": 0,
@@ -999,7 +1001,7 @@ mod tests {
             "abilities": ["character.data.v1"], "files": {}
         }))
         .unwrap();
-        let f_ability = zip_of(&[("manifest.json", &m_ability), ("designs/1.json", future_design)]);
+        let f_ability = zip_of(&[("manifest.json", &m_ability), ("designs/1.json", future_design.as_bytes())]);
         assert_eq!(file_err(&s, f_ability.path()), DesignFileError::TooNew(ferrocast_core::design::MAX_SCHEMA + 1));
 
         let m_bad_slug = serde_json::to_vec(&serde_json::json!({
