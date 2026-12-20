@@ -116,6 +116,16 @@ OBS has a much larger plugin library and many years of community guides, and Fer
 - **Few clicks.** Sign in, pick a look, press Go live.
 - **Free and open.** The whole desktop app is GPL-3.0, with nothing locked. Ferrocast Pro is optional and only adds cloud extras (see the [pricing page](https://ferrocast.clearcraftlabs.com/pricing/)).
 
+## Install on Linux
+
+One command puts Ferrocast in your apps menu (x64, no password needed), and the app then updates itself:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ArshPunisher/ferrocast/main/packaging/linux/install.sh | sh
+```
+
+To remove it, put `sh -s -- --uninstall` in place of `sh`. Your settings stay. There's also a `.deb`, a `.rpm` and a portable `.AppImage` on the [releases page](https://github.com/ArshPunisher/ferrocast/releases/latest).
+
 ## Questions
 
 **Is Ferrocast built on OBS?**

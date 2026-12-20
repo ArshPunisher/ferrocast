@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrocast
+GenericName=Streaming Studio
+Comment=Stream, alerts, overlays, chat and moderation for Twitch, YouTube and Kick
+Exec="@EXEC@" %U
+Icon=ferrocast
+Terminal=false
+StartupNotify=true
+StartupWMClass=ferrocast
+Categories=AudioVideo;Video;Recorder;
+Keywords=stream;streaming;live;twitch;youtube;kick;overlay;alerts;
+MimeType=x-scheme-handler/ferrocast;
