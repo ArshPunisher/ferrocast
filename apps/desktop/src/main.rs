@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod app_menu;
 #[cfg(any(windows, test))]
 mod crash;
 mod log_limit;
@@ -437,6 +440,11 @@ fn main() {
             // the prompt is never hidden in the tray.
             if opens_window_at_start(minimized, has_tray, show_for_safe_mode, has_startup_link) {
                 show_window(app.handle());
+                // Not over Safe Mode's question, nor a link that just opened the app.
+                #[cfg(target_os = "linux")]
+                if !show_for_safe_mode && !has_startup_link {
+                    app_menu::offer(app.handle(), &dir);
+                }
             }
             Ok(())
         })
