@@ -67,8 +67,9 @@ install_appimage() {
   fi
   # What the AppImage needs to start (it has no --version to try it with).
   glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
-  [ -n "$glibc" ] && [ "$(printf '%s\n' 2.35 "$glibc" | sort -V | head -n 1)" = 2.35 ] ||
+  if [ -z "$glibc" ] || [ "$(printf '%s\n' 2.35 "$glibc" | sort -V | head -n 1)" != 2.35 ]; then
     die "this system is too old for Ferrocast. It needs Ubuntu 22.04, Debian 12, Fedora 36 or anything newer."
+  fi
   command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 ||
     die "your system is missing FUSE, which AppImages need. Install the \"fuse3\" package, then run this again."
   asset="Ferrocast_${version}_amd64.AppImage"
@@ -81,8 +82,9 @@ install_appimage() {
   chmod 755 "$new"
   (cd "$tmp" && "$new" --appimage-extract 'usr/share/icons/hicolor/*' >/dev/null 2>&1) || true
   icons="$tmp/squashfs-root/usr/share/icons/hicolor"
-  [ -f "$icons/128x128/apps/ferrocast.png" ] && [ -f "$icons/256x256@2/apps/ferrocast.png" ] ||
+  if [ ! -f "$icons/128x128/apps/ferrocast.png" ] || [ ! -f "$icons/256x256@2/apps/ferrocast.png" ]; then
     die "the download doesn't contain Ferrocast's icons."
+  fi
 
   mkdir -p "$data/applications" "$data/icons/hicolor/128x128/apps" "$data/icons/hicolor/256x256/apps" "$HOME/.local/bin"
   cp "$icons/128x128/apps/ferrocast.png" "$data/icons/hicolor/128x128/apps/ferrocast.png"
