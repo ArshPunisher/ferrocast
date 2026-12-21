@@ -161,7 +161,7 @@ impl Engine {
         // What a capture couldn't say itself (a microphone chosen instead of a Bluetooth one):
         // this Studio's engine's, not another's.
         for (key, line, detail) in host.take_notices().await {
-            self.notice_detail(&key, NoticeLevel::Info, &line, &detail);
+            self.notice_detail(&key, capture_notice_level(&key), &line, &detail);
         }
         // A browser source whose page stopped drawing: one notice each, with a Reload, and a calm
         // line when it draws again (the same key replaces the first).
@@ -228,6 +228,13 @@ fn percent(name: &str) -> String {
 
 /// What to say about the sources now (`(name, stalled)`), given the ones already said to be
 /// stalled: each stalled source once, each recovered one once, nothing while nothing changes.
+/// How a capture's notice is shown: a screen that can't be shared stays until it's dismissed (an
+/// `info` closes by itself, and the status bar's "no picture" line can't say why); the rest are
+/// `info`.
+fn capture_notice_level(key: &str) -> NoticeLevel {
+    if key == "screen-wayland" { NoticeLevel::Warn } else { NoticeLevel::Info }
+}
+
 pub(crate) fn stall_says(noted: &mut std::collections::HashSet<String>, now: &[(String, bool)]) -> Vec<StallSay> {
     let mut out = Vec::new();
     for (name, stalled) in now {
@@ -279,6 +286,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_screen_that_cant_be_shared_stays_on_screen() {
+        assert_eq!(capture_notice_level("screen-wayland"), NoticeLevel::Warn);
+        assert_eq!(capture_notice_level("mic-bluetooth"), NoticeLevel::Info);
+    }
 
     fn rec(active: bool, error: Option<&str>, free_mb: u64, bytes: u64, seconds: u64) -> Value {
         json!({ "file": "/r/a.mp4", "active": active, "error": error,

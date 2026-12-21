@@ -72,6 +72,14 @@ windows = { version = "0.61", features = [
 # `#[implement]` (a COM object of ours) names windows-core directly.
 windows-core = "0.61"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The desktop portal's screen sharing on Wayland (linux/portal.rs). Already in the lock.
+zbus = "5.19"
+# The screen picker's answer waited for with a time limit (linux/portal.rs); both already in the
+# lock and in the app.
+tokio.workspace = true
+futures-core = "0.3"
+
 [target.'cfg(unix)'.dependencies]
 # The frame loop's quality of service (engine.rs `on_time`, macOS) and the open flags of
 # `open_regular_nofollow` (every Unix).

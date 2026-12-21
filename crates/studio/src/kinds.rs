@@ -198,6 +198,11 @@ pub fn kinds() -> Kinds {
             kind("pulse_output_capture", "Audio Output Capture (PulseAudio)"),
         ]);
     }
+    // Wayland: a window picked in the desktop's picker (X11 lists none yet).
+    #[cfg(target_os = "linux")]
+    if ferrocore::screen::is_wayland() {
+        inputs.push(kind("window_capture", "Window Capture"));
+    }
     Kinds {
         inputs,
         filters: vec![
@@ -742,7 +747,23 @@ fn form(kind: &str) -> Option<Vec<OptionInfo>> {
             if let Ok((_, windows)) = ferrocore::screen::shareable() {
                 w.extend(windows.iter().map(|x| (format!("[{}] {}", x.app, x.title), json!(x.id))));
             }
-            vec![opt("window", "Window", "list").choices(&as_refs(&w)), opt("cursor", "Show cursor", "bool")]
+            // Wayland: the desktop's picker chooses the window, kept for the source.
+            #[cfg(target_os = "linux")]
+            let wayland = ferrocore::screen::is_wayland();
+            #[cfg(target_os = "linux")]
+            if wayland {
+                w.push(("Pick a window".into(), json!(0)));
+            }
+            #[allow(unused_mut)]
+            let mut v =
+                vec![opt("window", "Window", "list").choices(&as_refs(&w)), opt("cursor", "Show cursor", "bool")];
+            #[cfg(target_os = "linux")]
+            if wayland {
+                let mut again = opt("ferrocast_share", "Pick again", "int");
+                again.visible = false;
+                v.push(again);
+            }
+            v
         }
         "dshow_input" => {
             #[allow(unused_mut)]
@@ -759,11 +780,27 @@ fn form(kind: &str) -> Option<Vec<OptionInfo>> {
             let mut d: Vec<(String, Value)> = Vec::new();
             #[cfg(target_os = "linux")]
             if let Ok((displays, _)) = ferrocore::screen::shareable() {
-                d.extend(
-                    displays.iter().map(|x| (format!("Display {} ({}x{})", x.id + 1, x.width, x.height), json!(x.id))),
-                );
+                d.extend(displays.iter().map(|x| {
+                    // Wayland: the desktop's picker chooses (a display with no size).
+                    let name = if x.width == 0 {
+                        "Pick a screen".to_string()
+                    } else {
+                        format!("Display {} ({}x{})", x.id + 1, x.width, x.height)
+                    };
+                    (name, json!(x.id))
+                }));
             }
-            vec![opt("screen", "Screen", "list").choices(&as_refs(&d)), opt("show_cursor", "Show cursor", "bool")]
+            let wayland = d.iter().any(|(name, _)| name == "Pick a screen");
+            let mut v =
+                vec![opt("screen", "Screen", "list").choices(&as_refs(&d)), opt("show_cursor", "Show cursor", "bool")];
+            // Wayland's "Pick again": counted up, the source asks the desktop's picker again
+            // (ferrocore's import keys the kept share by it). Drawn by the dashboard as a button.
+            if wayland {
+                let mut again = opt("ferrocast_share", "Pick again", "int");
+                again.visible = false;
+                v.push(again);
+            }
+            v
         }
         "v4l2_input" => {
             #[allow(unused_mut)]
@@ -1116,11 +1153,11 @@ pub fn defaults(kind: &str) -> Option<Value> {
         "coreaudio_input_capture" => json!({ "device_id": "default" }),
         "sck_audio_capture" | "coreaudio_output_capture" => json!({ "type": 0, "application": "" }),
         "monitor_capture" => json!({ "monitor": 0, "capture_cursor": true }),
-        "window_capture" => json!({ "cursor": true }),
+        "window_capture" => json!({ "cursor": true, "ferrocast_share": 0 }),
         "dshow_input" => json!({ "video_device_id": "", "resolution": "", "fps": 0 }),
         "wasapi_input_capture" | "wasapi_output_capture" => json!({ "device_id": "default" }),
         "wasapi_process_output_capture" => json!({ "window": "" }),
-        "xshm_input" => json!({ "screen": 0, "show_cursor": true }),
+        "xshm_input" => json!({ "screen": 0, "show_cursor": true, "ferrocast_share": 0 }),
         "v4l2_input" => json!({ "device_id": "", "resolution": "", "fps": 0 }),
         "pulse_input_capture" | "pulse_output_capture" => json!({ "device_id": "default" }),
         "browser_source" | "ferrocast_web" => json!({

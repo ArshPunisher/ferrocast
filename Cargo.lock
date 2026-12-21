@@ -2700,6 +2700,7 @@ dependencies = [
  "cpal",
  "dispatch2",
  "ferrocast-golive",
+ "futures-core",
  "half",
  "image",
  "libc",
@@ -2723,6 +2724,7 @@ dependencies = [
  "wgpu",
  "windows 0.61.3",
  "windows-core 0.61.2",
+ "zbus",
 ]
 
 [[package]]

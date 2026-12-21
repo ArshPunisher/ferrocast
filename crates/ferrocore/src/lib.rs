@@ -382,6 +382,12 @@ pub fn screen_still_cancel(
     width: u32,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Picture, AvError> {
+    // Wayland: a still would open the desktop's screen picker; the picker chooses the screen
+    // when the source is added, so there's no still to show before that.
+    #[cfg(target_os = "linux")]
+    if linux::portal::is_wayland() {
+        return Err(AvError::Source("On Wayland the screen is picked when you add it.".into()));
+    }
     let w = width.clamp(64, 320);
     let cap = screen::ScreenCapture::start(target, w, w, 4, false)?;
     let until = std::time::Instant::now() + std::time::Duration::from_millis(1200);
