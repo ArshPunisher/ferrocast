@@ -37,6 +37,28 @@ fn config(codec: VideoCodec, input: PixelFormat) -> VideoConfig {
     }
 }
 
+/// An encoder that takes every frame it is given: a live one leaves out the frames it has no room
+/// for (so a stream never lags), and a hardware encoder takes a second or more to open, so fed at
+/// full speed it would leave out many, and a test would measure what was left out. This one waits
+/// for room instead (FFmpeg's encoders; the Mac's own is synchronous and leaves none out).
+fn lossless(cfg: VideoConfig) -> VideoEncoder {
+    let name = if cfg.software { Some("libx264".to_string()) } else { ferrocore::ffenc::h264_encoder() };
+    let name = if cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg") {
+        None
+    } else {
+        name
+    };
+    VideoEncoder::for_benchmark(cfg, name.as_deref(), name.as_ref().map(|_| 8), None).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Waits until frame `i` is due at `fps`, as a camera would give it. A live encoder leaves out the
+/// frames it has no room for (so a stream never lags), and a hardware encoder opens slowly: fed
+/// at full speed, a test would measure the frames left out and not the encoder.
+fn pace(start: std::time::Instant, i: u32, fps: u32) {
+    let due = start + Duration::from_secs_f64(f64::from(i) / f64::from(fps));
+    std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+}
+
 /// A moving gradient, BGRA.
 fn bgra(i: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(640 * 360 * 4);
@@ -174,7 +196,7 @@ fn encoded(
 ) {
     use ferrocore::audio::{AudioConfig, AudioEncoder};
     use ferrocore::mp4::{AudioTrack, VideoTrack};
-    let mut venc = VideoEncoder::new(config(VideoCodec::H264, PixelFormat::Bgra)).unwrap_or_else(|e| panic!("{e}"));
+    let mut venc = lossless(config(VideoCodec::H264, PixelFormat::Bgra));
     let acfg = AudioConfig { sample_rate: 48000, channels: 2, bitrate_kbps: 128 };
     let mut aenc = AudioEncoder::new(acfg).unwrap_or_else(|e| panic!("{e}"));
     let mut vpk = Vec::new();
@@ -195,6 +217,7 @@ fn encoded(
     }
     vpk.extend(venc.flush().unwrap_or_else(|e| panic!("{e}")));
     apk.extend(aenc.flush().unwrap_or_else(|e| panic!("{e}")));
+    assert_eq!(vpk.len(), frames as usize, "every frame came out");
     let video =
         VideoTrack { codec: VideoCodec::H264, width: 640, height: 360, config: venc.header().unwrap_or_default() };
     let audio =
@@ -487,30 +510,46 @@ fn cbr_holds_the_rate_on_a_still_picture() {
     }
 }
 
+/// A new bitrate reaches the stream while it runs. Frames come at the camera's pace (30 fps): the
+/// new encoder starts on a thread of its own and takes over at one of its keyframes, which takes
+/// a moment on a hardware encoder; what's measured is what comes well after that.
 #[test]
 fn a_new_bitrate_takes_while_running() {
     if !encodes() {
         return;
     }
-    let mut enc = VideoEncoder::new(config(VideoCodec::H264, PixelFormat::Bgra)).unwrap_or_else(|e| panic!("{e}"));
-    let mut sizes = [0usize; 2];
-    for i in 0..180u32 {
+    let mut enc = lossless(config(VideoCodec::H264, PixelFormat::Bgra));
+    let mut packets = Vec::new();
+    let start = std::time::Instant::now();
+    for i in 0..360u32 {
+        pace(start, i, 30);
         if i == 90 && !enc.set_kbps(500).unwrap_or_else(|e| panic!("{e}")) {
             eprintln!("skipped: this encoder takes a new bitrate only at the next start");
             return;
         }
         // A moving picture, so the encoder has something to spend bits on.
         let px = bgra(i);
-        for p in enc
-            .encode(Frame::Bgra { data: &px, stride: 640 * 4 }, i64::from(i) * 33_333, false)
-            .unwrap_or_else(|e| panic!("{e}"))
-        {
-            sizes[usize::from(i >= 90)] += p.data.len();
-        }
+        packets.extend(
+            enc.encode(Frame::Bgra { data: &px, stride: 640 * 4 }, i64::from(i) * 33_333, false)
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
     }
-    let kbps = sizes.map(|b| b * 8 / 3 / 1000);
+    packets.extend(enc.flush().unwrap_or_else(|e| panic!("{e}")));
+    // The encoder that takes over is a live one: starting up it may leave out a frame or two (the
+    // bitrate is measured by time, so that doesn't change it; Codex's review). Not many more.
+    assert!(packets.len() >= 350, "most frames came out: {}", packets.len());
     assert_eq!(enc.config().bitrate_kbps, 500);
-    assert!(kbps[1] * 2 < kbps[0], "2500 kbps then 500: {kbps:?}");
+    // Seconds 1 to 3 at 2500 kbps, and seconds 9 to 12 (the takeover took 3 s at most when the machine was busy) at 500.
+    let kbps = |from: i64, to: i64| {
+        let bytes: usize = packets
+            .iter()
+            .filter(|p| (from * 1_000_000..to * 1_000_000).contains(&p.pts_us))
+            .map(|p| p.data.len())
+            .sum();
+        bytes * 8 / ((to - from) as usize) / 1000
+    };
+    let (before, after) = (kbps(1, 3), kbps(9, 12));
+    assert!(after * 2 < before, "2500 kbps then 500: {before} then {after}");
 }
 
 /// Constant quality (recordings, Mac only): the bitrate follows the picture, little for a still
@@ -729,7 +768,7 @@ fn capped_cbr_holds_peak_bitrate_under_limit_across_scene_cuts() {
         preset: None,
         tune: None,
     };
-    let mut enc = VideoEncoder::new(cfg).unwrap_or_else(|e| panic!("{e}"));
+    let mut enc = lossless(cfg);
     let mut packets = Vec::new();
     let stride = 1280usize;
     let mut y = vec![0u8; 1280 * 720];
@@ -758,6 +797,8 @@ fn capped_cbr_holds_peak_bitrate_under_limit_across_scene_cuts() {
         );
     }
     packets.extend(enc.flush().unwrap_or_else(|e| panic!("{e}")));
+    // Every frame came out: the windows below are 120 frames, which is 2 s only then.
+    assert_eq!(packets.len(), 360, "no frame was left out");
     let avg_kbps = packets.iter().map(|p| p.data.len() as u64).sum::<u64>() * 8 / 6 / 1000;
     let peak_2s = packets
         .windows(120)
