@@ -62,10 +62,10 @@
       },
       "deb": {
         "section": "video",
-        "recommends": ["pulseaudio-utils", "x11-xserver-utils"]
+        "recommends": ["pulseaudio-utils", "x11-xserver-utils", "gstreamer1.0-tools", "gstreamer1.0-pipewire"]
       },
       "rpm": {
-        "recommends": ["pulseaudio-utils", "xrandr"]
+        "recommends": ["pulseaudio-utils", "xrandr", "gstreamer1", "pipewire-gstreamer"]
       }
     },
     "windows": {

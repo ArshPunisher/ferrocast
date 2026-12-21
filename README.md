@@ -141,7 +141,7 @@ Yes. The desktop app, multistreaming, alerts, the shared chat and moderation are
 No Ferrocast account is needed to stream. A small hosted relay is used only for things that need a public address: Kick events, tip payments and signing in with platforms. Its code is in this repo.
 
 **Which systems does it run on?**
-macOS, Windows and Linux. Live captions, voice control and follow my face are Mac-only for now.
+macOS, Windows and Linux. Live captions, voice control and follow my face are Mac-only for now. On a Linux Wayland desktop (KDE, GNOME), screen capture goes through the desktop's share dialog and the system's GStreamer PipeWire plugin: install `gstreamer1.0-tools` and `gstreamer1.0-pipewire` (Fedora: `gstreamer1` and `pipewire-gstreamer`), also with the AppImage.
 
 **Can I bring my OBS scenes?**
 Yes. The Studio can import an OBS scene collection.

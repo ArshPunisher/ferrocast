@@ -148,6 +148,13 @@ main() {
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"; rm -f "$new"' EXIT
 
+  # Wayland screen capture reads the screen through GStreamer's PipeWire plugin: warn, don't stop.
+  if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = wayland ]; then
+    if ! command -v gst-launch-1.0 >/dev/null 2>&1 || ! gst-inspect-1.0 --exists pipewiresrc >/dev/null 2>&1; then
+      echo "Note: on Wayland, screen capture needs GStreamer's PipeWire plugin (Debian/Ubuntu: gstreamer1.0-tools gstreamer1.0-pipewire; Fedora: gstreamer1 pipewire-gstreamer)." >&2
+    fi
+  fi
+
   case "$(uname -m)" in
     x86_64 | amd64) install_appimage ;;
     *) die "there's no Ferrocast for this processor ($(uname -m)) on Linux yet. It needs x64." ;;
