@@ -411,52 +411,69 @@ impl Reader {
                 cmd.args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "-"]);
             }
         }
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::null());
+        Self::run(cmd, out, shared)
+    }
+
+    /// Runs `cmd` (its stdin already set) and reads what it writes to stdout as `out`: FFmpeg's
+    /// rawvideo or any other program's raw frames (the Wayland screen's GStreamer).
+    fn run(mut cmd: Command, out: Out, shared: Arc<Shared>) -> Result<Self, AvError> {
+        let name = cmd.get_program().to_string_lossy().rsplit('/').next().unwrap_or_default().to_string();
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             // No console window flashing up for it.
             cmd.creation_flags(0x0800_0000);
         }
-        let mut child = cmd.spawn().map_err(|e| AvError::Source(format!("FFmpeg didn't start ({e})")))?;
-        let mut stdout = child.stdout.take().ok_or_else(|| AvError::Source("FFmpeg gave no output".into()))?;
+        let mut child = cmd.spawn().map_err(|e| AvError::Source(format!("{name} didn't start ({e})")))?;
+        // A setup that fails after this stops the program it started (it was left running).
+        let stop = |mut child: std::process::Child, why: String| {
+            let _ = child.kill();
+            let _ = child.wait();
+            AvError::Source(why)
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            return Err(stop(child, format!("{name} gave no output")));
+        };
         let stderr = child.stderr.take();
         let s = shared.clone();
-        let reading = std::thread::Builder::new()
-            .name("ferrocast-ffsrc".into())
-            .spawn(move || {
-                match out {
-                    Out::Pictures(w, h) | Out::Nv12(w, h, ..) => {
-                        let nv12 = match out {
-                            Out::Nv12(_, _, bt709, full_range) => Some((bt709, full_range)),
-                            _ => None,
-                        };
-                        let size = if nv12.is_some() { w * h * 3 / 2 } else { w * h * 4 };
-                        let mut buf = vec![0u8; size as usize];
-                        while !s.stop.load(Ordering::Acquire) && stdout.read_exact(&mut buf).is_ok() {
-                            let at = now_ns();
-                            match nv12 {
-                                Some((bt709, full_range)) => {
-                                    let p = Nv12Picture { width: w, height: h, data: buf.clone(), bt709, full_range };
-                                    if let Ok(mut l) = s.nv12.lock() {
-                                        *l = Some((p, at));
-                                    }
-                                }
-                                None => {
-                                    let p = Picture { width: w, height: h, rgba: buf.clone(), premultiplied: false };
-                                    if let Ok(mut l) = s.picture.lock() {
-                                        *l = Some((p, at));
-                                    }
+        let reading = std::thread::Builder::new().name("ferrocast-ffsrc".into()).spawn(move || {
+            match out {
+                Out::Pictures(w, h) | Out::Nv12(w, h, ..) => {
+                    let nv12 = match out {
+                        Out::Nv12(_, _, bt709, full_range) => Some((bt709, full_range)),
+                        _ => None,
+                    };
+                    let size = if nv12.is_some() { w * h * 3 / 2 } else { w * h * 4 };
+                    let mut buf = vec![0u8; size as usize];
+                    while !s.stop.load(Ordering::Acquire) && stdout.read_exact(&mut buf).is_ok() {
+                        let at = now_ns();
+                        match nv12 {
+                            Some((bt709, full_range)) => {
+                                let p = Nv12Picture { width: w, height: h, data: buf.clone(), bt709, full_range };
+                                if let Ok(mut l) = s.nv12.lock() {
+                                    *l = Some((p, at));
                                 }
                             }
-                            s.frames.fetch_add(1, Ordering::Relaxed);
+                            None => {
+                                let p = Picture { width: w, height: h, rgba: buf.clone(), premultiplied: false };
+                                if let Ok(mut l) = s.picture.lock() {
+                                    *l = Some((p, at));
+                                }
+                            }
                         }
+                        s.frames.fetch_add(1, Ordering::Relaxed);
                     }
-                    Out::Sound => read_sound(&s, stdout),
                 }
-                s.ended.store(true, Ordering::Release);
-            })
-            .map_err(|e| AvError::Source(e.to_string()))?;
+                Out::Sound => read_sound(&s, stdout),
+            }
+            s.ended.store(true, Ordering::Release);
+        });
+        let reading = match reading {
+            Ok(t) => t,
+            Err(e) => return Err(stop(child, format!("{name}'s reader didn't start ({e})"))),
+        };
         let mut threads = vec![reading];
         if let Some(err) = stderr {
             let s = shared.clone();
@@ -555,6 +572,14 @@ impl Live {
         sound_input: Option<&[String]>,
     ) -> Result<Self, OpenFail> {
         Self::start_as(input, max, fps, sound_input, true)
+    }
+
+    /// Reads RGBA pictures `size` big from a program that writes them to stdout (`cmd`, its
+    /// stdin set by the caller). Used where FFmpeg can't open the source itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_command(cmd: Command, size: (u32, u32)) -> Result<Self, AvError> {
+        let pictures = Reader::run(cmd, Out::Pictures(size.0, size.1), Arc::new(Shared::default()))?;
+        Ok(Live { pictures, sound: None, size })
     }
 
     fn start_as(

@@ -3936,6 +3936,50 @@ impl Engine {
         Ok(id)
     }
 
+    /// Shows a preview a host draws itself (Linux: a GTK widget): the picture of `size` (the
+    /// scene `scene`, or what's on air) read back at `width`×`height` device pixels and handed
+    /// to `sink` (RGBA rows) on the preview's own thread, at most 30 times a second, and only
+    /// when it changed. It rests, resizes and stops as a window preview does. → its id.
+    #[cfg(target_os = "linux")]
+    pub fn start_preview_readback(
+        &self,
+        width: u32,
+        height: u32,
+        size: (u32, u32),
+        scene: Option<String>,
+        sink: PreviewSink,
+    ) -> Result<u64, AvError> {
+        let id = self.next_preview.fetch_add(1, Ordering::Relaxed);
+        self.lock().previews.insert(
+            id,
+            Preview { look: Default::default(), scene, size, multiview: None, paused: false, hidden: false },
+        );
+        let signal = Arc::new(PreviewSignal {
+            resize: Arc::new(crate::preview::PendingResize::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
+        });
+        let spawned = {
+            let (state, gpu, signal) = (self.state.clone(), self.gpu.clone(), signal.clone());
+            let every = (Duration::from_secs(1) / self.config.fps.max(1)).max(READBACK_EVERY);
+            let start = (width.max(1), height.max(1));
+            std::thread::Builder::new()
+                .name("ferrocast-preview".into())
+                .spawn(move || readback_loop(id, &state, &gpu, &signal, start, &sink, every))
+        };
+        match spawned {
+            Ok(thread) => {
+                self.preview_threads().insert(id, PreviewThread { signal, thread });
+                Ok(id)
+            }
+            Err(e) => {
+                self.lock().previews.remove(&id);
+                Err(AvError::Source(format!("the preview's thread didn't start ({e})")))
+            }
+        }
+    }
+
     fn preview_threads(&self) -> std::sync::MutexGuard<'_, HashMap<u64, PreviewThread>> {
         self.preview.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -3949,6 +3993,27 @@ impl Engine {
             let _ = p.thread.join();
         }
         self.lock().previews.remove(&id);
+    }
+
+    /// As [`Self::stop_preview`] for a read-back preview (Linux), without waiting: its thread
+    /// only hands pictures to a slot, so it ends on its own (a picture being read back from the
+    /// card may take a moment), and the window's thread that closes it never waits for the card
+    /// (Codex's review). The thread is joined on one of its own.
+    #[cfg(target_os = "linux")]
+    pub fn stop_preview_soon(&self, id: u64) {
+        let running = self.preview_threads().remove(&id);
+        self.lock().previews.remove(&id);
+        if let Some(p) = running {
+            p.signal.stop.store(true, Ordering::Release);
+            wake_preview(&p.signal.wake);
+            let thread = p.thread;
+            let joined = std::thread::Builder::new().name("ferrocast-preview-end".into()).spawn(move || {
+                let _ = thread.join();
+            });
+            if let Err(e) = joined {
+                tracing::warn!("the preview's thread is left to end by itself ({e})");
+            }
+        }
     }
 
     /// Queues a view size change (device pixels) without blocking on GPU or surface locks.
@@ -5041,47 +5106,7 @@ fn preview_loop(
             break;
         }
         let started = Instant::now();
-        let paused;
-        let next = {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let found = st.previews.get(&id);
-            // Paused: nothing is composed (no scene walk, no GPU pass) until it is let go.
-            paused = found.is_some_and(Preview::at_rest);
-            found.filter(|p| !p.at_rest()).map(|p| {
-                let shown = match &p.multiview {
-                    None => shown_canvas(&st.shown_canvases, p.size, p.scene.as_deref(), now_ns()),
-                    Some(_) => None,
-                };
-                let draw = match (shown, &p.multiview) {
-                    // An output draws this picture: shown as it is.
-                    (Some(s), _) => PreviewDraw::Drawn(s.drawn.clone(), s.frame),
-                    (None, Some(mv)) => PreviewDraw::Own(Draw::Scene(multiview_scene(&st, mv, now_ns()))),
-                    (None, None) => PreviewDraw::Own(what_to_draw(
-                        &st,
-                        p.size.0,
-                        p.size.1,
-                        p.scene.as_deref(),
-                        now_ns(),
-                        Audience::Everyone,
-                    )),
-                };
-                // The outlines from the same items, at the same moment, as the picture: drawn
-                // together they can't drift apart while a source is dragged (as OBS draws its
-                // selection boxes in the frame it draws the scene).
-                let mut look = p.look.clone();
-                if let Some(m) = &look.marks {
-                    let theirs = shown.and_then(|s| s.outlines.iter().find(|(i, _)| *i == id));
-                    look.outlines = match theirs {
-                        Some((_, o)) => o.clone(),
-                        None => {
-                            let scene = p.scene.as_deref().or(st.on_air.as_deref()).unwrap_or("");
-                            outlines(&st, m, p.size, scene, now_ns())
-                        }
-                    };
-                }
-                (draw, look)
-            })
-        };
+        let (paused, next) = preview_next(state, id);
         if let Some((draw, look)) = next {
             let shown = match &draw {
                 PreviewDraw::Drawn(t, _) => crate::preview::Shown::Drawn(t),
@@ -5112,6 +5137,117 @@ fn preview_loop(
                 }
             }
             present.sample(Stage::PreviewPresent);
+            crate::frame_stages::sample(Stage::Preview, started.elapsed());
+        }
+        std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
+    }
+}
+
+/// What a preview draws this time, taken from the state in a moment: whether it rests, and
+/// (when it doesn't) the picture to draw and how it looks.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn preview_next(state: &Mutex<State>, id: u64) -> (bool, Option<(PreviewDraw, crate::preview::PreviewLook)>) {
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let found = st.previews.get(&id);
+    // Paused: nothing is composed (no scene walk, no GPU pass) until it is let go.
+    let paused = found.is_some_and(Preview::at_rest);
+    let next = found.filter(|p| !p.at_rest()).map(|p| {
+        let shown = match &p.multiview {
+            None => shown_canvas(&st.shown_canvases, p.size, p.scene.as_deref(), now_ns()),
+            Some(_) => None,
+        };
+        let draw = match (shown, &p.multiview) {
+            // An output draws this picture: shown as it is.
+            (Some(s), _) => PreviewDraw::Drawn(s.drawn.clone(), s.frame),
+            (None, Some(mv)) => PreviewDraw::Own(Draw::Scene(multiview_scene(&st, mv, now_ns()))),
+            (None, None) => PreviewDraw::Own(what_to_draw(
+                &st,
+                p.size.0,
+                p.size.1,
+                p.scene.as_deref(),
+                now_ns(),
+                Audience::Everyone,
+            )),
+        };
+        // The outlines from the same items, at the same moment, as the picture: drawn
+        // together they can't drift apart while a source is dragged (as OBS draws its
+        // selection boxes in the frame it draws the scene).
+        let mut look = p.look.clone();
+        if let Some(m) = &look.marks {
+            let theirs = shown.and_then(|s| s.outlines.iter().find(|(i, _)| *i == id));
+            look.outlines = match theirs {
+                Some((_, o)) => o.clone(),
+                None => {
+                    let scene = p.scene.as_deref().or(st.on_air.as_deref()).unwrap_or("");
+                    outlines(&st, m, p.size, scene, now_ns())
+                }
+            };
+        }
+        (draw, look)
+    });
+    (paused, next)
+}
+
+/// A finished preview picture for a host that draws it itself (Linux): width, height and RGBA rows.
+#[cfg(target_os = "linux")]
+pub type PreviewSink = Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>;
+
+/// The most often a read-back preview draws: each picture is read back from the card and
+/// copied on, so it is kept to what the eye wants.
+#[cfg(target_os = "linux")]
+const READBACK_EVERY: Duration = Duration::from_millis(33);
+
+/// The thread of a read-back preview ([`Engine::start_preview_readback`]): as `preview_loop`,
+/// but the picture is read back at the view's size and handed to `sink`.
+#[cfg(target_os = "linux")]
+fn readback_loop(
+    id: u64,
+    state: &Mutex<State>,
+    gpu: &Compositor,
+    signal: &PreviewSignal,
+    mut size: (u32, u32),
+    sink: &PreviewSink,
+    every: Duration,
+) {
+    let mut last: Option<(u64, crate::preview::PreviewLook)> = None;
+    let mut sent_size = (0, 0);
+    while !signal.stop.load(Ordering::Acquire) {
+        wait_while_paused_or_resizing_with(&signal.paused, &signal.resize, &signal.stop, &signal.wake, || {});
+        if signal.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let started = Instant::now();
+        let (paused, next) = preview_next(state, id);
+        if let Some((draw, look)) = next {
+            let shown = match &draw {
+                PreviewDraw::Drawn(t, _) => crate::preview::Shown::Drawn(t),
+                PreviewDraw::Own(Draw::Scene(s)) => crate::preview::Shown::Scene(s),
+                PreviewDraw::Own(Draw::Moving(t)) => crate::preview::Shown::Moving(t),
+            };
+            let resized = match signal.resize.take_if_ready() {
+                Some(new) => std::mem::replace(&mut size, new) != new,
+                None => false,
+            };
+            let now_shown = match &draw {
+                PreviewDraw::Drawn(_, frame) => Some((*frame, look.clone())),
+                PreviewDraw::Own(_) => None,
+            };
+            // The same frame in the same look at the same size was handed over already.
+            if !resized && size == sent_size && now_shown.is_some() && now_shown == last {
+                std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
+                continue;
+            }
+            match gpu.render_preview(size.0, size.1, shown, &look) {
+                Ok(px) => {
+                    sink(size.0, size.1, px);
+                    last = now_shown;
+                    sent_size = size;
+                }
+                Err(e) => {
+                    last = None;
+                    tracing::warn!("the preview couldn't be drawn: {e}");
+                }
+            }
             crate::frame_stages::sample(Stage::Preview, started.elapsed());
         }
         std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
@@ -6364,8 +6500,21 @@ fn open_capture(config: &EngineConfig, kind: &SourceKind) -> Option<Result<Live,
             hide,
         )
         .map(Live::Screen),
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         SourceKind::Screen { display, uuid, sound, hide, cursor } => ScreenCapture::start_with(
+            Target::Display(display_now(*display, uuid.as_deref())),
+            config.width,
+            config.height,
+            config.fps,
+            *cursor,
+            *sound,
+            hide,
+        )
+        .map(Live::Screen),
+        // Linux: the source's uuid keeps its own Wayland share (each screen source picks its own).
+        #[cfg(target_os = "linux")]
+        SourceKind::Screen { display, uuid, sound, hide, cursor } => ScreenCapture::start_for(
+            uuid.as_deref(),
             Target::Display(display_now(*display, uuid.as_deref())),
             config.width,
             config.height,
@@ -6540,7 +6689,13 @@ fn is_permission_end(why: &str) -> bool {
     {
         why.starts_with(crate::apple::screen::PERMISSION_REVOKED)
     }
-    #[cfg(not(target_os = "macos"))]
+    // Linux: the Wayland screen picker was closed, or GStreamer or the portal is missing. Asking
+    // again at every retry would pop the picker up again and again, or fail the same way.
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::portal::is_settled(why)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = why;
         false
@@ -6739,6 +6894,14 @@ fn watchdog_step(
                 said.push(n);
             }
             let live_signs = signs(&src.live);
+            // A Wayland screen that couldn't start or stopped says why (GStreamer missing or
+            // stopped, the picker closed): taken after its signs, which find a stop.
+            #[cfg(target_os = "linux")]
+            if let Live::Screen(c) = &src.live
+                && let Some(n) = c.take_notice()
+            {
+                said.push(n);
+            }
             if let Some(retry) = src.camera_retry.as_mut() {
                 let visible_or_on_air = !has_scenes || shown_ids.contains(id) || active_ids.contains(id);
                 let (frames, ended) = match live_signs {
@@ -8544,6 +8707,37 @@ mod tests {
         assert!(!waited.get(), "an unpaused thread does not wait");
     }
 
+    /// Closing a read-back preview (Linux) never waits for its thread: the preview is gone at
+    /// once, and its thread stops handing pictures over soon after.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_readback_preview_stops_without_waiting() {
+        let Some(e) = engine() else { return };
+        e.set_source(1, SourceKind::Color { width: 64, height: 64, rgba: [9, 9, 9, 255] })
+            .unwrap_or_else(|x| panic!("{x}"));
+        e.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+        e.go("Main").unwrap_or_else(|x| panic!("{x}"));
+        let got = Arc::new(AtomicU64::new(0));
+        let seen = got.clone();
+        let sink: PreviewSink = Arc::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::AcqRel);
+        });
+        let id = e.start_preview_readback(64, 64, (64, 64), None, sink).unwrap_or_else(|x| panic!("{x}"));
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while got.load(Ordering::Acquire) == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got.load(Ordering::Acquire) > 0, "the preview drew");
+        let asked = std::time::Instant::now();
+        e.stop_preview_soon(id);
+        assert!(asked.elapsed() < Duration::from_millis(50), "closing didn't wait");
+        assert!(!e.lock().previews.contains_key(&id) && !e.preview_threads().contains_key(&id), "gone at once");
+        std::thread::sleep(Duration::from_millis(500));
+        let after = got.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(got.load(Ordering::Acquire), after, "its thread stopped");
+    }
+
     /// A preview whose window can't be seen (minimised, covered) rests as in Performance mode and
     /// draws again the moment it is shown, while the engine's frames (what streams and recordings
     /// are made of) go on. The two reasons are apart: showing the window never lets go of
@@ -9255,6 +9449,33 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    /// A Wayland screen that couldn't start (GStreamer missing) says why on the dashboard, once,
+    /// and isn't opened again and again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wayland_screen_that_cant_start_says_why_and_rests() {
+        let Some(e) = engine_without_watchdog() else { return };
+        let why = crate::linux::portal::gstreamer_missing().to_string();
+        let screen = crate::linux::screen::ScreenCapture::ended_at_start(why, None);
+        let kind = SourceKind::Screen { display: 0, uuid: None, sound: false, hide: Vec::new(), cursor: true };
+        e.lock().sources.insert(1, Src::new(Live::Screen(screen), None, Some(kind)));
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = tries.clone();
+        let reopen: Reopener = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let cmd = e.audio.cmd_sender();
+        for s in 1..=3 {
+            watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, now_ns() + s * 30_000_000_000);
+        }
+        let said = e.take_notices();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].line, "The screen can't be shared");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(tries.load(Ordering::SeqCst), 0, "not opened again");
+    }
+
     #[test]
     fn watchdog_restarts_each_source_independently_and_honors_removal() {
         let Some(e) = engine_without_watchdog() else { return };

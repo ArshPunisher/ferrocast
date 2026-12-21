@@ -1,8 +1,9 @@
 //! Linux: screens (X11, FFmpeg's `x11grab`), cameras (Video4Linux), microphones and what the
 //! computer plays (PulseAudio, or PipeWire's PulseAudio service) and video files, all read by
-//! FFmpeg. On Wayland, `x11grab` sees only the apps that run through XWayland.
+//! FFmpeg. On Wayland, the screen comes through the desktop portal and PipeWire (`portal`).
 
 pub mod camera;
+pub mod portal;
 pub mod screen;
 
 /// Video and sound files.

@@ -874,6 +874,14 @@ fn kind_from(id: &str, s: &Value, canvas: (u32, u32), hide: &[String]) -> Result
             let cursor = cursor_on(s, "show_cursor");
             (SourceKind::Screen { display, uuid: None, sound: false, hide: hide.to_vec(), cursor }, false)
         }
+        // Wayland's Window Capture: the desktop's picker offers windows (a screen source with
+        // a number of its own); X11 lists none yet.
+        #[cfg(target_os = "linux")]
+        "window_capture" if crate::linux::portal::is_wayland() => {
+            let cursor = cursor_on(s, "cursor");
+            let display = crate::linux::screen::WAYLAND_WINDOW;
+            (SourceKind::Screen { display, uuid: None, sound: false, hide: hide.to_vec(), cursor }, false)
+        }
         #[cfg(target_os = "linux")]
         "v4l2_input" => (SourceKind::Camera(camera_spec(s, "device_id")), false),
         #[cfg(target_os = "linux")]
@@ -1347,6 +1355,25 @@ pub fn import_with(doc: &Value, canvas: (u32, u32), before: &dyn Fn(&str) -> Opt
                 None => Err(what),
             }
         });
+        // Linux: each screen source is its own share (on Wayland the person picks the screen or
+        // window for it), known by the source's own uuid; the share it was given is kept for it.
+        #[cfg(target_os = "linux")]
+        let kind = kind.map(|(mut k, sound)| {
+            if let SourceKind::Screen { uuid: own @ None, .. } = &mut k {
+                // A source saved without a uuid (an older one) goes by its name.
+                let u = match s.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                    Some(u) => u.to_string(),
+                    None => format!("name:{name}"),
+                };
+                // "Pick again" sets a new `ferrocast_share`: a new key, so no saved share and the
+                // picker opens (the changed kind reopens the source).
+                *own = Some(match s["settings"].get("ferrocast_share").and_then(Value::as_u64).unwrap_or(0) {
+                    0 => u,
+                    n => format!("{u}#{n}"),
+                });
+            }
+            (k, sound)
+        });
         match kind {
             Ok((kind, has_sound)) => {
                 // Opened: a later source on this device shows this one (one that couldn't be
@@ -1704,6 +1731,29 @@ mod tests {
         ] });
         let got = super::import(&doc, (64, 64));
         assert!(got.skipped.is_empty(), "0 dB filter must not appear in skipped: {:?}", got.skipped);
+    }
+
+    /// Each Linux screen source is known by its own uuid, so on Wayland each keeps the share
+    /// picked for it (two screen sources never take each other's screen).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_linux_screen_source_is_its_own_share() {
+        use crate::engine::SourceKind;
+        let doc = serde_json::json!({ "sources": [
+            { "id": "xshm_input", "name": "Screen", "uuid": "u-1", "settings": { "screen": 0 } },
+            { "id": "xshm_input", "name": "Window", "uuid": "u-2", "settings": { "screen": 0 } },
+            { "id": "xshm_input", "name": "Old", "settings": { "screen": 0 } },
+            { "id": "xshm_input", "name": "Again", "uuid": "u-3", "settings": { "screen": 0, "ferrocast_share": 2 } }
+        ] });
+        let got = super::import(&doc, (64, 64));
+        let uuid = |name: &str| match got.sources.iter().find(|s| s.name == name).map(|s| &s.kind) {
+            Some(SourceKind::Screen { uuid, .. }) => uuid.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(uuid("Screen").as_deref(), Some("u-1"));
+        assert_eq!(uuid("Window").as_deref(), Some("u-2"));
+        assert_eq!(uuid("Old").as_deref(), Some("name:Old"), "a source saved without one goes by its name");
+        assert_eq!(uuid("Again").as_deref(), Some("u-3#2"), "picked again: a share of its own");
     }
 
     /// A screen capture switched to Window or App with nothing picked yet keeps what it ran

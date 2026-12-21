@@ -846,7 +846,16 @@ fn args(cfg: &VideoConfig, enc: &str) -> Vec<String> {
         // Strict 1x VBV buffer matching OBS (rtmp-common.c: 2x VBV allowed keyframes/cuts to burst
         // past platform limits); VideoToolbox's FFmpeg CBR omits -maxrate unless capped strictly.
         if cbr && (enc != "h264_videotoolbox" || matches!(cfg.rate, RateControl::CappedCbr)) {
-            a.extend(["-maxrate".into(), format!("{kbps}k"), "-bufsize".into(), format!("{kbps}k")]);
+            let fps = (u64::from(cfg.fps_num) / u64::from(cfg.fps_den.max(1))).max(1);
+            let buf = match (enc.as_str(), cfg.rate) {
+                // A strict limit on NVENC: with a whole second of buffer it let a keyframe after a
+                // still picture take half of it at once (8.4 Mbps over 2 s against 6 Mbps asked,
+                // GTX 1650 Ti). A tenth of a second (never under two frames) holds 2 s inside the
+                // limit and a little.
+                ("h264_nvenc", RateControl::CappedCbr) => (kbps / 10).max(kbps * 2 / fps as u32),
+                _ => kbps,
+            };
+            a.extend(["-maxrate".into(), format!("{kbps}k"), "-bufsize".into(), format!("{buf}k")]);
         }
         // Constant quality as OBS sets it on each encoder ("high" recordings: 16). Before, the
         // Windows engine refused a recording at that quality (10 Nov, the owner's PC).
@@ -1378,18 +1387,16 @@ mod tests {
         assert_eq!(expected_8k, "7800k");
 
         for enc in ["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "h264_videotoolbox"] {
+            // NVENC's strict limit has a tenth of a second of buffer; the others one second.
+            let (buf_6k, buf_8k) = if enc == "h264_nvenc" { ("580k", "780k") } else { (&*expected_6k, &*expected_8k) };
             let a = args(&cfg(RateControl::CappedCbr), enc);
             assert!(
-                has(&a, ["-b:v", &expected_6k])
-                    && has(&a, ["-maxrate", &expected_6k])
-                    && has(&a, ["-bufsize", &expected_6k]),
+                has(&a, ["-b:v", &expected_6k]) && has(&a, ["-maxrate", &expected_6k]) && has(&a, ["-bufsize", buf_6k]),
                 "{enc}: {a:?}"
             );
             let b = args(&capped_8k, enc);
             assert!(
-                has(&b, ["-b:v", &expected_8k])
-                    && has(&b, ["-maxrate", &expected_8k])
-                    && has(&b, ["-bufsize", &expected_8k]),
+                has(&b, ["-b:v", &expected_8k]) && has(&b, ["-maxrate", &expected_8k]) && has(&b, ["-bufsize", buf_8k]),
                 "{enc} 8000k: {b:?}"
             );
         }

@@ -1668,7 +1668,9 @@ mod full_disk_tests {
         let mut pipe = Pipeline::new(video, AudioConfig { sample_rate: 48000, channels: 2, bitrate_kbps: 128 }, None)
             .unwrap_or_else(|e| panic!("{e}"));
         let (ours, mut theirs) = UnixStream::pair().unwrap_or_else(|e| panic!("{e}"));
-        // The far end takes 30 KB and goes away.
+        // The far end takes 30 KB and goes away. It never waits for ever: an encoder that makes
+        // nothing (FFmpeg not starting) ends the wait, and the test says so.
+        theirs.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap_or_else(|e| panic!("{e}"));
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
@@ -1683,8 +1685,18 @@ mod full_disk_tests {
         pipe.record_into(File::from(std::os::fd::OwnedFd::from(ours)));
         let (y, uv) = (vec![90u8; 320 * 180], vec![128u8; 320 * 90]);
         let mut failed_at = None;
+        // Frames come at the camera's pace: fed at full speed, a hardware encoder (a second to
+        // open) is given 400 frames before it has made 30 KB, and a live encoder leaves out the
+        // frames it has no room for. A deadline ends the loop in any case.
+        let (start, deadline) = (std::time::Instant::now(), std::time::Duration::from_secs(30));
         for i in 0..400u64 {
             let ts = i * 33_333_333;
+            std::thread::sleep(
+                (start + std::time::Duration::from_nanos(ts)).saturating_duration_since(std::time::Instant::now()),
+            );
+            if start.elapsed() > deadline {
+                break;
+            }
             let _ = pipe.video(Frame::Nv12 { y: &y, y_stride: 320, uv: &uv, uv_stride: 320 }, ts);
             let _ = pipe.audio(&vec![0.1f32; 1600 * 2], ts);
             if failed_at.is_none() && pipe.recording_failed() {
@@ -1695,6 +1707,8 @@ mod full_disk_tests {
             }
         }
         let got = reader.join().unwrap_or_default();
+        // The far end went away after its 30 KB, not because its wait ran out (Codex's review).
+        assert!(got.len() >= 30_000, "the far end got only {} bytes before it stopped waiting", got.len());
         let failed_at = failed_at.expect("the recording failed once the far end was gone");
         assert!(failed_at > 0, "not at the first frame: it was written until the end went away");
         let p = pipe.recording_problem().expect("a reason").clone();

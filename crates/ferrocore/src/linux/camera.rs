@@ -56,9 +56,42 @@ pub fn parse_sources(text: &str) -> Vec<Device> {
         .collect()
 }
 
-/// Microphones and other inputs connected now.
+/// PulseAudio's sources from `pactl list sources` (in the C locale): each source's name and
+/// the name people know it by ("KREO KAST Analog Stereo", not `alsa_input.usb-…`), without the
+/// speakers' monitors. A source with no description keeps its name.
+pub fn parse_long_sources(text: &str) -> Vec<Device> {
+    let mut out: Vec<Device> = Vec::new();
+    let mut add = |id: Option<String>, name: Option<String>| {
+        if let Some(id) = id.filter(|i| !i.is_empty() && !i.ends_with(".monitor")) {
+            let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+            out.push(Device { id, name });
+        }
+    };
+    let (mut id, mut name) = (None, None);
+    for line in text.lines() {
+        if line.starts_with("Source #") {
+            add(id.take(), name.take());
+        } else if let Some(v) = line.trim_start().strip_prefix("Name: ") {
+            id.get_or_insert_with(|| v.trim().to_string());
+        } else if let Some(v) = line.trim_start().strip_prefix("Description: ") {
+            name.get_or_insert_with(|| v.trim().to_string());
+        }
+    }
+    add(id, name);
+    out
+}
+
+/// Microphones and other inputs connected now, by the names people know them by.
 pub fn microphones() -> Vec<Device> {
-    parse_sources(&super::output_of("pactl", &["list", "short", "sources"]))
+    let long = std::process::Command::new("pactl")
+        .args(["list", "sources"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let named = parse_long_sources(&long);
+    if named.is_empty() { parse_sources(&super::output_of("pactl", &["list", "short", "sources"])) } else { named }
 }
 
 /// Monotonic counter bumped when connected devices change (no background monitor on Linux).
@@ -161,6 +194,27 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].id, "alsa_input.usb-Blue_Yeti-00.analog-stereo");
         assert!(parse_sources("").is_empty());
+    }
+
+    #[test]
+    fn microphones_go_by_the_names_people_know() {
+        let text = "Source #50\n\tState: SUSPENDED\n\tName: alsa_output.usb-KREO.analog-stereo.monitor\n\
+                    \tDescription: Monitor of KREO KAST Analog Stereo\n\
+                    Source #51\n\tName: alsa_input.usb-KREO.analog-stereo\n\tDescription: KREO KAST Analog Stereo\n\
+                    \tProperties:\n\t\tdevice.description = \"KREO KAST\"\n\
+                    Source #52\n\tName: alsa_input.pci-0000_00_1f.3.analog-stereo\n";
+        let d = parse_long_sources(text);
+        assert_eq!(
+            d,
+            vec![
+                Device { id: "alsa_input.usb-KREO.analog-stereo".into(), name: "KREO KAST Analog Stereo".into() },
+                Device {
+                    id: "alsa_input.pci-0000_00_1f.3.analog-stereo".into(),
+                    name: "alsa_input.pci-0000_00_1f.3.analog-stereo".into()
+                },
+            ]
+        );
+        assert!(parse_long_sources("").is_empty());
     }
 
     #[test]

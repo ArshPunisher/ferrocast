@@ -24,8 +24,18 @@ pub struct AudioDeviceProbe {
     pub channels: Option<u16>,
 }
 
+/// Held while a `wgpu` instance looks for a card, here and when the compositor starts: the
+/// Vulkan loader (Linux) is not safe to start from several threads at once, and two reports
+/// gathered together crashed the process with a SIGSEGV in `vkEnumerateInstanceExtensionProperties`
+/// (a jump to address 0, seen in the engine's tests).
+pub(crate) fn one_card_search() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Queries `wgpu` for the active graphics adapter without panicking on headless hosts.
 pub fn probe_gpu() -> GpuProbe {
+    let _one = one_card_search();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     #[cfg(target_os = "windows")]
     let opts =

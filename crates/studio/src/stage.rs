@@ -4,7 +4,7 @@
 //! running). The same calls as `Collection`, returning the same answers, so the app can move
 //! over call by call (ENGINE.md, step 3).
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -400,6 +400,12 @@ fn is_audio_kind(kind: &str) -> bool {
             | "slideshow_v2"
             | "image_slide_show"
     ) && !PICTURE_ONLY_DEVICES.contains(&kind)
+        && !silent_share(kind)
+}
+
+/// A Linux screen or window: the desktop's share (or X11's screen) sends a picture and no sound.
+fn silent_share(kind: &str) -> bool {
+    cfg!(target_os = "linux") && matches!(kind, "xshm_input" | "xshm_input_v2" | "window_capture")
 }
 
 fn source_has_audio(src: &Value) -> bool {
@@ -2653,6 +2659,7 @@ impl Stage {
                             | "slideshow_v2"
                             | "image_slide_show"
                     ) && !PICTURE_ONLY_DEVICES.contains(&kind_of(x))
+                        && !silent_share(kind_of(x))
                 })
                 .map(|x| name_of(x).to_string())
                 .collect();
@@ -7412,7 +7419,7 @@ fn place(view: &ChildView, r: &crate::Rect) {
 }
 
 /// What a view keeps to draw round and over the picture.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[derive(Debug, Default)]
 struct ViewLook {
     background: [f32; 4],
@@ -7889,7 +7896,7 @@ impl StageView {
 }
 
 /// Pixels per point from a page's scale (1 when it's nonsense).
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn ppp(scale: f64) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale as f32 } else { 1.0 }
 }
@@ -8187,13 +8194,399 @@ impl Drop for StageProjector {
     }
 }
 
-/// Where our engine draws no preview yet (Linux): the view can't be made (its calls are the
-/// same, so the app builds everywhere).
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// The Studio's preview of the stage on Linux: drawn by our engine, read back at the view's size
+/// and shown by a widget the app puts over the page (a [`PreviewSurface`]). The same calls as the
+/// Mac and Windows view. It takes no mouse input (the page under it gets every click), so
+/// `set_input` and `set_cursor` do nothing. Removed when dropped.
+#[cfg(target_os = "linux")]
+pub struct StageView {
+    shared: Arc<own::Shared>,
+    id: u64,
+    surface: Box<dyn crate::linux_preview::PreviewSurface>,
+    look: RefCell<ViewLook>,
+    vertical: bool,
+    paused: Cell<bool>,
+    window_hidden: Cell<bool>,
+    hidden_for_resize: Cell<bool>,
+    opacity: Cell<f64>,
+    /// The page's box in the widget's, in points (the widget is snapped out to whole points).
+    shift: Cell<(f64, f64)>,
+    /// The holes the page last asked for (points from the page's box, edge not added).
+    holes: RefCell<Vec<Hole>>,
+}
+
+/// A hole in the picture: x, y, w, h, corner radius.
+#[cfg(target_os = "linux")]
+type Hole = (f64, f64, f64, f64, f64);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for StageView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageView").field("id", &self.id).field("vertical", &self.vertical).finish()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Stage {
+    /// A preview of the stage in `surface` (made by `make`, given the slot the pictures wait
+    /// in; main thread) at `rect` (points), `scale` its pixels per point: what's on air, or the
+    /// vertical picture's scene when `vertical`.
+    pub fn preview_in(
+        &self,
+        make: impl FnOnce(
+            Arc<crate::linux_preview::FrameSlot>,
+        ) -> Result<Box<dyn crate::linux_preview::PreviewSurface>, String>,
+        rect: crate::Rect,
+        scale: f64,
+        vertical: bool,
+    ) -> Result<StageView, StudioError> {
+        use crate::linux_preview::{Frame, FrameSlot, layout};
+        if vertical && self.vertical().is_none() {
+            return Err(fail("The vertical picture is off."));
+        }
+        let shared = self.engine()?;
+        let slot = Arc::new(FrameSlot::default());
+        let surface = make(slot.clone()).map_err(|e| fail(format!("the preview couldn't be made: {e}")))?;
+        let scale = surface_scale(surface.as_ref(), scale);
+        let lay = layout(crate::with_edge(rect), None, scale);
+        surface.place(lay.place.0, lay.place.1, lay.place.2, lay.place.3);
+        let (size, scene) = if vertical {
+            (crate::collection::VERTICAL_SIZE, self.vertical().map(|v| v.current))
+        } else {
+            ((self.canvas.width, self.canvas.height), None)
+        };
+        let sink: ferrocore::engine::PreviewSink = Arc::new(move |width, height, rgba| {
+            slot.put(Frame { width, height, rgba });
+        });
+        let started = shared.engine.start_preview_readback(lay.pixels.0, lay.pixels.1, size, scene, sink);
+        let id = match started {
+            Ok(id) => id,
+            Err(e) => {
+                surface.close();
+                return Err(fail(format!("the preview couldn't be made: {e}")));
+            }
+        };
+        let look = ViewLook {
+            background: [10.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 1.0],
+            margin: crate::edge_px(scale) as f32,
+            ppp: ppp(scale),
+            ..Default::default()
+        };
+        let v = StageView {
+            shared,
+            id,
+            surface,
+            look: RefCell::new(look),
+            vertical,
+            paused: Cell::new(false),
+            window_hidden: Cell::new(false),
+            hidden_for_resize: Cell::new(false),
+            opacity: Cell::new(1.0),
+            shift: Cell::new(lay.shift),
+            holes: RefCell::new(Vec::new()),
+        };
+        v.surface.set_visible(true);
+        v.follow(self);
+        Ok(v)
+    }
+
+    /// Needs the window's own surface: use [`Stage::preview_in`] (the app's window is a GTK
+    /// window, which a raw window handle can't be turned back into).
+    pub fn preview_drawn(
+        &self,
+        _window: raw_window_handle::RawWindowHandle,
+        _rect: crate::Rect,
+        _scale: f64,
+    ) -> Result<StageView, StudioError> {
+        Err(fail("On Linux the preview is made with Stage::preview_in, in the app's own window."))
+    }
+
+    /// As [`Stage::preview_drawn`], for the vertical picture.
+    pub fn vertical_preview_drawn(
+        &self,
+        window: raw_window_handle::RawWindowHandle,
+        rect: crate::Rect,
+        scale: f64,
+    ) -> Result<StageView, StudioError> {
+        self.preview_drawn(window, rect, scale)
+    }
+}
+
+/// The surface's own scale when it knows one, else the page's.
+#[cfg(target_os = "linux")]
+fn surface_scale(surface: &dyn crate::linux_preview::PreviewSurface, page: f64) -> f64 {
+    let s = surface.scale();
+    crate::sanitize_scale(if s.is_finite() && s > 0.0 { s } else { page })
+}
+
+#[cfg(target_os = "linux")]
+impl StageView {
+    /// Applies background, stripes, frame/canvas area, holes, shade, opacity and live-resize
+    /// visibility in one go, hiding before the picture changes and showing after.
+    pub fn configure(&mut self, cfg: StageViewConfig<'_>) {
+        if cfg.hide_for_resize {
+            self.set_hidden_for_resize(true);
+            self.set_live_resize(true);
+        }
+        let scale = surface_scale(self.surface.as_ref(), cfg.scale);
+        {
+            let mut l = self.look.borrow_mut();
+            if let Some(abgr) = cfg.bg {
+                l.background = abgr_to_rgb(abgr);
+            }
+            l.stripe = cfg.stripe;
+            l.ppp = ppp(scale);
+            l.shade = cfg.shade.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(abgr) = cfg.bg {
+            self.surface.set_backdrop(abgr);
+        }
+        self.lay_out(cfg.rect, cfg.canvas, scale);
+        self.set_holes(cfg.holes);
+        self.push();
+        self.opacity.set(cfg.opacity.unwrap_or(1.0));
+        if !cfg.hide_for_resize {
+            self.set_live_resize(false);
+            self.set_hidden_for_resize(false);
+        }
+        self.surface.set_opacity(self.shown_opacity());
+    }
+
+    /// Moves the widget to the page's box (with the edge round the picture unless the page says
+    /// where the canvas is in a box that is the whole stage) and tells the engine its size.
+    fn lay_out(&self, rect: crate::Rect, canvas: Option<(f64, f64, f64, f64)>, scale: f64) {
+        let boxed = if canvas.is_some() { rect } else { crate::with_edge(rect) };
+        let lay = crate::linux_preview::layout(boxed, canvas, scale);
+        self.surface.place(lay.place.0, lay.place.1, lay.place.2, lay.place.3);
+        self.shift.set(lay.shift);
+        {
+            let mut l = self.look.borrow_mut();
+            match lay.area {
+                Some((area, area_for)) => {
+                    l.area = Some(area);
+                    l.area_for = Some(area_for);
+                }
+                None => {
+                    l.area = None;
+                    l.area_for = None;
+                    l.margin = crate::edge_px(scale) as f32;
+                }
+            }
+            l.ppp = ppp(scale);
+        }
+        self.shared.engine.resize_preview(self.id, lay.pixels.0, lay.pixels.1);
+        self.send_holes();
+    }
+
+    /// Moves or resizes it (the page's box changed). Main thread.
+    pub fn set_rect(&mut self, rect: crate::Rect, scale: f64) {
+        let scale = surface_scale(self.surface.as_ref(), scale);
+        self.lay_out(rect, None, scale);
+        self.push();
+    }
+
+    /// Covers `area` (the page's whole stage) with the canvas at `canvas` inside it (points
+    /// from the area's top left). Main thread.
+    pub fn set_area(&mut self, area: crate::Rect, canvas: (f64, f64, f64, f64), scale: f64) {
+        let scale = surface_scale(self.surface.as_ref(), scale);
+        self.lay_out(area, Some(canvas), scale);
+        self.push();
+    }
+
+    /// Shows `scene` instead of what's on air (Studio Mode), or what's on air again.
+    pub fn show_scene(&self, scene: Option<&str>) {
+        self.look.borrow_mut().scene = scene.map(String::from);
+        self.shared.engine.set_preview_scene(self.id, scene.map(String::from));
+    }
+
+    pub fn shown_scene(&self) -> Option<String> {
+        self.look.borrow().scene.clone()
+    }
+
+    /// Outlines `ids` of `scene` with handles, or nothing (from the next tick).
+    pub fn select(&self, pick: Option<(&str, &[i64])>) {
+        self.look.borrow_mut().picked = pick.map(|(s, i)| (s.to_string(), i.to_vec()));
+        self.push();
+    }
+
+    /// Outlines every source of `scene` in its own colour, or none (from the next tick).
+    pub fn frames(&self, scene: Option<&str>) {
+        self.look.borrow_mut().frames = scene.map(String::from);
+        self.push();
+    }
+
+    /// Draws the picked source's distances to the canvas edges (while it's dragged), or not.
+    pub fn guides(&self, on: bool) {
+        if std::mem::replace(&mut self.look.borrow_mut().guides, on) != on {
+            self.push();
+        }
+    }
+
+    /// The colour round the canvas (0xAABBGGRR).
+    pub fn background(&self, abgr: u32) {
+        self.look.borrow_mut().background = abgr_to_rgb(abgr);
+        self.surface.set_backdrop(abgr);
+        self.push();
+    }
+
+    /// The second colour of the stripes drawn over the part of a source that runs past the
+    /// canvas (0xAABBGGRR; the first is `background`), or none for a plain surround.
+    pub fn overflow_stripes(&self, abgr: Option<u32>) {
+        if std::mem::replace(&mut self.look.borrow_mut().stripe, abgr) != abgr {
+            self.push();
+        }
+    }
+
+    /// A dark layer over the view, 0 to 1 (a dialog's backdrop).
+    pub fn set_shade(&self, shade: f64) {
+        self.look.borrow_mut().shade = shade.clamp(0.0, 1.0) as f32;
+        self.push();
+    }
+
+    /// Leaves the picture out where the page's menus lie over it (points from the box's top
+    /// left: x, y, w, h, corner radius). Main thread.
+    pub fn set_holes(&self, holes: &[(f64, f64, f64, f64, f64)]) {
+        *self.holes.borrow_mut() = holes.to_vec();
+        self.send_holes();
+    }
+
+    /// Gives the surface the holes in its own points (from its top left, edge and snap added).
+    fn send_holes(&self) {
+        let edge = if self.look.borrow().area.is_none() { crate::PREVIEW_EDGE } else { 0.0 };
+        let (sx, sy) = self.shift.get();
+        let moved: Vec<_> =
+            self.holes.borrow().iter().map(|&(x, y, w, h, r)| (x + edge + sx, y + edge + sy, w, h, r)).collect();
+        self.surface.set_holes(&moved);
+    }
+
+    /// How much of the picture shows, 0 to 1. Main thread.
+    pub fn set_opacity(&self, opacity: f64) {
+        self.opacity.set(opacity);
+        self.surface.set_opacity(self.shown_opacity());
+    }
+
+    fn shown_opacity(&self) -> f64 {
+        view_opacity(self.paused.get() || self.hidden_for_resize.get(), self.opacity.get())
+    }
+
+    /// Hides or reveals the widget while keeping the page's requested opacity.
+    pub fn set_hidden_for_resize(&self, hidden: bool) {
+        if self.hidden_for_resize.replace(hidden) != hidden {
+            self.surface.set_opacity(self.shown_opacity());
+        }
+    }
+
+    /// Holds the picture's resizing while the window is being dragged to a new size.
+    pub fn set_live_resize(&self, active: bool) {
+        self.shared.engine.set_preview_live_resize(self.id, active);
+    }
+
+    /// Performance mode: stops (or resumes) drawing this view; while paused it is clear so the
+    /// page's own placeholder shows. Only this view: no output is touched. Main thread.
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.replace(paused) == paused {
+            return;
+        }
+        self.shared.engine.set_preview_paused(self.id, paused);
+        if !paused {
+            self.push();
+        }
+        self.surface.set_opacity(self.shown_opacity());
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    /// The window this view is in can't be seen (minimised, covered, hidden to the tray) or can
+    /// again: nothing is drawn for it meanwhile. Apart from [`StageView::set_paused`]. Main thread.
+    pub fn set_window_hidden(&self, hidden: bool) {
+        if self.window_hidden.replace(hidden) == hidden {
+            return;
+        }
+        self.shared.engine.set_preview_hidden(self.id, hidden);
+        if !hidden {
+            self.push();
+        }
+    }
+
+    pub fn is_window_hidden(&self) -> bool {
+        self.window_hidden.get()
+    }
+
+    /// The widget takes no mouse input here (the page under it does), so there's nothing to pass.
+    pub fn set_input(&self, cb: Box<dyn Fn(crate::PreviewInput)>) {
+        let _ = cb;
+    }
+
+    /// The pointer over it is the page's own.
+    pub fn set_cursor(&self, css: &str) {
+        let _ = css;
+    }
+
+    /// Keeps it with the stage (the app's tick): the vertical picture's scene on air, and the
+    /// outlines taken from the items as they are now.
+    pub fn follow(&self, stage: &Stage) {
+        if self.paused.get() {
+            return;
+        }
+        if self.vertical {
+            self.shared.engine.set_preview_scene(self.id, stage.vertical().map(|v| v.current));
+        }
+        self.push();
+    }
+
+    /// Sends the look to the engine.
+    fn push(&self) {
+        let l = self.look.borrow();
+        self.shared.engine.set_preview_look(
+            self.id,
+            ferrocore::preview::PreviewLook {
+                background: l.background,
+                area: l.area,
+                area_for: l.area_for,
+                margin: l.margin,
+                outlines: Vec::new(),
+                marks: Some(ferrocore::preview::Marks {
+                    scene: l.frames.clone(),
+                    picked: l.picked.clone(),
+                    colors: crate::ffi::FRAME_COLORS.iter().map(|&(r, g, b)| [r, g, b, 1.0]).collect(),
+                }),
+                shade: l.shade,
+                guides: l.guides.then_some(l.ppp),
+                overflow: l.stripe.map(|abgr| ferrocore::preview::Overflow {
+                    a: l.background,
+                    b: abgr_to_rgb(abgr),
+                    period: 18.0 * l.ppp,
+                }),
+            },
+        );
+    }
+}
+
+/// A colour 0xAABBGGRR as opaque RGB floats.
+#[cfg(target_os = "linux")]
+fn abgr_to_rgb(abgr: u32) -> [f32; 4] {
+    let c = |shift: u32| ((abgr >> shift) & 0xff) as f32 / 255.0;
+    [c(0), c(8), c(16), 1.0]
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StageView {
+    fn drop(&mut self) {
+        // The engine is told to stop, the widget goes at once: its thread only fills the slot.
+        self.shared.engine.stop_preview_soon(self.id);
+        self.surface.close();
+    }
+}
+
+/// Where our engine draws no preview yet (not a Mac, Windows or Linux): the view can't be made
+/// (its calls are the same, so the app builds everywhere).
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[derive(Debug)]
 pub struct StageView(());
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[allow(clippy::unused_self)]
 impl StageView {
     pub fn configure(&mut self, _cfg: StageViewConfig<'_>) {}
@@ -8226,7 +8619,7 @@ impl StageView {
     pub fn follow(&self, _stage: &Stage) {}
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl Stage {
     pub fn preview_drawn(
         &self,
@@ -8234,7 +8627,7 @@ impl Stage {
         _rect: crate::Rect,
         _scale: f64,
     ) -> Result<StageView, StudioError> {
-        Err(fail("Ferrocast's own engine draws the preview on a Mac and on Windows so far."))
+        Err(fail("Ferrocast's own engine draws the preview on a Mac, on Windows and on Linux so far."))
     }
 
     pub fn vertical_preview_drawn(
@@ -8606,6 +8999,24 @@ mod tests {
         assert_eq!(o.choices, ["Sound on air", "Music"]);
         assert_eq!(o.values, [json!(""), json!("Music")]);
         assert!(ok(s.audio("Main")).iter().all(|a| a.name != "Bars"), "not in the mixer");
+    }
+
+    /// A Linux screen or window share is picture only (the desktop's share sends no sound): no
+    /// mixer row that only ever says "Not connected", and nothing for sound bars to listen to.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_linux_screen_or_window_has_no_sound_row() {
+        let s = stage();
+        ok(s.add_source("Main", "ffmpeg_source", "Music", &json!({ "local_file": "/no/such.mp3" }), false));
+        ok(s.add_source("Main", "xshm_input", "Screen", &json!({ "screen": 0 }), false));
+        ok(s.add_source("Main", "window_capture", "Window", &json!({}), false));
+        ok(s.add_source("Main", "ferrocast_visualizer", "Bars", &json!({}), false));
+        let heard: Vec<String> = ok(s.audio("Main")).into_iter().map(|a| a.name).collect();
+        assert!(!heard.iter().any(|n| n == "Screen" || n == "Window"), "no mixer row: {heard:?}");
+        assert!(heard.iter().any(|n| n == "Music"));
+        let opts = ok(s.options("Bars"));
+        let o = opts.iter().find(|o| o.key == "source").unwrap_or_else(|| panic!("a Listen to list"));
+        assert_eq!(o.choices, ["Sound on air", "Music"]);
     }
 
     /// Installed plugins' effects that are on are offered in the Effect list, after the ready-made.

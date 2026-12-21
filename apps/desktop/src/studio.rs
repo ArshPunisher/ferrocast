@@ -555,13 +555,21 @@ fn create_stage_view(
     match ctx {
         ViewCtx::App(app) => {
             let window = app.get_webview_window("main").ok_or("The Ferrocast window isn't open.")?;
-            let handle = raw_window_handle::HasWindowHandle::window_handle(&window).map_err(|e| e.to_string())?;
-            let p = if vertical {
-                c.vertical_preview_drawn(handle.as_raw(), rect, scale)
-            } else {
-                c.preview_drawn(handle.as_raw(), rect, scale)
-            }
-            .map_err(|e| e.to_string())?;
+            // Linux: a GTK widget over the page (the window's raw handle can't give one back).
+            #[cfg(target_os = "linux")]
+            let p = c
+                .preview_in(|slot| crate::linux_preview::attach(&window, slot), rect, scale, vertical)
+                .map_err(|e| e.to_string())?;
+            #[cfg(not(target_os = "linux"))]
+            let p = {
+                let handle = raw_window_handle::HasWindowHandle::window_handle(&window).map_err(|e| e.to_string())?;
+                if vertical {
+                    c.vertical_preview_drawn(handle.as_raw(), rect, scale)
+                } else {
+                    c.preview_drawn(handle.as_raw(), rect, scale)
+                }
+                .map_err(|e| e.to_string())?
+            };
             #[cfg(not(test))]
             let view = p;
             #[cfg(test)]
@@ -2536,11 +2544,19 @@ fn save_json(file: &std::path::Path, v: &Value) {
     }
 }
 
-/// The folder recordings go to: the one set, or Movies/Ferrocast.
+/// The folder recordings go to: the one set, or Movies (Videos) / Ferrocast.
 pub(crate) fn record_folder(s: &StudioSettings) -> PathBuf {
-    s.record_folder.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-        dirs::video_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Movies")).join("Ferrocast")
-    })
+    s.record_folder
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_record_folder(dirs::video_dir(), dirs::home_dir().unwrap_or_default()))
+}
+
+/// Ferrocast's folder in the system's videos folder; when there is none, in the home folder under
+/// the name the system uses: Movies on a Mac, Videos on Linux and Windows.
+fn default_record_folder(video_dir: Option<PathBuf>, home: PathBuf) -> PathBuf {
+    let name = if cfg!(target_os = "macos") { "Movies" } else { "Videos" };
+    video_dir.unwrap_or_else(|| home.join(name)).join("Ferrocast")
 }
 
 /// How the last remux went: `{ from, to, percent, done, error }`, or null.
@@ -11073,5 +11089,23 @@ mod collection_profile_tests {
         assert!(h.record.is_none(), "engine replacement must drop inactive outputs");
 
         ferrocast_store::durable::flush_saves(std::time::Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+mod record_folder_tests {
+    use super::default_record_folder;
+    use std::path::PathBuf;
+
+    /// The system's videos folder wins; without one the home folder gets the system's own name
+    /// for it (Videos on Linux and Windows, Movies on a Mac).
+    #[test]
+    fn the_default_folder_is_in_videos_or_movies() {
+        let home = PathBuf::from("/home/a");
+        let set = default_record_folder(Some(PathBuf::from("/data/Vids")), home.clone());
+        assert_eq!(set, PathBuf::from("/data/Vids/Ferrocast"));
+        let fallback = default_record_folder(None, home);
+        let name = if cfg!(target_os = "macos") { "Movies" } else { "Videos" };
+        assert_eq!(fallback, PathBuf::from("/home/a").join(name).join("Ferrocast"));
     }
 }

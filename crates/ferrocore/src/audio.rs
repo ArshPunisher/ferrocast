@@ -516,9 +516,18 @@ mod tests {
             a.extend(here.encode(blk).unwrap_or_else(|e| panic!("{e}")));
             b.extend(there.encode(blk).unwrap_or_else(|e| panic!("{e}")));
             if i % 97 == 50 {
-                // A cut: everything given so far is in `b` now, as in `a`.
+                // A cut: everything the encoder has made of what was given is in `b` now.
                 b.extend(there.settle().unwrap_or_else(|e| panic!("{e}")));
-                assert_eq!(a.len(), b.len(), "settled at block {i}");
+                // The Mac's encoder answers each block at once, so `a` has the same at this
+                // point. FFmpeg's AAC is a process: `encode` returns what it has made by then,
+                // however many blocks are still inside, so `a` and `b` may be at different
+                // places (CachyOS, FFmpeg 9.1: 11 and 38 at block 244). Then only the end is
+                // the same.
+                let mac_encoder =
+                    cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg");
+                if mac_encoder {
+                    assert_eq!(a.len(), b.len(), "settled at block {i}");
+                }
             }
         }
         a.extend(here.flush().unwrap_or_else(|e| panic!("{e}")));

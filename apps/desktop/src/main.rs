@@ -25,6 +25,8 @@ use std::time::Duration;
 mod app_menu;
 #[cfg(any(windows, test))]
 mod crash;
+#[cfg(target_os = "linux")]
+mod linux_preview;
 mod log_limit;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

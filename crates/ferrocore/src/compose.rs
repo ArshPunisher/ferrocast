@@ -697,7 +697,12 @@ impl Compositor {
 
     /// Opens the system's graphics card, headless (no window needed).
     pub fn new() -> Result<Self, AvError> {
-        pollster::block_on(Self::open())
+        // One search for a card at a time in the process (see `one_card_search`).
+        let (instance, adapter) = {
+            let _one = crate::diagnostics_probe::one_card_search();
+            pollster::block_on(Self::card())?
+        };
+        pollster::block_on(Self::open_on(instance, adapter))
     }
 
     /// The graphics card. On Windows Direct3D 12 first: it's what Windows presents a window's
@@ -732,8 +737,7 @@ impl Compositor {
         Ok((instance, adapter))
     }
 
-    async fn open() -> Result<Self, AvError> {
-        let (instance, adapter) = Self::card().await?;
+    async fn open_on(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, AvError> {
         // Every texture is seen two ways (linear and as stored), which basic OpenGL can't do.
         if !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS) {
             return Err(AvError::NoGpu(format!(
