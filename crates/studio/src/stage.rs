@@ -400,6 +400,12 @@ fn is_audio_kind(kind: &str) -> bool {
             | "slideshow_v2"
             | "image_slide_show"
     ) && !PICTURE_ONLY_DEVICES.contains(&kind)
+        && !silent_share(kind)
+}
+
+/// A Linux screen or window: the desktop's share (or X11's screen) sends a picture and no sound.
+fn silent_share(kind: &str) -> bool {
+    cfg!(target_os = "linux") && matches!(kind, "xshm_input" | "xshm_input_v2" | "window_capture")
 }
 
 fn source_has_audio(src: &Value) -> bool {
@@ -2653,6 +2659,7 @@ impl Stage {
                             | "slideshow_v2"
                             | "image_slide_show"
                     ) && !PICTURE_ONLY_DEVICES.contains(&kind_of(x))
+                        && !silent_share(kind_of(x))
                 })
                 .map(|x| name_of(x).to_string())
                 .collect();
@@ -8992,6 +8999,24 @@ mod tests {
         assert_eq!(o.choices, ["Sound on air", "Music"]);
         assert_eq!(o.values, [json!(""), json!("Music")]);
         assert!(ok(s.audio("Main")).iter().all(|a| a.name != "Bars"), "not in the mixer");
+    }
+
+    /// A Linux screen or window share is picture only (the desktop's share sends no sound): no
+    /// mixer row that only ever says "Not connected", and nothing for sound bars to listen to.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_linux_screen_or_window_has_no_sound_row() {
+        let s = stage();
+        ok(s.add_source("Main", "ffmpeg_source", "Music", &json!({ "local_file": "/no/such.mp3" }), false));
+        ok(s.add_source("Main", "xshm_input", "Screen", &json!({ "screen": 0 }), false));
+        ok(s.add_source("Main", "window_capture", "Window", &json!({}), false));
+        ok(s.add_source("Main", "ferrocast_visualizer", "Bars", &json!({}), false));
+        let heard: Vec<String> = ok(s.audio("Main")).into_iter().map(|a| a.name).collect();
+        assert!(!heard.iter().any(|n| n == "Screen" || n == "Window"), "no mixer row: {heard:?}");
+        assert!(heard.iter().any(|n| n == "Music"));
+        let opts = ok(s.options("Bars"));
+        let o = opts.iter().find(|o| o.key == "source").unwrap_or_else(|| panic!("a Listen to list"));
+        assert_eq!(o.choices, ["Sound on air", "Music"]);
     }
 
     /// Installed plugins' effects that are on are offered in the Effect list, after the ready-made.
