@@ -9,6 +9,9 @@ mod ffi;
 pub mod import;
 pub mod import_preview;
 pub mod kinds;
+// The Studio's preview on Linux: the pictures and the widget they go to (built for its tests everywhere).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod linux_preview;
 mod naming;
 mod ndi_io;
 mod netmedia;

@@ -555,13 +555,21 @@ fn create_stage_view(
     match ctx {
         ViewCtx::App(app) => {
             let window = app.get_webview_window("main").ok_or("The Ferrocast window isn't open.")?;
-            let handle = raw_window_handle::HasWindowHandle::window_handle(&window).map_err(|e| e.to_string())?;
-            let p = if vertical {
-                c.vertical_preview_drawn(handle.as_raw(), rect, scale)
-            } else {
-                c.preview_drawn(handle.as_raw(), rect, scale)
-            }
-            .map_err(|e| e.to_string())?;
+            // Linux: a GTK widget over the page (the window's raw handle can't give one back).
+            #[cfg(target_os = "linux")]
+            let p = c
+                .preview_in(|slot| crate::linux_preview::attach(&window, slot), rect, scale, vertical)
+                .map_err(|e| e.to_string())?;
+            #[cfg(not(target_os = "linux"))]
+            let p = {
+                let handle = raw_window_handle::HasWindowHandle::window_handle(&window).map_err(|e| e.to_string())?;
+                if vertical {
+                    c.vertical_preview_drawn(handle.as_raw(), rect, scale)
+                } else {
+                    c.preview_drawn(handle.as_raw(), rect, scale)
+                }
+                .map_err(|e| e.to_string())?
+            };
             #[cfg(not(test))]
             let view = p;
             #[cfg(test)]
