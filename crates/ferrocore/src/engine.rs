@@ -7441,6 +7441,12 @@ const HEAL_WINDOW: Duration = Duration::from_secs(300);
 /// ...and this many give up: the output keeps its error (Health shows it).
 const HEAL_GIVE_UP: usize = 5;
 
+/// Keeps an output's first error of a tick: what fails after it (a sound encoder that fell too
+/// far behind answers "stopped" to every later block) would hide the cause.
+fn keep_first(failed: &mut Option<String>, e: &AvError) {
+    failed.get_or_insert_with(|| e.to_string());
+}
+
 /// Notes a failure of output `id`: tried again after a wait, or given up on.
 fn note_failure(st: &mut State, id: u64, why: &str) {
     let now = Instant::now();
@@ -7556,7 +7562,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let t0 = Instant::now();
                         match pipe.video(f.as_frame(w), ts) {
                             Ok(t) => tags = t,
-                            Err(e) => failed = Some(e.to_string()),
+                            Err(e) => keep_first(&mut failed, &e),
                         }
                         let dt = t0.elapsed();
                         out_encoding += dt;
@@ -7572,7 +7578,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let t0 = Instant::now();
                         match pipe.video_track(i, f.as_frame(s), ts) {
                             Ok(t) => tags.extend(t),
-                            Err(e) => failed = Some(e.to_string()),
+                            Err(e) => keep_first(&mut failed, &e),
                         }
                         let dt = t0.elapsed();
                         out_encoding += dt;
@@ -7587,12 +7593,12 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             for b in &blocks {
                 match pipe.audio(&b.tracks[canvas.track], b.ts_ns) {
                     Ok(t) => tags.extend(t),
-                    Err(e) => failed = Some(e.to_string()),
+                    Err(e) => keep_first(&mut failed, &e),
                 }
                 for (i, t) in canvas.more_tracks.iter().enumerate() {
                     match pipe.audio_extra(i, &b.tracks[*t], b.ts_ns) {
                         Ok(t) => tags.extend(t),
-                        Err(e) => failed = Some(e.to_string()),
+                        Err(e) => keep_first(&mut failed, &e),
                     }
                 }
             }
@@ -8757,6 +8763,16 @@ mod tests {
         let waited = std::cell::Cell::new(false);
         wait_while_paused_with(&paused, &stop, &wake, || waited.set(true));
         assert!(!waited.get(), "an unpaused thread does not wait");
+    }
+
+    /// An output's error is its first of the tick: a sound encoder that fell too far behind
+    /// answers "stopped" to the blocks after, and that must not hide why.
+    #[test]
+    fn an_outputs_first_error_is_kept() {
+        let mut failed = None;
+        keep_first(&mut failed, &AvError::Encoder("the sound encoder fell too far behind".into()));
+        keep_first(&mut failed, &AvError::Encoder("the sound encoder stopped".into()));
+        assert_eq!(failed.as_deref(), Some("the sound encoder fell too far behind"));
     }
 
     /// Closing a read-back preview (Linux) never waits for its thread: the preview is gone at
