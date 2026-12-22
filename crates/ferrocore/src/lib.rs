@@ -62,7 +62,7 @@ pub mod lut;
 pub mod miss_window;
 pub mod mix;
 pub mod mkv;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod monitor;
 pub mod mp4;
 pub mod notices;

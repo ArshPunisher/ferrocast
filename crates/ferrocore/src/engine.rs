@@ -2028,7 +2028,7 @@ fn join_bounded(handle: JoinHandle<()>, done: &(Mutex<bool>, Condvar), timeout: 
 pub struct Engine {
     config: EngineConfig,
     /// The device monitored sound plays on (it stays on this side: its feeder goes to `ferrocast-audio`).
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     monitor: Mutex<Option<crate::monitor::Monitor>>,
     state: Arc<Mutex<State>>,
     gpu: Arc<Compositor>,
@@ -2459,7 +2459,7 @@ impl Engine {
         };
         Ok(Self {
             config,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             monitor: Mutex::new(None),
             state,
             gpu,
@@ -2916,7 +2916,7 @@ impl Engine {
 
     /// Plays monitored sound (sources set to `Monitoring::Only` or `AndOutput`) on `device` (a
     /// name from `monitor::devices()`; None is the system's), or stops with `on` false.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn set_monitoring(&self, on: bool, device: Option<&str>) -> Result<(), AvError> {
         let m = if on { Some(crate::monitor::Monitor::start(device, self.config.sample_rate)?) } else { None };
         let feeder = m.as_ref().map(crate::monitor::Monitor::feeder);
@@ -2930,7 +2930,7 @@ impl Engine {
     }
 
     /// Monitoring's device so far: times it ran short of sound, and samples played.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn monitoring_stats(&self) -> Option<(u64, u64)> {
         self.monitor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.stats())
     }
@@ -10977,7 +10977,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn monitoring_with_missing_device_succeeds_and_drops_cleanly() {
         let Some(e) = engine() else { return };
         let r = e.set_monitoring(true, Some("__ferrocast_missing_monitor_device__"));
