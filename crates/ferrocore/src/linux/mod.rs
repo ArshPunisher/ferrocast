@@ -4,6 +4,8 @@
 
 pub mod camera;
 pub mod portal;
+#[cfg(target_os = "linux")]
+pub mod priority;
 pub mod screen;
 
 /// Video and sound files.

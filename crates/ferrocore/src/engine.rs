@@ -6127,7 +6127,13 @@ fn on_time_os() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux: the frame loop and encoders at high priority, through RealtimeKit (`linux/priority.rs`).
+#[cfg(target_os = "linux")]
+fn on_time_os() {
+    crate::linux::priority::raise_high();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn on_time_os() {}
 
 /// Prepares a real-time engine or audio thread: raises OS priority/QoS and enables x86 FTZ/DAZ
@@ -6184,7 +6190,8 @@ fn warn_realtime_once(code: i32, reason: &str) -> bool {
 }
 
 /// Prepares the dedicated real-time audio thread (`ferrocast-audio`): enables x86 FTZ/DAZ, sets
-/// `QOS_CLASS_USER_INTERACTIVE` on macOS, or registers MMCSS `"Audio"` + disables EcoQoS on Windows.
+/// `QOS_CLASS_USER_INTERACTIVE` on macOS, registers MMCSS `"Audio"` + disables EcoQoS on Windows, or
+/// asks RealtimeKit for high priority on Linux.
 #[allow(dead_code, unsafe_code)]
 #[doc(hidden)]
 pub fn raise_audio_thread() -> AudioThreadGuard {
@@ -6239,7 +6246,12 @@ pub fn raise_audio_thread() -> AudioThreadGuard {
         }
         AudioThreadGuard { mmcss }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::priority::raise_high();
+        AudioThreadGuard {}
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         AudioThreadGuard {}
     }
