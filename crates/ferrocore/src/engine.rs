@@ -6888,6 +6888,14 @@ fn watchdog_step(
                 continue;
             }
             if src.opening.is_some() {
+                // A share waiting its turn behind another's picker isn't stuck: its minute
+                // starts once no picker is left.
+                #[cfg(target_os = "linux")]
+                if matches!(src.kind, Some(SourceKind::Screen { .. } | SourceKind::Window { .. }))
+                    && crate::linux::portal::picking()
+                {
+                    src.opening_since = now;
+                }
                 if now.saturating_sub(src.opening_since) < REOPEN_TIMEOUT_NS {
                     in_flight += 1;
                     continue;
@@ -8389,6 +8397,27 @@ mod tests {
         } else {
             Engine::new_without_watchdog(config, video, audio).ok()
         }
+    }
+
+    /// A screen waiting behind other shares' pickers isn't counted as stuck after a minute.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screen_waiting_for_its_picker_is_not_timed_out() {
+        let Some(e) = engine_without_watchdog() else { return };
+        let kind = SourceKind::Screen { display: 0, uuid: None, sound: false, hide: Vec::new(), cursor: true };
+        let mut src = Src::new(Live::Still, None, Some(kind));
+        src.opening = Some(1);
+        src.opening_since = now_ns();
+        e.lock().sources.insert(1, src);
+        let reopen: Reopener = Arc::new(|_| None);
+        let cmd = e.audio.cmd_sender();
+        let turn = crate::linux::portal::take_turn().unwrap_or_else(|x| panic!("{x}"));
+        let later = now_ns() + 2 * REOPEN_TIMEOUT_NS;
+        watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, later);
+        assert_eq!(e.lock().sources[&1].opening, Some(1), "still waiting its turn");
+        drop(turn);
+        watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, later + REOPEN_TIMEOUT_NS);
+        assert_ne!(e.lock().sources[&1].opening, Some(1), "its minute runs once no picker is up");
     }
 
     /// The frame loop's thread runs high and isn't throttled (Windows 11's EcoQoS).

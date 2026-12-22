@@ -241,8 +241,9 @@ pub struct StreamInfo {
 
 type Results = HashMap<String, OwnedValue>;
 
-/// The first stream and the new restore token from `Start`'s answer.
-pub fn parse_start(results: &Results) -> Result<(StreamInfo, Option<String>), AvError> {
+/// The first stream, the new restore token and how long the share is kept (`persist_mode`: 0 not,
+/// 1 while the app runs, 2 until revoked) from `Start`'s answer.
+pub fn parse_start(results: &Results) -> Result<(StreamInfo, Option<String>, Option<u32>), AvError> {
     let streams = results
         .get("streams")
         .and_then(|v| Vec::<(u32, HashMap<String, OwnedValue>)>::try_from(v.try_clone().ok()?).ok())
@@ -255,7 +256,8 @@ pub fn parse_start(results: &Results) -> Result<(StreamInfo, Option<String>), Av
         .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
         .filter(|(w, h)| *w > 0 && *h > 0);
     let token = results.get("restore_token").and_then(|v| String::try_from(v.try_clone().ok()?).ok());
-    Ok((StreamInfo { node, size }, token.and_then(|t| clean_token(&t))))
+    let persist = results.get("persist_mode").and_then(|v| u32::try_from(v.try_clone().ok()?).ok());
+    Ok((StreamInfo { node, size }, token.and_then(|t| clean_token(&t)), persist))
 }
 
 fn session_path(results: &Results) -> Option<String> {
@@ -363,43 +365,95 @@ const PICK_LIMIT: std::time::Duration = std::time::Duration::from_secs(50);
 /// The longest a call to the portal may take.
 const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The sources whose picker is on screen now, and the wake-up when one is answered.
-static PICKING: (std::sync::Mutex<Vec<String>>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// The longest a share waits for the one before it while nothing is answered: that one's whole
+/// picker and its other calls.
+const TURN_LIMIT: std::time::Duration = PICK_LIMIT.saturating_add(CALL_LIMIT.saturating_mul(4));
 
-/// A picker on screen for one source, until this is dropped.
+/// Who is asking the desktop for a share, and who waits.
 #[derive(Debug)]
-struct Picking(String);
+struct Turns {
+    busy: bool,
+    waiting: usize,
+    done: u64,
+}
 
-impl Picking {
-    /// One picker per source: the engine gives up on an open after a minute and tries again, and
-    /// a person still looking at the first picker got a second one on top (Codex's review). A
-    /// second open for the same source waits for the first to be answered (on the engine's
-    /// opening thread), then mostly needs no picker: the share picked is kept for the source.
-    fn start(key: &str) -> Result<Self, AvError> {
-        let (lock, answered) = &PICKING;
-        let mut on = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let until = std::time::Instant::now() + PICK_LIMIT;
-        while on.iter().any(|k| k == key) {
+/// The shares being asked for: one at a time, for all sources.
+#[derive(Debug)]
+struct Queue {
+    turns: std::sync::Mutex<Turns>,
+    answered: std::sync::Condvar,
+}
+
+static PICKING: Queue = Queue::new();
+
+impl Queue {
+    const fn new() -> Self {
+        Queue {
+            turns: std::sync::Mutex::new(Turns { busy: false, waiting: 0, done: 0 }),
+            answered: std::sync::Condvar::new(),
+        }
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One picker at a time: every screen source opening at once stacked the same picker over
+    /// itself, with nothing to say which was for which (22 Dec). The next waits (on the engine's
+    /// opening thread) until the one before is answered. That also keeps one picker per source:
+    /// the engine's second open for it waits, then mostly needs none, the share being kept.
+    fn wait(&self, limit: std::time::Duration) -> Result<Picking<'_>, AvError> {
+        let mut turns = self.turns();
+        turns.waiting += 1;
+        let (mut done, mut until) = (turns.done, std::time::Instant::now() + limit);
+        while turns.busy {
+            // Each answer moves the queue on: the wait is for the one in front, not all of them.
+            if turns.done != done {
+                (done, until) = (turns.done, std::time::Instant::now() + limit);
+            }
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                // Never waited on for ever: still open after a whole picker's time, it's as if
-                // cancelled (the engine doesn't ask again on its own; "Pick again" does).
+                // Never waited on for ever: it's as if cancelled (the engine doesn't ask again
+                // on its own; "Pick again" does).
+                turns.waiting -= 1;
                 return Err(AvError::Source(CANCELLED.into()));
             }
-            on = answered.wait_timeout(on, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            turns = self.answered.wait_timeout(turns, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
-        on.push(key.to_string());
-        Ok(Picking(key.to_string()))
+        turns.waiting -= 1;
+        turns.busy = true;
+        Ok(Picking(self))
+    }
+
+    fn in_use(&self) -> bool {
+        let turns = self.turns();
+        turns.busy || turns.waiting > 0
     }
 }
 
-impl Drop for Picking {
+/// This share's turn, until dropped.
+#[derive(Debug)]
+pub(crate) struct Picking<'a>(&'a Queue);
+
+impl Drop for Picking<'_> {
     fn drop(&mut self) {
-        let (lock, answered) = &PICKING;
-        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| *k != self.0);
-        answered.notify_all();
+        let mut turns = self.0.turns();
+        turns.busy = false;
+        turns.done = turns.done.wrapping_add(1);
+        drop(turns);
+        self.0.answered.notify_all();
     }
+}
+
+/// Waits for the turn to ask the desktop for a share.
+pub(crate) fn take_turn() -> Result<Picking<'static>, AvError> {
+    PICKING.wait(TURN_LIMIT)
+}
+
+/// Whether a share is being asked for or waiting its turn: the engine doesn't count that time
+/// against a screen's opening (`engine.rs` `watchdog_step`).
+pub(crate) fn picking() -> bool {
+    PICKING.in_use()
 }
 
 /// Asks the desktop to share a screen or window for the source `key` (its uuid; None: one share
@@ -421,7 +475,7 @@ pub fn share_types(want: u32, available: u32) -> u32 {
 
 pub fn open(cursor: bool, key: Option<&str>, want: u32) -> Result<(Share, OwnedFd), AvError> {
     let key = key.unwrap_or("");
-    let _picking = Picking::start(key)?;
+    let _turn = take_turn()?;
     // A portal that stops answering can't hold a call for ever: closing a share runs where the
     // source goes away, which can be the window's thread (Codex's review). The picker's answer
     // is a signal, not a call's reply, so a person can take their time with it.
@@ -463,13 +517,27 @@ pub fn open(cursor: bool, key: Option<&str>, want: u32) -> Result<(Share, OwnedF
             o.insert("restore_token", Value::from(tok.as_str()));
         }
     }
+    // Never the token itself: it opens the screen without asking.
+    tracing::info!(
+        source = key,
+        portal_version = version,
+        token_sent = version >= 4 && saved.is_some(),
+        "asking to share"
+    );
     p.request(|c| c.call_method("SelectSources", &(&session_obj, o)), &t)?;
 
     let t = p.token("start");
     let mut o: HashMap<&str, Value<'_>> = HashMap::new();
     o.insert("handle_token", Value::from(t.as_str()));
     let started = p.request(|c| c.call_method("Start", &(&session_obj, "", o)), &t)?;
-    let (stream, token) = parse_start(&started)?;
+    let (stream, token, persist_mode) = parse_start(&started)?;
+    tracing::info!(
+        source = key,
+        token_returned = started.contains_key("restore_token"),
+        token_usable = token.is_some(),
+        persist_mode = ?persist_mode,
+        "the desktop's answer to the share"
+    );
     if let Some(tok) = token
         && saved.as_deref() != Some(tok.as_str())
     {
@@ -585,25 +653,33 @@ mod tests {
     }
 
     #[test]
-    fn one_picker_at_a_time_for_each_source() {
-        let start = |k: &str| Picking::start(k).unwrap_or_else(|e| panic!("{e}"));
-        let first = start("test-picker-a");
-        let other = start("test-picker-b");
+    fn one_picker_at_a_time_for_all_sources() {
+        static QUEUE: Queue = Queue::new();
+        let limit = std::time::Duration::from_secs(5);
+        let first = QUEUE.wait(limit).unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = std::sync::mpsc::channel();
         let second = std::thread::spawn(move || {
-            let p = Picking::start("test-picker-a");
-            let _ = tx.send(());
-            drop(p);
+            let turn = QUEUE.wait(limit).map(drop);
+            let _ = tx.send(turn.is_ok());
         });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
-            "a second picker for the same source waits for the first"
-        );
-        drop(other);
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "another source's answer isn't it");
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second waits for the first");
+        assert!(QUEUE.in_use());
         drop(first);
-        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "it goes on once the first is answered");
+        assert_eq!(rx.recv_timeout(limit), Ok(true), "it goes on once the first is answered");
         assert!(second.join().is_ok());
+        assert!(!QUEUE.in_use());
+    }
+
+    #[test]
+    fn a_picker_is_not_waited_for_for_ever() {
+        static QUEUE: Queue = Queue::new();
+        let short = std::time::Duration::from_millis(50);
+        let first = QUEUE.wait(short).unwrap_or_else(|e| panic!("{e}"));
+        let e = QUEUE.wait(short).map(drop).err().map(|e| e.to_string());
+        assert_eq!(e, Some(AvError::Source(CANCELLED.into()).to_string()));
+        assert!(QUEUE.in_use(), "the first still has its turn");
+        drop(first);
+        assert!(!QUEUE.in_use(), "one that gave up isn't counted as waiting");
     }
 
     #[test]
@@ -659,9 +735,12 @@ mod tests {
         let mut r: Results = HashMap::new();
         r.insert("streams".into(), OwnedValue::try_from(streams).unwrap_or_else(|e| panic!("{e}")));
         r.insert("restore_token".into(), OwnedValue::try_from(Value::from(" tok ")).unwrap_or_else(|e| panic!("{e}")));
-        let (s, t) = parse_start(&r).unwrap_or_else(|e| panic!("{e}"));
+        let (s, t, persist) = parse_start(&r).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(s, StreamInfo { node: 57, size: Some((1920, 1080)) });
         assert_eq!(t.as_deref(), Some("tok"));
+        assert_eq!(persist, None, "an older portal doesn't say");
+        r.insert("persist_mode".into(), OwnedValue::from(2u32));
+        assert_eq!(parse_start(&r).unwrap_or_else(|e| panic!("{e}")).2, Some(2));
         assert!(parse_start(&HashMap::new()).is_err());
     }
 }
