@@ -8256,7 +8256,7 @@ impl Stage {
             ((self.canvas.width, self.canvas.height), None)
         };
         let sink: ferrocore::engine::PreviewSink = Arc::new(move |width, height, rgba| {
-            slot.put(Frame { width, height, rgba });
+            slot.put(Frame::from_rgba(width, height, rgba));
         });
         let started = shared.engine.start_preview_readback(lay.pixels.0, lay.pixels.1, size, scene, sink);
         let id = match started {

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrocast_studio::linux_preview::{Frame, FrameSlot, Pace, PreviewSurface, rgba_to_cairo};
+use ferrocast_studio::linux_preview::{Frame, FrameSlot, Pace, PreviewSurface};
 use gtk::cairo;
 use gtk::glib;
 use gtk::prelude::*;
@@ -124,14 +124,13 @@ impl Surface {
 
 /// A picture as a cairo surface, whose device scale makes it `width / scale` points wide.
 fn to_surface(frame: Frame, scale: f64) -> Option<(cairo::ImageSurface, f64)> {
-    let Frame { width, height, mut rgba } = frame;
+    let Frame { width, height, bgra } = frame;
     let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
     let stride = cairo::Format::ARgb32.stride_for_width(width).ok()?;
-    if usize::try_from(stride).ok()? != width as usize * 4 || rgba.len() != width as usize * height as usize * 4 {
+    if usize::try_from(stride).ok()? != width as usize * 4 || bgra.len() != width as usize * height as usize * 4 {
         return None;
     }
-    rgba_to_cairo(&mut rgba);
-    let s = cairo::ImageSurface::create_for_data(rgba, cairo::Format::ARgb32, w, h, stride).ok()?;
+    let s = cairo::ImageSurface::create_for_data(bgra, cairo::Format::ARgb32, w, h, stride).ok()?;
     // Its pixels are device pixels: at 2x, a 1000-pixel picture is 500 points wide (left at 1x,
     // only its top left quarter was drawn; Codex's review).
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -288,7 +287,7 @@ mod tests {
                 rgba.extend(if x < 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
             }
         }
-        let picture = to_surface(Frame { width: 4, height: 2, rgba }, 2.0).unwrap_or_else(|| panic!("no surface"));
+        let picture = to_surface(Frame::from_rgba(4, 2, rgba), 2.0).unwrap_or_else(|| panic!("no surface"));
         let d = Drawn { picture: Some(picture), full: (2, 1), ..Drawn::default() };
         // The widget as GTK gives it on a 2x screen: 2x1 points, 4x2 device pixels.
         let mut out = cairo::ImageSurface::create(cairo::Format::ARgb32, 4, 2).unwrap_or_else(|e| panic!("{e}"));

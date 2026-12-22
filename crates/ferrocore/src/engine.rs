@@ -5198,7 +5198,8 @@ pub type PreviewSink = Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>;
 const READBACK_EVERY: Duration = Duration::from_millis(33);
 
 /// The thread of a read-back preview ([`Engine::start_preview_readback`]): as `preview_loop`,
-/// but the picture is read back at the view's size and handed to `sink`.
+/// but the picture is read back at the view's size and handed to `sink`. It never waits for the
+/// card: a picture is handed over on a later round (normally the next, a frame behind).
 #[cfg(target_os = "linux")]
 fn readback_loop(
     id: u64,
@@ -5211,12 +5212,21 @@ fn readback_loop(
 ) {
     let mut last: Option<(u64, crate::preview::PreviewLook)> = None;
     let mut sent_size = (0, 0);
+    let mut ring = crate::preview::PreviewReadback::new();
     while !signal.stop.load(Ordering::Acquire) {
         wait_while_paused_or_resizing_with(&signal.paused, &signal.resize, &signal.stop, &signal.wake, || {});
         if signal.stop.load(Ordering::Acquire) {
             break;
         }
         let started = Instant::now();
+        match gpu.finished_preview_readback(&mut ring) {
+            Some(Ok((width, height, px))) => sink(width, height, px),
+            Some(Err(e)) => {
+                last = None;
+                tracing::warn!("the preview couldn't be read back: {e}");
+            }
+            None => {}
+        }
         let (paused, next) = preview_next(state, id);
         if let Some((draw, look)) = next {
             let shown = match &draw {
@@ -5232,17 +5242,18 @@ fn readback_loop(
                 PreviewDraw::Drawn(_, frame) => Some((*frame, look.clone())),
                 PreviewDraw::Own(_) => None,
             };
-            // The same frame in the same look at the same size was handed over already.
+            // The same frame in the same look at the same size was drawn already.
             if !resized && size == sent_size && now_shown.is_some() && now_shown == last {
                 std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
                 continue;
             }
-            match gpu.render_preview(size.0, size.1, shown, &look) {
-                Ok(px) => {
-                    sink(size.0, size.1, px);
+            match gpu.begin_preview_readback(&mut ring, size.0, size.1, shown, &look) {
+                Ok(true) => {
                     last = now_shown;
                     sent_size = size;
                 }
+                // Every buffer is still on its way: this round is skipped, not waited for.
+                Ok(false) => {}
                 Err(e) => {
                     last = None;
                     tracing::warn!("the preview couldn't be drawn: {e}");

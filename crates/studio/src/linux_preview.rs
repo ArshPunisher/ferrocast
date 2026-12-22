@@ -7,12 +7,22 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// One picture from the engine: RGBA rows, `width`×`height` device pixels.
+/// One picture from the engine, `width`×`height` device pixels, ready for cairo's ARGB32: rows
+/// of B, G, R, A bytes with the colours multiplied by their alpha.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
+}
+
+impl Frame {
+    /// From the engine's RGBA rows, converted in place: done on the engine's preview thread, so
+    /// the main thread only shows it.
+    pub fn from_rgba(width: u32, height: u32, mut px: Vec<u8>) -> Self {
+        rgba_to_cairo(&mut px);
+        Self { width, height, bgra: px }
+    }
 }
 
 /// Where the newest picture waits for the app's widget (the engine's thread puts, the main
@@ -185,11 +195,17 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_is_made_cairo_ready() {
+        let f = Frame::from_rgba(1, 1, vec![200, 100, 50, 128]);
+        assert_eq!(f.bgra, [25, 50, 100, 128]);
+    }
+
+    #[test]
     fn slot_keeps_only_the_newest() {
         let slot = FrameSlot::default();
         assert!(slot.take().is_none());
-        slot.put(Frame { width: 1, height: 1, rgba: vec![1, 1, 1, 255] });
-        slot.put(Frame { width: 2, height: 1, rgba: vec![2; 8] });
+        slot.put(Frame { width: 1, height: 1, bgra: vec![1, 1, 1, 255] });
+        slot.put(Frame { width: 2, height: 1, bgra: vec![2; 8] });
         assert_eq!(slot.take().map(|f| f.width), Some(2));
         assert!(slot.take().is_none());
     }
