@@ -171,7 +171,7 @@ pub struct Stage {
     holds: RefCell<Holds>,
     /// Where monitored sound plays (a device's name; None: the system's), kept for each engine.
     // Read only where monitoring plays (macOS, Windows); Linux keeps it for the next build.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     monitor_device: RefCell<Option<String>>,
     /// Meters read true peak (Settings).
     true_peak: std::cell::Cell<bool>,
@@ -937,7 +937,7 @@ impl Stage {
         // Monitoring plays from the start, as libobs keeps its device open: opened only when
         // Settings were saved, every new engine (each start, a new picture size) had none, and
         // a source set to be heard here ("Monitor only", "Monitor and output") played nowhere.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Err(e) = shared.engine.set_monitoring(true, self.monitor_device.borrow().as_deref()) {
             tracing::warn!("monitoring couldn't start: {e}");
         }
@@ -4747,20 +4747,20 @@ impl Stage {
     pub fn monitoring_devices(&self) -> Vec<(String, String)> {
         #[allow(unused_mut)]
         let mut out = vec![("Default".to_string(), "default".to_string())];
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         out.extend(ferrocore::monitor::devices().into_iter().map(|n| (n.clone(), n)));
         out
     }
 
     /// Plays monitored sound on device `id` (a name from `monitoring_devices`, or "default").
     pub fn set_monitoring_device(&self, _name: &str, id: &str) -> Result<(), StudioError> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let device = (id != "default" && !id.is_empty()).then_some(id);
             *self.monitor_device.borrow_mut() = device.map(String::from);
             self.engine()?.engine.set_monitoring(true, device).map_err(|e| fail(e.to_string()))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = id;
             Ok(())
@@ -4769,11 +4769,11 @@ impl Stage {
 
     /// Configured monitoring device id (`None` when using the system default).
     pub fn monitoring_device(&self) -> Option<String> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.monitor_device.borrow().clone()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             None
         }
@@ -8256,7 +8256,7 @@ impl Stage {
             ((self.canvas.width, self.canvas.height), None)
         };
         let sink: ferrocore::engine::PreviewSink = Arc::new(move |width, height, rgba| {
-            slot.put(Frame { width, height, rgba });
+            slot.put(Frame::from_rgba(width, height, rgba));
         });
         let started = shared.engine.start_preview_readback(lay.pixels.0, lay.pixels.1, size, scene, sink);
         let id = match started {
@@ -8909,7 +8909,7 @@ mod tests {
     /// Monitored sound plays from the moment the engine opens (not only after Settings are
     /// saved), on the device last picked, through each new engine.
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn monitoring_plays_from_the_engine_start() {
         let mut s = stage();
         // No graphics card or no sound device here (some CI machines): nothing to check.

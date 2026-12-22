@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use crate::afx::{AudioEffect, AudioFilter, SoundPlugin};
 use crate::level::Ducking;
 use crate::mix::{BLOCK, Block, Levels, Mixer, OutputCapture, SourceSettings, push_tap_interleaved};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use crate::monitor::Feeder;
 use crate::rt::{AtomicLevels, AudioClock, AudioConsumer, PopError, SystemClock};
 
@@ -112,7 +112,7 @@ pub enum AudioCmd {
         tap: Weak<Mutex<VecDeque<f32>>>,
     },
     AttachMasterTap(Weak<Mutex<VecDeque<f32>>>),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     SetMonitor {
         feeder: Option<Feeder>,
         dev_id: Option<String>,
@@ -167,7 +167,7 @@ impl std::fmt::Debug for AudioCmd {
             Self::SetLoudness(l) => f.debug_tuple("SetLoudness").field(l).finish(),
             Self::AttachTap { id, .. } => f.debug_struct("AttachTap").field("id", id).finish(),
             Self::AttachMasterTap(_) => f.write_str("AttachMasterTap"),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Self::SetMonitor { dev_id, epoch, .. } => {
                 f.debug_struct("SetMonitor").field("dev_id", dev_id).field("epoch", epoch).finish()
             }
@@ -212,10 +212,10 @@ pub(crate) enum AfxJob {
     },
     DropPlugins(Vec<Box<dyn SoundPlugin>>),
     DropEffects(Vec<AudioEffect>),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     DropString(String),
     DropOutputCapture(OutputCapture),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     DropFeeder(Feeder),
 }
 
@@ -262,10 +262,10 @@ where
             }
             AfxJob::DropPlugins(plugins) => drop(plugins),
             AfxJob::DropEffects(effects) => drop(effects),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             AfxJob::DropString(s) => drop(s),
             AfxJob::DropOutputCapture(oc) => drop(oc),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             AfxJob::DropFeeder(feeder) => drop(feeder),
         }
     }
@@ -352,9 +352,9 @@ pub struct AudioRunner<C: AudioClock> {
     /// same way: what only the vertical picture shows is no longer in the main heard list.
     vbus: Arc<[u64]>,
     master_taps: Vec<Weak<Mutex<VecDeque<f32>>>>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     monitor: Option<Feeder>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     monitor_epoch: u64,
     cmd_rx: mpsc::Receiver<AudioCmd>,
     recycle_rx: mpsc::Receiver<Block>,
@@ -414,9 +414,9 @@ impl<C: AudioClock> AudioRunner<C> {
             vmeter: Arc::from([]),
             vbus: Arc::from([]),
             master_taps: Vec::new(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             monitor: None,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             monitor_epoch: 0,
             cmd_rx,
             recycle_rx,
@@ -451,7 +451,7 @@ impl<C: AudioClock> AudioRunner<C> {
         self.drain_rings();
         self.tidy_after_commands();
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(f) = &self.monitor {
             let epoch = f.device_epoch();
             if epoch != self.monitor_epoch {
@@ -501,7 +501,7 @@ impl<C: AudioClock> AudioRunner<C> {
             }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(f) = &self.monitor {
             if self.mixer.has_monitored() {
                 for b in &self.blocks_scratch {
@@ -693,7 +693,7 @@ impl<C: AudioClock> AudioRunner<C> {
                 self.master_taps.retain(|w| w.strong_count() > 0);
                 self.master_taps.push(tap);
             }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             AudioCmd::SetMonitor { feeder, dev_id, epoch } => {
                 self.monitor_epoch = epoch;
                 if let Some(old_dev) = self.mixer.replace_monitor_device(dev_id) {
@@ -736,7 +736,7 @@ impl<C: AudioClock> AudioRunner<C> {
     fn is_critical_afx_job(job: &AfxJob) -> bool {
         match job {
             AfxJob::Build { .. } | AfxJob::MakeResampler { .. } | AfxJob::MakeSpare { .. } => true,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             AfxJob::DropFeeder(_) => true,
             _ => false,
         }
@@ -1090,16 +1090,16 @@ mod tests {
         cmd_tx.send(AudioCmd::AttachRing { id: 1, consumer: cons }).unwrap_or_else(|e| panic!("{e}"));
         cmd_tx.send(AudioCmd::SetHeard(Arc::from([1]))).unwrap_or_else(|e| panic!("{e}"));
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let mon = crate::monitor::TestMonitor::new(RATE, RATE, 2);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         cmd_tx
             .send(AudioCmd::SetMonitor { feeder: Some(mon.feeder.clone()), dev_id: Some("test".into()), epoch: 1 })
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut mon_out = [0.0f32; BLOCK * 2];
         let mut pull_monitor = |_tick: usize| {
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             if mon.queued_frames() >= BLOCK + 1920 {
                 mon.pull(&mut mon_out);
             }
@@ -1179,7 +1179,7 @@ mod tests {
             "steady 1024-frame cadence across stall: {seen_ts:?}"
         );
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let (short, played) = mon.stats();
             assert_eq!(short, 0, "0 monitor underruns during 250 ms video stall");
@@ -1816,7 +1816,7 @@ mod tests {
             cmd_tx.send(AudioCmd::EnsureSource { id, levels: levels.clone() }).unwrap_or_else(|e| panic!("{e}"));
         }
         // 4. DropFeeder (SetMonitor replacing an existing Feeder)
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let mon1 = crate::monitor::TestMonitor::new(RATE, RATE, 2);
             let mon2 = crate::monitor::TestMonitor::new(RATE, RATE, 2);
@@ -1835,7 +1835,7 @@ mod tests {
 
         // Drain the channel over several ticks and collect every critical job emitted.
         let (mut saw_build, mut saw_resampler, mut saw_spare) = (0usize, 0usize, 0usize);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let mut saw_feeder = 0usize;
         for _ in 0..10 {
             while let Ok(job) = afx_rx.try_recv() {
@@ -1843,7 +1843,7 @@ mod tests {
                     AfxJob::Build { id: 1, .. } => saw_build += 1,
                     AfxJob::MakeResampler { in_rate: 44_100, out_rate: RATE } => saw_resampler += 1,
                     AfxJob::MakeSpare { n, .. } if n > 0 => saw_spare += 1,
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                     AfxJob::DropFeeder(_) => saw_feeder += 1,
                     _ => {}
                 }
@@ -1853,7 +1853,7 @@ mod tests {
         assert_eq!(saw_build, 1, "Build job was lost when afx_tx was full");
         assert_eq!(saw_resampler, 1, "MakeResampler job was lost when afx_tx was full");
         assert!(saw_spare >= 1, "MakeSpare job was lost when afx_tx was full");
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         assert_eq!(saw_feeder, 1, "DropFeeder job was lost/dropped on RT thread when afx_tx was full");
     }
 

@@ -1282,7 +1282,7 @@ impl Mixer {
     }
 
     /// Replaces the monitoring device id, returning any old string to drop off the audio thread.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub(crate) fn replace_monitor_device(&mut self, device: Option<String>) -> Option<String> {
         std::mem::replace(&mut self.monitor_device, device)
     }

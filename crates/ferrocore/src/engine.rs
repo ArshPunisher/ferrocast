@@ -2028,7 +2028,7 @@ fn join_bounded(handle: JoinHandle<()>, done: &(Mutex<bool>, Condvar), timeout: 
 pub struct Engine {
     config: EngineConfig,
     /// The device monitored sound plays on (it stays on this side: its feeder goes to `ferrocast-audio`).
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     monitor: Mutex<Option<crate::monitor::Monitor>>,
     state: Arc<Mutex<State>>,
     gpu: Arc<Compositor>,
@@ -2459,7 +2459,7 @@ impl Engine {
         };
         Ok(Self {
             config,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             monitor: Mutex::new(None),
             state,
             gpu,
@@ -2916,7 +2916,7 @@ impl Engine {
 
     /// Plays monitored sound (sources set to `Monitoring::Only` or `AndOutput`) on `device` (a
     /// name from `monitor::devices()`; None is the system's), or stops with `on` false.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn set_monitoring(&self, on: bool, device: Option<&str>) -> Result<(), AvError> {
         let m = if on { Some(crate::monitor::Monitor::start(device, self.config.sample_rate)?) } else { None };
         let feeder = m.as_ref().map(crate::monitor::Monitor::feeder);
@@ -2930,7 +2930,7 @@ impl Engine {
     }
 
     /// Monitoring's device so far: times it ran short of sound, and samples played.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn monitoring_stats(&self) -> Option<(u64, u64)> {
         self.monitor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.stats())
     }
@@ -5198,7 +5198,8 @@ pub type PreviewSink = Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>;
 const READBACK_EVERY: Duration = Duration::from_millis(33);
 
 /// The thread of a read-back preview ([`Engine::start_preview_readback`]): as `preview_loop`,
-/// but the picture is read back at the view's size and handed to `sink`.
+/// but the picture is read back at the view's size and handed to `sink`. It never waits for the
+/// card: a picture is handed over on a later round (normally the next, a frame behind).
 #[cfg(target_os = "linux")]
 fn readback_loop(
     id: u64,
@@ -5211,12 +5212,21 @@ fn readback_loop(
 ) {
     let mut last: Option<(u64, crate::preview::PreviewLook)> = None;
     let mut sent_size = (0, 0);
+    let mut ring = crate::preview::PreviewReadback::new();
     while !signal.stop.load(Ordering::Acquire) {
         wait_while_paused_or_resizing_with(&signal.paused, &signal.resize, &signal.stop, &signal.wake, || {});
         if signal.stop.load(Ordering::Acquire) {
             break;
         }
         let started = Instant::now();
+        match gpu.finished_preview_readback(&mut ring) {
+            Some(Ok((width, height, px))) => sink(width, height, px),
+            Some(Err(e)) => {
+                last = None;
+                tracing::warn!("the preview couldn't be read back: {e}");
+            }
+            None => {}
+        }
         let (paused, next) = preview_next(state, id);
         if let Some((draw, look)) = next {
             let shown = match &draw {
@@ -5232,17 +5242,18 @@ fn readback_loop(
                 PreviewDraw::Drawn(_, frame) => Some((*frame, look.clone())),
                 PreviewDraw::Own(_) => None,
             };
-            // The same frame in the same look at the same size was handed over already.
+            // The same frame in the same look at the same size was drawn already.
             if !resized && size == sent_size && now_shown.is_some() && now_shown == last {
                 std::thread::sleep(preview_wait(paused, preview_every(gpu, every), started.elapsed()));
                 continue;
             }
-            match gpu.render_preview(size.0, size.1, shown, &look) {
-                Ok(px) => {
-                    sink(size.0, size.1, px);
+            match gpu.begin_preview_readback(&mut ring, size.0, size.1, shown, &look) {
+                Ok(true) => {
                     last = now_shown;
                     sent_size = size;
                 }
+                // Every buffer is still on its way: this round is skipped, not waited for.
+                Ok(false) => {}
                 Err(e) => {
                     last = None;
                     tracing::warn!("the preview couldn't be drawn: {e}");
@@ -6116,7 +6127,13 @@ fn on_time_os() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux: the frame loop and encoders at high priority, through RealtimeKit (`linux/priority.rs`).
+#[cfg(target_os = "linux")]
+fn on_time_os() {
+    crate::linux::priority::raise_high();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn on_time_os() {}
 
 /// Prepares a real-time engine or audio thread: raises OS priority/QoS and enables x86 FTZ/DAZ
@@ -6173,7 +6190,8 @@ fn warn_realtime_once(code: i32, reason: &str) -> bool {
 }
 
 /// Prepares the dedicated real-time audio thread (`ferrocast-audio`): enables x86 FTZ/DAZ, sets
-/// `QOS_CLASS_USER_INTERACTIVE` on macOS, or registers MMCSS `"Audio"` + disables EcoQoS on Windows.
+/// `QOS_CLASS_USER_INTERACTIVE` on macOS, registers MMCSS `"Audio"` + disables EcoQoS on Windows, or
+/// asks RealtimeKit for high priority on Linux.
 #[allow(dead_code, unsafe_code)]
 #[doc(hidden)]
 pub fn raise_audio_thread() -> AudioThreadGuard {
@@ -6228,7 +6246,12 @@ pub fn raise_audio_thread() -> AudioThreadGuard {
         }
         AudioThreadGuard { mmcss }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::priority::raise_high();
+        AudioThreadGuard {}
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         AudioThreadGuard {}
     }
@@ -6865,6 +6888,14 @@ fn watchdog_step(
                 continue;
             }
             if src.opening.is_some() {
+                // A share waiting its turn behind another's picker isn't stuck: its minute
+                // starts once no picker is left.
+                #[cfg(target_os = "linux")]
+                if matches!(src.kind, Some(SourceKind::Screen { .. } | SourceKind::Window { .. }))
+                    && crate::linux::portal::picking()
+                {
+                    src.opening_since = now;
+                }
                 if now.saturating_sub(src.opening_since) < REOPEN_TIMEOUT_NS {
                     in_flight += 1;
                     continue;
@@ -7410,6 +7441,12 @@ const HEAL_WINDOW: Duration = Duration::from_secs(300);
 /// ...and this many give up: the output keeps its error (Health shows it).
 const HEAL_GIVE_UP: usize = 5;
 
+/// Keeps an output's first error of a tick: what fails after it (a sound encoder that fell too
+/// far behind answers "stopped" to every later block) would hide the cause.
+fn keep_first(failed: &mut Option<String>, e: &AvError) {
+    failed.get_or_insert_with(|| e.to_string());
+}
+
 /// Notes a failure of output `id`: tried again after a wait, or given up on.
 fn note_failure(st: &mut State, id: u64, why: &str) {
     let now = Instant::now();
@@ -7525,7 +7562,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let t0 = Instant::now();
                         match pipe.video(f.as_frame(w), ts) {
                             Ok(t) => tags = t,
-                            Err(e) => failed = Some(e.to_string()),
+                            Err(e) => keep_first(&mut failed, &e),
                         }
                         let dt = t0.elapsed();
                         out_encoding += dt;
@@ -7541,7 +7578,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                         let t0 = Instant::now();
                         match pipe.video_track(i, f.as_frame(s), ts) {
                             Ok(t) => tags.extend(t),
-                            Err(e) => failed = Some(e.to_string()),
+                            Err(e) => keep_first(&mut failed, &e),
                         }
                         let dt = t0.elapsed();
                         out_encoding += dt;
@@ -7556,12 +7593,12 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             for b in &blocks {
                 match pipe.audio(&b.tracks[canvas.track], b.ts_ns) {
                     Ok(t) => tags.extend(t),
-                    Err(e) => failed = Some(e.to_string()),
+                    Err(e) => keep_first(&mut failed, &e),
                 }
                 for (i, t) in canvas.more_tracks.iter().enumerate() {
                     match pipe.audio_extra(i, &b.tracks[*t], b.ts_ns) {
                         Ok(t) => tags.extend(t),
-                        Err(e) => failed = Some(e.to_string()),
+                        Err(e) => keep_first(&mut failed, &e),
                     }
                 }
             }
@@ -8368,6 +8405,27 @@ mod tests {
         }
     }
 
+    /// A screen waiting behind other shares' pickers isn't counted as stuck after a minute.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screen_waiting_for_its_picker_is_not_timed_out() {
+        let Some(e) = engine_without_watchdog() else { return };
+        let kind = SourceKind::Screen { display: 0, uuid: None, sound: false, hide: Vec::new(), cursor: true };
+        let mut src = Src::new(Live::Still, None, Some(kind));
+        src.opening = Some(1);
+        src.opening_since = now_ns();
+        e.lock().sources.insert(1, src);
+        let reopen: Reopener = Arc::new(|_| None);
+        let cmd = e.audio.cmd_sender();
+        let turn = crate::linux::portal::take_turn().unwrap_or_else(|x| panic!("{x}"));
+        let later = now_ns() + 2 * REOPEN_TIMEOUT_NS;
+        watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, later);
+        assert_eq!(e.lock().sources[&1].opening, Some(1), "still waiting its turn");
+        drop(turn);
+        watchdog_step(&e.state, &cmd, &e.stop, &reopen, None, later + REOPEN_TIMEOUT_NS);
+        assert_ne!(e.lock().sources[&1].opening, Some(1), "its minute runs once no picker is up");
+    }
+
     /// The frame loop's thread runs high and isn't throttled (Windows 11's EcoQoS).
     #[cfg(target_os = "windows")]
     #[test]
@@ -8705,6 +8763,16 @@ mod tests {
         let waited = std::cell::Cell::new(false);
         wait_while_paused_with(&paused, &stop, &wake, || waited.set(true));
         assert!(!waited.get(), "an unpaused thread does not wait");
+    }
+
+    /// An output's error is its first of the tick: a sound encoder that fell too far behind
+    /// answers "stopped" to the blocks after, and that must not hide why.
+    #[test]
+    fn an_outputs_first_error_is_kept() {
+        let mut failed = None;
+        keep_first(&mut failed, &AvError::Encoder("the sound encoder fell too far behind".into()));
+        keep_first(&mut failed, &AvError::Encoder("the sound encoder stopped".into()));
+        assert_eq!(failed.as_deref(), Some("the sound encoder fell too far behind"));
     }
 
     /// Closing a read-back preview (Linux) never waits for its thread: the preview is gone at
@@ -10977,7 +11045,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn monitoring_with_missing_device_succeeds_and_drops_cleanly() {
         let Some(e) = engine() else { return };
         let r = e.set_monitoring(true, Some("__ferrocast_missing_monitor_device__"));

@@ -2,14 +2,137 @@
 //! placed in the view (where the page says, or fitted inside a margin left for handles), the
 //! sources' outlines over it (the picked ones with handles, the rest in their colours, off the
 //! canvas too), and a dimming layer while a dialog is open. Into a window's surface
-//! (`present`), or read back (`render_preview`) for tests and screenshots.
+//! (`present`), or read back: waiting for the picture (`render_preview`, for tests and
+//! screenshots), or without ever waiting, a frame behind (`begin_preview_readback`, the Linux
+//! preview).
 
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::compose::Target;
 use crate::{AvError, Compositor, Scene, Transition};
+
+/// The format of a preview that is read back.
+const READBACK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A picture read back (width, height, RGBA rows), or why it couldn't be.
+#[cfg(target_os = "linux")]
+pub(crate) type ReadPicture = Result<(u32, u32, Vec<u8>), AvError>;
+
+/// A read-back row's bytes: the card pads each to 256.
+#[cfg(target_os = "linux")]
+fn padded_row(width: u32) -> u32 {
+    (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+}
+
+/// The buffers one read-back preview keeps: each a texture to draw into and the memory it is
+/// copied to.
+#[cfg(target_os = "linux")]
+pub(crate) type PreviewReadback = Ring<(wgpu::Texture, wgpu::Buffer)>;
+
+/// A buffer's map is still on its way, has ended, or has failed.
+#[cfg(target_os = "linux")]
+const MAPPING: u8 = 0;
+#[cfg(target_os = "linux")]
+const MAPPED: u8 = 1;
+#[cfg(target_os = "linux")]
+const FAILED: u8 = 2;
+
+/// How many pictures may be on their way at once.
+#[cfg(target_os = "linux")]
+const RING: usize = 3;
+
+/// A few reusable buffers, each free or on its way back from the card. A free one is claimed
+/// for a picture (mapping), becomes ready when its map ends, is handed over (the newest only)
+/// and is free again. Nothing here waits.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct Ring<T> {
+    slots: [RingSlot<T>; RING],
+    /// Pictures claimed so far, and the number of the last one handed over.
+    claimed: u64,
+    handed: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct RingSlot<T> {
+    /// The buffer and the size it was made for.
+    kept: Option<((u32, u32), T)>,
+    /// The picture it holds (its number and its map's state); none when free.
+    flight: Option<(u64, Arc<AtomicU8>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> Ring<T> {
+    pub(crate) fn new() -> Self {
+        Self { slots: std::array::from_fn(|_| RingSlot { kept: None, flight: None }), claimed: 0, handed: 0 }
+    }
+
+    fn has_free(&self) -> bool {
+        self.slots.iter().any(|s| s.flight.is_none())
+    }
+
+    /// A free buffer of `size` (kept, or made by `make`) and where its map says how it ended;
+    /// None when all are on their way. Free buffers of another size are dropped.
+    fn claim(&mut self, size: (u32, u32), make: impl FnOnce() -> T) -> Option<(&T, Arc<AtomicU8>)> {
+        for s in self.slots.iter_mut().filter(|s| s.flight.is_none()) {
+            if s.kept.as_ref().is_some_and(|(made_for, _)| *made_for != size) {
+                s.kept = None;
+            }
+        }
+        let at = self
+            .slots
+            .iter()
+            .position(|s| s.flight.is_none() && s.kept.is_some())
+            .or_else(|| self.slots.iter().position(|s| s.flight.is_none()))?;
+        self.claimed += 1;
+        let state = Arc::new(AtomicU8::new(MAPPING));
+        let slot = &mut self.slots[at];
+        slot.flight = Some((self.claimed, state.clone()));
+        let (_, buffer) = slot.kept.get_or_insert_with(|| (size, make()));
+        Some((buffer, state))
+    }
+
+    /// Frees every buffer whose map has ended. The newest mapped one is `read` first (unless a
+    /// newer one was handed over before), every mapped one `release`d. None when there's nothing
+    /// new; `Some(None)` when all that ended had failed (those buffers are dropped).
+    fn collect<R>(&mut self, read: impl FnOnce((u32, u32), &T) -> R, release: impl Fn(&T)) -> Option<Option<R>> {
+        // Each state is looked at once: a map may end while this runs.
+        let ended = self.slots.each_ref().map(|s| {
+            s.flight.as_ref().map(|(n, state)| (*n, state.load(Ordering::Acquire))).filter(|(_, v)| *v != MAPPING)
+        });
+        let newest = ended
+            .iter()
+            .enumerate()
+            .filter_map(|(at, e)| e.filter(|(n, v)| *v == MAPPED && *n > self.handed).map(|(n, _)| (n, at)))
+            .max();
+        let got = newest.and_then(|(n, at)| {
+            self.handed = n;
+            self.slots[at].kept.as_ref().map(|(size, buffer)| read(*size, buffer))
+        });
+        let mut failed = false;
+        for (slot, e) in self.slots.iter_mut().zip(ended) {
+            let Some((_, state)) = e else { continue };
+            slot.flight = None;
+            if state == MAPPED {
+                if let Some((_, buffer)) = &slot.kept {
+                    release(buffer);
+                }
+            } else {
+                failed = true;
+                slot.kept = None;
+            }
+        }
+        match got {
+            Some(r) => Some(Some(r)),
+            None => failed.then_some(None),
+        }
+    }
+}
 
 /// One source's box on the canvas, drawn over the preview.
 #[derive(Debug, Clone, PartialEq)]
@@ -580,7 +703,7 @@ impl Compositor {
         }
     }
 
-    /// The same, read back: RGBA rows of a `width`×`height` view.
+    /// The same, read back: RGBA rows of a `width`×`height` view. Waits for the card.
     pub fn render_preview(
         &self,
         width: u32,
@@ -588,23 +711,99 @@ impl Compositor {
         shown: Shown<'_>,
         look: &PreviewLook,
     ) -> Result<Vec<u8>, AvError> {
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = self.preview_texture(width, height);
+        let view = texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let _chains = crate::compose::ChainScope::new();
+        let canvas = self.canvas_of(&mut enc, shown)?;
+        self.paint(&mut enc, &view, READBACK_FORMAT, (width, height), &canvas, look);
+        self.read_back(enc, &texture, width, height)
+    }
+
+    fn preview_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format,
+            format: READBACK_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
+        })
+    }
+
+    /// Draws a `width`×`height` view and starts reading it back into a free buffer of `ring`,
+    /// without waiting; [`Self::finished_preview_readback`] hands it over later. False (and
+    /// nothing drawn) while every buffer is still on its way.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_preview_readback(
+        &self,
+        ring: &mut PreviewReadback,
+        width: u32,
+        height: u32,
+        shown: Shown<'_>,
+        look: &PreviewLook,
+    ) -> Result<bool, AvError> {
+        if !ring.has_free() {
+            return Ok(false);
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
+        // Held until the submit: what it draws from isn't drawn over before.
         let _chains = crate::compose::ChainScope::new();
         let canvas = self.canvas_of(&mut enc, shown)?;
-        self.paint(&mut enc, &view, format, (width, height), &canvas, look);
-        self.read_back(enc, &texture, width, height)
+        let row = padded_row(width);
+        let claimed = ring.claim((width, height), || {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("preview readback"),
+                size: u64::from(row) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            (self.preview_texture(width, height), buffer)
+        });
+        let Some(((texture, buffer), state)) = claimed else { return Ok(false) };
+        let view = texture.create_view(&Default::default());
+        self.paint(&mut enc, &view, READBACK_FORMAT, (width, height), &canvas, look);
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.submit_with([enc.finish()], || {
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+            });
+        });
+        Ok(true)
+    }
+
+    /// The newest picture whose read-back has ended (width, height, RGBA rows), if one has
+    /// since the last call. Never waits for the card: it only lets finished work call back
+    /// (a blocking poll here held up the render thread's submits).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finished_preview_readback(&self, ring: &mut PreviewReadback) -> Option<ReadPicture> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let got = ring.collect(
+            |(width, height), (_, buffer)| {
+                let data = buffer.slice(..).get_mapped_range().map_err(|e| AvError::Readback(e.to_string()))?;
+                let row = width as usize * 4;
+                let mut px = Vec::with_capacity(row * height as usize);
+                for line in data.chunks(padded_row(width) as usize).take(height as usize) {
+                    px.extend_from_slice(&line[..row]);
+                }
+                Ok((width, height, px))
+            },
+            |(_, buffer)| buffer.unmap(),
+        )?;
+        Some(got.unwrap_or_else(|| Err(AvError::Readback("the picture's buffer couldn't be mapped".into()))))
     }
 
     fn canvas_of(&self, enc: &mut wgpu::CommandEncoder, shown: Shown<'_>) -> Result<Arc<Target>, AvError> {
@@ -1567,5 +1766,74 @@ pub(crate) mod tests {
         let line = crate::compose::format_wgpu_error(&err);
         assert!(!line.contains('\n'), "{line:?}");
         assert!(line.contains("Caused by: Surface is not configured"), "{line:?}");
+    }
+
+    /// The read-back preview's buffers: free → mapping → mapped → handed over → free. With all
+    /// on their way a round is skipped, only the newest is handed over, and a new size drops the
+    /// old buffers. No card needed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readback_buffers_are_reused_and_never_waited_for() {
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            made.get()
+        };
+        let mut ring: Ring<i32> = Ring::new();
+        let claim = |ring: &mut Ring<i32>, size| ring.claim(size, make).map(|(b, state)| (*b, state));
+        let (a, a_state) = claim(&mut ring, (8, 8)).unwrap_or_else(|| panic!("free"));
+        let (b, b_state) = claim(&mut ring, (8, 8)).unwrap_or_else(|| panic!("free"));
+        let (_, c_state) = claim(&mut ring, (8, 8)).unwrap_or_else(|| panic!("free"));
+        assert!(!ring.has_free() && claim(&mut ring, (8, 8)).is_none(), "all on their way");
+        assert!(ring.collect(|_, b| *b, |_| {}).is_none(), "nothing mapped yet");
+
+        a_state.store(MAPPED, Ordering::Release);
+        b_state.store(MAPPED, Ordering::Release);
+        let released = std::cell::RefCell::new(Vec::new());
+        let got = ring.collect(|_, b| *b, |b| released.borrow_mut().push(*b));
+        assert_eq!(got, Some(Some(b)), "the newest");
+        assert_eq!(*released.borrow(), [a, b]);
+        let (again, d_state) = claim(&mut ring, (8, 8)).unwrap_or_else(|| panic!("free again"));
+        assert!(again == a && made.get() == 3, "reused, not made anew");
+
+        // A new size: the free buffer of the old one goes; those on their way still arrive.
+        let (big, e_state) = claim(&mut ring, (16, 8)).unwrap_or_else(|| panic!("free"));
+        assert_eq!((big, made.get()), (4, 4));
+        c_state.store(MAPPED, Ordering::Release);
+        assert_eq!(ring.collect(|size, _| size, |_| {}), Some(Some((8, 8))));
+        e_state.store(MAPPED, Ordering::Release);
+        assert_eq!(ring.collect(|size, _| size, |_| {}), Some(Some((16, 8))));
+        // An older one ending after a newer one was handed over is only let go.
+        d_state.store(MAPPED, Ordering::Release);
+        assert_eq!(ring.collect(|size, _| size, |_| {}), None);
+
+        // A failed map frees its buffer's place and says so.
+        let (_, f_state) = claim(&mut ring, (16, 8)).unwrap_or_else(|| panic!("free"));
+        f_state.store(FAILED, Ordering::Release);
+        assert_eq!(ring.collect(|_, b| *b, |_| panic!("not mapped")), Some(None));
+        assert!(ring.has_free());
+    }
+
+    /// The picture read back without waiting is the one `render_preview` waits for (an odd
+    /// width, so rows are padded).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_picture_read_back_later_is_the_same() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let scene = Scene { width: 64, height: 36, items: Vec::new() };
+        let look = PreviewLook { background: [0.2, 0.4, 0.6, 1.0], margin: 5.0, ..Default::default() };
+        let want = gpu.render_preview(70, 40, Shown::Scene(&scene), &look).unwrap_or_else(|e| panic!("{e}"));
+        let mut ring = PreviewReadback::new();
+        let began = gpu.begin_preview_readback(&mut ring, 70, 40, Shown::Scene(&scene), &look);
+        assert!(began.unwrap_or_else(|e| panic!("{e}")));
+        let until = Instant::now() + Duration::from_secs(20);
+        let got = loop {
+            if let Some(got) = gpu.finished_preview_readback(&mut ring) {
+                break got.unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert!(Instant::now() < until, "the picture never came");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(got, (70, 40, want));
     }
 }

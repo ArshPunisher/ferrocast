@@ -10544,9 +10544,9 @@ mod collection_profile_tests {
         swap_collection(ViewCtx::Test, &mut h, dir.path(), &scenes_a, &scenes_b)
             .unwrap_or_else(|e| panic!("swap A->B: {e}"));
         let mon = h.collection.as_ref().unwrap().monitoring_device();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         assert_eq!(mon.as_deref(), Some("Headphones-Dev-Id"));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         assert!(mon.is_none());
 
         ferrocast_store::durable::flush_saves(std::time::Duration::from_secs(10));
