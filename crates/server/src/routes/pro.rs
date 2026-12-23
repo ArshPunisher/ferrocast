@@ -31,7 +31,7 @@ pub struct Checkout {
     /// A discount code (optional).
     #[serde(default)]
     code: Option<String>,
-    /// `razorpay` or `paddle` (optional; the relay picks Razorpay when it is left out).
+    /// `razorpay`, `dodo` or `paddle` (optional; the relay picks Razorpay when it is left out).
     #[serde(default)]
     gateway: Option<String>,
 }
@@ -58,11 +58,11 @@ pub async fn checkout(State(app): State<AppState>, Body(b): Body<Checkout>) -> A
             "Add the email for your receipts.",
         ));
     }
-    if b.gateway.as_deref().is_some_and(|g| !matches!(g, "razorpay" | "paddle")) {
+    if b.gateway.as_deref().is_some_and(|g| !matches!(g, "razorpay" | "dodo" | "paddle")) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_gateway",
-            "Pick Razorpay (India, in rupees) or Paddle (everywhere else, in US dollars).",
+            "Pick Razorpay (India, in rupees) or Dodo Payments (everywhere else, in US dollars).",
         ));
     }
     if b.code.as_ref().is_some_and(|c| c.len() > 64) {
