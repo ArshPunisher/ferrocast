@@ -95,6 +95,16 @@ async fn main() {
         (Some(_), None, false) => tracing::warn!("PRO_EMAIL_KEY not set: Paddle billing is off"),
         (None, _, _) => tracing::info!("PADDLE_ENV not set: Paddle billing is off"),
     }
+    let dodo_cfg = billing::dodo::DodoConfig::from_env();
+    if dodo_cfg.is_unset() {
+        tracing::info!("DODO_* not set: Dodo billing is off");
+    } else if let Some(problem) = dodo_cfg.problem() {
+        tracing::warn!(problem, "Dodo billing stays off: fix the DODO_* settings");
+    } else if billing_cfg.email_key.is_none() {
+        tracing::warn!("PRO_EMAIL_KEY not set: Dodo billing is off");
+    } else if let Some(mode) = dodo_cfg.mode_str() {
+        tracing::info!(mode, "Dodo billing is set up");
+    }
     // Pro's shared parts. Missing ones only switch off the features that need them.
     let vault = match Vault::from_env() {
         Ok(Some(v)) => Some(v),
@@ -149,6 +159,7 @@ async fn main() {
     let state = AppState::new(cfg, db)
         .with_billing(billing_cfg)
         .with_paddle(paddle_cfg)
+        .with_dodo(dodo_cfg)
         .with_vault(vault)
         .with_blobs(blobs)
         .with_tts(tts, tts_cap)

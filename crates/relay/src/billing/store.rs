@@ -81,6 +81,7 @@ pub const EVENT_KEEP_MS: i64 = 30 * 86_400_000;
 
 pub const GATEWAY_RAZORPAY: &str = "razorpay";
 pub const GATEWAY_PADDLE: &str = "paddle";
+pub const GATEWAY_DODO: &str = "dodo";
 pub const GATEWAY_COMP: &str = "comp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,10 +94,10 @@ pub struct SubRow {
     pub cancel_at_end: bool,
     pub refunded_at: Option<i64>,
     pub synced_at: i64,
-    /// `razorpay`, `paddle` or `comp`. Never tell them apart by the id: Razorpay's and
-    /// Paddle's both start with `sub_`.
+    /// `razorpay`, `paddle`, `dodo` or `comp`. Never tell them apart by the id: all three
+    /// gateways' subscription ids start with `sub_`.
     pub gateway: String,
-    /// Paddle's customer (`ctm_…`), for its billing portal.
+    /// Paddle's or Dodo's customer id, for its billing portal.
     pub customer_id: Option<String>,
     /// What the subscription is billed in (`INR`, `USD`).
     pub currency: String,
@@ -105,6 +106,10 @@ pub struct SubRow {
 impl SubRow {
     pub fn is_paddle(&self) -> bool {
         self.gateway == GATEWAY_PADDLE
+    }
+
+    pub fn is_dodo(&self) -> bool {
+        self.gateway == GATEWAY_DODO
     }
 
     pub fn access(&self) -> SubState {
@@ -473,6 +478,11 @@ impl Db {
         c.execute(
             "DELETE FROM paddle_checkouts WHERE status = 'released' AND sub_id IS NULL AND created_at < ?1",
             [now - super::paddle_flow::PAYMENT_RECHECK_MS],
+        )?;
+        // Dodo checkouts nobody paid for (never linked to a subscription).
+        c.execute(
+            "DELETE FROM dodo_checkouts WHERE status != 'completed' AND sub_id IS NULL AND created_at < ?1",
+            [now - 7 * 86_400_000],
         )?;
         // Link history for installs or subscriptions that are gone.
         c.execute(

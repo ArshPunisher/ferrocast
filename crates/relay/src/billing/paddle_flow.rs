@@ -471,7 +471,7 @@ pub(crate) async fn settle(
 /// If the owner now has two subscriptions granting Pro (a buyer who paid twice, across
 /// gateways, in two tabs), say so loudly: the second charge is kept and Pro never lapses, but
 /// the owner should refund it. Never silent.
-fn warn_if_duplicate(st: &AppState, sub: &str, owner: Option<&(String, String)>) {
+pub(crate) fn warn_if_duplicate(st: &AppState, sub: &str, owner: Option<&(String, String)>) {
     let Some((kind, id)) = owner else { return };
     let now = now_ms();
     let mut subs: Vec<SubRow> = Vec::new();
