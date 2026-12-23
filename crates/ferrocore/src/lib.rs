@@ -30,9 +30,9 @@ pub use win::media;
 /// Screen and window capture (Windows: Desktop Duplication or GDI through FFmpeg).
 #[cfg(target_os = "windows")]
 pub use win::screen;
-// Built for its tests elsewhere too (its parsers are plain text).
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Linux only: its Wayland screen sharing (portal.rs) needs zbus, a Linux-only dependency, so
+// its tests run in the Linux CI job.
+#[cfg(target_os = "linux")]
 mod linux;
 /// Cameras and microphones (Linux: Video4Linux and PulseAudio through FFmpeg).
 #[cfg(target_os = "linux")]
