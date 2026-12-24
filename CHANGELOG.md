@@ -5,6 +5,22 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.3.1
+
+Pro outside India, and a much better Linux app.
+
+- **Pro outside India**: pay in US dollars ($13 a month or $129 a year) through Dodo
+  Payments. In India Pro stays ₹399 a month through Razorpay.
+- **Linux screen sharing**: share a screen or window on Wayland through the desktop's own picker,
+  one at a time.
+- **Linux Studio**: the Studio preview now draws on Linux, monitored sources can be heard, and
+  sound and picture run smoother.
+- **Easy Linux install**: one command installs Ferrocast with a menu entry, and a downloaded
+  AppImage offers to add itself to your apps.
+- **Linux fixes**: microphones show the names you know, and recordings save in Videos.
+- **Fixes**: NVIDIA's strict bitrate cap stays inside its limit, and a safety update for the window
+  library on Linux.
+
 ## 4.3.0
 
 A calmer alert editor, your own shadows, and a quick way to change the alert design.
