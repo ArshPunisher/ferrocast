@@ -76,6 +76,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "Paddle: gateway and currency columns, Paddle prices, pending Paddle checkouts",
         sql: &[crate::billing::store::SCHEMA_PADDLE],
     },
+    Migration { version: 20, name: "Dodo: pending Dodo checkouts", sql: &[crate::billing::dodo_store::SCHEMA_DODO] },
 ];
 
 pub(crate) fn latest() -> i64 {

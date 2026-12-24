@@ -630,7 +630,8 @@ impl Engine {
                 }
             }
         }
-        Ok(json!({ "url": v["url"], "gateway": v["gateway"], "urls": urls, "expires_at": v["expires_at"] }))
+        Ok(json!({ "url": v["url"], "gateway": v["gateway"], "urls": urls, "expires_at": v["expires_at"],
+                   "emailed": v["emailed"].as_bool().unwrap_or(false) }))
     }
 
     /// Stops renewing; Pro lasts until the end of the paid period.

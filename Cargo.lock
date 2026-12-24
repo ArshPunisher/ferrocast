@@ -2214,14 +2214,14 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-camshare"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "windows 0.61.3",
 ]
 
 [[package]]
 name = "ferrocast-connector"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "ferrocast-core",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-core"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "regex",
  "regex-syntax",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-desktop"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-engine"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "age",
  "async-trait",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-facebook"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-golive"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "aes 0.8.4",
  "bytes",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-guest"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-headless"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "dirs 6.0.0",
  "ferrocast-engine",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-kick"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-obs"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "ferrocast-core",
  "ferrocast-testkit",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-relay"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "axum",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-secrets"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "keyring",
  "serde_json",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-server"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-setup"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "lzma-rust2",
  "serde",
@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-store"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "ferrocast-core",
  "getrandom 0.4.3",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-studio"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-testkit"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-twitch"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "ferrocast-connector",
@@ -2630,14 +2630,14 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-vst-testgain"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "vst3",
 ]
 
 [[package]]
 name = "ferrocast-vsthost"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "base64 0.22.1",
  "dispatch2",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-wincam"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "ferrocast-camshare",
  "windows 0.61.3",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocast-youtube"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocore"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -8466,9 +8466,9 @@ checksum = "8bdb6fa0dfa67b38c1e66b7041ba9dcf23b99d8121907cd31c807a332f7a0bbb"
 
 [[package]]
 name = "tao"
-version = "0.37.1"
+version = "0.37.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f37f381f4e048e6cdf038b5705f8cf14ad108279d46eb968140a7b291aba9400"
+checksum = "d5777b06fe6435126ae8d816eba269e050e1e10d302cf5461e9c49eccabc3548"
 dependencies = [
  "bitflags 2.13.2",
  "block2",

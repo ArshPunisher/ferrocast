@@ -1960,3 +1960,13 @@ A guest opens a link in their browser (phone or computer) and their camera and m
 | DELETE | `/studio/guests/{name}` | 204: hangs up on a guest, by their name or their source's; the source stays in the scenes, empty |
 
 A joining guest becomes an FFmpeg source `Guest: <name>` added **hidden** to the scene on air, so they're never on stream until the streamer shows them. A name a connected guest has gets its own source (`Guest: Asha 2`): a newcomer never takes over a guest's source. One whose guest has gone is theirs again on rejoining (same settings, new connection). At most 8 guests at once. The guest's page is `apps/dashboard/guest.html` in ferrocast-web.
+
+### 8.1 Dodo Payments (`gateway: "dodo"`)
+
+Dodo Payments is supported as a third Pro gateway alongside `"razorpay"` and `"paddle"` when `DODO_API_KEY`, `DODO_WEBHOOK_SECRET`, `DODO_MODE` (`test` or `live`), `DODO_PRODUCT_MONTHLY`, and `DODO_PRODUCT_YEARLY` are set (`DODO_RETURN_URL` is optional and defaults to the Paddle checkout return page).
+
+- **Discovery (`GET /v1/pro/prices`, `GET /v1/pro/status`):** `gateways.dodo` exposes `{ available, currency: "USD", prices, list_prices, sale: null, env }` using fixed USD list prices from `pricing.rs` (`pro_monthly` / `pro_yearly`; active sales do not apply). `recommended_gateway` selects `"razorpay"` for `"IN"`, else `"dodo"` if configured, falling back to `"paddle"` and `"razorpay"`.
+- **Checkout (`POST /v1/pro/checkout`, `POST /r/v1/pro/checkout`):** Pass `"gateway": "dodo"`. Discount `code` values are rejected with `422 code_not_supported`. Returns `201` with `{ gateway: "dodo", checkout_url, checkout_id, session_id, plan, amount, list_amount, currency: "USD", sale: null, code: null, code_applied: false, env }`.
+- **Lifecycle & management:** `POST /v1/pro/cancel` / `POST /r/v1/pro/cancel` sets `cancel_at_next_billing_date: true` so Pro continues until `current_end`. `POST /v1/pro/manage-link` / `POST /r/v1/pro/manage-link` returns a Dodo customer portal session URL. `GET /v1/pro/status?refresh=1` and `POST /v1/pro/restore` support `gateway: "dodo"` rows.
+- **Webhook (`POST /billing/dodo/webhook`):** Verifies Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature` `v1,<base64>`, ±300 s window; `401` on invalid signature, `400` on invalid JSON). Events for other products on a shared Dodo business are ignored (`200`) before calling Dodo's API. Handles `subscription.active|renewed|updated|on_hold|paused|unpaused|past_due|cancelled|expired|failed|plan_changed`, `payment.succeeded`, `refund.succeeded` (partial refunds summed; full refund cancels immediately and revokes Pro), `dispute.lost` (cancels immediately and revokes Pro), and `dispute.opened` (logged).
+

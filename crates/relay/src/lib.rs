@@ -107,6 +107,8 @@ pub struct AppState {
     pub(crate) billing: Arc<billing::Runtime>,
     /// Paddle Billing for buyers outside India; off until `PADDLE_ENV` and its keys are set.
     pub paddle_cfg: Arc<billing::paddle::PaddleConfig>,
+    /// Dodo Payments for buyers outside India; off until `DODO_*` settings are set.
+    pub dodo_cfg: Arc<billing::dodo::DodoConfig>,
     /// Encrypts the secrets Pro keeps; `None` without `RELAY_VAULT_KEY`.
     vault: Option<Arc<vault::Vault>>,
     /// Pro's files; `None` until the store is set up.
@@ -156,6 +158,7 @@ impl AppState {
             billing_cfg: Arc::default(),
             billing: Arc::default(),
             paddle_cfg: Arc::default(),
+            dodo_cfg: Arc::default(),
             vault: None,
             blobs: None,
             tts: Arc::default(),
@@ -194,6 +197,14 @@ impl AppState {
     /// after [`AppState::with_billing`], which starts billing's in-memory parts afresh.
     pub fn with_paddle(mut self, cfg: billing::paddle::PaddleConfig) -> AppState {
         self.paddle_cfg = Arc::new(cfg);
+        self.billing = Arc::default();
+        self
+    }
+
+    /// Dodo settings (`billing::dodo::DodoConfig::from_env()` in production). Call it after
+    /// [`AppState::with_billing`], which starts billing's in-memory parts afresh.
+    pub fn with_dodo(mut self, cfg: billing::dodo::DodoConfig) -> AppState {
+        self.dodo_cfg = Arc::new(cfg);
         self.billing = Arc::default();
         self
     }

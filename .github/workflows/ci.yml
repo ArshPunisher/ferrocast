@@ -51,6 +51,7 @@ jobs:
           packaging/linux/test-install.sh
           deploy/tests/razorpay-keys.test.sh
           deploy/tests/paddle-keys.test.sh
+          deploy/tests/dodo-keys.test.sh
           deploy/tests/vault-key.test.sh
           deploy/tests/pro-keys.test.sh
           deploy/tests/pro-grant.test.sh

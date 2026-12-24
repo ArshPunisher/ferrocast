@@ -25,11 +25,13 @@ summary says what went live, or that the previous version was put back.
 | `docker-compose.yml` | server | Relay + `cloudflared`; the relay's image comes from `RELAY_IMAGE`/`RELAY_TAG` |
 | `relay-server-deploy.sh` | server (`/opt/ferrocast-relay/deploy.sh`) | Pull, switch, health check, rollback; the only thing the deploy key can run |
 | `deploy-relay.sh` | your Mac | First install, and changing config or secrets (`../secrets/relay.env`). Once GitHub deploys, it keeps the live version and never swaps in a local build |
-| `relay-ci-setup.sh` | your Mac, once | Lets GitHub deploy (below), and installs `razorpay-keys.sh`, `paddle-keys.sh`, `vault-key.sh`, `pro-keys.sh`, `pro-grant.sh`, `bot-check.sh`, `relay-backup.sh` and `control-center-key.sh` |
+| `relay-ci-setup.sh` | your Mac, once | Lets GitHub deploy (below), and installs `razorpay-keys.sh`, `paddle-keys.sh`, `dodo-keys.sh`, `vault-key.sh`, `pro-keys.sh`, `pro-grant.sh`, `bot-check.sh`, `relay-backup.sh` and `control-center-key.sh` |
 | `razorpay-keys.sh` | server (`/opt/ferrocast-relay/razorpay-keys.sh`) | Ferrocast Pro's Razorpay keys, plans, webhook secret, and the `PRO_SALES_OPEN` switch (below) |
 | `tests/razorpay-keys.test.sh` | CI, your Mac | Tests `razorpay-keys.sh` against a fake Razorpay |
 | `paddle-keys.sh` | server (`/opt/ferrocast-relay/paddle-keys.sh`) | Ferrocast Pro's Paddle settings for buyers outside India (below) |
 | `tests/paddle-keys.test.sh` | CI, your Mac | Tests `paddle-keys.sh` against a fake Paddle (`tests/fake_paddle.py`) |
+| `dodo-keys.sh` | server (`/opt/ferrocast-relay/dodo-keys.sh`) | Ferrocast Pro's Dodo Payments settings for buyers outside India (below) |
+| `tests/dodo-keys.test.sh` | CI, your Mac | Tests `dodo-keys.sh` against a fake Dodo (`tests/fake_dodo.py`) |
 | `vault-key.sh` | server (`/opt/ferrocast-relay/vault-key.sh`) | Makes the relay's vault key (`RELAY_VAULT_KEY`) once, without ever showing it (below) |
 | `tests/vault-key.test.sh` | CI, your Mac | Tests `vault-key.sh` |
 | `macos-signing.sh` | CI (Release), your Mac | Puts Ferrocast's own signing certificate in a throwaway keychain for one macOS build (`setup`), then removes it (`teardown`); never prints it. Every build signed with it is the same app to macOS, so Camera, Microphone and Screen Recording stay allowed after updates |
@@ -130,6 +132,36 @@ token don't match (a sandbox key with `PADDLE_ENV=live`).
 sandbox end to end (buy, webhook, Pro unlocks, cancel, refund) before running it again in live
 mode. `deploy-relay.sh` keeps every `PADDLE_*` setting when it rewrites `relay.env`. Prices and
 sales for both currencies are changed in the Control Center (`docs/ADMIN-API.md`).
+
+## Ferrocast Pro: Dodo Payments (buyers outside India)
+
+Dodo Payments is also supported for buyers outside India (US$13 a month or US$129 a year, Dodo
+as merchant of record). Do this in Dodo's **test** mode first, then again in live mode.
+
+In Dodo, create an API key (`dodo_test_…` in test mode, `dodo_live_…` live) and a webhook
+endpoint pointing to `https://ferrocast-relay.clearcraftlabs.com/billing/dodo/webhook` with
+events `subscription.active`, `subscription.renewed`, `subscription.updated`,
+`subscription.on_hold`, `subscription.paused`, `subscription.unpaused`, `subscription.past_due`,
+`subscription.cancelled`, `subscription.expired`, `subscription.failed`,
+`subscription.plan_changed`, `payment.succeeded`, `refund.succeeded`, `dispute.opened` and
+`dispute.lost`, and copy its signing secret (`whsec_…`).
+
+Then deploy a relay that has Dodo, run `deploy/relay-ci-setup.sh` once more (it installs the
+script), and on the server:
+
+```bash
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/dodo-keys.sh'            # asks for mode, key, secret
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/dodo-keys.sh --status'   # no secrets shown
+ssh -t <server> 'sudo -u deploy /opt/ferrocast-relay/dodo-keys.sh --disable'  # removes DODO_* and restarts
+```
+
+It checks the key works, looks up `"Ferrocast Pro monthly"` (recurring USD 1300 cents) and
+`"Ferrocast Pro yearly"` (recurring USD 12900 cents) — creating either if missing, or stopping
+without editing if an existing product with that name has the wrong price — backs up `relay.env`
+to `state/env-backup-…`, saves `DODO_*` (plus `PRO_EMAIL_KEY` and `PRO_SALES_OPEN` if unset),
+restarts the relay, and prints the webhook settings to confirm in Dodo. Anything wrong puts
+`relay.env` back as it was; secrets are never echoed or put in command arguments. `PRO_SALES_OPEN`
+is shared with Razorpay and Paddle (`razorpay-keys.sh --sales open`).
 
 ## Ferrocast Pro: the vault key
 

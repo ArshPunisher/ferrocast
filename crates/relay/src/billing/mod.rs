@@ -27,6 +27,9 @@ pub mod access;
 pub(crate) mod carry;
 pub mod codes;
 pub mod comp;
+pub mod dodo;
+pub(crate) mod dodo_flow;
+pub mod dodo_store;
 pub(crate) mod gate;
 pub mod paddle;
 pub(crate) mod paddle_flow;
@@ -69,6 +72,7 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         .route("/pro/manage/{token}/cancel", post(manage_cancel))
         .route("/billing/razorpay/webhook", post(webhook))
         .route("/billing/paddle/webhook", post(paddle_flow::webhook))
+        .route("/billing/dodo/webhook", post(dodo_flow::webhook))
 }
 
 /// `notes.product` on every plan and subscription Pro makes, to tell them apart from the
@@ -183,16 +187,29 @@ pub struct Runtime {
     /// The same for Paddle prices.
     price_lock: tokio::sync::Mutex<()>,
     paddle: OnceLock<Option<paddle::Paddle>>,
+    dodo: OnceLock<Option<dodo::Dodo>>,
+    dodo_syncs: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Runtime {
-    fn checkout_lock(&self, install: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        let mut m = self.checkouts.lock().unwrap_or_else(|p| p.into_inner());
+    fn keyed_lock(
+        map: &Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        key: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut m = map.lock().unwrap_or_else(|p| p.into_inner());
         // Locks nobody holds or waits on can go.
         if m.len() > 1_000 {
             m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
         }
-        m.entry(install.to_string()).or_default().clone()
+        m.entry(key.to_string()).or_default().clone()
+    }
+
+    fn checkout_lock(&self, install: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        Self::keyed_lock(&self.checkouts, install)
+    }
+
+    pub(crate) fn dodo_sync_lock(&self, sub_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        Self::keyed_lock(&self.dodo_syncs, sub_id)
     }
 
     /// Counts one try; `false` once `key` made more than `max` in this `window_ms`.
@@ -303,8 +320,13 @@ async fn refresh(st: &AppState, id: &str) -> Result<Option<SubRow>, ApiError> {
     if comp::is_comp(id) {
         return st.db.pro_sub(id).map_err(ApiError::db);
     }
-    if st.db.pro_sub(id).map_err(ApiError::db)?.is_some_and(|s| s.is_paddle()) {
-        return paddle_flow::refresh(st, id).await;
+    if let Some(s) = st.db.pro_sub(id).map_err(ApiError::db)? {
+        if s.is_paddle() {
+            return paddle_flow::refresh(st, id).await;
+        }
+        if s.is_dodo() {
+            return dodo_flow::refresh(st, id).await;
+        }
     }
     let v = client(st)?.fetch_subscription(id).await.map_err(|e| upstream(&e))?;
     let s = synced(&v, None)?;
@@ -448,16 +470,15 @@ fn razorpay_available(st: &AppState) -> bool {
         && st.billing_cfg.plan_yearly.is_some()
 }
 
-/// India pays in rupees through Razorpay, everywhere else in dollars through Paddle; if the
-/// suggested gateway isn't set up, the other one. `None` when neither is.
-fn recommended_gateway(country: Option<&str>, razorpay: bool, paddle: bool) -> Option<&'static str> {
-    let wanted = if country == Some("IN") { "razorpay" } else { "paddle" };
-    match (wanted, razorpay, paddle) {
-        ("razorpay", true, _) | ("paddle", _, true) => Some(wanted),
-        (_, true, _) => Some("razorpay"),
-        (_, _, true) => Some("paddle"),
-        _ => None,
-    }
+/// India pays in rupees through Razorpay; everywhere else prefers Dodo in dollars, then Paddle,
+/// then Razorpay. `None` when none are set up.
+fn recommended_gateway(country: Option<&str>, razorpay: bool, paddle: bool, dodo: bool) -> Option<&'static str> {
+    let order = if country == Some("IN") {
+        [("razorpay", razorpay), ("dodo", dodo), ("paddle", paddle)]
+    } else {
+        [("dodo", dodo), ("paddle", paddle), ("razorpay", razorpay)]
+    };
+    order.into_iter().find_map(|(name, up)| up.then_some(name))
 }
 
 /// Each gateway's catalogue: what the new apps and the website read (`gateways[selected]`).
@@ -475,13 +496,38 @@ fn gateways(st: &AppState, now: i64) -> Value {
     let mut paddle = one("USD", paddle_flow::available(st));
     paddle["env"] = json!(if paddle["available"] == true { st.paddle_cfg.mode() } else { None });
     paddle["client_token"] = if paddle["available"] == true { json!(st.paddle_cfg.client_token) } else { Value::Null };
-    json!({ "razorpay": one("INR", razorpay_available(st)), "paddle": paddle })
+    let dodo = if dodo_flow::available(st)
+        && let Ok(prices) = st.db.list_prices_in("USD")
+    {
+        json!({
+            "available": true,
+            "currency": "USD",
+            "prices": prices,
+            "list_prices": prices,
+            "sale": Value::Null,
+            "env": st.dodo_cfg.mode_str(),
+        })
+    } else {
+        json!({
+            "available": false,
+            "currency": "USD",
+            "prices": Value::Null,
+            "list_prices": Value::Null,
+            "sale": Value::Null,
+            "env": Value::Null,
+        })
+    };
+    json!({ "razorpay": one("INR", razorpay_available(st)), "paddle": paddle, "dodo": dodo })
 }
 
 /// Adds `country`, `recommended_gateway` and `gateways` to an answer.
 fn with_gateways(st: &AppState, mut v: Value, country: Option<String>, now: i64) -> Value {
-    v["recommended_gateway"] =
-        json!(recommended_gateway(country.as_deref(), razorpay_available(st), paddle_flow::available(st)));
+    v["recommended_gateway"] = json!(recommended_gateway(
+        country.as_deref(),
+        razorpay_available(st),
+        paddle_flow::available(st),
+        dodo_flow::available(st),
+    ));
     v["country"] = json!(country);
     v["gateways"] = gateways(st, now);
     v
@@ -518,15 +564,21 @@ pub async fn status(
                 && access::OPEN.contains(&s.status.as_str())
                 && s.refunded_at.is_none()
             {
-                let gateway = if s.is_paddle() { "Paddle" } else { "Razorpay" };
+                let gateway = if s.is_paddle() {
+                    "Paddle"
+                } else if s.is_dodo() {
+                    "Dodo"
+                } else {
+                    "Razorpay"
+                };
                 match refresh(&st, &s.id).await {
                     Ok(fresh) => sub = fresh,
                     Err(e) => {
                         tracing::debug!(?e, "status refresh failed");
-                        warning = Some(if gateway == "Paddle" {
-                            "Paddle couldn't be reached just now, so this is the last known state."
-                        } else {
-                            "Razorpay couldn't be reached just now, so this is the last known state."
+                        warning = Some(match gateway {
+                            "Paddle" => "Paddle couldn't be reached just now, so this is the last known state.",
+                            "Dodo" => "Dodo couldn't be reached just now, so this is the last known state.",
+                            _ => "Razorpay couldn't be reached just now, so this is the last known state.",
                         });
                     }
                 }
@@ -680,6 +732,13 @@ async fn guard_no_double_pro(st: &AppState, owner: &Owner) -> Result<(), ApiErro
             "Press Check again in Settings › Pro.",
         ));
     }
+    // And a Dodo checkout paid a moment ago whose webhook is still on its way.
+    if dodo_flow::earlier_checkout_paid(st, &owners).await? {
+        return Err(already_pro(
+            "Your earlier checkout was paid, so Pro is turning on.",
+            "Wait a minute, then press Check again in Settings › Pro.",
+        ));
+    }
     // A webhook may have settled a checkout while the steps above waited on a gateway: that
     // checkout is no longer waiting, so only the subscriptions can say so.
     check_blocking(st, owner)
@@ -711,6 +770,7 @@ fn check_blocking(st: &AppState, owner: &Owner) -> Result<(), ApiError> {
 enum Gateway {
     Razorpay,
     Paddle,
+    Dodo,
 }
 
 /// [`checkout`] for either kind of [`Owner`].
@@ -729,21 +789,26 @@ pub(crate) async fn checkout_as(
             .hint("Pro launches after version 1. Everything Ferrocast does today is free, and stays free."));
     }
     // Which gateway is asked for decides which one must be set up, before the rest is read.
-    let asks_paddle =
-        serde_json::from_slice::<Value>(body).ok().is_some_and(|v| v["gateway"].as_str() == Some("paddle"));
-    let rzp = if asks_paddle {
-        paddle_flow::client(&st)?;
-        None
-    } else {
-        Some(client(&st)?)
+    let asks_gw = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["gateway"].as_str().map(str::to_string));
+    let rzp = match asks_gw.as_deref() {
+        Some("paddle") => {
+            paddle_flow::client(&st)?;
+            None
+        }
+        Some("dodo") => {
+            dodo_flow::checkout_ready(&st)?;
+            None
+        }
+        _ => Some(client(&st)?),
     };
     let b = json_body(&headers, body)?;
     let gateway = match &b["gateway"] {
         Value::Null => Gateway::Razorpay,
         Value::String(g) if g == "razorpay" => Gateway::Razorpay,
         Value::String(g) if g == "paddle" => Gateway::Paddle,
+        Value::String(g) if g == "dodo" => Gateway::Dodo,
         _ => {
-            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_gateway", "Pick razorpay or paddle.")
+            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_gateway", "Pick razorpay, paddle or dodo.")
                 .hint("Leave it out to pay in rupees through Razorpay."));
         }
     };
@@ -755,7 +820,11 @@ pub(crate) async fn checkout_as(
         Owner::Install(_) => b["email"].as_str().unwrap_or("").trim().to_string(),
     };
     if !valid_email(&email) {
-        let who = if gateway == Gateway::Paddle { "Paddle's" } else { "Razorpay's" };
+        let who = match gateway {
+            Gateway::Paddle => "Paddle's",
+            Gateway::Dodo => "Dodo's",
+            Gateway::Razorpay => "Razorpay's",
+        };
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email", "That email address doesn't look right.")
             .hint(format!("Use the email you want {who} receipts at; it also lets you move Pro to a new PC.")));
     }
@@ -773,6 +842,14 @@ pub(crate) async fn checkout_as(
     // A code tried here counts against the same limits as redeeming one, so checkout can't
     // be used to guess codes.
     let raw_code = b["code"].as_str().map(str::trim).filter(|c| !c.is_empty());
+    if gateway == Gateway::Dodo && raw_code.is_some() {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_not_supported",
+            "Discount codes aren't supported with Dodo checkout.",
+        )
+        .hint("Pay with Razorpay or Paddle to use a discount code, or remove the code."));
+    }
     if raw_code.is_some() && !code_tries_left(&st, &install, peer, &headers) {
         return Err(too_many_codes());
     }
@@ -787,6 +864,9 @@ pub(crate) async fn checkout_as(
     guard_no_double_pro(&st, &owner).await?;
     if gateway == Gateway::Paddle {
         return paddle_flow::checkout(&st, &owner, &install, plan, &email, code.as_ref()).await;
+    }
+    if gateway == Gateway::Dodo {
+        return dodo_flow::checkout(&st, &owner, plan, &email).await;
     }
     let Some(rzp) = rzp else { return Err(not_set_up()) };
     let now = now_ms();
@@ -982,6 +1062,9 @@ async fn cancel_sub(st: &AppState, s: &SubRow) -> Result<SubRow, ApiError> {
     if s.is_paddle() {
         return paddle_flow::cancel(st, s).await;
     }
+    if s.is_dodo() {
+        return dodo_flow::cancel(st, s).await;
+    }
     let v = client(st)?.cancel_subscription(&s.id, true).await.map_err(|e| match e {
         RzpError::Refused(code, d) if (400..500).contains(&code) => err(
             StatusCode::CONFLICT,
@@ -1021,13 +1104,16 @@ pub(crate) async fn manage_link_for(
     if !st.billing.allow("manage", key, 20, 3_600_000) {
         return Err(err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many manage links. Wait a while."));
     }
-    if s.is_paddle() {
+    if s.is_paddle() || s.is_dodo() {
         let verified = match (account, email_key(st)) {
             (Some(a), Ok(k)) => st.db.account_emails(a).map_err(ApiError::db)?.iter().any(|e| {
                 bool::from(email_hash(k, e).as_bytes().ct_eq(s.email_hash.as_bytes())) && !s.email_hash.is_empty()
             }),
             _ => false,
         };
+        if s.is_dodo() {
+            return dodo_flow::portal(st, s, verified).await;
+        }
         return paddle_flow::portal(st, s, verified).await;
     }
     let token = crate::random(32);
@@ -1111,8 +1197,11 @@ pub async fn restore(
         // know the id, Paddle.
         None => {
             let mut found = None;
-            // Razorpay being down must not hide a Paddle subscription: remember it, ask Paddle.
-            let mut razorpay_down = None;
+            // One gateway being down must not hide a subscription on another: remember the error
+            // and keep asking any remaining configured gateway.
+            let mut gateway_down: Option<ApiError> = None;
+            let pdl = paddle_flow::api_available(&st);
+            let dodo = dodo_flow::api_available(&st);
             if client(&st).is_ok() {
                 match client(&st)?.fetch_subscription(&id).await {
                     Ok(v) => {
@@ -1131,18 +1220,36 @@ pub async fn restore(
                         found = st.db.pro_sub(&id).map_err(ApiError::db)?;
                     }
                     Err(RzpError::Refused(code, _)) if (400..500).contains(&code) => {}
-                    Err(e) if paddle_flow::api_available(&st) => razorpay_down = Some(upstream(&e)),
+                    Err(e) if pdl || dodo => gateway_down = Some(upstream(&e)),
                     Err(e) => return Err(upstream(&e)),
                 }
-            } else if !paddle_flow::api_available(&st) {
+            } else if !pdl && !dodo {
                 client(&st)?;
             }
-            if found.is_none() && paddle_flow::api_available(&st) {
-                found = paddle_flow::restore(&st, &install, &id, &hash).await?;
+            if found.is_none() && pdl {
+                match paddle_flow::restore(&st, &install, &id, &hash).await {
+                    Ok(s) => found = s,
+                    Err(e) if dodo => {
+                        if gateway_down.is_none() {
+                            gateway_down = Some(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            // Not found anywhere, but Razorpay couldn't be asked: "try again", not "no such Pro".
+            if found.is_none() && dodo {
+                match dodo_flow::restore(&st, &install, &id, &hash).await {
+                    Ok(s) => found = s,
+                    Err(e) => {
+                        if gateway_down.is_none() {
+                            gateway_down = Some(e);
+                        }
+                    }
+                }
+            }
+            // Not found anywhere, but a gateway couldn't be asked: "try again", not "no such Pro".
             if found.is_none()
-                && let Some(e) = razorpay_down
+                && let Some(e) = gateway_down
             {
                 return Err(e);
             }
@@ -1161,7 +1268,13 @@ pub async fn restore(
 
 /// Whether the subscription's own gateway can be asked about it.
 fn gateway_ready(st: &AppState, s: &SubRow) -> bool {
-    if s.is_paddle() { paddle_flow::api_available(st) } else { client(st).is_ok() }
+    if s.is_paddle() {
+        paddle_flow::api_available(st)
+    } else if s.is_dodo() {
+        dodo_flow::api_available(st)
+    } else {
+        client(st).is_ok()
+    }
 }
 
 /// A discount code for checkout: (code, percent off), or why it can't be used.
@@ -1499,13 +1612,15 @@ async fn check_refunds(st: &AppState, payment: &str, event: Option<&str>) -> Res
 pub async fn reconcile(st: &AppState) -> usize {
     let rzp = client(st).is_ok();
     let pdl = paddle_flow::api_available(st);
-    if !rzp && !pdl {
+    let dodo = dodo_flow::api_available(st);
+    if !rzp && !pdl && !dodo {
         return 0;
     }
-    let (mut razorpay_subs, mut paddle_subs) = (Vec::new(), Vec::new());
+    let (mut razorpay_subs, mut paddle_subs, mut dodo_subs) = (Vec::new(), Vec::new(), Vec::new());
     for id in st.db.open_pro_subs().unwrap_or_default() {
         match st.db.pro_sub(&id) {
             Ok(Some(s)) if s.is_paddle() => paddle_subs.push(id),
+            Ok(Some(s)) if s.is_dodo() => dodo_subs.push(id),
             Ok(Some(_)) => razorpay_subs.push(id),
             _ => {}
         }
@@ -1531,7 +1646,10 @@ pub async fn reconcile(st: &AppState) -> usize {
     if pdl {
         paddle_flow::reconcile(st, &paddle_subs).await;
     }
-    razorpay_subs.len() * usize::from(rzp) + paddle_subs.len() * usize::from(pdl)
+    if dodo {
+        dodo_flow::reconcile(st, &dodo_subs).await;
+    }
+    razorpay_subs.len() * usize::from(rzp) + paddle_subs.len() * usize::from(pdl) + dodo_subs.len() * usize::from(dodo)
 }
 
 /// `GET /pro/manage/{token}`: the streamer's page to see and cancel Pro.
@@ -1593,6 +1711,8 @@ async fn manage_sub(st: &AppState, token: &str) -> Result<SubRow, Box<Response>>
     Ok(sub)
 }
 
+#[cfg(test)]
+mod dodo_tests;
 #[cfg(test)]
 mod paddle_tests;
 #[cfg(test)]
