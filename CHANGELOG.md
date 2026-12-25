@@ -16,6 +16,9 @@ A fresh theme Store and cleaner alerts.
 - **Medium size**: chat, goals, socials and music in the built-in themes are a little smaller and
   neater on stream.
 - **Themes page**: built-in themes now come first, before the Store packs.
+- **Pro fixes**: smart replies answer only from the facts you wrote (they no longer guess things
+  like your graphics card), stream recaps no longer invent a comparison with an earlier stream,
+  and pairing your phone now opens your PC even if you used cloud mode on the website before.
 
 ## 4.3.1
 
