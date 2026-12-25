@@ -15,7 +15,7 @@ A fresh theme Store and cleaner alerts.
   dark box behind it.
 - **Medium size**: chat, goals, socials and music in the built-in themes are a little smaller and
   neater on stream.
-- **Themes page**: the most loved built-in themes come first.
+- **Themes page**: built-in themes now come first, before the Store packs.
 
 ## 4.3.1
 
