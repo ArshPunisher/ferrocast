@@ -61,11 +61,12 @@ pub const STORE_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/ArshPunisher/ferrocast-store/main/store-catalog.json";
 /// File name the Store catalog is signed under (minisign trusted comment `file:<name>`).
 pub const STORE_CATALOG_FILE: &str = "store-catalog.json";
-/// Primary public key baked into Ferrocast for Store catalog verification.
-pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
-/// Cold-storage backup public key (minisign 145B2C06B221DF74). Its private half is kept offline;
+/// Primary public key baked into Ferrocast for Store catalog verification (minisign B82366074F739F2E;
+/// replaced 26 Dec 2026 after the earlier private keys were lost).
+pub const STORE_CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI4MjM2NjA3NEY3MzlGMkUKUldRdW4zTlBCMllqdUxDa2VGd2t3WERqcjBCYktIaGZDTGE5MllaMTVkN0NiUm1vNnladmd4ak8K";
+/// Cold-storage backup public key (minisign B5B1F2C1A2D696C5). Its private half is kept offline;
 /// it signs the catalog only if the primary key is lost or must be revoked.
-pub const STORE_CATALOG_BACKUP_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NUIyQzA2QjIyMURGNzQKUldSMDN5R3lCaXhiRk9vMVk0MWhwNEJ6S29sVFdFNVp5WFpBakNKeG5iVlZoVFNIUm5QMlBDMFAK";
+pub const STORE_CATALOG_BACKUP_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI1QjFGMkMxQTJENjk2QzUKUldURmx0YWl3Zkt4dFpicjYvR0xWM1UvZU1laERTVGxaV1lsRUtYUjRSSE5wSjk0V1BCb3hadSsK";
 /// All baked Store catalog public keys (non-empty entries are tried).
 pub const STORE_CATALOG_KEYS: &[&str] = &[STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY];
 /// Hard byte caps for the signed Store catalog JSON and companion signature.

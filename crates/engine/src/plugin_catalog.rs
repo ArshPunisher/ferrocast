@@ -21,9 +21,10 @@ use crate::{Engine, EngineError};
 pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/ArshPunisher/ferrocast-plugins/main/catalog.json";
 
 /// The owner's catalog public key (base64 of a minisign public key, as `cargo tauri signer
-/// generate` writes it; made 11 Nov 2026, its private half kept off GitHub). Empty would close
+/// generate` writes it; replaced 26 Dec 2026 by the Store key B82366074F739F2E after the 11 Nov key was
+/// lost; its private half is kept off GitHub). Empty would close
 /// the catalog ("opens soon").
-pub const CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkKUldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK";
+pub const CATALOG_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI4MjM2NjA3NEY3MzlGMkUKUldRdW4zTlBCMllqdUxDa2VGd2t3WERqcjBCYktIaGZDTGE5MllaMTVkN0NiUm1vNnladmd4ak8K";
 
 /// Hosts a plugin's file may come from (a release asset on GitHub redirects to its storage).
 const HOSTS: [&str; 4] = [

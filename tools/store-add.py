@@ -31,6 +31,7 @@ import ipaddress
 import json
 import math
 import os
+import pathlib
 import posixpath
 import re
 import shlex
@@ -48,8 +49,8 @@ try:  # POSIX: lock the store directory itself. Windows has no `fcntl`.
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
-DEFAULT_STORE_DIR = "/Users/arshramgarhia/Documents/Projects/ferrocast/ferrocast-store"
-DEFAULT_KEY_PATH = "/Users/arshramgarhia/Documents/Projects/ferrocast/secrets/catalog.key"
+DEFAULT_STORE_DIR = str(pathlib.Path(__file__).resolve().parents[2] / "ferrocast-store")
+DEFAULT_KEY_PATH = str(pathlib.Path(__file__).resolve().parents[2] / "secrets" / "catalog.key")
 CATALOG_FILENAME = "store-catalog.json"
 SIGNATURE_FILENAME = "store-catalog.json.sig"
 
@@ -71,12 +72,10 @@ MAX_ASSETS_PER_ITEM = 16
 
 DEFAULT_ALERT_ID = "builtin.sparky-peeks"
 STORE_CATALOG_KEY = (
-    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTNGQTgzQjgxRjc3QTkK"
-    "UldTcGR4KzRnL3FqS0tEYmlsQlJJNlFhN3hXQTAzaWFvVUpudmRQaC90a1h5M1UweThwY0hxNVEK"
+    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI4MjM2NjA3NEY3MzlGMkUKUldRdW4zTlBCMllqdUxDa2VGd2t3WERqcjBCYktIaGZDTGE5MllaMTVkN0NiUm1vNnladmd4ak8K"
 )
 STORE_CATALOG_BACKUP_KEY = (
-    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0NUIyQzA2QjIyMURGNzQK"
-    "UldSMDN5R3lCaXhiRk9vMVk0MWhwNEJ6S29sVFdFNVp5WFpBakNKeG5iVlZoVFNIUm5QMlBDMFAK"
+    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI1QjFGMkMxQTJENjk2QzUKUldURmx0YWl3Zkt4dFpicjYvR0xWM1UvZU1laERTVGxaV1lsRUtYUjRSSE5wSjk0V1BCb3hadSsK"
 )
 DEFAULT_PUBLIC_KEYS = tuple(k for k in (STORE_CATALOG_KEY, STORE_CATALOG_BACKUP_KEY) if k)
 
