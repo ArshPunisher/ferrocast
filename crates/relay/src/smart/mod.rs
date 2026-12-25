@@ -540,7 +540,7 @@ async fn reply(State(st): State<AppState>, headers: HeaderMap, RawBody(body): Ra
         let prompt =
             Prompt { system: prompts::reply_system(&r), user: prompts::reply_user(&r), max_tokens: 120, json: false };
         let raw = call(&st, &ctx, provider.as_ref(), REPLIES, "You've used today's smart replies.", &prompt).await?;
-        Ok::<_, ApiError>(no_store(json!({ "reply": prompts::read_reply(&raw, &r.about) })))
+        Ok::<_, ApiError>(no_store(json!({ "reply": prompts::read_reply(&raw, &r) })))
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }
@@ -554,14 +554,10 @@ async fn recap(State(st): State<AppState>, headers: HeaderMap, RawBody(body): Ra
         if r.minutes <= 0 && r.messages <= 0 && r.follows <= 0 {
             return Err(invalid("There's no stream to recap yet.").hint("Stream first, then ask for a recap."));
         }
-        let prompt = Prompt {
-            system: prompts::RECAP_SYSTEM.into(),
-            user: prompts::recap_user(&r),
-            max_tokens: 400,
-            json: false,
-        };
+        let prompt =
+            Prompt { system: prompts::recap_system(&r), user: prompts::recap_user(&r), max_tokens: 400, json: false };
         let raw = call(&st, &ctx, provider.as_ref(), RECAPS, "You've used today's stream recaps.", &prompt).await?;
-        let summary = prompts::read_recap(&raw).ok_or_else(unavailable)?;
+        let summary = prompts::read_recap(&raw, &r).ok_or_else(unavailable)?;
         Ok::<_, ApiError>(no_store(json!({ "summary": summary })))
     };
     run.await.unwrap_or_else(IntoResponse::into_response)

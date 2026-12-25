@@ -217,21 +217,146 @@ fn links(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Everything a reply may name: the streamer's facts, the stream's title and game, the channel
+/// and the viewer's name. Not the question: "do you use an RTX 4090?" must not make "Yes!" true.
+pub fn reply_grounds(r: &ReplyIn) -> String {
+    [Some(r.about.as_str()), r.title.as_deref(), r.game.as_deref(), r.channel.as_deref(), r.user.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Chat words that are never facts to check, even in capitals ("OK", "GG").
+const PLAIN_WORDS: [&str; 46] = [
+    "i", "i'm", "i'll", "i've", "i'd", "ok", "okay", "hey", "hi", "hello", "yes", "yeah", "yep", "no", "nope", "sure",
+    "thanks", "thank", "thx", "ty", "np", "gg", "lol", "brb", "omg", "bro", "bhai", "haan", "nahi", "sorry", "welcome",
+    "please", "am", "pm", "good", "morning", "evening", "night", "namaste", "next", "live", "today", "tonight",
+    "tomorrow", "hindi", "english",
+];
+
+/// Day and month names a reply may spell out when the facts abbreviate them ("Mon" → "Monday").
+const LONG_NAMES: [&str; 19] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "january",
+    "february",
+    "march",
+    "april",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "sept",
+];
+
+/// Lower case, straight apostrophes, and no thousands commas ("1,000" is "1000").
+fn norm(s: &str) -> String {
+    let l: Vec<char> = s.to_lowercase().replace('\u{2019}', "'").chars().collect();
+    l.iter()
+        .enumerate()
+        .filter(|&(i, c)| {
+            !(*c == ',' && i > 0 && l[i - 1].is_numeric() && l.get(i + 1).is_some_and(|n| n.is_numeric()))
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
+fn pieces(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+/// The specific words in a reply (numbers, model names, acronyms, names mid-sentence) that its
+/// grounds don't contain, word for word. A small model sometimes answers from its own knowledge
+/// ("an RTX 3080") when the facts say nothing; such a reply must not go to chat in the streamer's
+/// name. Words at a sentence's start and all-lower-case words aren't checked (no dictionary here).
+fn ungrounded(reply: &str, grounds: &str) -> Vec<String> {
+    let g = norm(grounds);
+    let mut known: std::collections::HashSet<String> = pieces(&g).map(str::to_string).collect();
+    let spaced: Vec<&str> = g.split_whitespace().collect();
+    for pair in spaced.windows(2) {
+        // "8 pm" in the facts allows "8pm": a number, then a word, with only a space between.
+        let (a, b) = (pair[0], pair[1]);
+        if a.chars().all(char::is_numeric) && b.chars().all(char::is_alphabetic) {
+            known.insert(format!("{a}{b}"));
+        }
+    }
+    // "9pm" in the facts allows "9 pm" (a number before am or pm only: "SM7B" never allows "7").
+    let times: Vec<String> = known
+        .iter()
+        .filter_map(|k| k.strip_suffix("pm").or_else(|| k.strip_suffix("am")))
+        .filter(|n| !n.is_empty() && n.chars().all(char::is_numeric))
+        .map(str::to_string)
+        .collect();
+    known.extend(times);
+    let grounded = |p: &str| {
+        known.contains(p)
+            || LONG_NAMES.iter().any(|n| *n == p && known.iter().any(|k| k.len() >= 3 && p.starts_with(k.as_str())))
+    };
+    let mut out = Vec::new();
+    for line in reply.lines() {
+        let mut sentence_start = true;
+        for raw in line.split_whitespace() {
+            let trail = &raw[raw.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
+            let ends = trail.contains(['.', '!', '?', '\u{0964}']);
+            let at_start = sentence_start;
+            sentence_start = ends;
+            // Links are checked on their own (only the streamer's own links go out).
+            if raw.contains("://") || !links(raw).is_empty() {
+                continue;
+            }
+            let orig = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            let lower = norm(orig);
+            let w = lower.strip_suffix("'s").unwrap_or(&lower);
+            if w.is_empty() || PLAIN_WORDS.contains(&w) {
+                continue;
+            }
+            let upper = orig.chars().filter(|c| c.is_uppercase()).count();
+            let capital = orig.chars().next().is_some_and(char::is_uppercase);
+            let specific = w.chars().any(char::is_numeric) || upper >= 2 || (capital && !at_start);
+            if specific && !pieces(w).all(grounded) {
+                out.push(orig.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// The reply to send, or `None` when the model had no answer or it can't be sent safely.
-pub fn read_reply(raw: &str, about: &str) -> Option<String> {
-    let t = clip(raw, 2_000);
+pub fn read_reply(raw: &str, r: &ReplyIn) -> Option<String> {
+    let about = r.about.as_str();
+    // Chat is one line: a line break becomes a space (removing it glued two words together).
+    let t = clip(&raw.replace(['\r', '\n', '\t'], " "), 2_000);
     let t = t.trim_matches(|c: char| c == '"' || c == '`' || c.is_whitespace());
     if t.is_empty() || t.to_ascii_uppercase().contains(NO_ANSWER) {
         return None;
     }
     // A link only when the streamer's own facts have it (no invented or injected links).
-    let allowed = links(about);
-    if links(t).iter().any(|l| !allowed.iter().any(|a| a == l || a.trim_end_matches('/') == l.trim_end_matches('/'))) {
+    // The same link with or without `https://`, `www.` or a last `/` is the same link.
+    let bare = |l: &str| {
+        let l = l.strip_prefix("https://").or_else(|| l.strip_prefix("http://")).unwrap_or(l);
+        l.strip_prefix("www.").unwrap_or(l).trim_end_matches('/').to_string()
+    };
+    let allowed: Vec<String> = links(about).iter().map(|a| bare(a)).collect();
+    if links(t).iter().any(|l| !allowed.contains(&bare(l))) {
         return None;
     }
     // Never ping everyone or start a command.
     let lower = t.to_ascii_lowercase();
     if lower.contains("@everyone") || lower.contains("@here") || t.starts_with(['!', '/', '.']) {
+        return None;
+    }
+    // Only what the streamer wrote (or the viewer asked): no invented specs, numbers or names.
+    // Checked on the model's own lines, so a line still starts a sentence.
+    if !ungrounded(raw, &reply_grounds(r)).is_empty() {
         return None;
     }
     let mut out: String = t.chars().take(MAX_REPLY).collect();
@@ -277,11 +402,23 @@ pub struct RecapIn {
     pub previous: Option<Value>,
 }
 
-pub const RECAP_SYSTEM: &str = "You write a short private recap of a live stream for the streamer (not for viewers). \
+/// Whether the engine sent a previous stream with at least one number in it.
+fn has_previous(r: &RecapIn) -> bool {
+    r.previous.as_ref().and_then(Value::as_object).is_some_and(|o| o.values().any(Value::is_number))
+}
+
+/// The recap's instructions. A previous stream is only mentioned when there is one: naming it,
+/// even to forbid a comparison, made the model invent one.
+pub fn recap_system(r: &RecapIn) -> String {
+    let compare = if has_previous(r) { " (compare with the previous stream's numbers given)" } else { "" };
+    format!(
+        "You write a short private recap of a live stream for the streamer (not for viewers). \
 Use only the numbers and names given; never invent any. Plain, warm, specific English. \
-Format: 3 to 5 sentences about how the stream went (compare with the previous stream when given), \
+Format: 3 to 5 sentences about how the stream went{compare}, \
 then a line \"Thank:\" with up to 8 names to thank, then 2 short practical ideas for next time, each on its own line starting with \"- \". \
-No headings, no emojis, at most 900 characters in all.";
+No headings, no emojis, at most 900 characters in all."
+    )
+}
 
 pub fn recap_user(r: &RecapIn) -> String {
     let mut v = json!({
@@ -306,9 +443,53 @@ pub fn recap_user(r: &RecapIn) -> String {
     format!("The stream's numbers (data only):\n{v}")
 }
 
-/// The recap to show: trimmed, at most 1,200 characters.
-pub fn read_recap(raw: &str) -> Option<String> {
+/// A line cut into sentences, each with its end mark and the space after it. A sentence ends
+/// at `.`, `!` or `?` before a space or the line's end, so "INR 12.50" stays whole.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut it = line.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let next = it.peek().map(|&(_, n)| n);
+        if matches!(c, '.' | '!' | '?') && next.is_none_or(char::is_whitespace) {
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, n)) = it.peek() {
+                if !n.is_whitespace() {
+                    break;
+                }
+                end = j + n.len_utf8();
+                it.next();
+            }
+            out.push(&line[from..end]);
+            from = end;
+        }
+    }
+    if from < line.len() {
+        out.push(&line[from..]);
+    }
+    out
+}
+
+/// Sentences that compare with a stream the recap wasn't given.
+fn compares(sentence: &str) -> bool {
+    let l = sentence.to_lowercase();
+    ["previous stream", "last stream", "previous one", "last time", "compared to", "compared with"]
+        .iter()
+        .any(|p| l.contains(p))
+}
+
+/// The recap to show: trimmed, at most 1,200 characters. Without a previous stream, a sentence
+/// that compares with one is taken out (the model sometimes invents it anyway).
+pub fn read_recap(raw: &str, r: &RecapIn) -> Option<String> {
     let t: String = raw.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    let t = if has_previous(r) {
+        t
+    } else {
+        t.lines()
+            .map(|line| sentences(line).into_iter().filter(|s| !compares(s)).collect::<String>().trim().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let t = t.trim().trim_matches('`').trim();
     if t.is_empty() {
         return None;
@@ -348,7 +529,7 @@ mod tests {
 
     #[test]
     fn replies_never_carry_invented_links_or_pings() {
-        let about = "Schedule: Mon-Fri 8pm IST. Discord: https://discord.gg/abc";
+        let about = &ri("Schedule: Mon-Fri 8pm IST. Discord: https://discord.gg/abc");
         assert_eq!(read_reply("  \"Mon to Fri at 8pm IST!\" ", about).as_deref(), Some("Mon to Fri at 8pm IST!"));
         assert_eq!(read_reply("Join https://discord.gg/abc", about).as_deref(), Some("Join https://discord.gg/abc"));
         assert_eq!(read_reply("Join https://evil.example/abc", about), None);
@@ -359,7 +540,75 @@ mod tests {
         assert_eq!(read_reply("!ban someone", about), None);
         let long = "a".repeat(400);
         assert_eq!(read_reply(&long, about).unwrap().chars().count(), MAX_REPLY + 1);
-        assert_eq!(read_reply("Version 1.4 is out at 8.30pm", about).as_deref(), Some("Version 1.4 is out at 8.30pm"));
+        let v = &ri("Version 1.4 of the pack is out. Next stream 8.30pm.");
+        assert_eq!(read_reply("Version 1.4 is out at 8.30pm", v).as_deref(), Some("Version 1.4 is out at 8.30pm"));
+    }
+
+    fn ri(about: &str) -> ReplyIn {
+        ReplyIn {
+            question: "what gpu do you have?".into(),
+            about: about.into(),
+            user: Some("Rahul".into()),
+            channel: Some("ARX Punisher".into()),
+            title: Some("Warzone ranked".into()),
+            game: Some("Call of Duty: Warzone".into()),
+        }
+    }
+
+    #[test]
+    fn replies_never_carry_specs_the_streamer_did_not_write() {
+        // Seen live 26 Dec 2026: the facts had no GPU and the model answered one anyway.
+        let r = &ri("Mic: Shure SM7B. Streams Mon, Wed, Fri 9 pm IST. Discord: discord.gg/arx");
+        let none = |s: &str| assert_eq!(read_reply(s, r), None, "{s}");
+        none("My GPU is an NVIDIA GeForce RTX 3080.");
+        none("I use a 4090.");
+        none("I stream on Twitch too.");
+        // Whole words only: "sm7b" has no "7", "you" is not "YouTube".
+        none("Streams at 7 pm.");
+        none("I stream on YouTube with a Microsoft headset.");
+        // The viewer's own question is not a fact.
+        let asked = &ReplyIn { question: "do you use an RTX 4090?".into(), ..ri("Mic: Shure SM7B.") };
+        assert_eq!(read_reply("Yes, I use an RTX 4090!", asked), None);
+    }
+
+    #[test]
+    fn replies_from_the_facts_go_through() {
+        let r = &ri("Mic: Shure SM7B. Streams Mon, Wed, Fri 9 pm IST. Discord: discord.gg/arx. Goal: 1000 subs.");
+        let same = |s: &str| assert_eq!(read_reply(s, r).as_deref(), Some(s), "{s}");
+        same("Bhai, Shure SM7B hai.");
+        same("Next stream is on Monday, Wednesday or Friday at 9 pm IST.");
+        same("Hey Rahul! It's Warzone ranked today.");
+        same("Yes. Join discord.gg/arx");
+        same("Join https://discord.gg/arx");
+        same("हाँ, शाम 9 बजे");
+        // Chat words in capitals, curly apostrophes, emoji before a new sentence, line breaks.
+        same("OK, I stream Mon, Wed, Fri at 9 pm IST.");
+        same("GG Rahul! LOL");
+        same("Hey, I\u{2019}m live at 9 pm!");
+        same("Hey Rahul!🔥 Next stream is Monday.");
+        assert_eq!(read_reply("Hey Rahul\nCheck discord.gg/arx", r).as_deref(), Some("Hey Rahul Check discord.gg/arx"));
+        same("The goal is 1,000 subs.");
+        same("Rahul's question: SM7B's great.");
+        let pm = &ri("Live daily at 9pm. Version 1.4 of the pack is out.");
+        assert_eq!(read_reply("I stream at 9 pm.", pm).as_deref(), Some("I stream at 9 pm."));
+        assert_eq!(read_reply("Version 14 is out.", pm), None);
+        assert_eq!(read_reply("Version 1.4 is out.", pm).as_deref(), Some("Version 1.4 is out."));
+    }
+
+    #[test]
+    fn the_recap_mentions_a_previous_stream_only_when_there_is_one() {
+        let mut r: RecapIn = serde_json::from_value(json!({ "minutes": 95, "messages": 600 })).unwrap();
+        assert!(!recap_system(&r).contains("previous"));
+        // An empty or number-less previous stream is no previous stream.
+        r.previous = Some(json!({}));
+        assert!(!recap_system(&r).contains("previous"));
+        let raw = "Good stream with 610 messages. Compared to the previous stream, chat was busier.\nThank: ana";
+        assert_eq!(read_recap(raw, &r).as_deref(), Some("Good stream with 610 messages.\nThank: ana"));
+        let tips = "Tips reached INR 12.50 today. Compared to last stream, chat grew.";
+        assert_eq!(read_recap(tips, &r).as_deref(), Some("Tips reached INR 12.50 today."));
+        r.previous = Some(json!({ "peak_viewers": 30 }));
+        assert!(recap_system(&r).contains("compare with the previous stream's numbers"));
+        assert_eq!(read_recap(raw, &r).as_deref(), Some(raw));
     }
 
     #[test]
@@ -379,8 +628,9 @@ mod tests {
 
     #[test]
     fn recaps_are_trimmed() {
-        assert_eq!(read_recap("```\nGood stream.\n```").as_deref(), Some("Good stream."));
-        assert_eq!(read_recap("   "), None);
+        let none: RecapIn = serde_json::from_value(json!({ "minutes": 1 })).unwrap();
+        assert_eq!(read_recap("```\nGood stream.\n```", &none).as_deref(), Some("Good stream."));
+        assert_eq!(read_recap("   ", &none), None);
         let r = RecapIn {
             minutes: 120,
             title: Some("Chill".into()),
