@@ -5,6 +5,18 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.4.0
+
+A fresh theme Store and cleaner alerts.
+
+- **Theme Store**: every pack has new, sharp pictures, and you see a pack's own artwork before you
+  install it. The Store now updates only from this version on, so please update.
+- **Cleaner alerts**: Store theme alerts show the Ferrocast bot reacting next to the text, with no
+  dark box behind it.
+- **Medium size**: chat, goals, socials and music in the built-in themes are a little smaller and
+  neater on stream.
+- **Themes page**: the most loved built-in themes come first.
+
 ## 4.3.1
 
 Pro outside India, and a much better Linux app.
