@@ -688,6 +688,37 @@ mod tip_tests {
     }
 
     #[tokio::test]
+    async fn subscription_charges_on_a_shared_razorpay_account_are_not_tips() {
+        let kick = fake_kick().await;
+        let r = relay(&kick).await;
+        let auth = install(&r).await;
+        let http = reqwest::Client::new();
+        let mut c = cfg();
+        c.razorpay.as_mut().unwrap().page_id = None;
+        let saved: Value = save(&http, &r, &auth, &c).await.json().await.unwrap();
+        let url = saved["webhooks"]["razorpay"].as_str().unwrap();
+        // Razorpay's documented shapes: a subscription charge pays an invoice, a page payment doesn't.
+        let capture = |id: &str, invoice: Value, notes: Value| {
+            json!({ "event": "payment.captured", "created_at": crate::now_ms() / 1000, "payload": { "payment": { "entity": {
+                "id": id, "amount": 39900, "currency": "INR", "status": "captured", "order_id": "order_1",
+                "invoice_id": invoice, "notes": notes } } } })
+        };
+        let sale = capture("pay_sub", json!("inv_DEXFWVuM6rPqlK"), json!({ "name": "Buyer" }));
+        assert_eq!(post_rzp(&http, url, &sale).await, 200, "taken, so Razorpay doesn't retry it");
+        let tip = capture("pay_tip", Value::Null, json!({ "name": "Asha", "message": "Keep going!" }));
+        assert_eq!(post_rzp(&http, url, &tip).await, 200);
+        let mut bare = capture("pay_bare", Value::Null, json!([]));
+        bare["payload"]["payment"]["entity"].as_object_mut().unwrap().remove("invoice_id");
+        assert_eq!(post_rzp(&http, url, &bare).await, 200);
+
+        // The sale was sent first, so it would have been the first item.
+        let items = link_items(&r, &auth, 2).await;
+        assert_eq!(items[0]["payment_id"], "pay_tip");
+        assert_eq!((items[0]["name"].as_str(), items[0]["message"].as_str()), (Some("Asha"), Some("Keep going!")));
+        assert_eq!(items[1]["payment_id"], "pay_bare", "no invoice field at all is still a tip");
+    }
+
+    #[tokio::test]
     async fn handles_are_held_after_a_rename_and_changes_are_limited() {
         let kick = fake_kick().await;
         let r = relay(&kick).await;

@@ -804,13 +804,21 @@ fn note(entity: &Value, keys: &[&str]) -> String {
         .to_string()
 }
 
+/// Whether a Razorpay payment settles an invoice, as every subscription charge does. A tip
+/// page's payments carry `invoice_id: null`.
+fn pays_invoice(payment: &Value) -> bool {
+    payment["invoice_id"].as_str().is_some_and(|id| !id.is_empty())
+}
+
 /// Razorpay notices older than this are refused: the `seen` ids that stop replays are
 /// kept for 30 days, so an older captured body can't be replayed past them.
 const RAZORPAY_MAX_AGE_S: i64 = 7 * 86_400;
 
 /// `POST /v1/tips/razorpay/{install}`
 ///
-/// Without a pinned link every captured payment on the account is a tip. With one
+/// Without a pinned link every captured payment on the account is a tip, except one that pays
+/// an invoice: Razorpay bills every subscription charge through one (`invoice_id`), so a
+/// membership or app sale on the same account never shows on stream. With a pinned link
 /// (`plink_…`), only `payment_link.paid` for that link counts: Razorpay's payment entity
 /// doesn't say which link it came from, the link event does.
 pub async fn razorpay(
@@ -857,7 +865,7 @@ pub async fn razorpay(
         )
     };
     match v["event"].as_str().unwrap_or("") {
-        "payment.captured" if p.page_id.is_none() => captured(&Value::Null),
+        "payment.captured" if p.page_id.is_none() && !pays_invoice(pay) => captured(&Value::Null),
         "payment_link.paid" => {
             let link = &v["payload"]["payment_link"]["entity"];
             match &p.page_id {

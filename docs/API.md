@@ -548,7 +548,7 @@ GET/PUT `/api/v1/tts` (`{ enabled, voice, min_amount, currency, max_chars, hold_
 GET `/api/v1/tts/voices` → `{ id, name, language, pro }[]`: the computer's own voices (`pro: false`), then, while Pro is active and the relay has them, Ferrocast voices (`pro: true`, ids `google:…`, plus `gender` and `family`; §9.4). GET / PUT `/api/v1/tts/cloud` and POST `/api/v1/tts/preview`: §9.4. GET `/api/v1/tts/pending` and the `tts_pending` frame → `{ id, event_id, platform, name, text, amount: string | null ("₹500", "1,000 bits"), received_at }[]`. POST `/api/v1/tts/{id}/approve` · `/reject`.
 
 ### Tips
-The streamer uses their own provider pages; the relay verifies each provider's webhook and forwards name, amount and message only.
+The streamer uses their own provider pages; the relay verifies each provider's webhook and forwards name, amount and message only. A Razorpay payment that settles an invoice (`invoice_id`, as every subscription charge does) is never a tip, so memberships or app sales on the same account don't alert.
 
 ```ts
 type TipProviderState = { page_url: string; page_id: string | null; test_mode: boolean; has_secret: boolean }
