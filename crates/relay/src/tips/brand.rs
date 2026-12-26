@@ -278,16 +278,16 @@ impl Default for Palette {
     /// The free tip page's look.
     fn default() -> Palette {
         Palette {
-            scheme: "dark",
-            bg: "#0c0e12".into(),
-            glow: "#1b2a5c".into(),
-            fg: "#eef0f4".into(),
-            muted: "#9aa3b2".into(),
+            scheme: "light",
+            bg: "#f3f4f7".into(),
+            glow: "#eaf0ff".into(),
+            fg: "#151821".into(),
+            muted: "#5f6775".into(),
             accent: "#3461f5".into(),
             accent_fill: "#3461f5".into(),
             on_accent: "#ffffff".into(),
-            surface: "#151a24".into(),
-            line: "#263047".into(),
+            surface: "#ffffff".into(),
+            line: "#e4e6eb".into(),
         }
     }
 }
@@ -795,7 +795,12 @@ mod tests {
         let on = Rgb::parse(&p.on_accent).unwrap();
         assert_eq!(on, WHITE, "text on orange is white");
         assert!(contrast(on, Rgb::parse(&p.accent_fill).unwrap()) >= TEXT_CONTRAST);
-        assert_eq!(Palette::default().scheme, "dark");
+        let def = Palette::default();
+        assert_eq!(def.scheme, "light");
+        let (dbg, dfg, dmuted) =
+            (Rgb::parse(&def.bg).unwrap(), Rgb::parse(&def.fg).unwrap(), Rgb::parse(&def.muted).unwrap());
+        assert!(contrast(dfg, dbg) >= TEXT_CONTRAST && contrast(dmuted, dbg) >= TEXT_CONTRAST);
+        assert!(contrast(Rgb::parse(&def.on_accent).unwrap(), Rgb::parse(&def.accent_fill).unwrap()) >= TEXT_CONTRAST);
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {

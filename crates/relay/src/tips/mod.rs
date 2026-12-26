@@ -551,6 +551,10 @@ pub async fn page(State(st): State<AppState>, Path(handle): Path<String>) -> Res
     page_html(&st, &handle, None)
 }
 
+const RAZORPAY_SVG: &str = "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"#0C2451\" aria-hidden=\"true\"><path d=\"M22.436 0l-11.91 7.773-1.174 4.276 6.625-4.297L11.65 24h4.391l6.395-24zM14.26 10.098L3.389 17.166 1.564 24h9.008l3.688-13.902Z\"/></svg>";
+const KOFI_SVG: &str = "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"#FF6433\" aria-hidden=\"true\"><path d=\"M11.351 2.715c-2.7 0-4.986.025-6.83.26C2.078 3.285 0 5.154 0 8.61c0 3.506.182 6.13 1.585 8.493 1.584 2.701 4.233 4.182 7.662 4.182h.83c4.209 0 6.494-2.234 7.637-4a9.5 9.5 0 0 0 1.091-2.338C21.792 14.688 24 12.22 24 9.208v-.415c0-3.247-2.13-5.507-5.792-5.87-1.558-.156-2.65-.208-6.857-.208m0 1.947c4.208 0 5.09.052 6.571.182 2.624.311 4.13 1.584 4.13 4v.39c0 2.156-1.792 3.844-3.87 3.844h-.935l-.156.649c-.208 1.013-.597 1.818-1.039 2.546-.909 1.428-2.545 3.064-5.922 3.064h-.805c-2.571 0-4.831-.883-6.078-3.195-1.09-2-1.298-4.155-1.298-7.506 0-2.181.857-3.402 3.012-3.714 1.533-.233 3.559-.26 6.39-.26m6.547 2.287c-.416 0-.65.234-.65.546v2.935c0 .311.234.545.65.545 1.324 0 2.051-.754 2.051-2s-.727-2.026-2.052-2.026m-10.39.182c-1.818 0-3.013 1.48-3.013 3.142 0 1.533.858 2.857 1.949 3.897.727.701 1.87 1.429 2.649 1.896a1.47 1.47 0 0 0 1.507 0c.78-.467 1.922-1.195 2.623-1.896 1.117-1.039 1.974-2.364 1.974-3.897 0-1.662-1.247-3.142-3.039-3.142-1.065 0-1.792.545-2.338 1.298-.493-.753-1.246-1.298-2.312-1.298\"/></svg>";
+const STRIPE_SVG: &str = "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"#635BFF\" aria-hidden=\"true\"><path d=\"M13.976 9.15c-2.172-.806-3.356-1.426-3.356-2.409 0-.831.683-1.305 1.901-1.305 2.227 0 4.515.858 6.09 1.631l.89-5.494C18.252.975 15.697 0 12.165 0 9.667 0 7.589.654 6.104 1.872 4.56 3.147 3.757 4.992 3.757 7.218c0 4.039 2.467 5.76 6.476 7.219 2.585.92 3.445 1.574 3.445 2.583 0 .98-.84 1.545-2.354 1.545-1.875 0-4.965-.921-6.99-2.109l-.9 5.555C5.175 22.99 8.385 24 11.714 24c2.641 0 4.843-.624 6.328-1.813 1.664-1.305 2.525-3.236 2.525-5.732 0-4.128-2.524-5.851-6.594-7.305h.003z\"/></svg>";
+
 /// The tip page for `handle`; `goal_href` is where the goal card links (default: the goal
 /// page next to it, `<handle>/goal`; `/goal` on a custom address).
 pub(crate) fn page_html(st: &AppState, handle: &str, goal_href: Option<&str>) -> Response {
@@ -570,44 +574,72 @@ pub(crate) fn page_html(st: &AppState, handle: &str, goal_href: Option<&str>) ->
     let pro = install_is_pro(st, &install);
     let brand =
         if pro { st.db.tip_brand(&install).ok().flatten().unwrap_or_default() } else { brand::Brand::default() };
-    let mut buttons = String::new();
-    for (p, label, hint) in [
-        (&cfg.razorpay, "Tip with UPI or card", "Razorpay"),
-        (&cfg.kofi, "Tip on Ko-fi", "Ko-fi"),
-        (&cfg.stripe, "Tip with card", "Stripe"),
+    let mut ways = String::new();
+    for (p, svg, label, hint) in [
+        (&cfg.razorpay, RAZORPAY_SVG, "UPI or card", "Razorpay"),
+        (&cfg.kofi, KOFI_SVG, "Ko-fi", "Card or PayPal"),
+        (&cfg.stripe, STRIPE_SVG, "Card", "Stripe"),
     ] {
         if let Some(p) = p {
-            buttons.push_str(&format!(
-                "<a class=btn href=\"{}\" rel=\"noopener noreferrer\">{label}<small>{hint}</small></a>",
+            let cls = if ways.is_empty() { "way main" } else { "way" };
+            ways.push_str(&format!(
+                "<a class=\"{cls}\" href=\"{}\" rel=\"noopener noreferrer\">\
+                 <span class=logo aria-hidden=\"true\">{svg}</span>\
+                 <span class=way-text><b>{label}</b><span class=way-hint>{hint}</span></span>\
+                 <span class=arr aria-hidden=\"true\">→</span></a>",
                 esc(&p.page_url)
             ));
         }
     }
-    if buttons.is_empty() {
-        buttons = "<p class=muted>Tips aren't set up yet.</p>".into();
-    }
-    let banner = brand
-        .banner
-        .as_deref()
-        .map(|b| format!("<img class=banner src=\"{}\" alt=\"\" width=1500 height=500>", brand::asset_path(b)))
-        .unwrap_or_default();
-    let avatar = brand
-        .avatar
-        .as_deref()
-        .map(|a| {
-            let cls = if brand.banner.is_some() { "avatar over" } else { "avatar" };
-            format!("<img class=\"{cls}\" src=\"{}\" alt=\"\" width=96 height=96>", brand::asset_path(a))
-        })
-        .unwrap_or_default();
+    let banner = match brand.banner.as_deref() {
+        Some(b) => format!(
+            "<div class=\"hero-banner rise\"><img class=banner src=\"{}\" alt=\"\" width=1500 height=500></div>",
+            esc(&brand::asset_path(b))
+        ),
+        None => "<div class=\"hero-banner empty rise\" aria-hidden=\"true\"></div>".into(),
+    };
+    let avatar = match brand.avatar.as_deref() {
+        Some(a) => format!(
+            "<img class=\"avatar rise d2\" src=\"{}\" alt=\"\" width=132 height=132>",
+            esc(&brand::asset_path(a))
+        ),
+        None => {
+            let initial = cfg
+                .display_name
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string());
+            format!("<div class=\"avatar fallback rise d2\" aria-hidden=\"true\">{}</div>", esc(&initial))
+        }
+    };
+    let name = esc(&cfg.display_name);
+    let about = if cfg.message.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"card about rise d3\"><h2>About</h2><p>{}</p></div>", esc(&cfg.message))
+    };
     let goal_href = goal_href.map_or_else(|| format!("{}/goal", cfg.handle), str::to_string);
     let goal = if pro { goal_card(st, &install, &goal_href) } else { String::new() };
+    let support_inner = if ways.is_empty() {
+        format!("<h2>Support {name}</h2><p class=empty-tips>Tips aren't set up yet.</p>")
+    } else {
+        format!(
+            "<h2>Support {name}</h2>\
+             <p class=hint>Your name and message show on stream.</p>\
+             <div class=ways>{ways}</div>\
+             <p class=safe>Paid straight to {name}. Ferrocast never sees your card or bank details.</p>"
+        )
+    };
+    let support = format!("<aside class=\"support rise d2\"><div class=card>{support_inner}</div></aside>");
+    let cols = if about.is_empty() && goal.is_empty() {
+        format!("<div class=\"cols solo\">{support}</div>")
+    } else {
+        format!("<div class=cols><div class=stack>{about}{goal}</div>{support}</div>")
+    };
     let body = format!(
-        "{banner}{avatar}<h1>{}</h1>{}<div class=buttons>{buttons}</div>{goal}\
-         <p class=fine>Your name and message can show on stream. Payments go straight to the streamer through the provider you pick; Ferrocast never sees your card or bank details.</p>",
-        esc(&cfg.display_name),
-        if cfg.message.is_empty() { String::new() } else { format!("<p class=lead>{}</p>", esc(&cfg.message)) }
+        "{banner}<section class=profile>{avatar}<div class=\"who rise d2\"><h1>{name}</h1></div></section>{cols}"
     );
-    let html = shell_with(&format!("Tip {}", cfg.display_name), &body, &brand.palette(), "", false);
+    let html = tip_shell(&format!("Tip {}", cfg.display_name), &body, &brand.palette());
     let mut res = Html(html).into_response();
     page_headers(&mut res);
     res
@@ -618,12 +650,114 @@ fn goal_card(st: &AppState, install: &str, href: &str) -> String {
     let Some(g) = st.db.tip_goal(install).ok().flatten() else { return String::new() };
     let Some(p) = goal::progress(st, &g) else { return String::new() };
     format!(
-        "<a class=goal href=\"{}\"><span class=goal-head><span>{}</span><span class=muted>{} of {}</span></span>{}</a>",
+        "<a class=\"card goal rise d3\" href=\"{}\">\
+         <div class=goal-top><h2>{}</h2><span class=\"pct num\">{}%</span></div>\
+         <div class=\"raised num\">{} <small>of {}</small></div>\
+         {}</a>",
         esc(href),
         esc(&g.title),
+        p.pct,
         esc(&p.raised),
         esc(&p.target),
         goal::bar(p.pct, &g.title),
+    )
+}
+
+fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
+    let light = p.scheme == "light";
+    let scheme_meta = if light { "only light" } else { "only dark" };
+    let card_shadow = if light {
+        "0 1px 2px rgba(15,23,42,.05),0 24px 48px -28px rgba(15,23,42,.22)"
+    } else {
+        "0 1px 2px rgba(0,0,0,.3),0 24px 48px -28px rgba(0,0,0,.6)"
+    };
+    let logo_bg = if light { "var(--bg)" } else { "rgba(255,255,255,.95)" };
+    format!(
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <meta name=color-scheme content=\"{scheme_meta}\">\
+         <meta name=darkreader-lock>\
+         <meta name=robots content=noindex>\
+         <title>{}</title><style>\
+         :root{{{css_vars};--ease:cubic-bezier(.22,1,.36,1)}}\
+         *{{box-sizing:border-box}}html,body{{margin:0}}\
+         body{{background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,\"Segoe UI\",sans-serif;-webkit-font-smoothing:antialiased}}\
+         a:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}\
+         .num{{font-variant-numeric:tabular-nums}}\
+         .wrap{{width:min(1080px,100% - 40px);margin:20px auto 0}}\
+         .hero-banner{{height:clamp(150px,24vw,290px);border-radius:28px;overflow:hidden;background:var(--glow)}}\
+         .hero-banner.empty{{height:120px}}\
+         .hero-banner .banner{{width:100%;height:100%;object-fit:cover;display:block}}\
+         .profile{{position:relative;z-index:1;display:grid;grid-template-columns:auto 1fr;gap:22px;align-items:start;padding:0 28px;margin-top:-66px}}\
+         .profile .who{{padding-top:80px}}\
+         .avatar{{width:132px;height:132px;border-radius:50%;border:6px solid var(--bg);object-fit:cover;background:var(--surface);display:block}}\
+         .avatar.fallback{{display:grid;place-items:center;background:var(--glow);color:var(--accent);font:800 52px/1 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;user-select:none}}\
+         .who{{padding-bottom:8px;min-width:0}}\
+         h1{{font:800 clamp(30px,4vw,42px)/1.05 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;letter-spacing:-.025em;margin:0;overflow-wrap:anywhere}}\
+         .cols{{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;margin:32px 0 56px;align-items:start}}\
+         .cols.solo{{grid-template-columns:minmax(0,520px)}}\
+         .card{{background:var(--surface);border:1px solid var(--line);border-radius:24px;padding:26px}}\
+         .card h2{{font:800 20px/1.2 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;margin:0 0 14px;letter-spacing:-.02em;overflow-wrap:anywhere}}\
+         .stack{{display:grid;gap:24px;min-width:0}}\
+         .about p{{margin:0;color:var(--fg);font-size:17px;overflow-wrap:anywhere}}\
+         .goal{{display:block;color:inherit;text-decoration:none;transition:border-color .2s,transform .15s var(--ease)}}\
+         .goal:hover{{border-color:var(--accent)}}.goal:active{{transform:scale(.99)}}\
+         .goal-top{{display:flex;justify-content:space-between;align-items:baseline;gap:12px}}\
+         .goal-top h2{{margin:0}}\
+         .goal .raised{{font:800 40px/1 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;letter-spacing:-.03em;margin:16px 0 0;overflow-wrap:anywhere}}\
+         .goal .raised small{{font:500 16px system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--muted);letter-spacing:0}}\
+         .bar{{height:12px;border-radius:99px;background:var(--glow);margin-top:16px;overflow:hidden}}\
+         .bar span{{display:block;height:100%;border-radius:99px;background:var(--accent)}}\
+         .pct{{color:var(--muted);font-weight:700;flex:none}}\
+         .support{{position:sticky;top:20px;padding:8px;border-radius:32px;background:var(--glow);min-width:0}}\
+         .support .card{{border:0;box-shadow:{card_shadow}}}\
+         .support h2{{font-size:24px;margin-bottom:4px}}\
+         .support .hint{{color:var(--muted);margin:0 0 18px}}\
+         .ways{{display:grid;gap:10px}}\
+         .way{{display:flex;align-items:center;gap:14px;padding:14px;border-radius:18px;border:1px solid var(--line);background:var(--surface);color:var(--fg);text-decoration:none;transition:border-color .2s,transform .15s var(--ease),background .2s}}\
+         .way:hover{{border-color:var(--accent);background:var(--glow)}}.way:active{{transform:scale(.985)}}\
+         .way .logo{{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;background:{logo_bg};flex:none}}\
+         .way .logo svg{{width:24px;height:24px;display:block}}\
+         .way-text{{min-width:0}}.way b{{display:block}}\
+         .way-hint{{display:block;color:var(--muted);font-size:14px}}\
+         .way .arr{{margin-left:auto;font-size:20px;line-height:1;color:var(--muted);flex:none;transition:transform .2s var(--ease),color .2s}}\
+         .way:hover .arr{{transform:translateX(3px);color:var(--accent-fill)}}\
+         .way.main{{background:var(--accent-fill);border-color:var(--accent-fill);color:var(--on-accent)}}\
+         .way.main .way-hint,.way.main .arr{{color:var(--on-accent)}}\
+         .way.main .logo{{background:rgba(255,255,255,.95)}}\
+         .way.main:hover{{background:var(--accent-fill);filter:brightness(1.06)}}\
+         .way.main:hover .arr{{color:var(--on-accent)}}\
+         .way.main:focus-visible{{outline-color:var(--fg)}}\
+         .safe{{color:var(--muted);font-size:13px;line-height:1.45;text-align:center;margin:16px 0 0;overflow-wrap:anywhere}}\
+         .empty-tips{{color:var(--muted);margin:12px 0 0}}\
+         footer{{display:flex;justify-content:center;align-items:center;color:var(--muted);font-size:14px;padding:0 0 40px}}\
+         @media (prefers-reduced-motion:no-preference){{\
+           .rise{{opacity:0;transform:translateY(14px);animation:rise .7s var(--ease) forwards}}\
+           .d2{{animation-delay:.08s}}.d3{{animation-delay:.16s}}.d4{{animation-delay:.24s}}\
+           @keyframes rise{{to{{opacity:1;transform:none}}}}\
+           @keyframes bar{{from{{width:0}}}}\
+           .bar span{{animation:bar 1.2s var(--ease) .25s backwards}}\
+         }}\
+         @media (max-width:900px){{\
+           .cols,.cols.solo{{grid-template-columns:1fr}}\
+           .support{{position:static;order:-1}}\
+         }}\
+         @media (max-width:600px){{\
+           .wrap{{width:calc(100% - 24px);margin-top:12px}}\
+           .hero-banner{{border-radius:22px}}\
+           .profile{{grid-template-columns:1fr;gap:10px;padding:0 6px;margin-top:-48px}}\
+           .avatar{{width:96px;height:96px;border-width:5px}}\
+           .avatar.fallback{{font-size:38px}}\
+           .profile .who{{padding:0}}\
+           .card{{padding:20px;border-radius:22px}}\
+           .support{{border-radius:28px}}\
+           .cols{{margin-top:22px;gap:16px}}\
+           .stack{{gap:16px}}\
+           .goal .raised{{font-size:34px}}\
+         }}\
+         </style></head><body><div class=wrap><main>{body}</main><footer>Tip page by Ferrocast</footer></div></body></html>",
+        esc(title),
+        css_vars = p.css_vars(),
     )
 }
 
@@ -667,6 +801,140 @@ fn shell_with(title: &str, body: &str, p: &brand::Palette, head: &str, overlay: 
         p.css_vars(),
         body
     )
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn test_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Db::open(&dir.path().join("relay.db")).unwrap();
+        let st = AppState::new(crate::Config::from_env(), db);
+        (dir, st)
+    }
+
+    fn save_page(st: &AppState, install: &str, cfg: &TipConfig) {
+        let j = serde_json::to_string(cfg).unwrap();
+        assert_eq!(
+            st.db.set_tip_config(install, &cfg.handle, &j, HANDLE_HOLD_MS, HANDLE_CHANGES_PER_DAY).unwrap(),
+            Saved::Yes
+        );
+    }
+
+    async fn render(st: &AppState, handle: &str) -> (StatusCode, HeaderMap, String) {
+        let res = page_html(st, handle, None);
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn free_page_uses_light_default_fallbacks_and_escapes_everything() {
+        let (_dir, st) = test_state();
+        let cfg = TipConfig {
+            handle: "arya".into(),
+            display_name: "<b>arya</b> & Co".into(),
+            message: String::new(),
+            razorpay: None,
+            kofi: None,
+            stripe: None,
+        };
+        save_page(&st, "inst_free", &cfg);
+
+        let (status, headers, html) = render(&st, "arya").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers["content-security-policy"],
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        );
+        assert!(html.contains("color-scheme:light;--bg:#f3f4f7;--glow:#eaf0ff;--fg:#151821;--muted:#5f6775;--accent:#3461f5;--accent-fill:#3461f5;--on-accent:#ffffff;--surface:#ffffff;--line:#e4e6eb"), "{html}");
+        assert!(html.contains("<meta name=color-scheme content=\"only light\">"));
+        assert!(html.contains("<div class=\"hero-banner empty rise\" aria-hidden=\"true\"></div>"));
+        assert!(html.contains("<div class=\"avatar fallback rise d2\" aria-hidden=\"true\">&lt;</div>"), "{html}");
+        assert!(html.contains("<h1>&lt;b&gt;arya&lt;/b&gt; &amp; Co</h1>"));
+        assert!(html.contains("<h2>Support &lt;b&gt;arya&lt;/b&gt; &amp; Co</h2>"));
+        assert!(html.contains("class=\"cols solo\""));
+        assert!(!html.contains("<h2>About</h2>"));
+        assert!(html.contains("Tips aren't set up yet."));
+        assert!(html.contains("<footer>Tip page by Ferrocast</footer>"));
+        for forbidden in ["<script", "fonts.googleapis.com", "cdn.simpleicons.org", "unpkg.com"] {
+            assert!(!html.contains(forbidden), "unexpected {forbidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_rows_highlight_first_provider_and_inline_svgs() {
+        let (_dir, st) = test_state();
+        let cfg = TipConfig {
+            handle: "mira".into(),
+            display_name: "Mira".into(),
+            message: "Stream <script>alert(1)</script> fund".into(),
+            razorpay: None,
+            kofi: Some(Provider { page_url: "https://ko-fi.com/mira".into(), ..Provider::default() }),
+            stripe: Some(Provider { page_url: "https://buy.stripe.com/test_mira".into(), ..Provider::default() }),
+        };
+        save_page(&st, "inst_rows", &cfg);
+
+        let (status, _, html) = render(&st, "mira").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("class=\"cols solo\""));
+        assert!(html.contains("<div class=\"card about rise d3\"><h2>About</h2><p>Stream &lt;script&gt;alert(1)&lt;/script&gt; fund</p></div>"));
+        assert!(html.contains("<a class=\"way main\" href=\"https://ko-fi.com/mira\""));
+        assert!(html.contains("<b>Ko-fi</b><span class=way-hint>Card or PayPal</span>"));
+        assert!(html.contains("<a class=\"way\" href=\"https://buy.stripe.com/test_mira\""));
+        assert!(html.contains("<b>Card</b><span class=way-hint>Stripe</span>"));
+        assert!(html.contains("fill=\"#FF6433\" aria-hidden=\"true\""));
+        assert!(html.contains("fill=\"#635BFF\" aria-hidden=\"true\""));
+        assert!(!html.contains("fill=\"#0C2451\""));
+        assert!(html.contains("Your name and message show on stream."));
+        assert!(html.contains("Paid straight to Mira. Ferrocast never sees your card or bank details."));
+    }
+
+    #[tokio::test]
+    async fn pro_page_renders_images_goal_and_dark_palette_meta() {
+        let (_dir, st) = test_state();
+        st.db.add_install("inst_pro", "hash").unwrap();
+        st.db.add_pro_sub("sub_dark", "monthly", "h", "active", "inst_pro").unwrap();
+        let end = now_ms() + 30 * 86_400_000;
+        let synced = crate::billing::store::Synced {
+            status: "active".into(),
+            current_end: Some(end),
+            cancel_at_end: Some(false),
+        };
+        st.db.sync_pro_sub(None, "sub_dark", &synced).unwrap();
+        let cfg = TipConfig {
+            handle: "nova".into(),
+            display_name: "Nova".into(),
+            message: "Thanks for watching!".into(),
+            razorpay: Some(Provider { page_url: "https://razorpay.me/@nova".into(), ..Provider::default() }),
+            kofi: None,
+            stripe: None,
+        };
+        save_page(&st, "inst_pro", &cfg);
+        let colours = brand::Colours {
+            accent: brand::Rgb(0xff, 0xa4, 0x24),
+            background: brand::Rgb(0x0a, 0x0b, 0x0d),
+            text: brand::Rgb(0xee, 0xf0, 0xf4),
+        };
+        st.db.set_tip_colours("inst_pro", Some(colours)).unwrap();
+        let banner_sha = "b".repeat(64);
+        let avatar_sha = "a".repeat(64);
+        st.db.set_tip_image("inst_pro", brand::Kind::Banner, Some(&banner_sha)).unwrap();
+        st.db.set_tip_image("inst_pro", brand::Kind::Avatar, Some(&avatar_sha)).unwrap();
+        st.db.set_tip_goal("inst_pro", "New mic", 1_000_000, "INR", None).unwrap();
+
+        let (status, _, html) = render(&st, "nova").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<meta name=color-scheme content=\"only dark\">"), "{html}");
+        assert!(html.contains(&format!("<img class=banner src=\"/t/a/{banner_sha}.webp\"")));
+        assert!(html.contains(&format!("<img class=\"avatar rise d2\" src=\"/t/a/{avatar_sha}.webp\"")));
+        assert!(html.contains("<a class=\"card goal rise d3\" href=\"nova/goal\">"));
+        assert!(html.contains("<h2>New mic</h2><span class=\"pct num\">0%</span>"));
+        assert!(html.contains("₹0 <small>of ₹10,000</small>"));
+        assert!(html.contains("role=progressbar"));
+    }
 }
 
 /// What a tip notice carries. Amounts are minor units with the provider's digit count,
