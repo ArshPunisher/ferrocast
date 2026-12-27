@@ -505,9 +505,14 @@ async fn the_goal_counts_verified_tips_in_its_currency_and_refunds_come_off() {
     let (_, ov, _) = w.html("/t/nova/goal?overlay=1", None).await;
     assert!(ov.contains("background:transparent") && ov.contains("http-equiv=refresh content=30"), "{ov}");
     assert!(!ov.contains("class=fine") && !ov.contains("btn primary"));
-    // The tip page shows the goal too.
+    // The tip page shows the goal too, as a card (not a link away from the tip buttons).
     let (_, tip, _) = w.html("/t/nova", None).await;
-    assert!(tip.contains("href=\"nova/goal\"") && tip.contains("New mic"));
+    assert!(tip.contains("<div class=\"card goal rise d3\">") && tip.contains("New mic"), "{tip}");
+    assert!(!tip.contains("href=\"nova/goal\""));
+    // Recent tips: every currency, refunded and disputed ones gone, the early-refunded never in.
+    assert!(tip.contains("<h2>Recent tips</h2>") && tip.contains("<b>Asha</b>"), "{tip}");
+    assert!(tip.contains("₹250.50") && tip.contains("$10"), "{tip}");
+    assert!(!tip.contains("₹500<") && !tip.contains("₹200<") && !tip.contains("₹700"), "{tip}");
 
     // Editing in the same currency keeps the total; another currency starts over.
     let (_, v) = w
@@ -536,7 +541,8 @@ async fn the_goal_counts_verified_tips_in_its_currency_and_refunds_come_off() {
     assert_eq!(w.html("/t/nova/goal", None).await.0, 404);
     assert_eq!(w.rzp(&id, rzp_captured("pay_usd3", 1_000, "USD")).await, 200);
     let (_, tip, _) = w.html("/t/nova", None).await;
-    assert!(!tip.contains("/goal"), "no goal on the free page");
+    assert!(!tip.contains("/goal") && !tip.contains("card goal"), "no goal on the free page");
+    assert!(!tip.contains("Recent tips"), "no recent tips on the free page");
     w.set_sub("sub_goal", "active", now_ms() + 30 * DAY);
     assert_eq!(w.raised(&auth).await, (1_000, 1), "the lapsed tip wasn't counted");
 

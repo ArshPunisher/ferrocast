@@ -621,7 +621,7 @@ async fn a_live_address_serves_only_its_tip_pages() {
     w.go_live(&auth, &id, HOST).await;
     let (s, html, h) = w.on(HOST, "/").await;
     assert_eq!(s, 200, "{html}");
-    assert!(html.contains("<h1>Nova</h1>") && html.contains("href=\"/goal\""), "{html}");
+    assert!(html.contains("<h1>Nova</h1>") && !html.contains("href=\"/goal\""), "{html}");
     assert!(!html.contains("<script"));
     assert_eq!(
         h["content-security-policy"],

@@ -574,7 +574,7 @@ pub async fn route_custom_hosts(State(st): State<AppState>, req: Request, next: 
             }
             let handle = super::config_for(&st, &install).map(|c| c.handle);
             match (get, path.as_str(), handle) {
-                (true, "/", Some(h)) => super::page_html(&st, &h, Some("/goal")),
+                (true, "/", Some(h)) => super::page_html(&st, &h),
                 (true, "/goal", Some(h)) => super::goal::page_for(&st, &h, overlay_query(&req), Some("/")),
                 (_, "/" | "/goal", None) => not_set_up(),
                 _ => super::not_found(),

@@ -282,6 +282,8 @@ impl Db {
         let Some(handle) = handle else { return Ok(false) };
         release(&tx, install, &handle, now_ms())?;
         tx.execute("DELETE FROM tip_pages WHERE install_id = ?1", [install])?;
+        // Viewers' names and messages go with the page.
+        tx.execute("DELETE FROM tip_recent WHERE install_id = ?1", [install])?;
         tx.commit()?;
         Ok(true)
     }

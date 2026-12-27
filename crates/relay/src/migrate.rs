@@ -77,6 +77,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         sql: &[crate::billing::store::SCHEMA_PADDLE],
     },
     Migration { version: 20, name: "Dodo: pending Dodo checkouts", sql: &[crate::billing::dodo_store::SCHEMA_DODO] },
+    Migration { version: 21, name: "Pro recent tips on the tip page", sql: &[crate::tips::recent::SCHEMA] },
 ];
 
 pub(crate) fn latest() -> i64 {

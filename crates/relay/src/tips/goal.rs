@@ -61,7 +61,7 @@ pub fn digits(currency: &str) -> u32 {
 }
 
 /// `amount` in `from` digits, in `to` digits (truncating when there are fewer).
-fn rescale(amount: i64, from: u32, to: u32) -> Option<i64> {
+pub(super) fn rescale(amount: i64, from: u32, to: u32) -> Option<i64> {
     if to >= from {
         amount.checked_mul(10i64.checked_pow(to - from)?)
     } else {
@@ -86,7 +86,7 @@ pub fn decimal_minor(s: &str, digits: u32) -> Option<i64> {
     w.checked_mul(10i64.checked_pow(digits)?)?.checked_add(f)
 }
 
-fn payment_hash(install: &str, provider: &str, payment_id: &str) -> String {
+pub(super) fn payment_hash(install: &str, provider: &str, payment_id: &str) -> String {
     Sha256::digest(format!("{install}|{provider}|{payment_id}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
