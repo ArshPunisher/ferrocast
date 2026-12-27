@@ -37,6 +37,12 @@ ignore = [
   { id = "RUSTSEC-2023-0071", reason = "signature verification only; no RSA decryption in shipped code" },
   # Unmaintained, not a known vulnerability (all versions; no maintained release to move to):
   # dates and times for logs, file names and schedules. Revisit when jiff or time replaces it.
+  # zbus 5 stops reading after a message with an unknown header field (fixed in 6.9). Linux only.
+  # Session bus (portals, notifications, keyring): only the same user's processes can send, and
+  # they could stop the app anyway. System bus: only ferrocore's RealtimeKit priority calls, which
+  # time out after 1 s and fall back to setpriority, so a cut-off bus costs the priority boost at
+  # most. notify-rust and secret-service have no zbus 6 release yet; move ferrocore with them.
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5 on Linux: same-user session bus; system bus only for non-fatal RealtimeKit calls; deps not on zbus 6 yet" },
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known vulnerability; no maintained release yet" },
   # zbus's zvariant crates, marked unmaintained, not vulnerable: Linux notifications and the
   # keyring use them, and there is no replacement yet. Revisit with the next Tauri release.
