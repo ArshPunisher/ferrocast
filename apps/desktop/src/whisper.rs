@@ -160,6 +160,24 @@ fn run(
     Ok(())
 }
 
+/// Whisper's own cancel check, asked at every step: `flag` is the `AtomicBool` given with it.
+#[allow(unsafe_code)]
+unsafe extern "C" fn is_set(flag: *mut std::ffi::c_void) -> bool {
+    // SAFETY: `stop_when` passes a flag that outlives the run.
+    unsafe { &*flag.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+}
+
+/// Ends the run of `p` once `cancel` is set. Not `set_abort_callback_safe`: in whisper-rs 0.16 it
+/// reads the closure from the wrong address, and runs were cancelled at random.
+#[allow(unsafe_code)]
+fn stop_when<'a>(p: &mut FullParams<'a, '_>, cancel: &'a AtomicBool) {
+    // SAFETY: `p` can't outlive the flag it borrows, and the flag is only read.
+    unsafe {
+        p.set_abort_callback(Some(is_set));
+        p.set_abort_callback_user_data(std::ptr::from_ref(cancel).cast_mut().cast());
+    }
+}
+
 /// What was said in a whole recording's sound (16 kHz mono) and when, for subtitles.
 pub fn transcribe(
     sound: &[f32],
@@ -185,8 +203,7 @@ pub fn transcribe(
     p.set_print_special(false);
     p.set_print_timestamps(false);
     // Whoever asked is gone (a cancelled job): stop at the next step instead of running on.
-    let cancel = how.cancel.clone();
-    p.set_abort_callback_safe(move || cancel.load(std::sync::atomic::Ordering::Relaxed));
+    stop_when(&mut p, &how.cancel);
     state.full(p, sound).map_err(|e| format!("The clip couldn't be transcribed ({e})."))?;
     Ok(state
         .as_iter()
@@ -271,6 +288,16 @@ mod tests {
         assert_eq!(rms(&[]), 0.0);
         assert!(rms(&[0.001; 100]) < SILENCE);
         assert!(rms(&[0.2, -0.2, 0.2, -0.2]) > SILENCE);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_cancel_check_reads_the_flag_it_was_given() {
+        for set in [false, true] {
+            let flag = AtomicBool::new(set);
+            // SAFETY: the flag is alive for the call.
+            assert_eq!(unsafe { is_set(std::ptr::from_ref(&flag).cast_mut().cast()) }, set);
+        }
     }
 
     #[test]
