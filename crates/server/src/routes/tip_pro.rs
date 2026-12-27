@@ -13,14 +13,14 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::extract::Body;
 
-/// The largest image: banners (avatars are 1 MB). The route's body limit sits just above.
-pub const MAX_IMAGE: usize = 3_000_000;
+/// The largest avatar or banner. The route's body limit sits just above.
+pub const MAX_IMAGE: usize = 10_000_000;
 pub const MAX_IMAGE_BODY: usize = MAX_IMAGE + 64 * 1024;
 
 fn limit(kind: &str) -> Result<(usize, &'static str), ApiError> {
     match kind {
-        "avatar" => Ok((1_000_000, "Avatars can be up to 1 MB.")),
-        "banner" => Ok((MAX_IMAGE, "Banners can be up to 3 MB.")),
+        "avatar" => Ok((MAX_IMAGE, "Avatars can be up to 10 MB.")),
+        "banner" => Ok((MAX_IMAGE, "Banners can be up to 10 MB.")),
         _ => Err(ApiError::new(StatusCode::NOT_FOUND, "not_found", "There's no such tip page image.")
             .hint("Use avatar or banner.")),
     }
@@ -267,12 +267,12 @@ mod tests {
         // Wrong files are refused here first, with the limit or the allowed types.
         let (s, v) = w.upload("avatar", "image/gif", PNG.to_vec()).await;
         assert_eq!((s, v["error"]["code"].as_str()), (415, Some("unsupported_type")));
-        let (s, v) = w.upload("avatar", "image/png", vec![0; 1_000_001]).await;
-        assert_eq!((s, v["error"]["message"].as_str()), (413, Some("Avatars can be up to 1 MB.")));
-        let (s, v) = w.upload("banner", "image/png", vec![0; 3_100_000]).await;
+        let (s, v) = w.upload("avatar", "image/png", vec![0; 10_000_001]).await;
+        assert_eq!((s, v["error"]["message"].as_str()), (413, Some("Avatars can be up to 10 MB.")));
+        let (s, v) = w.upload("banner", "image/png", vec![0; 10_100_000]).await;
         assert_eq!(
             (s, v["error"]["message"].as_str()),
-            (413, Some("Banners can be up to 3 MB.")),
+            (413, Some("Banners can be up to 10 MB.")),
             "over the route limit"
         );
         assert_eq!(w.upload("logo", "image/png", PNG.to_vec()).await.0, 404);

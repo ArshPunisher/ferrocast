@@ -1435,13 +1435,13 @@ type TipGoal = { title: string; target: number /* minor units */; currency: stri
 | GET | `/v1/pro/tips/brand` | → `TipBrand` (`changes` empty) |
 | PUT | `/v1/pro/tips/brand` | `{ accent, background, text }` (`#rgb` or `#rrggbb`) → `TipBrand`. Text under 4.5:1 on the background, or an accent under 3:1, is moved towards white or black until it passes; the background never changes. `changes` says what moved, with a sentence to show. |
 | DELETE | `/v1/pro/tips/brand` | → 204, the default colours again (images stay) |
-| PUT | `/v1/pro/tips/brand/{avatar\|banner}` | Raw image body, `Content-Type: image/png \| image/jpeg \| image/webp` → `TipBrand`. Avatar ≤ 1 MB, banner ≤ 3 MB, at most 4096 × 4096 pixels. Decoded, turned upright, shrunk to fit 512 × 512 / 1500 × 500 and re-encoded as lossless WebP from the pixels only (EXIF, GPS, ICC and XMP never kept). Stored by its SHA-256. |
+| PUT | `/v1/pro/tips/brand/{avatar\|banner}` | Raw image body, `Content-Type: image/png \| image/jpeg \| image/webp` → `TipBrand`. Avatar and banner ≤ 10 MB each, at most 50 megapixels. Decoded, turned upright, shrunk to fit 512 × 512 / 1500 × 500 and re-encoded as lossless WebP from the pixels only (EXIF, GPS, ICC and XMP never kept). Stored by its SHA-256. |
 | DELETE | `/v1/pro/tips/brand/{avatar\|banner}` | → 204 (the file goes when nothing else uses it) |
 | GET | `/v1/pro/tips/goal` | → `TipGoal`, or 404 `not_found` without one |
 | PUT | `/v1/pro/tips/goal` | `{ title /* 1–60 */, target /* 1 to 10^12 minor units */, currency /* 3 letters */, ends_at? /* future, within 366 days */ }` → `TipGoal`. The same currency keeps the goal and what it raised; another currency starts the count again. |
 | DELETE | `/v1/pro/tips/goal` | → 204, the goal and its count are deleted |
 
-Errors (the gate's 401 / 402 come before the body): 400 `invalid` (the message names the field), 404 `not_found` (unknown image name), 413 `too_large` ("Avatars can be up to 1 MB.", "Banners can be up to 3 MB.", or too many pixels), 415 `unsupported_type` (by the header or by the file's own bytes; "… can be PNG, JPEG or WebP."), 422 `image_unreadable` (broken or empty file), 422 `no_tip_page` (a goal needs a tip page), 429 `tip_image_quota` (+ `X-Quota-Reset`, `Retry-After`), 503 `storage_unavailable`.
+Errors (the gate's 401 / 402 come before the body): 400 `invalid` (the message names the field), 404 `not_found` (unknown image name), 413 `too_large` ("Avatars can be up to 10 MB.", "Banners can be up to 10 MB.", or too many pixels), 415 `unsupported_type` (by the header or by the file's own bytes; "… can be PNG, JPEG or WebP."), 422 `image_unreadable` (broken or empty file), 422 `no_tip_page` (a goal needs a tip page), 429 `tip_image_quota` (+ `X-Quota-Reset`, `Retry-After`), 503 `storage_unavailable`.
 
 Public pages (script-free, the tip page's CSP with `img-src 'self' data:`, `no-referrer`):
 

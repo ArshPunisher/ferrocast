@@ -43,7 +43,8 @@ pub(crate) const IMAGES_PER_DAY: Limit = Limit { name: "tip_images", period: Per
 
 /// Largest image a decode may produce, in pixels (4096 × 4096). Bigger ones are refused
 /// before decoding: the relay's container is small.
-const MAX_PIXELS: u64 = 4096 * 4096;
+/// 50 megapixels: a 48 MP phone photo fits. Decoding takes up to ~200 MB, one image at a time.
+const MAX_PIXELS: u64 = 50_000_000;
 const MAX_SIDE: u32 = 8192;
 /// Text needs 4.5:1 on the background (WCAG AA), the accent 3:1 (buttons, bars).
 pub const TEXT_CONTRAST: f64 = 4.5;
@@ -67,8 +68,8 @@ impl Kind {
     /// The largest upload.
     pub fn max_bytes(self) -> u64 {
         match self {
-            Kind::Avatar => 1_000_000,
-            Kind::Banner => 3_000_000,
+            Kind::Avatar => 10_000_000,
+            Kind::Banner => 10_000_000,
         }
     }
     /// What the stored image fits in.
@@ -644,7 +645,7 @@ pub async fn put_image(
                 return Err(ApiError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too_large",
-                    "That image has too many pixels (4096 × 4096 at most).",
+                    "That image has too many pixels (50 megapixels at most).",
                 )
                 .hint("Make it smaller in any photo editor and try again."));
             }

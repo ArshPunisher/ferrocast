@@ -353,11 +353,11 @@ async fn avatars_and_banners_are_checked_reencoded_and_served_for_good() {
     assert!(v["error"]["message"].as_str().unwrap().contains("PNG, JPEG or WebP"), "{v}");
     let (s, _) = w.upload(&auth, "avatar", "image/png", b"GIF89a\x01\x00\x01\x00\x00\x00".to_vec()).await;
     assert_eq!(s, 415, "a GIF sent as PNG");
-    let (s, v) = w.upload(&auth, "avatar", "image/png", vec![0u8; 1_000_001]).await;
+    let (s, v) = w.upload(&auth, "avatar", "image/png", vec![0u8; 10_000_001]).await;
     assert_eq!((s, v["error"]["code"].as_str()), (413, Some("too_large")));
-    assert_eq!(v["error"]["message"], "Avatars can be up to 1 MB.");
-    let (s, v) = w.upload(&auth, "banner", "image/jpeg", vec![0u8; 3_000_001]).await;
-    assert_eq!((s, v["error"]["message"].as_str()), (413, Some("Banners can be up to 3 MB.")));
+    assert_eq!(v["error"]["message"], "Avatars can be up to 10 MB.");
+    let (s, v) = w.upload(&auth, "banner", "image/jpeg", vec![0u8; 10_000_001]).await;
+    assert_eq!((s, v["error"]["message"].as_str()), (413, Some("Banners can be up to 10 MB.")));
     let used = || w.st.db.quota_used("sub_images", "tip_images", crate::quota::Period::Day).unwrap();
     let before = used();
     let mut broken = png(64, 64);
