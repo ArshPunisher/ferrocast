@@ -5,6 +5,21 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 4.4.1
+
+A new tip page editor and smoother screens.
+
+- **Tip page editor**: click any part of the preview to edit it. Crop your photo and banner
+  freely, and pictures can be up to 10 MB.
+- **Banner as cropped**: your banner shows on the tip page exactly as you cropped it.
+- **Recent tips (Pro)**: your tip page shows the last 5 tips with the name and message, for 30
+  days. Refunded tips come off.
+- **Goal card**: clicking the goal on your tip page no longer opens a separate page.
+- **Phone layout**: a new More menu that slides up from the bottom, and cleaner Home, Chat and
+  Alerts headers.
+- **Smoother**: pages open without a loading flash, and menus and windows no longer jump when
+  they open.
+
 ## 4.4.0
 
 A fresh theme Store and cleaner alerts.
