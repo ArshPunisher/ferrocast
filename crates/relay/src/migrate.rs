@@ -78,6 +78,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration { version: 20, name: "Dodo: pending Dodo checkouts", sql: &[crate::billing::dodo_store::SCHEMA_DODO] },
     Migration { version: 21, name: "Pro recent tips on the tip page", sql: &[crate::tips::recent::SCHEMA] },
+    Migration { version: 22, name: "Pro paid menu on the tip page", sql: &[crate::tips::menu::SCHEMA] },
 ];
 
 pub(crate) fn latest() -> i64 {
@@ -159,6 +160,10 @@ mod tests {
             "installs",
             "queue",
             "tip_pages",
+            "tip_menu",
+            "tip_brand",
+            "tip_goals",
+            "tip_recent",
             "pro_subs",
             "pro_installs",
             "quota_usage",
@@ -368,5 +373,32 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(copies(dir.path()).len(), 1);
         assert_eq!(db.pro_sub("comp_abc").unwrap().unwrap().gateway, "comp");
+    }
+
+    #[test]
+    fn menu_migration_upgrades_from_v21_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            for m in MIGRATIONS.iter().filter(|m| m.version <= 21) {
+                let tx = c.transaction().unwrap();
+                for sql in m.sql {
+                    tx.execute_batch(sql).unwrap();
+                }
+                tx.pragma_update(None, "user_version", m.version).unwrap();
+                tx.commit().unwrap();
+            }
+            assert_eq!(version(&c).unwrap(), 21);
+            c.execute("INSERT INTO installs(id, secret_hash, created_at, last_seen) VALUES ('i1', 'h', 1, 2)", [])
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version(&db.c()).unwrap(), latest());
+        assert_eq!(db.install_hash("i1").unwrap().as_deref(), Some("h"));
+        let n: i64 =
+            db.c().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'tip_menu'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.tip_menu("i1").unwrap(), None);
     }
 }

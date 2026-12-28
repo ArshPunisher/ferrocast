@@ -15,8 +15,10 @@ Second version, after Neon's review of 28 Dec 2026 (`notes/ideas-2026-12/neon-pa
   - Ko-fi: not in the first version (no filled-in links, no refund notice). Its tips work as today.
 - **M2 When it counts.** Signed notice, known code, item on, same currency, whole smallest units at
   least the price (or the price before a change, for 15 minutes). Anything else is a normal tip,
-  with its message: never lost, never a request. The amount on the link is never trusted.
-- **M3 One currency an item.** Before building: a Stripe test-mode payment with Adaptive Pricing on,
+  never lost, never a request. If it carried a menu code, its words stay private (M8). The amount on the link is never trusted.
+- **M3 One currency an item, one a page.** A link carries only a number, so the streamer says which
+  currency each page charges in (`pages`; Razorpay starts as INR, Stripe as unknown) and an item has
+  a button only where the two match. Before building: a Stripe test-mode payment with Adaptive Pricing on,
   to see which currency and amount the notice carries. Until then a mismatch is a plain tip.
 - **M4 Matching is in `queue_tip`,** in the same step as today's `first_time`, and only adds the item
   to the payload. A retry gives the same answer because no code is ever used up.
@@ -28,9 +30,11 @@ Second version, after Neon's review of 28 Dec 2026 (`notes/ideas-2026-12/neon-pa
   A dispute after Done stays visible. Rows go 90 days after Done. Cloud mode has no PC to keep it,
   so the menu is hidden there in this version.
 - **M8 What a viewer wrote for an Ask is private** (game ids, Discord names): on the PC only, never in
-  the alert or in Recent tips. The alert shows the name, the item and the amount.
+  the alert or in Recent tips. The alert shows the name, the item and the amount. That holds for any
+  payment with a code that isn't a Sound's, matched or not. An item that changes kind gets a new code.
 - **M9 Without Pro** the menu isn't shown and can't be edited. Open requests stay readable and can be
-  finished. The tip page is as today.
+  finished. The tip page is as today. After 30 days the items go, like branding and goals; only the
+  count of codes stays.
 - **M10 Words.** "Menu", "Request", "Not available": never "Buy", "Order" or "Shop". The sheet says
   the streamer may say no. Terms: no raffles, bets, prizes or adult requests; the streamer fulfils,
   refunds and handles tax; under 18s need a parent. A word filter would catch honest titles and miss
@@ -43,7 +47,7 @@ Second version, after Neon's review of 28 Dec 2026 (`notes/ideas-2026-12/neon-pa
   Requests list with one button a row.
 
 ## Data
-Relay migration: `tip_menu(install_id, items JSON, updated_at)`. App database: `requests`. Both only
+Relay migration: `tip_menu(install_id, items JSON, updated_at, lapsed_at)`. App database: `requests`. Both only
 add tables. The live relay is migrated only with the owner's OK.
 
 ## Tests

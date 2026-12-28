@@ -4,9 +4,13 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as TMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::{Provider, TipConfig, sign_hex};
 use crate::billing::store::Synced;
@@ -225,6 +229,8 @@ async fn every_pro_tip_route_is_behind_the_gate() {
         (M::GET, "/v1/pro/tips/goal"),
         (M::PUT, "/v1/pro/tips/goal"),
         (M::DELETE, "/v1/pro/tips/goal"),
+        (M::GET, "/v1/pro/tips/menu"),
+        (M::PUT, "/v1/pro/tips/menu"),
     ];
     for (m, path) in routes {
         let body = (m == M::PUT && !path.contains("avatar")).then(|| json!({}));
@@ -607,4 +613,758 @@ async fn pro_again_before_30_days_clears_the_lapse_mark() {
     let marked: Option<i64> = w.st.db.c().query_row("SELECT lapsed_at FROM tip_brand", [], |r| r.get(0)).unwrap();
     assert_eq!(marked, None, "Pro again: the clock is reset");
     assert!(w.st.db.tip_brand(&id).unwrap().is_some());
+}
+
+// ── Paid Menu ────────────────────────────────────────────────────────────────────────
+
+impl World {
+    async fn link_items(&self, auth: &str, n: usize) -> Vec<Value> {
+        let mut req = format!("{}/v1/link", self.base.replace("http", "ws")).into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {auth}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let mut out = Vec::new();
+        while out.len() < n {
+            let TMessage::Text(t) =
+                tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap()
+            else {
+                continue;
+            };
+            out.push(serde_json::from_str::<Value>(&t).unwrap()["payload"].clone());
+        }
+        let more = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(TMessage::Text(t))) => return t.to_string(),
+                    Some(Ok(_)) => {}
+                    end => return format!("the link closed: {end:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(more.is_err(), "unexpected extra queue item: {more:?}");
+        out
+    }
+
+    async fn menu_tip_page(&self, auth: &str, handle: &str, razorpay_url: Option<&str>, stripe_url: Option<&str>) {
+        let c = TipConfig {
+            handle: handle.into(),
+            display_name: "Nova <b>Plays</b>".into(),
+            message: "Thanks!".into(),
+            razorpay: razorpay_url.and_then(|u| provider(u, RZP)),
+            kofi: provider("https://ko-fi.com/novaplays", KOFI),
+            stripe: stripe_url.and_then(|u| provider(u, STRIPE)),
+        };
+        let res =
+            self.http.put(format!("{}/v1/tips/config", self.base)).bearer_auth(auth).json(&c).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+}
+
+fn stripe_paid(intent: &str, amount: i64, currency: &str, code: Option<&str>, msg: &str) -> Value {
+    let mut obj = json!({
+        "payment_status": "paid",
+        "payment_intent": intent,
+        "amount_total": amount,
+        "currency": currency,
+        "custom_fields": [
+            { "key": "yourname", "text": { "value": "Bjork" } },
+            { "key": "message", "text": { "value": msg } },
+        ],
+    });
+    if let Some(c) = code {
+        obj.as_object_mut().unwrap().insert("client_reference_id".into(), json!(c));
+    }
+    json!({ "type": "checkout.session.completed", "livemode": true, "data": { "object": obj } })
+}
+
+fn rzp_menu_captured(id: &str, amount: i64, currency: &str, item: Option<&str>, msg: &str) -> Value {
+    let mut notes = json!({ "name": "Asha\u{202E}", "message": msg });
+    if let Some(c) = item {
+        notes.as_object_mut().unwrap().insert("item".into(), json!(c));
+    }
+    json!({
+        "event": "payment.captured",
+        "created_at": now_ms() / 1000,
+        "payload": { "payment": { "entity": {
+            "id": id, "amount": amount, "currency": currency, "invoice_id": null, "notes": notes
+        } } }
+    })
+}
+
+#[tokio::test]
+async fn paid_menu_editing_validation_and_code_non_reuse() {
+    let w = world(true).await;
+    let (auth, _) = w.pro("sub_menu_edit").await;
+    use reqwest::Method as M;
+
+    // Empty at first.
+    let (s, v) = w.call(M::GET, "/v1/pro/tips/menu", Some(&auth), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["items"], json!([]));
+    assert_eq!(v["updated_at"], Value::Null);
+
+    // Non-JSON / oversized body.
+    let res = w.http.put(format!("{}/v1/pro/tips/menu", w.base)).bearer_auth(&auth).body("x").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let big = "x".repeat(300 * 1024);
+    let res = w
+        .http
+        .put(format!("{}/v1/pro/tips/menu", w.base))
+        .bearer_auth(&auth)
+        .header("content-type", "application/json")
+        .body(format!(
+            "{{\"items\":[{{\"kind\":\"ask\",\"title\":\"{big}\",\"amount\":100,\"currency\":\"INR\",\"on\":true}}]}}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Over 20 items, bad fields, text/float/negative/huge amounts, unknown/duplicate codes.
+    let over: Vec<Value> = (0..21)
+        .map(|i| json!({ "kind": "sound", "title": format!("S{i}"), "amount": 100, "currency": "INR", "on": true }))
+        .collect();
+    assert_eq!(w.call(M::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": over }))).await.0, 400);
+
+    for bad in [
+        json!({ "kind": "tip", "title": "X", "amount": 100, "currency": "INR", "on": true }),
+        json!({ "kind": "ask", "title": "\u{202E}\u{200B} ", "amount": 100, "currency": "INR", "on": true }),
+        json!({ "kind": "ask", "title": "x".repeat(61), "amount": 100, "currency": "INR", "on": true }),
+        json!({ "kind": "ask", "title": "X", "amount": 100, "currency": "INR", "ask": "a".repeat(81), "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": 100, "currency": "INR", "ask": "why", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": 0, "currency": "INR", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": -50, "currency": "INR", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": "100", "currency": "INR", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": 100.5, "currency": "INR", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": 1_000_000_000_001_i64, "currency": "INR", "on": true }),
+        json!({ "kind": "sound", "title": "X", "amount": 100, "currency": "RUPEES", "on": true }),
+        json!({ "code": "M99", "kind": "sound", "title": "X", "amount": 100, "currency": "INR", "on": true }),
+    ] {
+        let (s, v) = w.call(M::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": [bad] }))).await;
+        assert_eq!(s, 400, "{v}");
+    }
+
+    // Save 2 items: M1, M2, cleaning invisible characters.
+    let (s, v) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "kind": "ask", "title": "  Play\u{202E} duo ", "amount": 20_000, "currency": "inr", "ask": " Your\u{200B} ID ", "on": true },
+                { "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"][0]["code"], "M1");
+    assert_eq!(v["items"][0]["title"], "Play duo");
+    assert_eq!(v["items"][0]["currency"], "INR");
+    assert_eq!(v["items"][0]["ask"], "Your ID");
+    assert_eq!(v["items"][1]["code"], "M2");
+    assert_eq!(v["items"][1]["ask"], Value::Null);
+
+    // Duplicate code in same PUT is refused.
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "code": "M1", "kind": "ask", "title": "A", "amount": 100, "currency": "INR", "on": true },
+                { "code": "M1", "kind": "ask", "title": "B", "amount": 100, "currency": "INR", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 400);
+
+    // Reorder M2 before M1 and add a third (gets M3); delete M2, add another (gets M4).
+    let (s, v) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "code": "M2", "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY", "on": true },
+                { "code": "M1", "kind": "ask", "title": "Play duo", "amount": 20_000, "currency": "INR", "ask": "", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"][0]["code"], "M2");
+    assert_eq!(v["items"][1]["code"], "M1");
+
+    let (s, v) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "code": "M1", "kind": "ask", "title": "Play duo", "amount": 20_000, "currency": "INR", "ask": "ID", "on": true },
+                { "kind": "sound", "title": "Bell", "amount": 1_500, "currency": "KWD", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"][1]["code"], "M3", "deleted M2 is never reused");
+    // Resurrecting deleted M2 is refused.
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "code": "M2", "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 400);
+}
+
+#[tokio::test]
+async fn paid_menu_tip_page_cards_sheets_links_and_hostile_escaping() {
+    let w = world(true).await;
+    let (auth, _) = w.pro("sub_menu_page").await;
+    w.menu_tip_page(
+        &auth,
+        "nova",
+        Some("https://pages.razorpay.com/pl_nova/view?utm=stream"),
+        Some("https://buy.stripe.com/test_abc?locale=en"),
+    )
+    .await;
+    let goal = json!({ "title": "New mic", "target": 100_000, "currency": "INR" });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/goal", Some(&auth), Some(goal)).await.0, 200);
+
+    let (s, _) = w
+        .call(
+            reqwest::Method::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "kind": "ask", "title": "<script>alert(1)</script> & \"duo\"", "amount": 20_000, "currency": "INR", "ask": "Your <b>Discord</b> & ID", "on": true },
+                { "kind": "sound", "title": "Airhorn", "amount": 500, "currency": "JPY", "on": true },
+                { "kind": "sound", "title": "Chime", "amount": 1_500, "currency": "KWD", "on": true },
+                { "kind": "sound", "title": "PausedItem", "amount": 10_000, "currency": "INR", "on": false },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // Light palette (default look) first, then dark branded palette.
+    let (s, light_html, _) = w.html("/t/nova", None).await;
+    assert_eq!(s, 200);
+    assert!(light_html.contains("<meta name=color-scheme content=\"only light\">"));
+    assert!(light_html.contains("<h2 id=menu-h>Menu</h2>") && light_html.contains("Request"));
+
+    let dark = json!({ "accent": "#ffa424", "background": "#0a0b0d", "text": "#eef0f4" });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/brand", Some(&auth), Some(dark)).await.0, 200);
+
+    let (s, html, hdrs) = w.html("/t/nova", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        hdrs["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    assert!(!html.contains("<script"), "zero scripts: {html}");
+    assert!(html.contains("<meta name=color-scheme content=\"only dark\">"));
+
+    // Menu card sits under the goal card.
+    let goal_pos = html.find("class=\"card goal").unwrap();
+    let menu_pos = html.find("class=\"card menu").unwrap();
+    assert!(menu_pos > goal_pos, "menu must appear under the goal");
+
+    // Cards and sheets, hostile HTML escaped, off item hidden, words and lines checked.
+    assert!(html.contains("<h2 id=menu-h>Menu</h2>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;duo&quot;"));
+    assert!(html.contains("Your &lt;b&gt;Discord&lt;/b&gt; &amp; ID"));
+    assert!(html.contains("₹200") && html.contains("¥500") && html.contains("KWD 1.500"));
+    assert!(!html.contains("PausedItem"), "on:false item is hidden");
+    assert!(
+        html.contains("popovertarget=\"sheet-M1\"") && html.contains("id=\"sheet-M1\" class=sheet popover role=dialog")
+    );
+    assert!(html.contains("<p class=sheet-note>The streamer may say no.</p>"), "a sound's message shows on stream");
+    assert!(html.contains("Your message is private. The streamer may say no."), "an ask's doesn't");
+    assert!(html.contains("Request"));
+
+    // Links carry existing query params + menu parameters; Ko-fi has no button in menu sheets.
+    // Only where the page charges in the item's currency: ¥500 on a rupee page would ask for ₹500.
+    let (_, menu) = w.call(reqwest::Method::GET, "/v1/pro/tips/menu", Some(&auth), None).await;
+    assert_eq!(menu["pages"], json!({ "razorpay": "INR", "stripe": null }), "Stripe's isn't known until it is set");
+    let rzp = |code: &str, amount: &str| {
+        format!("https://pages.razorpay.com/pl_nova/view?utm=stream&amp;item={code}&amp;amount={amount}\"")
+    };
+    let st = |code: &str, amount: &str| {
+        format!(
+            "https://buy.stripe.com/test_abc?locale=en&amp;client_reference_id={code}&amp;prefilled_amount={amount}\""
+        )
+    };
+    let all =
+        [rzp("M1", "200"), st("M1", "20000"), rzp("M2", "500"), st("M2", "500"), rzp("M3", "1.500"), st("M3", "1500")];
+    for (pages, shown) in [
+        (None, vec![0]),
+        (Some(json!({ "razorpay": "inr", "stripe": "INR" })), vec![0, 1]),
+        (Some(json!({ "razorpay": "JPY", "stripe": "KWD" })), vec![2, 5]),
+        (Some(json!({ "razorpay": "KWD", "stripe": "JPY" })), vec![3, 4]),
+        (Some(json!({ "razorpay": null, "stripe": null })), vec![]),
+    ] {
+        if let Some(p) = &pages {
+            let body = json!({ "items": menu["items"], "pages": p });
+            assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(body)).await.0, 200);
+        }
+        let (_, html, _) = w.html("/t/nova", None).await;
+        let found: Vec<usize> = (0..all.len()).filter(|n| html.contains(&all[*n])).collect();
+        assert_eq!(found, shown, "{pages:?}");
+    }
+    // Saving items alone keeps them; a bad one is refused.
+    let (_, v) =
+        w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": menu["items"] }))).await;
+    assert_eq!(v["pages"], json!({ "razorpay": null, "stripe": null }));
+    let bad = json!({ "items": menu["items"], "pages": { "stripe": "rupees" } });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(bad)).await.0, 400);
+    let step = json!({ "items": [{ "kind": "sound", "title": "C", "amount": 1_505, "currency": "KWD", "on": true }] });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(step)).await.0, 400);
+    let menu_slice = &html[menu_pos..html.find("<aside class=\"support").unwrap()];
+    assert!(!menu_slice.contains("ko-fi.com"), "Ko-fi has no menu button");
+
+    // Copy bans: no Buy, Order, Shop, em dash, or AI in visible page text.
+    let body_html = html.split("<body>").nth(1).unwrap().replace("https://buy.stripe.com", "https://stripe.example");
+    assert!(!body_html.contains('\u{2014}'), "no em dash: {body_html}");
+    let lower = body_html.to_ascii_lowercase();
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        assert!(!matches!(word, "buy" | "order" | "shop" | "ai"), "banned word {word} in {body_html}");
+    }
+
+    // razorpay.me / rzp.io and Ko-fi only: no menu buttons -> "Not available".
+    for rzp in ["https://razorpay.me/@nova", "https://rzp.io/l/nova"] {
+        w.menu_tip_page(&auth, "nova", Some(rzp), None).await;
+        let (_, html, _) = w.html("/t/nova", None).await;
+        let m_pos = html.find("class=\"card menu").unwrap();
+        let s_pos = html.find("<aside class=\"support").unwrap();
+        let m_html = &html[m_pos..s_pos];
+        assert!(m_html.contains("Not available"), "{rzp}: {m_html}");
+        assert!(!m_html.contains(rzp) && !m_html.contains("ko-fi.com"), "{rzp}: {m_html}");
+    }
+}
+
+#[tokio::test]
+async fn paid_menu_matching_currencies_price_changes_retries_and_privacy() {
+    let w = world(true).await;
+    let (auth, id) = w.pro("sub_menu_match").await;
+    w.menu_tip_page(
+        &auth,
+        "nova",
+        Some("https://pages.razorpay.com/pl_nova/view"),
+        Some("https://buy.stripe.com/test_abc"),
+    )
+    .await;
+
+    let (_, v) = w
+        .call(
+            reqwest::Method::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "kind": "ask", "title": "<b>Pick</b> game", "amount": 20_000, "currency": "INR", "ask": "Game ID", "on": true },
+                { "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY", "on": true },
+                { "kind": "sound", "title": "Chime", "amount": 1_500, "currency": "KWD", "on": true },
+                { "kind": "sound", "title": "UGX Drum", "amount": 5_000, "currency": "UGX", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 4);
+
+    // 1. Signed notices with & without code; below, at, above price; other currency; hostile/bad amounts; Ko-fi; Payment Link.
+    assert_eq!(w.stripe(&id, stripe_paid("pi_plain", 20_000, "inr", None, "just a tip")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_below", 19_999, "inr", Some("M1"), "too low")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_cur", 20_000, "usd", Some("M1"), "wrong cur")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_bad_code", 20_000, "inr", Some("M99"), "unknown")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_at", 20_000, "inr", Some("M1"), "Steam: secret_id_1")).await, 200);
+    assert_eq!(
+        w.rzp(&id, rzp_menu_captured("pay_above", 25_000, "INR", Some("M1"), "Discord: secret_id_2")).await,
+        200
+    );
+    assert_eq!(w.rzp(&id, rzp_menu_captured("pay_jpy", 500, "JPY", Some("M2"), "loud!")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_kwd", 1_500, "kwd", Some("M3"), "kwd sound")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_ugx", 500_000, "ugx", Some("M4"), "ugx hundredths")).await, 200);
+
+    // Hostile/non-integer amounts and Ko-fi/payment_link never match a menu item and never crash.
+    let bad_amt = json!({ "type": "checkout.session.completed", "livemode": true, "data": { "object": {
+        "payment_status": "paid", "payment_intent": "pi_str_amt", "amount_total": "20000", "currency": "inr",
+        "client_reference_id": "M1", "custom_fields": [{ "key": "message", "text": { "value": "text amt" } }] } } });
+    assert_eq!(w.stripe(&id, bad_amt).await, 200);
+    let float_amt = json!({ "type": "checkout.session.completed", "livemode": true, "data": { "object": {
+        "payment_status": "paid", "payment_intent": "pi_flt_amt", "amount_total": 200.5, "currency": "inr",
+        "client_reference_id": "M1" } } });
+    assert_eq!(w.stripe(&id, float_amt).await, 200);
+    let neg_amt = stripe_paid("pi_neg", -20_000, "inr", Some("M1"), "neg");
+    assert_eq!(w.stripe(&id, neg_amt).await, 200);
+    let kofi_data = json!({ "verification_token": KOFI, "type": "Donation", "amount": "500.00", "currency": "INR",
+        "kofi_transaction_id": "kofi_m1", "from_name": "K", "message": "M1" })
+    .to_string();
+    assert_eq!(
+        w.http
+            .post(format!("{}/v1/tips/kofi/{id}", w.base))
+            .form(&[("data", kofi_data.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Forged signature rejected.
+    let body = stripe_paid("pi_forged", 20_000, "inr", Some("M1"), "forged").to_string();
+    let res = w
+        .http
+        .post(format!("{}/v1/tips/stripe/{id}", w.base))
+        .header("Stripe-Signature", "t=1,v1=00")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // Same notice twice -> only 1 delivered.
+    assert_eq!(w.stripe(&id, stripe_paid("pi_at", 20_000, "inr", Some("M1"), "Steam: secret_id_1")).await, 200);
+
+    let items = w.link_items(&auth, 13).await;
+    let by_id = |pid: &str| items.iter().find(|i| i["payment_id"] == pid).unwrap().clone();
+    for plain in ["pi_plain", "pi_below", "pi_cur", "pi_bad_code", "pi_str_amt", "pi_flt_amt", "pi_neg", "kofi_m1"] {
+        let p = by_id(plain);
+        assert!(p.get("menu").is_none(), "{plain} must stay plain: {p}");
+        // Paid with the Ask's (or an unknown) code: not a request, but its words stay private.
+        let coded = !["pi_plain", "kofi_m1"].contains(&plain);
+        assert_eq!(p["private"].as_bool().unwrap_or(false), coded, "{plain}: {p}");
+    }
+    let ask_st = by_id("pi_at");
+    assert_eq!(
+        ask_st["menu"],
+        json!({ "code": "M1", "kind": "ask", "title": "<b>Pick</b> game", "amount": 20_000, "currency": "INR" })
+    );
+    assert_eq!(ask_st["private"], true);
+    assert_eq!(ask_st["message"], "Steam: secret_id_1");
+
+    let ask_rzp = by_id("pay_above");
+    assert_eq!(ask_rzp["name"], "Asha");
+    assert_eq!(ask_rzp["menu"]["code"], "M1");
+    assert_eq!(ask_rzp["private"], true);
+
+    let snd_jpy = by_id("pay_jpy");
+    assert_eq!(
+        snd_jpy["menu"],
+        json!({ "code": "M2", "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY" })
+    );
+    assert!(snd_jpy.get("private").is_none());
+
+    assert_eq!(by_id("pi_kwd")["menu"]["code"], "M3");
+    assert_eq!(by_id("pi_ugx")["menu"]["code"], "M4");
+
+    // Recent tips: Ask's private message is NEVER stored or rendered; Sound's message IS shown!
+    let recent = w.st.db.recent_tips(&id, now_ms()).unwrap();
+    let (_, tip_html, _) = w.html("/t/nova", None).await;
+    assert!(!tip_html.contains("secret_id_1") && !tip_html.contains("secret_id_2"), "Ask message never in Recent tips");
+    let public = ["just a tip", "M1", "loud!", "kwd sound", "ugx hundredths", ""];
+    assert!(recent.iter().all(|r| public.contains(&r.message.as_str())), "{recent:?}");
+    assert!(tip_html.contains("loud!"), "sound message stays in Recent tips");
+
+    // Cloud alert payload: Ask's message is NEVER in EventKind::Tip!
+    let ev = crate::cloud::ingest::tip_event(&ask_st).unwrap();
+    match ev.kind {
+        ferrocast_core::event::EventKind::Tip { message, .. } => assert_eq!(message, None),
+        other => panic!("expected Tip, got {other:?}"),
+    }
+    let ev_snd = crate::cloud::ingest::tip_event(&snd_jpy).unwrap();
+    match ev_snd.kind {
+        ferrocast_core::event::EventKind::Tip { message, .. } => assert_eq!(message.as_deref(), Some("loud!")),
+        other => panic!("expected Tip, got {other:?}"),
+    }
+
+    // Failed queue -> unsee -> retry gets the exact same menu match; two concurrent notices both succeed.
+    w.st.db
+        .c()
+        .execute("CREATE TRIGGER fail_queue_once BEFORE INSERT ON queue BEGIN SELECT RAISE(ABORT, 'busy'); END;", [])
+        .unwrap();
+    assert_eq!(w.stripe(&id, stripe_paid("pi_retry", 20_000, "inr", Some("M1"), "retry_secret")).await, 503);
+    w.st.db.c().execute("DROP TRIGGER fail_queue_once", []).unwrap();
+    let (r1, r2, r3) = tokio::join!(
+        w.stripe(&id, stripe_paid("pi_retry", 20_000, "inr", Some("M1"), "retry_secret")),
+        w.stripe(&id, stripe_paid("pi_conc_1", 20_000, "inr", Some("M1"), "c1")),
+        w.stripe(&id, stripe_paid("pi_conc_2", 20_000, "inr", Some("M1"), "c2")),
+    );
+    assert_eq!((r1, r2, r3), (200, 200, 200));
+    let retried = w.link_items(&auth, 16).await;
+    assert_eq!(retried.iter().find(|i| i["payment_id"] == "pi_retry").unwrap()["menu"]["code"], "M1");
+    assert_eq!(retried.iter().find(|i| i["payment_id"] == "pi_conc_1").unwrap()["menu"]["code"], "M1");
+    assert_eq!(retried.iter().find(|i| i["payment_id"] == "pi_conc_2").unwrap()["menu"]["code"], "M1");
+
+    // A menu that can't be read right now: the provider is asked to send it again, and it matches.
+    w.st.db.c().execute("ALTER TABLE tip_menu RENAME TO tip_menu_away", []).unwrap();
+    assert_eq!(w.stripe(&id, stripe_paid("pi_busy", 20_000, "inr", Some("M1"), "busy")).await, 503);
+    w.st.db.c().execute("ALTER TABLE tip_menu_away RENAME TO tip_menu", []).unwrap();
+    assert_eq!(w.stripe(&id, stripe_paid("pi_busy", 20_000, "inr", Some("M1"), "busy")).await, 200);
+
+    // Price change during checkout: old price valid for 15 minutes, rejected after 15 minutes.
+    let (s, _) = w
+        .call(
+            reqwest::Method::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "code": "M1", "kind": "ask", "title": "<b>Pick</b> game", "amount": 50_000, "currency": "INR", "ask": "Game ID", "on": true },
+                { "code": "M2", "kind": "sound", "title": "Horn", "amount": 500, "currency": "JPY", "on": false },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_grace_ok", 20_000, "inr", Some("M1"), "in grace")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_grace_low", 19_999, "inr", Some("M1"), "below old")).await, 200);
+    // Switched off M2 and deleted M3 -> plain tips.
+    assert_eq!(w.rzp(&id, rzp_menu_captured("pay_off_m2", 500, "JPY", Some("M2"), "off")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_del_m3", 1_500, "kwd", Some("M3"), "deleted")).await, 200);
+    // Expire grace window in DB -> old price no longer matches, new price does.
+    let raw: String =
+        w.st.db.c().query_row("SELECT items FROM tip_menu WHERE install_id = ?1", [&id], |r| r.get(0)).unwrap();
+    let mut stored: Value = serde_json::from_str(&raw).unwrap();
+    stored["items"][0]["prev_prices"][0]["until"] = json!(now_ms() - 1);
+    w.st.db
+        .c()
+        .execute("UPDATE tip_menu SET items = ?2 WHERE install_id = ?1", rusqlite::params![&id, stored.to_string()])
+        .unwrap();
+    assert_eq!(w.stripe(&id, stripe_paid("pi_grace_exp", 20_000, "inr", Some("M1"), "expired")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_new_price", 50_000, "inr", Some("M1"), "new price")).await, 200);
+
+    // Razorpay payment_link.paid can't carry a menu even if notes has item.
+    let mut c_plink = TipConfig {
+        handle: "nova".into(),
+        display_name: "Nova <b>Plays</b>".into(),
+        message: "Thanks!".into(),
+        razorpay: provider("https://pages.razorpay.com/pl_nova/view", RZP),
+        kofi: None,
+        stripe: provider("https://buy.stripe.com/test_abc", STRIPE),
+    };
+    c_plink.razorpay.as_mut().unwrap().page_id = Some("plink_tips".into());
+    assert_eq!(
+        w.http
+            .put(format!("{}/v1/tips/config", w.base))
+            .bearer_auth(&auth)
+            .json(&c_plink)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let plink_paid = json!({
+        "event": "payment_link.paid",
+        "created_at": now_ms() / 1000,
+        "payload": {
+            "payment_link": { "entity": { "id": "plink_tips" } },
+            "payment": { "entity": { "id": "pay_plink_m1", "amount": 20_000, "currency": "INR", "notes": { "item": "M1", "name": "Asha", "message": "via link" } } }
+        }
+    });
+    assert_eq!(w.rzp(&id, plink_paid).await, 200);
+
+    // Cross-install isolation: another streamer's M1 or payment_id never affects this install.
+    let (auth_other, id_other) = w.pro("sub_menu_other").await;
+    w.menu_tip_page(&auth_other, "other", None, Some("https://buy.stripe.com/test_other")).await;
+    assert_eq!(
+        w.call(
+            reqwest::Method::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth_other),
+            Some(json!({ "items": [{ "kind": "sound", "title": "Other", "amount": 100, "currency": "INR", "on": true }] })),
+        ).await.0,
+        200
+    );
+    assert_eq!(w.stripe(&id_other, stripe_paid("pi_at", 100, "inr", Some("M1"), "other")).await, 200);
+    let other_items = w.link_items(&auth_other, 1).await;
+    assert_eq!(other_items[0]["menu"]["title"], "Other");
+
+    let after = w.link_items(&auth, 24).await;
+    let find_after = |pid: &str| after.iter().find(|i| i["payment_id"] == pid).unwrap().clone();
+    assert_eq!(find_after("pi_busy")["menu"]["code"], "M1");
+    assert_eq!(find_after("pi_grace_ok")["menu"]["amount"], 20_000);
+    assert!(find_after("pi_grace_low").get("menu").is_none());
+    assert!(find_after("pay_off_m2").get("menu").is_none() && find_after("pay_off_m2").get("private").is_none());
+    assert!(find_after("pi_del_m3").get("menu").is_none());
+    assert_eq!(find_after("pi_del_m3")["private"], true, "a removed item's kind is unknown, so its words stay private");
+    assert_eq!(find_after("pi_grace_exp")["private"], true);
+    assert!(find_after("pi_grace_exp").get("menu").is_none());
+    assert_eq!(find_after("pi_new_price")["menu"]["amount"], 50_000);
+    assert!(find_after("pay_plink_m1").get("menu").is_none());
+    let (_, menu) = w.call(reqwest::Method::GET, "/v1/pro/tips/menu", Some(&auth), None).await;
+    let body = json!({ "items": menu["items"], "pages": { "razorpay": "INR", "stripe": "INR" } });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(body)).await.0, 200);
+    let (_, html, _) = w.html("/t/nova", None).await;
+    assert!(!html.contains("item=M1") && html.contains("client_reference_id=M1"), "a link-only Razorpay has no menu");
+}
+
+#[tokio::test]
+async fn paid_menu_refunds_disputes_pro_ending_and_cloud_mode() {
+    let w = world(true).await;
+    let (auth, id) = w.pro("sub_menu_ref").await;
+    w.menu_tip_page(
+        &auth,
+        "nova",
+        Some("https://pages.razorpay.com/pl_nova/view"),
+        Some("https://buy.stripe.com/test_abc"),
+    )
+    .await;
+    let goal = json!({ "title": "Goal", "target": 100_000, "currency": "INR" });
+    assert_eq!(w.call(reqwest::Method::PUT, "/v1/pro/tips/goal", Some(&auth), Some(goal)).await.0, 200);
+    let (s, _) = w
+        .call(
+            reqwest::Method::PUT,
+            "/v1/pro/tips/menu",
+            Some(&auth),
+            Some(json!({ "items": [
+                { "kind": "ask", "title": "Play duo", "amount": 20_000, "currency": "INR", "ask": "ID", "on": true },
+            ] })),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // One plain tip and two menu requests (Stripe + Razorpay).
+    assert_eq!(w.stripe(&id, stripe_paid("pi_plain", 20_000, "inr", None, "plain")).await, 200);
+    assert_eq!(w.stripe(&id, stripe_paid("pi_menu", 20_000, "inr", Some("M1"), "id1")).await, 200);
+    assert_eq!(w.rzp(&id, rzp_menu_captured("pay_menu", 20_000, "INR", Some("M1"), "id2")).await, 200);
+    assert_eq!(w.raised(&auth).await, (60_000, 3));
+
+    // Partial refunds reach an install with a menu (its PC knows which were requests); goal stays.
+    let st_partial = |pi: &str, amt: i64, evt: &str| {
+        json!({
+            "id": evt, "type": "charge.refunded", "livemode": true,
+            "data": { "object": { "payment_intent": pi, "refunded": false, "amount_refunded": amt, "currency": "inr" } }
+        })
+    };
+    assert_eq!(w.stripe(&id, st_partial("pi_plain", 5_000, "evt_plain")).await, 200);
+    assert_eq!(w.stripe(&id, st_partial("pi_menu", 5_000, "evt_p1")).await, 200);
+    assert_eq!(w.stripe(&id, st_partial("pi_menu", 5_000, "evt_p1")).await, 200, "replay deduped");
+    assert_eq!(w.stripe(&id, st_partial("pi_menu", 10_000, "evt_p2")).await, 200, "second partial arrives");
+
+    let rzp_partial = |pid: &str, rid: &str, amt: i64| {
+        json!({
+            "event": "refund.processed", "created_at": now_ms() / 1000,
+            "payload": {
+                "refund": { "entity": { "id": rid, "payment_id": pid, "amount": amt, "currency": "INR", "status": "processed" } },
+                "payment": { "entity": { "id": pid, "status": "captured", "amount_refunded": amt, "currency": "INR" } }
+            }
+        })
+    };
+    assert_eq!(w.rzp(&id, rzp_partial("pay_menu", "rfnd_1", 5_000)).await, 200);
+    assert_eq!(w.raised(&auth).await, (60_000, 3), "partial refunds keep goal & recent");
+
+    // Pro ends: edits refused (402), page hides Menu, sweep doesn't delete tip_menu,
+    // new M1 tip becomes plain, AND refunds/disputes for open menu requests STILL go through!
+    w.set_sub("sub_menu_ref", "halted", now_ms() + 30 * DAY);
+    assert_eq!(w.call(reqwest::Method::GET, "/v1/pro/tips/menu", Some(&auth), None).await.0, 402);
+    assert_eq!(
+        w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": [] }))).await.0,
+        402
+    );
+    let (_, html, _) = w.html("/t/nova", None).await;
+    assert!(!html.contains("Menu") && !html.contains("sheet-M1"), "menu hidden without Pro");
+    super::sweep(&w.st).await;
+    assert!(w.st.db.tip_menu(&id).unwrap().is_some(), "a fresh lapse deletes nothing");
+
+    assert_eq!(w.stripe(&id, stripe_paid("pi_lapsed", 20_000, "inr", Some("M1"), "while lapsed")).await, 200);
+    // Full refund and dispute after Pro ended still reach the PC.
+    let st_full = json!({ "type": "charge.refunded", "livemode": true, "data": { "object": { "payment_intent": "pi_menu", "refunded": true } } });
+    assert_eq!(w.stripe(&id, st_full).await, 200);
+    let rzp_disp = json!({ "event": "payment.dispute.created", "created_at": now_ms() / 1000,
+        "payload": { "dispute": { "entity": { "payment_id": "pay_menu" } } } });
+    assert_eq!(w.rzp(&id, rzp_disp).await, 200);
+
+    let items = w.link_items(&auth, 10).await;
+    let partials: Vec<_> =
+        items.iter().filter(|i| i["status"] == "partially_refunded" && i["payment_id"] != "pi_plain").collect();
+    assert_eq!(partials.len(), 3, "{items:?}");
+    assert_eq!(partials[0]["total_refunded_minor"], 5_000);
+    assert_eq!(partials[1]["total_refunded_minor"], 10_000);
+    assert_eq!(partials[2]["amount_minor"], 5_000);
+    assert_eq!(partials[2]["refund_id"], "rfnd_1");
+    assert!(items.iter().any(|i| i["payment_id"] == "pi_menu" && i["status"] == "refunded"));
+    assert!(items.iter().any(|i| i["payment_id"] == "pay_menu" && i["status"] == "disputed"));
+    let lapsed = items.iter().find(|i| i["payment_id"] == "pi_lapsed").unwrap();
+    assert!(lapsed.get("menu").is_none() && lapsed["private"] == true, "{lapsed}");
+
+    // Pro returns: menu is back intact.
+    w.set_sub("sub_menu_ref", "active", now_ms() + 30 * DAY);
+    let (s, v) = w.call(reqwest::Method::GET, "/v1/pro/tips/menu", Some(&auth), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["items"][0]["code"], "M1");
+
+    // It is kept as long as branding and goals: 30 days without Pro, then it goes.
+    super::sweep(&w.st).await;
+    w.set_sub("sub_menu_ref", "halted", now_ms() + 30 * DAY);
+    super::sweep(&w.st).await;
+    let lapse = |at: i64| {
+        w.st.db
+            .c()
+            .execute("UPDATE tip_menu SET lapsed_at = ?1 WHERE install_id = ?2", rusqlite::params![at, &id])
+            .unwrap()
+    };
+    assert_eq!(lapse(now_ms() - super::LAPSED_KEEP_MS + DAY), 1);
+    super::sweep(&w.st).await;
+    assert!(w.st.db.tip_menu(&id).unwrap().is_some());
+    lapse(now_ms() - super::LAPSED_KEEP_MS - 1);
+    super::sweep(&w.st).await;
+    assert!(w.st.db.tip_menu(&id).unwrap().unwrap().items.is_empty());
+    // An old link still pays: a plain tip with private words. A late partial refund still arrives.
+    assert_eq!(w.stripe(&id, stripe_paid("pi_old_link", 20_000, "inr", Some("M1"), "old id")).await, 200);
+    assert_eq!(w.stripe(&id, st_partial("pi_menu", 12_000, "evt_late")).await, 200);
+    let late = w.link_items(&auth, 12).await;
+    let old = late.iter().find(|i| i["payment_id"] == "pi_old_link").unwrap();
+    assert!(old.get("menu").is_none() && old["private"] == true, "{old}");
+    assert!(late.iter().any(|i| i["total_refunded_minor"] == 12_000));
+    // Back on Pro: codes go on from where they were.
+    w.set_sub("sub_menu_ref", "active", now_ms() + 30 * DAY);
+    let item = json!({ "kind": "ask", "title": "New", "amount": 100, "currency": "INR", "ask": "ID", "on": true });
+    let (_, v) = w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": [item] }))).await;
+    assert_eq!(v["items"][0]["code"], "M2");
+    // A new kind is a new item, so an Ask being paid for can't turn into a public Sound.
+    let sound = json!({ "code": "M2", "kind": "sound", "title": "New", "amount": 100, "currency": "INR", "on": true });
+    let (_, v) =
+        w.call(reqwest::Method::PUT, "/v1/pro/tips/menu", Some(&auth), Some(json!({ "items": [sound] }))).await;
+    assert_eq!(v["items"][0]["code"], "M3");
+
+    // Cloud mode install: menu hidden on page and never matches webhooks.
+    let (_, cloud_id) = w.pro("sub_cloud_menu").await;
+    w.st.db
+        .c()
+        .execute(
+            "INSERT INTO accounts(id, email, created_at, last_seen_at) VALUES ('acc_1', 'cloud@example.com', 1, 1)",
+            [],
+        )
+        .unwrap();
+    w.st.db
+        .c()
+        .execute(
+            "INSERT INTO cloud_accounts(account_id, enabled_at, last_active_at, install_id) VALUES ('acc_1', 1, 1, ?1)",
+            [&cloud_id],
+        )
+        .unwrap();
+    let cfg = TipConfig {
+        handle: "cloudnova".into(),
+        display_name: "CloudNova".into(),
+        message: String::new(),
+        razorpay: provider("https://pages.razorpay.com/pl_cloud/view", RZP),
+        kofi: None,
+        stripe: provider("https://buy.stripe.com/test_cloud", STRIPE),
+    };
+    let j = serde_json::to_string(&cfg).unwrap();
+    w.st.db.set_tip_config(&cloud_id, "cloudnova", &j, super::HANDLE_HOLD_MS, super::HANDLE_CHANGES_PER_DAY).unwrap();
+    w.st.db.c().execute(
+        "INSERT INTO tip_menu(install_id, items, updated_at) VALUES (?1, ?2, 1)",
+        rusqlite::params![&cloud_id, json!({
+            "last_code": 1,
+            "items": [{ "code": "M1", "kind": "ask", "title": "Duo", "amount": 20_000, "currency": "INR", "ask": "ID", "on": true }]
+        }).to_string()],
+    ).unwrap();
+    let (_, cloud_html, _) = w.html("/t/cloudnova", None).await;
+    assert!(!cloud_html.contains("Menu") && !cloud_html.contains("sheet-M1"), "menu hidden in cloud mode");
+    // Verify queue_tip skips menu in cloud mode (and leaves recent_tips with message intact).
+    assert_eq!(w.stripe(&cloud_id, stripe_paid("pi_cloud_1", 20_000, "inr", Some("M1"), "cloud msg")).await, 200);
+    let recent = w.st.db.recent_tips(&cloud_id, now_ms()).unwrap();
+    assert_eq!(recent[0].message, "", "a plain tip in cloud mode, and its words stay private");
 }
