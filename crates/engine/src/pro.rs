@@ -35,6 +35,12 @@ pub struct ProFeatures {
     pub tip_brand: bool,
     pub history: bool,
     pub weekly_email: bool,
+    /// The tip page on the streamer's own subdomain.
+    pub tip_domain: bool,
+    /// Paid menu items on the tip page.
+    pub tip_menu: bool,
+    /// A friend runs the show from a browser (producer.rs).
+    pub producer_seat: bool,
     /// Smart moderation, smart replies and the written recap (a model is set up).
     pub smart: bool,
 }
