@@ -6,8 +6,8 @@
       "name": "Essentials",
       "version": "1.1.0",
       "file": "essentials-1.1.0.ferroreel",
-      "bytes": 2476841,
-      "sha256": "fe6fd40efccb1ed2193a16bcbeda8ef95f0a370d53c4bc56f60795a5d80bcd85",
+      "bytes": 2476840,
+      "sha256": "58692cbef92315491c13faf0e2d5f809b890cf6c054f85326d3dce57525a547c",
       "counts": {
         "fonts": 10,
         "sounds": 24,
@@ -57,8 +57,8 @@
       "name": "Sound Effects",
       "version": "1.1.0",
       "file": "sounds-1.1.0.ferroreel",
-      "bytes": 13192918,
-      "sha256": "feb4b200d48bb294ab83642711ed5ac8fe26f08c328a54a069122ad7cb0cf95f",
+      "bytes": 16013509,
+      "sha256": "9a1737de89922f7b5427625ce2546e5b0d90607643db86752c201fbd18872fec",
       "counts": {
         "sounds": 410
       },
@@ -87,12 +87,12 @@
       "name": "Stickers & Shapes",
       "version": "1.1.0",
       "file": "stickers-1.1.0.ferroreel",
-      "bytes": 19293606,
-      "sha256": "3bb4eab11fa44f82c751df170d3109d17e260a7c25321dfc6c295061f5777090",
+      "bytes": 19255976,
+      "sha256": "a953c34faac470584e373781245e19a36748ed51160a7ad22b24a9368332fd6d",
       "counts": {
-        "stickers": 600
+        "stickers": 599
       },
-      "about": "530 Microsoft Fluent Emoji 3D PNGs (no country flags) plus 70 custom 512px vector shapes, arrows, badges, and callouts.",
+      "about": "529 Microsoft Fluent Emoji 3D PNGs (no country flags) plus 70 custom 512px vector shapes, arrows, badges, and callouts.",
       "licences": [
         "CC0-1.0",
         "MIT"
@@ -103,8 +103,8 @@
       "name": "Animated Stickers",
       "version": "1.0.0",
       "file": "stickers-animated-1.0.0.ferroreel",
-      "bytes": 33925050,
-      "sha256": "baa3ccba5233cdad16cbdb5e300ca3b41bfe668ccac58b284c5a2881429e3969",
+      "bytes": 33925052,
+      "sha256": "003cb18b26c77fb95cf45683f4f7277e96f67497c17b9f07715d660a4fba80db",
       "counts": {
         "stickers": 60
       },
