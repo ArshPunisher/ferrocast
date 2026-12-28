@@ -1004,7 +1004,7 @@ async fn push_telemetry_counts_packets_errors_and_monotonic_reconnects_across_re
         via: None,
         since_ms: 0,
     });
-    let (ttx, telemetry) = watch::channel(push::PushTelemetry::default());
+    let (ttx, mut telemetry) = watch::channel(push::PushTelemetry::default());
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut d = destination(dport, "k");
     d.retry.first = Duration::from_millis(10);
@@ -1035,6 +1035,8 @@ async fn push_telemetry_counts_packets_errors_and_monotonic_reconnects_across_re
     // Wait for 3rd stable Live connection + some packets flowing.
     state_within(&mut health, WAIT, |s| *s == PushState::Live).await;
     while timeout(WAIT, got.recv()).await.unwrap().is_some_and(|g| !matches!(g, Got::Video(..))) {}
+    // The headers a server gets on connecting are not counted, so wait for a counted packet.
+    timeout(WAIT, telemetry.wait_for(|t| t.sent > 0)).await.expect("expected packets counted, got 0").unwrap();
 
     let _ = stop_tx.send(true);
     timeout(WAIT, handle).await.unwrap().unwrap();
