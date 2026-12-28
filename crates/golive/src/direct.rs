@@ -342,10 +342,10 @@ pub(crate) async fn feed_ts(
                 mux.resync();
                 continue;
             }
-            Err(broadcast::error::RecvError::Closed) => return Ok(Ended::StreamEnded),
+            Err(broadcast::error::RecvError::Closed) => break,
         };
         match frame {
-            Frame::End => return Ok(Ended::StreamEnded),
+            Frame::End => break,
             Frame::Metadata(_) => {}
             Frame::Video { ts, data, .. } => pending.extend(mux.video(ts, &data)),
             Frame::Audio { ts, data } => pending.extend(mux.audio(ts, &data)),
@@ -365,6 +365,18 @@ pub(crate) async fn feed_ts(
             (window, sent) = (Instant::now(), 0);
         }
     }
+    // Flush the trailing TS packets (< TS_CHUNK) so the last audio/video frames aren't cut off.
+    while !pending.is_empty() {
+        let take = pending.len().min(TS_CHUNK);
+        let chunk = Bytes::copy_from_slice(&pending[..take]);
+        pending.drain(..take);
+        sent += chunk.len() as u64;
+        sink.send(chunk).await?;
+    }
+    if sent > 0 {
+        health.send_modify(|h| h.sent += sent);
+    }
+    Ok(Ended::StreamEnded)
 }
 
 /// How an SRT connection is made, as libsrt's `mode=` says.
@@ -726,8 +738,47 @@ mod tests {
         };
         assert!(got.len() > 10 * PACKET && got.len() % PACKET == 0, "{} bytes", got.len());
         if let Some(p) = crate::ts::tests::probe(&got) {
-            assert!(p.starts_with("h264,") && p.contains("aac,"), "{p}");
+            assert!(p.starts_with("h264,") && p.contains("aac,") && !p.contains(" / "), "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn feed_ts_flushes_tail_when_stream_ends() {
+        struct VecSink(Vec<Bytes>);
+        impl TsSink for VecSink {
+            async fn send(&mut self, chunk: Bytes) -> Result<(), DirectError> {
+                self.0.push(chunk);
+                Ok(())
+            }
+        }
+        let hub = Hub::new();
+        hub.start();
+        hub.audio(0, Bytes::from_static(&[0xAF, 0x00, 0x11, 0x90]));
+        let (health, mut h) = watch::channel(Health {
+            state: PushState::Waiting,
+            kbps: 0,
+            dropped: 0,
+            sent: 0,
+            link: None,
+            via: None,
+            since_ms: 0,
+        });
+        let hub_for_task = hub.clone();
+        let task = tokio::spawn(async move {
+            let mut sink = VecSink(Vec::new());
+            let ended = feed_ts(&hub_for_task, &health, 1, &mut sink).await;
+            (ended, sink.0, health)
+        });
+        let _ = h.wait_for(|h| h.state == PushState::Live).await;
+        // Single audio frame produces 3 TS packets (< TS_CHUNK = 7 packets).
+        hub.audio(0, Bytes::from_static(&[0xAF, 0x01, 0x21, 0x00, 0x01]));
+        hub.end();
+        let (ended, chunks, health) = task.await.unwrap();
+        assert!(matches!(ended, Ok(Ended::StreamEnded)));
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        assert_eq!(total, 3 * PACKET, "PAT + PMT + audio packet must be flushed on stream end");
+        assert_eq!(total % PACKET, 0);
+        assert_eq!(health.borrow().sent, total as u64);
     }
 
     #[test]

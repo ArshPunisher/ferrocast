@@ -35,6 +35,8 @@ const MP2T: u8 = 33;
 const KEPT: usize = 4_096;
 /// How often the sender reports (RTCP SR and its name).
 const REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Keep answering NACKs briefly after the stream ends so lost tail packets can be resent.
+const TAIL_DRAIN: Duration = Duration::from_millis(500);
 
 /// One RTP packet: its number and its bytes.
 type Sent = (u16, Bytes);
@@ -131,12 +133,22 @@ pub(crate) async fn session(
         main,
     });
     let mut sink = RistSink { shared: shared.clone(), seq: fastrand::u16(..), started: Instant::now(), name };
-    // Answering runs beside sending, and stops with it however the session ends (or ends it,
-    // when the receiver refuses the login).
-    tokio::select! {
+    // Answering runs beside sending, and stays open briefly after the stream ends so NACKs for
+    // the final flushed packets still get answered.
+    let answer_fut = answer(shared.clone(), rtcp, rtcp_to, health);
+    tokio::pin!(answer_fut);
+    let out = tokio::select! {
         out = feed_ts(hub, health, stream, &mut sink) => out,
-        e = answer(shared.clone(), rtcp, rtcp_to, health) => Err(e),
+        e = &mut answer_fut => return Err(e),
+    };
+    if matches!(out, Ok(Ended::StreamEnded)) && shared.sent.load(Ordering::Relaxed) > 0 {
+        tokio::select! {
+            () = tokio::time::sleep(TAIL_DRAIN) => {}
+            // The stream already ended well: a receiver that has gone is no error now.
+            _ = &mut answer_fut => {}
+        }
     }
+    out
 }
 
 /// The connections to send over: `via=` names them (or their addresses), comma between;
@@ -948,8 +960,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let (got, dropped, retx) = receiver.await.unwrap_or_default();
         hub.end();
+        let (got, dropped, retx) = receiver.await.unwrap_or_default();
         let _ = stop_tx.send(true);
         let _ = sender.await;
         assert!(dropped > 3, "some were lost on purpose: {dropped}");
@@ -1057,8 +1069,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let (got, dropped, retx) = receiver.await.unwrap_or_default();
         hub.end();
+        let (got, dropped, retx) = receiver.await.unwrap_or_default();
         let _ = stop_tx.send(true);
         let _ = sender.await;
         assert!(dropped > 3, "some were lost on purpose: {dropped}");
@@ -1067,5 +1079,82 @@ mod tests {
         if let Some(p) = crate::ts::tests::probe(&ts) {
             assert!(p.starts_with("h264,90") && p.contains("aac,") && !p.contains(" / "), "{p}");
         }
+    }
+
+    /// A packet flushed right as the stream ends can still be NACKed and resent.
+    #[tokio::test]
+    async fn lost_tail_packet_comes_back_after_stream_end() {
+        let (rtp, rtcp) = loop {
+            let Ok(a) = std::net::UdpSocket::bind("127.0.0.1:0") else { return };
+            let Ok(port) = a.local_addr().map(|a| a.port()) else { return };
+            if port % 2 == 1 || port == u16::MAX {
+                continue;
+            }
+            if let Ok(b) = std::net::UdpSocket::bind(("127.0.0.1", port + 1)) {
+                let _ = (a.set_nonblocking(true), b.set_nonblocking(true));
+                match (UdpSocket::from_std(a), UdpSocket::from_std(b)) {
+                    (Ok(a), Ok(b)) => break (a, b),
+                    _ => return,
+                }
+            }
+        };
+        let port = rtp.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (rtcp_ready_tx, rtcp_ready_rx) = tokio::sync::oneshot::channel();
+        let receiver = tokio::spawn(async move {
+            let (mut buf, mut cbuf) = (vec![0u8; 2048], vec![0u8; 2048]);
+            let Ok((_, sender_rtcp)) = tokio::time::timeout(Duration::from_secs(5), rtcp.recv_from(&mut cbuf))
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("timeout")))
+            else {
+                return None;
+            };
+            let _ = rtcp_ready_tx.send(());
+            let Ok(Ok((len, _))) = tokio::time::timeout(Duration::from_secs(5), rtp.recv_from(&mut buf)).await else {
+                return None;
+            };
+            let p = &buf[..len];
+            let mut nack = vec![0x81, 205, 0, 3, 0, 0, 0, 1];
+            nack.extend_from_slice(&p[8..12]);
+            nack.extend_from_slice(&[p[2], p[3], 0, 0]);
+            let _ = rtcp.send_to(&nack, sender_rtcp).await;
+            let Ok(Ok((rlen, _))) = tokio::time::timeout(Duration::from_secs(2), rtp.recv_from(&mut buf)).await else {
+                return None;
+            };
+            let rp = &buf[..rlen];
+            Some((rp[11] & 1 == 1, rp[12..].to_vec()))
+        });
+        let hub = Hub::new();
+        hub.start();
+        hub.audio(0, bytes::Bytes::from_static(&[0xAF, 0x00, 0x11, 0x90]));
+        let (health, h) = watch::channel(Health {
+            state: PushState::Waiting,
+            kbps: 0,
+            dropped: 0,
+            sent: 0,
+            link: None,
+            via: None,
+            since_ms: 0,
+        });
+        let (stop_tx, stop) = watch::channel(false);
+        let d = Direct {
+            id: "r".into(),
+            kind: Kind::Rist,
+            url: format!("rist://127.0.0.1:{port}"),
+            key: String::new(),
+            retry: Retry::default(),
+            layer: None,
+        };
+        let sender = tokio::spawn(run(d, hub.clone(), health, stop));
+        let mut h2 = h.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), h2.wait_for(|h| h.state == PushState::Live)).await;
+        let _ = rtcp_ready_rx.await;
+        hub.audio(0, bytes::Bytes::from_static(&[0xAF, 0x01, 0x21, 0x00, 0x01]));
+        hub.end();
+        let got = receiver.await.unwrap_or(None);
+        let _ = stop_tx.send(true);
+        let _ = sender.await;
+        let (is_retx, payload) = got.expect("flushed tail packet must be resent after stream end");
+        assert!(is_retx, "expected retransmission bit on SSRC");
+        assert_eq!(payload.len(), 3 * crate::ts::PACKET);
     }
 }
