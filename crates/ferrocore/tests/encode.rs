@@ -846,7 +846,11 @@ fn a_cover_from_a_second_encoder_joins_a_stream() {
         return;
     }
     let mac = cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg");
-    let mut kinds = vec![(VideoCodec::H264, true), (VideoCodec::H264, false)];
+    let mut kinds = vec![(VideoCodec::H264, false)];
+    // x264 is FFmpeg's, also on a Mac.
+    if ferrocore::ffenc::available() {
+        kinds.push((VideoCodec::H264, true));
+    }
     if mac {
         kinds.push((VideoCodec::Hevc, false));
     }
