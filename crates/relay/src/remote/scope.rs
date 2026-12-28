@@ -174,6 +174,10 @@ pub const OWNER_DENIED: &[Rule] = &[
     // owner phones (and mod phones allow only MOD_ALLOWED).
     ("*", "/producer"),
     ("*", "/producer/**"),
+    // Sponsor Desk and Creator Page belong to the PC only.
+    ("*", "/sponsors"),
+    ("*", "/sponsors/**"),
+    ("*", "/tips/creator"),
 ];
 
 /// The dashboard API's routes with a variable part, for the audit log's action names:
@@ -397,7 +401,7 @@ const PRODUCER_ONLY_FRAMES: &[&str] = &["producer", "producer_levels", "producer
 /// Frame types for the streaming PC only. `account` is the Ferrocast account (email, sessions);
 /// `producer_seat` carries the unused one-time link (as
 /// `/producer/seat` does, which no phone may read), `producer_cue` shows on the Studio screen.
-const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue"];
+const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue", "sponsors"];
 
 /// Whether a live frame (`{ v, type, data }`, as text) may go to `role`.
 pub fn live_frame_allowed(role: Role, frame: &str) -> bool {
@@ -524,6 +528,11 @@ mod tests {
             ("POST", "/pro/history/streams"),
             ("PUT", "/tips"),
             ("DELETE", "/tips"),
+            ("GET", "/sponsors"),
+            ("POST", "/sponsors/sp_1/show"),
+            ("GET", "/sponsors/reports"),
+            ("GET", "/tips/creator"),
+            ("PUT", "/tips/creator"),
             ("PUT", "/tips/menu"),
             ("PUT", "/tips/brand/avatar"),
             ("GET", "/discord"),
@@ -640,5 +649,13 @@ mod tests {
         assert!(!allowed(Role::Mod, "POST", "/queue/mute"));
         assert_eq!(action("POST", "/queue/mute", false), "POST /queue/mute");
         assert_eq!(action("POST", "/queue/unmute", false), "POST /queue/unmute");
+    }
+
+    #[test]
+    fn sponsor_updates_go_to_no_phone() {
+        let frame = r#"{"v":1,"type":"sponsors","data":{"sponsors":[]}}"#;
+        for role in [Role::Owner, Role::Mod, Role::Producer] {
+            assert!(!live_frame_allowed(role, frame));
+        }
     }
 }

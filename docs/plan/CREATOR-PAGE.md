@@ -1,6 +1,6 @@
 # Sponsor Desk and Creator Page
 
-Status: plan, 28 Dec 2026. No code yet. Two parts, in this order, because the first needs no server.
+Status: being built, 28 Dec 2026. Two parts, in this order, because the first needs no server.
 
 ## What a streamer gets
 
@@ -43,5 +43,30 @@ Needs the owner's yes before it is built into the live relay: a new table and a 
 - Ask 2 or 3 brands or agencies what proof they accept.
 - Decide the free and Pro line. Suggested: free while it is new, Pro only once brands accept the report.
 - Have the disclosure words checked for India, the US, the UK and the EU. The list in S6 is a start, not legal advice.
+
+The owner approved building both parts on 28 Dec 2026 before those talks. Free/Pro line for now: Sponsor Desk free, Creator Page parts Pro.
+
+## Contract: Sponsor Desk (PC, `/api/v1/sponsors`, never open to a phone, a mod or a producer)
+- `Sponsor {id, name, label, position, size, every_min|null, show_s, enabled, has_image, image_version}`. `label`: `ad | sponsored | paid_partnership`
+  plus `language` (`en de fr es pt it hi`); the drawn words come from a fixed table. `position`: `top_left | top_right | bottom_left |
+  bottom_right`; `size`: `small | medium | large`; `every_min` 5 to 180; `show_s` 5 to 120; name up to 60 characters; at most 20 sponsors.
+- `GET /sponsors` → `{sponsors, showing: {id, since, until}|null, waiting: "alert"|"oops"|"brb"|"offline"|null, due: {id, at}|null}`;
+  `POST /sponsors` → 201; `PUT /sponsors/{id}`; `DELETE /sponsors/{id}` 204; `PUT /sponsors/{id}/image` (raw PNG, JPEG or WebP up to 10 MB: 413,
+  415, 422 corrupt); `GET /sponsors/{id}/image`.
+- `POST /sponsors/{id}/show` → the same answer as `GET /sponsors`; 409 `not_ready` without a picture or a Studio; `POST /sponsors/hide`.
+- `GET /sponsors/reports` → `[{session_id, sponsor_id, sponsor, started_at, ended_at, shown, planned, seconds}]`, newest first;
+  `seconds` is a map of platform to seconds on screen (`{"twitch": 60, "youtube": 58}`), `ended_at` is null while the stream still runs.
+  `GET /sponsors/reports/{session_id}/{sponsor_id}` → the HTML file (S8), as a download.
+- Live frame `sponsors`: the answer of `GET /sponsors`, when it changes.
+
+## Contract: Creator Page (relay `/v1/pro/tips/creator`, PC `/api/v1/tips/creator`)
+- `GET`, `PUT` → `{live: bool, next: {on, at|null, title}, work: {on, text, contact|null}, links: {on, items: [{platform, url}]}}`; `DELETE` puts
+  all off. Title up to 80, text up to 600, contact an email address or an https link, links up to 6, https only, hosts of the platform named
+  (`twitch youtube kick instagram x tiktok discord facebook`). `at` is text, RFC 3339 with the streamer's own UTC offset on that date
+  (`"2027-03-14T20:00:00+05:30"`), never a number and never `Z` unless the streamer's zone is UTC. The part hides 2 hours after `at`.
+- On the tip page (same address, no scripts): "Live now" with links only while the PC's link to the relay says so; the next stream with a
+  time every viewer can read (UTC and the streamer's own zone); "Work with me" with one contact button (opens directly, C6).
+- Public viewer numbers are NOT in this version (C4a). The page shows none.
+- Pro feature flag `creator_page` in the relay's list and the app's `ProFeatures`. Pro ending hides the parts, the tip page stays.
 
 Reviewed by Neon on 28 Dec 2026; the smaller first version, the per platform counting, the fixed label and dropping our own redirect come from that review.

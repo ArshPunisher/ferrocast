@@ -26,6 +26,7 @@ use crate::db::Saved;
 use crate::{ApiError, AppState, authed, now_ms};
 
 pub(crate) mod brand;
+pub(crate) mod creator;
 pub mod domains;
 pub(crate) mod goal;
 pub(crate) mod menu;
@@ -49,6 +50,10 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         .route("/v1/pro/tips/brand/{kind}", put(brand::put_image).delete(brand::delete_image))
         .route("/v1/pro/tips/goal", get(goal::get_goal).put(goal::put_goal).delete(goal::delete_goal))
         .route("/v1/pro/tips/menu", get(menu::get_menu).put(menu::put_menu))
+        .route(
+            "/v1/pro/tips/creator",
+            get(creator::get_creator).put(creator::put_creator).delete(creator::delete_creator),
+        )
         .route("/v1/pro/tips/domain", get(domains::get_domain).put(domains::put_domain).delete(domains::delete_domain))
         .route("/t/a/{file}", get(brand::asset))
         .route("/t/{handle}", get(page))
@@ -115,12 +120,12 @@ pub async fn sweep(st: &AppState) {
 }
 
 impl crate::Db {
-    /// Installs with tip branding, a goal or a menu.
+    /// Installs with tip branding, a goal, a menu, or a creator page.
     fn tip_pro_installs(&self) -> rusqlite::Result<Vec<String>> {
         let c = self.c();
         let mut q = c.prepare(
             "SELECT install_id FROM tip_brand UNION SELECT install_id FROM tip_goals
-             UNION SELECT install_id FROM tip_menu",
+             UNION SELECT install_id FROM tip_menu UNION SELECT install_id FROM tip_creator",
         )?;
         let rows = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
@@ -133,7 +138,7 @@ impl crate::Db {
         let mut c = self.c();
         let tx = c.transaction()?;
         let mut gone = Vec::new();
-        for table in ["tip_brand", "tip_goals", "tip_menu"] {
+        for table in ["tip_brand", "tip_goals", "tip_menu", "tip_creator"] {
             if pro {
                 tx.execute(&format!("UPDATE {table} SET lapsed_at = NULL WHERE install_id = ?1"), [install])?;
                 continue;
@@ -156,6 +161,7 @@ impl crate::Db {
             }
             tx.execute("DELETE FROM tip_brand WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
             tx.execute("DELETE FROM tip_goals WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
+            tx.execute("DELETE FROM tip_creator WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
             // Only the count of codes stays, so an old payment link never means a new item.
             tx.execute(
                 "UPDATE tip_menu SET items = json_object('last_code', json_extract(items, '$.last_code'))
@@ -540,6 +546,8 @@ fn page_headers(res: &mut Response) {
         "content-security-policy",
         axum::http::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
+    // "Live now", goals and contact details change: no copy may outlive them.
+    h.insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
     h.insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
     h.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
 }
@@ -636,6 +644,7 @@ pub(crate) fn page_html(st: &AppState, handle: &str) -> Response {
     let goal = if pro { goal_card(st, &install) } else { String::new() };
     let menu = if pro && !cloud { menu::section(st, &install, &cfg) } else { String::new() };
     let recent = if pro { recent::card(st, &install) } else { String::new() };
+    let creator = if pro { creator::render(st, &install) } else { creator::Rendered::default() };
     let support_inner = if ways.is_empty() {
         format!("<h2>Support {name}</h2><p class=empty-tips>Tips aren't set up yet.</p>")
     } else {
@@ -647,15 +656,19 @@ pub(crate) fn page_html(st: &AppState, handle: &str) -> Response {
         )
     };
     let support = format!("<aside class=\"support rise d2\"><div class=card>{support_inner}</div></aside>");
-    let cols = if about.is_empty() && goal.is_empty() && menu.is_empty() && recent.is_empty() {
+    let cols = if about.is_empty() && goal.is_empty() && menu.is_empty() && recent.is_empty() && !creator.has_cards() {
         format!("<div class=\"cols solo\">{support}</div>")
     } else {
-        format!("<div class=cols><div class=stack>{about}{goal}{menu}{recent}</div>{support}</div>")
+        format!(
+            "<div class=cols><div class=stack>{}{about}{goal}{menu}{}{}{recent}</div>{support}</div>",
+            creator.next_html, creator.work_html, creator.links_html
+        )
     };
     let body = format!(
-        "{banner}<section class=profile>{avatar}<div class=\"who rise d2\"><h1>{name}</h1></div></section>{cols}"
+        "{banner}<section class=profile>{avatar}<div class=\"who rise d2\"><h1>{name}</h1></div></section>{}{cols}",
+        creator.live_html
     );
-    let html = tip_shell(&format!("Tip {}", cfg.display_name), &body, &brand.palette());
+    let html = tip_shell(&format!("Tip {}", cfg.display_name), &body, &brand.palette(), creator.css());
     let mut res = Html(html).into_response();
     page_headers(&mut res);
     res
@@ -679,7 +692,7 @@ fn goal_card(st: &AppState, install: &str) -> String {
     )
 }
 
-fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
+fn tip_shell(title: &str, body: &str, p: &brand::Palette, extra_css: &str) -> String {
     let light = p.scheme == "light";
     let scheme_meta = if light { "only light" } else { "only dark" };
     let card_shadow = if light {
@@ -799,7 +812,7 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
            .menu-act:not(.off){{display:none}}\
            .sheet{{inset:auto 0 0 0;width:100%;max-width:100%;max-height:85dvh;margin:0;border-radius:24px 24px 0 0;border-left:0;border-right:0;border-bottom:0;padding:20px 20px calc(20px + env(safe-area-inset-bottom))}}\
          }}\
-         </style></head><body><div class=wrap><main>{body}</main><footer>Tip page by Ferrocast</footer></div></body></html>",
+         {extra_css}</style></head><body><div class=wrap><main>{body}</main><footer>Tip page by Ferrocast</footer></div></body></html>",
         esc(title),
         css_vars = p.css_vars(),
     )

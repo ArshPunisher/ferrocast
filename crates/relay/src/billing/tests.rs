@@ -414,8 +414,8 @@ async fn status_lists_which_pro_features_this_server_has() {
         assert_eq!(
             v["features"],
             json!({ "cloud_bot": false, "remote": false, "tts": false, "discord": false, "backups": false,
-                    "tip_brand": false, "tip_menu": true, "producer_seat": false, "history": true, "weekly_email": false,
-                    "tip_domain": false, "smart": false }),
+                    "tip_brand": false, "tip_menu": true, "creator_page": true, "producer_seat": false,
+                    "history": true, "weekly_email": false, "tip_domain": false, "smart": false }),
             "{v}"
         );
         assert!(v["quotas"].get("history_requests").is_none(), "a request rate, not a quota: {v}");

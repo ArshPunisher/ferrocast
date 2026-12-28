@@ -79,6 +79,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration { version: 20, name: "Dodo: pending Dodo checkouts", sql: &[crate::billing::dodo_store::SCHEMA_DODO] },
     Migration { version: 21, name: "Pro recent tips on the tip page", sql: &[crate::tips::recent::SCHEMA] },
     Migration { version: 22, name: "Pro paid menu on the tip page", sql: &[crate::tips::menu::SCHEMA] },
+    Migration { version: 23, name: "Creator page settings on the tip page", sql: &[crate::tips::creator::SCHEMA] },
 ];
 
 pub(crate) fn latest() -> i64 {
@@ -400,5 +401,34 @@ mod tests {
             db.c().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'tip_menu'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         assert_eq!(db.tip_menu("i1").unwrap(), None);
+    }
+
+    #[test]
+    fn creator_migration_upgrades_from_v22_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            for m in MIGRATIONS.iter().filter(|m| m.version <= 22) {
+                let tx = c.transaction().unwrap();
+                for sql in m.sql {
+                    tx.execute_batch(sql).unwrap();
+                }
+                tx.pragma_update(None, "user_version", m.version).unwrap();
+                tx.commit().unwrap();
+            }
+            assert_eq!(version(&c).unwrap(), 22);
+            c.execute("INSERT INTO installs(id, secret_hash, created_at, last_seen) VALUES ('i1', 'h', 1, 2)", [])
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version(&db.c()).unwrap(), latest());
+        assert_eq!(db.install_hash("i1").unwrap().as_deref(), Some("h"));
+        let n: i64 = db
+            .c()
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'tip_creator'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(db.creator_page("i1").unwrap(), crate::tips::creator::CreatorPage::default());
     }
 }

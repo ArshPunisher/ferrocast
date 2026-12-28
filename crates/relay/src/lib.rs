@@ -138,6 +138,8 @@ pub struct AppState {
     pub(crate) cloud: Arc<cloud::Runtime>,
     /// Guest cameras: the PCs' link sockets and the guests waiting for an answer.
     pub(crate) guests: Arc<guests::Runtime>,
+    /// Live status reported over active `/v1/link` sockets for Creator Pages.
+    pub(crate) creator_live: Arc<tips::creator::LiveLinks>,
     /// Opt-in crash reports: their limits and counters.
     pub(crate) crash: Arc<crash::Runtime>,
     /// Wakes an install's link socket when something is queued for it.
@@ -173,6 +175,7 @@ impl AppState {
             accounts: Arc::default(),
             cloud: Arc::default(),
             guests: Arc::default(),
+            creator_live: Arc::default(),
             crash: Arc::default(),
             wakers: Arc::default(),
             signups: Arc::default(),
@@ -548,6 +551,8 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
     let wake = st.waker(&install);
     // Guests' offers for this PC come down this socket while it's open (guests.rs).
     let (_attached, mut guest_frames) = guests::Runtime::attach(&st, &install);
+    // Creator Page "Live now" lasts only while this `/v1/link` socket stays connected.
+    let live_guard = st.creator_live.attach(&install);
     let mut sent_up_to = 0i64;
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {
@@ -576,7 +581,7 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
                     return;
                 }
             }
-            msg = rx.next() => match msg {
+            msg = rx.next() => { if matches!(msg, Some(Ok(_))) { live_guard.heard(); } match msg {
                 Some(Ok(Message::Text(t))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&t) {
                         if v["type"] == "ack"
@@ -588,12 +593,16 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
                         } else if v["type"] == "bot_seen" {
                             // The PC's bot is on: the cloud bot stands by (bot::lease).
                             bot::seen_frame(&st, &install, &v);
+                        } else if v["type"] == "live"
+                            && let Some(live) = v["live"].as_bool()
+                        {
+                            live_guard.set_live(live);
                         }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                 Some(Ok(_)) => {}
-            },
+            } },
         }
     }
 }

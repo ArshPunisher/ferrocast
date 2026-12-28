@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as TMessage;
@@ -231,6 +231,9 @@ async fn every_pro_tip_route_is_behind_the_gate() {
         (M::DELETE, "/v1/pro/tips/goal"),
         (M::GET, "/v1/pro/tips/menu"),
         (M::PUT, "/v1/pro/tips/menu"),
+        (M::GET, "/v1/pro/tips/creator"),
+        (M::PUT, "/v1/pro/tips/creator"),
+        (M::DELETE, "/v1/pro/tips/creator"),
     ];
     for (m, path) in routes {
         let body = (m == M::PUT && !path.contains("avatar")).then(|| json!({}));
@@ -1367,4 +1370,397 @@ async fn paid_menu_refunds_disputes_pro_ending_and_cloud_mode() {
     assert_eq!(w.stripe(&cloud_id, stripe_paid("pi_cloud_1", 20_000, "inr", Some("M1"), "cloud msg")).await, 200);
     let recent = w.st.db.recent_tips(&cloud_id, now_ms()).unwrap();
     assert_eq!(recent[0].message, "", "a plain tip in cloud mode, and its words stay private");
+}
+
+#[tokio::test]
+async fn creator_page_validation_errors_roundtrip_and_delete_all_off() {
+    let w = world(false).await;
+    let (auth, _id) = w.pro("sub_cp_1").await;
+    use reqwest::Method as M;
+
+    // Initial GET: all off.
+    let (s, v) = w.call(M::GET, "/v1/pro/tips/creator", Some(&auth), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        v,
+        json!({
+            "live": false,
+            "next": { "on": false, "at": null, "title": "" },
+            "work": { "on": false, "text": "", "contact": null },
+            "links": { "on": false, "items": [] }
+        })
+    );
+
+    // Wrong Content-Type -> 415 unsupported_type; oversized body -> 413 too_large.
+    let res = w
+        .http
+        .put(format!("{}/v1/pro/tips/creator", w.base))
+        .bearer_auth(&auth)
+        .header("content-type", "text/plain")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 415);
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "unsupported_type");
+
+    let big = vec![b' '; crate::BODY_LIMIT + 16];
+    let res = w
+        .http
+        .put(format!("{}/v1/pro/tips/creator", w.base))
+        .bearer_auth(&auth)
+        .header("content-type", "application/json")
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413);
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "too_large");
+
+    // Bad validation cases -> 400 invalid with one plain sentence.
+    for bad in [
+        json!({ "next": { "on": true, "at": null, "title": "Live soon" } }),
+        json!({ "next": { "on": true, "at": "2026-02-29T10:00:00Z", "title": "Leap?" } }),
+        json!({ "next": { "on": false, "at": null, "title": "a".repeat(81) } }),
+        json!({ "work": { "on": true, "text": "", "contact": null } }),
+        json!({ "work": { "on": false, "text": "b".repeat(601), "contact": null } }),
+        json!({ "work": { "on": true, "text": "Deals", "contact": "http://bad.example" } }),
+        json!({ "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://evil.com/twitch" }] } }),
+        json!({ "links": { "on": true, "items": [{ "platform": "unknown", "url": "https://twitch.tv/a" }] } }),
+        json!({
+            "links": {
+                "on": true,
+                "items": (0..7).map(|i| json!({ "platform": "x", "url": format!("https://x.com/u{i}") })).collect::<Vec<_>>()
+            }
+        }),
+    ] {
+        let (s, ev) = w.call(M::PUT, "/v1/pro/tips/creator", Some(&auth), Some(bad.clone())).await;
+        assert_eq!(s, 400, "{bad}: {ev}");
+        assert_eq!(ev["error"]["code"], "invalid", "{ev}");
+        let msg = ev["error"]["message"].as_str().unwrap();
+        assert!(msg.ends_with('.'), "plain sentence expected: {msg}");
+    }
+
+    // Valid PUT persists and DELETE clears everything back to all off.
+    let valid = json!({
+        "live": true,
+        "next": { "on": true, "at": "2096-12-30T20:00:00+05:30", "title": "Year-end stream" },
+        "work": { "on": true, "text": "Sponsor friendly.", "contact": "deals@creator.example" },
+        "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://twitch.tv/nova" }] }
+    });
+    let (s, saved) = w.call(M::PUT, "/v1/pro/tips/creator", Some(&auth), Some(valid.clone())).await;
+    assert_eq!(s, 200, "{saved}");
+    assert_eq!(saved, valid);
+
+    let (s, fetched) = w.call(M::GET, "/v1/pro/tips/creator", Some(&auth), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(fetched, valid);
+
+    let res = w.http.delete(format!("{}/v1/pro/tips/creator", w.base)).bearer_auth(&auth).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+
+    let (s, after_del) = w.call(M::GET, "/v1/pro/tips/creator", Some(&auth), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        after_del,
+        json!({
+            "live": false,
+            "next": { "on": false, "at": null, "title": "" },
+            "work": { "on": false, "text": "", "contact": null },
+            "links": { "on": false, "items": [] }
+        })
+    );
+}
+
+async fn wait_live(st: &AppState, install: &str, want: bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while st.creator_live.is_live(install) != want {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the live state arrives");
+}
+
+#[tokio::test]
+async fn creator_page_public_rendering_live_link_looks_security_and_byte_for_byte_baseline() {
+    let w = world(true).await;
+    let (free_auth, free_id) = w.install().await;
+    let (pro_auth, pro_id) = w.pro("sub_cp_page").await;
+    use reqwest::Method as M;
+
+    // Free and Pro pages without Creator Page must stay byte-for-byte identical.
+    w.tip_page(&free_auth, "alice").await;
+    let (s, free_html, _) = w.html("/t/alice", None).await;
+    assert_eq!(s, 200);
+    // Grant Pro to the same install and verify the page hasn't changed by a single byte.
+    w.st.db.add_pro_sub("sub_cp_free_same", "monthly", "h", "active", &free_id).unwrap();
+    w.set_sub("sub_cp_free_same", "active", now_ms() + 30 * DAY);
+    let (s, same_pro_html, _) = w.html("/t/alice", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(same_pro_html, free_html, "upgrading to Pro with Creator Page off must stay byte-for-byte identical");
+
+    w.tip_page(&pro_auth, "alice2").await;
+    // Set Pro page display_name/message identically to free page by comparing Pro before vs after all-off/DELETE/lapse!
+    let (_s, base_headers) = {
+        let (s, _, h) = w.html("/t/alice2", None).await;
+        assert_eq!(s, 200);
+        (s, h)
+    };
+    let (_, baseline_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(
+        base_headers.get("content-security-policy").unwrap().to_str().unwrap(),
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    assert!(!baseline_html.contains("Live now"));
+    assert!(!baseline_html.contains("Next stream"));
+    assert!(!baseline_html.contains("Work with me"));
+    assert!(!baseline_html.contains(".live-bar"));
+
+    // 1) All toggles off with hidden content stored -> byte-for-byte identical!
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/creator",
+            Some(&pro_auth),
+            Some(json!({
+                "live": false,
+                "next": { "on": false, "at": "2096-12-30T20:00:00+05:30", "title": "Hidden" },
+                "work": { "on": false, "text": "Hidden", "contact": "secret@creator.example" },
+                "links": { "on": false, "items": [{ "platform": "twitch", "url": "https://twitch.tv/hidden" }] }
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, all_off_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(all_off_html, baseline_html, "all-off creator page must stay byte-for-byte identical");
+
+    // 2) Live ON without active PC /v1/link -> byte-for-byte identical (never says Live now wrongly!).
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/creator",
+            Some(&pro_auth),
+            Some(json!({
+                "live": true,
+                "next": { "on": false, "at": null, "title": "" },
+                "work": { "on": false, "text": "", "contact": null },
+                "links": { "on": false, "items": [] }
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, no_link_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(no_link_html, baseline_html, "live:true without PC /v1/link must stay byte-for-byte identical");
+
+    // 3) Connect `/v1/link`, send live:true/false, verify disabled links stay hidden, then drop socket.
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/creator",
+            Some(&pro_auth),
+            Some(json!({
+                "live": true,
+                "next": { "on": false, "at": null, "title": "" },
+                "work": { "on": false, "text": "", "contact": null },
+                "links": { "on": false, "items": [{ "platform": "twitch", "url": "https://twitch.tv/hidden" }] }
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    let mut req = format!("{}/v1/link", w.base.replace("http", "ws")).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {pro_auth}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    ws.send(TMessage::text(json!({ "type": "live", "live": true }).to_string())).await.unwrap();
+    wait_live(&w.st, &pro_id, true).await;
+    let (_, live_html, _) = w.html("/t/alice2", None).await;
+    assert!(live_html.contains("Live now"), "{live_html}");
+    assert!(!live_html.contains("https://twitch.tv/hidden"), "links.on is false so disabled links must stay hidden");
+
+    // Toggle live off over the same link.
+    ws.send(TMessage::text(json!({ "type": "live", "live": false }).to_string())).await.unwrap();
+    wait_live(&w.st, &pro_id, false).await;
+    let (_, paused_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(paused_html, baseline_html);
+
+    // Enable live again, turn links ON, then close the link -> Live now vanishes immediately.
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/creator",
+            Some(&pro_auth),
+            Some(json!({
+                "live": true,
+                "next": { "on": true, "at": "2096-12-30T20:00:00+05:30", "title": "<script>alert(1)</script> & Chill" },
+                "work": { "on": true, "text": "Reach <b>me</b> here", "contact": "https://agency.example/brief" },
+                "links": {
+                    "on": true,
+                    "items": [
+                        { "platform": "twitch", "url": "https://twitch.tv/alice2" },
+                        { "platform": "youtube", "url": "https://youtube.com/@alice2" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    ws.send(TMessage::text(json!({ "type": "live", "live": true }).to_string())).await.unwrap();
+    wait_live(&w.st, &pro_id, true).await;
+
+    let (s, full_html, full_headers) = w.html("/t/alice2", None).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        full_headers.get("content-security-policy").unwrap(),
+        base_headers.get("content-security-policy").unwrap()
+    );
+    assert_eq!(full_headers.get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(full_headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert!(full_html.contains("Live now"), "live banner active");
+    assert!(full_html.contains("30 Dec 2096, 14:30 UTC"), "shows UTC time: {full_html}");
+    assert!(full_html.contains("30 Dec 2096, 20:00 UTC+05:30"), "shows streamer zone time: {full_html}");
+    assert!(full_html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; Chill"), "escaped title: {full_html}");
+    assert!(full_html.contains("Reach &lt;b&gt;me&lt;/b&gt; here"), "escaped work text: {full_html}");
+    assert!(!full_html.contains("<script"), "C7: never emit script tags");
+    assert!(
+        full_html.contains("href=\"https://agency.example/brief\" target=\"_blank\" rel=\"noopener noreferrer\""),
+        "C6 direct sponsor contact link"
+    );
+    assert!(
+        full_html.contains("href=\"https://twitch.tv/alice2\" target=\"_blank\" rel=\"noopener noreferrer\""),
+        "C6 direct social link"
+    );
+    assert!(!full_html.contains("viewers"), "C4a: no public viewer numbers");
+    assert!(full_html.contains("@media (max-width:600px)"), "mobile 375px CSS included");
+
+    // Tip host serves the same Creator Page.
+    let (s, tip_host_html, _) = w.html("/alice2", Some("tip.example")).await;
+    assert_eq!(s, 200);
+    assert_eq!(tip_host_html, full_html);
+
+    // Solo tip page (no About/goal/menu/recent) also stays byte-for-byte identical when Creator Page is off,
+    // and keeps Live now + upgrades to 2-column stack when cards turn on.
+    let (solo_auth, _) = w.pro("sub_cp_solo").await;
+    let solo_cfg = TipConfig {
+        handle: "solonova".into(),
+        display_name: "SoloNova".into(),
+        message: String::new(),
+        razorpay: provider("https://razorpay.me/@solonova", RZP),
+        kofi: None,
+        stripe: None,
+    };
+    assert_eq!(
+        w.http
+            .put(format!("{}/v1/tips/config", w.base))
+            .bearer_auth(&solo_auth)
+            .json(&solo_cfg)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let (_, solo_base, _) = w.html("/t/solonova", None).await;
+    assert!(solo_base.contains("cols solo"));
+    let (s, _) = w
+        .call(
+            M::PUT,
+            "/v1/pro/tips/creator",
+            Some(&solo_auth),
+            Some(json!({
+                "live": false,
+                "next": { "on": false, "at": null, "title": "" },
+                "work": { "on": false, "text": "", "contact": null },
+                "links": { "on": false, "items": [] }
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, solo_off, _) = w.html("/t/solonova", None).await;
+    assert_eq!(solo_off, solo_base, "solo page with Creator Page off must stay byte-for-byte identical");
+
+    // Close the WS link -> Live now disappears while Next stream, Work with me & Links remain.
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+    let (_, after_drop_html, _) = w.html("/t/alice2", None).await;
+    assert!(!after_drop_html.contains("Live now"), "Live now goes away when link drops");
+    assert!(after_drop_html.contains("Next stream"));
+    assert!(after_drop_html.contains("Work with me"));
+    assert!(after_drop_html.contains("Links"));
+
+    // Verified custom domain renders the same Creator Page (and keeps byte-for-byte baseline when Pro ends).
+    w.st.db
+        .c()
+        .execute(
+            "INSERT INTO tip_domains(install_id, sub_id, hostname, cf_id, status, ssl_status, verification_json, created_at, updated_at, checked_at, claimed_at, live_at, proven_at, proof_misses, lapsed_at)
+             VALUES (?1, 'sub_cp_page', 'tips.custom.example', 'cf_1', 'active', 'active', '{}', 1, 1, 1, 1, 1, 1, 0, NULL)",
+            [&pro_id],
+        )
+        .unwrap();
+    let (cs, custom_html, _) = w.html("/", Some("tips.custom.example")).await;
+    assert_eq!(cs, 200);
+    assert_eq!(custom_html, after_drop_html);
+
+    // All four looks (default light, custom light, orange accent, custom dark) render cleanly without losing Creator Page content.
+    let looks = [
+        (None, "only light"),
+        (Some(json!({ "accent": "#0055cc", "background": "#faf8f5", "text": "#14161b" })), "only light"),
+        (Some(json!({ "accent": "#ff5a1f", "background": "#fffdfb", "text": "#151821" })), "only light"),
+        (Some(json!({ "accent": "#ff5a1f", "background": "#0c0e12", "text": "#ecedf1" })), "only dark"),
+    ];
+    for (brand, scheme) in looks {
+        match brand {
+            None => {
+                let res =
+                    w.http.delete(format!("{}/v1/pro/tips/brand", w.base)).bearer_auth(&pro_auth).send().await.unwrap();
+                assert_eq!(res.status(), 204);
+            }
+            Some(c) => {
+                let (s, _) = w.call(M::PUT, "/v1/pro/tips/brand", Some(&pro_auth), Some(c)).await;
+                assert_eq!(s, 200);
+            }
+        }
+        let (s, look_html, _) = w.html("/t/alice2", None).await;
+        assert_eq!(s, 200);
+        assert!(look_html.contains(&format!("content=\"{scheme}\"")), "{scheme}: {look_html}");
+        assert!(look_html.contains("Next stream") && look_html.contains("Work with me") && look_html.contains("Links"));
+    }
+
+    // Pro ends: Creator Page parts disappear and the tip page returns byte-for-byte to baseline!
+    let res = w.http.delete(format!("{}/v1/pro/tips/brand", w.base)).bearer_auth(&pro_auth).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    w.set_sub("sub_cp_page", "cancelled", 1);
+    let (s, ended_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(s, 200, "tip page stays when Pro ends");
+    assert_eq!(ended_html, baseline_html, "ended Pro hides all Creator Page parts byte-for-byte");
+
+    // Restoring Pro restores Creator Page right back until 30-day sweep; DELETE puts all off.
+    w.set_sub("sub_cp_page", "active", now_ms() + 86_400_000);
+    let res = w.http.delete(format!("{}/v1/pro/tips/creator", w.base)).bearer_auth(&pro_auth).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    let (_, deleted_html, _) = w.html("/t/alice2", None).await;
+    assert_eq!(deleted_html, baseline_html, "DELETE puts everything off byte-for-byte");
+}
+
+#[test]
+fn taking_the_tip_page_down_forgets_the_contact_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("relay.db")).unwrap();
+    for with_page in [false, true] {
+        let cfg = super::creator::CreatorPage {
+            work: super::creator::WorkWithMe { on: true, text: String::new(), contact: Some("a@b.example".into()) },
+            ..Default::default()
+        };
+        db.save_creator_page("i1", &cfg, 1).unwrap();
+        if with_page {
+            db.c()
+                .execute("INSERT INTO tip_pages (install_id, handle, config) VALUES ('i1', 'nova', '{}')", [])
+                .unwrap();
+        }
+        assert_eq!(db.delete_tip_config("i1").unwrap(), with_page);
+        assert_eq!(db.creator_page("i1").unwrap(), super::creator::CreatorPage::default());
+    }
 }
