@@ -1631,9 +1631,9 @@ fn a_destination_that_cant_start_gets_the_right_code() {
     for (why, want) in [
         ("This server's stream key is missing: remove it and add it again.", (ErrorCode::RefusedKey, true)),
         ("YouTube refused to start the stream: Live streaming is not enabled.", (ErrorCode::RefusedOther, true)),
-        ("Connect Twitch in Settings, Accounts first.", (ErrorCode::RefusedOther, true)),
-        ("Twitch needs you to sign in again in Settings, Accounts.", (ErrorCode::RefusedOther, true)),
-        ("Kick needs one more permission: reconnect it in Settings, Accounts.", (ErrorCode::RefusedOther, true)),
+        ("Connect Twitch in Settings, Platforms first.", (ErrorCode::RefusedOther, true)),
+        ("Twitch needs you to sign in again in Settings, Platforms.", (ErrorCode::RefusedOther, true)),
+        ("Kick needs one more permission: reconnect it in Settings, Platforms.", (ErrorCode::RefusedOther, true)),
         ("Twitch didn't answer in time. Try again in a moment.", (ErrorCode::Timeout, false)),
         ("Couldn't prepare Kick: can't connect to the token endpoint", (ErrorCode::Other, false)),
     ] {

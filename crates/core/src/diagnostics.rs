@@ -578,7 +578,7 @@ fn check_connector_and_log_causes(input: &DiagnosticInput, out: &mut Vec<LikelyC
             code: "connector_auth_issue".into(),
             title: "One or more platform connections need attention".into(),
             detail: broken.join("; "),
-            recommendation: "Reconnect affected platform accounts in Settings > Accounts.".into(),
+            recommendation: "Reconnect affected platform accounts in Settings, Platforms.".into(),
         });
     }
 

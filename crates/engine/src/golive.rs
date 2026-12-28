@@ -4847,7 +4847,7 @@ impl Engine {
         }
         let off = |why: String| (Vec::new(), Some(format!("Enhanced Broadcasting is off: {why}")));
         let Some(c) = platform_of(Service::Twitch).and_then(|p| self.connector(p)) else {
-            return off("connect Twitch in Settings, Accounts.".into());
+            return off("connect Twitch in Settings, Platforms.".into());
         };
         let key = match c.ingest().await {
             Ok(i) => i.key,
@@ -5536,7 +5536,7 @@ impl Engine {
     async fn peek_target(&self, d: &DestinationConfig) -> Result<Target, String> {
         let url = match platform_of(d.kind) {
             Some(p) => {
-                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Accounts first."))?;
+                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Platforms first."))?;
                 // The keys set by hand for the vertical canvas are never the normal stream's.
                 c.set_vertical_keys(self.vertical_custom_keys());
                 let got = match d.canvas {
@@ -5718,7 +5718,7 @@ impl Engine {
     pub(crate) async fn resolve(&self, d: &DestinationConfig) -> Result<Destination, String> {
         let (url, key, backup) = match platform_of(d.kind) {
             Some(p) => {
-                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Accounts first."))?;
+                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Platforms first."))?;
                 let i = self.resolve_platform_ingest(p, d.canvas, c).await?;
                 let own_server = self.golive_config().advanced.per.get(&d.id).and_then(|a| a.server.clone());
                 // A server the person chose themselves has no backup.
@@ -7664,7 +7664,7 @@ async fn http_upload_kbps() -> Result<u32, String> {
 pub(crate) fn start_error_code(reason: &str) -> (ErrorCode, bool) {
     let low = reason.to_ascii_lowercase();
     let refused = low.contains(" refused to start the stream")
-        || low.contains(" in settings, accounts")
+        || low.contains(" in settings, platforms")
         || low.contains(" is temporarily rate-limited");
     if low.contains("stream key is missing") {
         (ErrorCode::RefusedKey, true)
@@ -7681,10 +7681,10 @@ pub(crate) fn start_error_code(reason: &str) -> (ErrorCode, bool) {
 fn format_platform_error(p: Platform, err: ferrocast_connector::ConnectorError, write: bool) -> String {
     match err {
         ferrocast_connector::ConnectorError::MissingScope { .. } => {
-            format!("{p} needs one more permission: reconnect it in Settings, Accounts.")
+            format!("{p} needs one more permission: reconnect it in Settings, Platforms.")
         }
         ferrocast_connector::ConnectorError::SignInNeeded(_) => {
-            format!("{p} needs you to sign in again in Settings, Accounts.")
+            format!("{p} needs you to sign in again in Settings, Platforms.")
         }
         ferrocast_connector::ConnectorError::RateLimited { .. } => {
             format!("{p} is temporarily rate-limited; try again shortly.")

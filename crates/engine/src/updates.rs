@@ -156,15 +156,15 @@ impl UpdateBlockReason {
         match self {
             Self::Live => (
                 "You're live, so the update waits until the stream ends.",
-                "Update after your stream, or turn off Never update while I'm live in Settings › Updates.",
+                "Update after your stream, or turn off Never update while I'm live in Settings › Start and updates.",
             ),
             Self::Recording => (
                 "You're recording, so the update waits until the recording stops.",
-                "Update after your recording finishes, or turn off Never update while I'm live in Settings › Updates.",
+                "Update after your recording finishes, or turn off Never update while I'm live in Settings › Start and updates.",
             ),
             Self::Replay => (
                 "The replay buffer is on, so the update waits until it stops.",
-                "Turn off the replay buffer first, or turn off Never update while I'm live in Settings › Updates.",
+                "Turn off the replay buffer first, or turn off Never update while I'm live in Settings › Start and updates.",
             ),
         }
     }
@@ -369,7 +369,7 @@ impl Engine {
         self.update_install_failed(UpdateProblem::new(
             "update_failed",
             format!("{why}."),
-            "Ferrocast keeps running the current version. Try again from Settings › Updates.",
+            "Ferrocast keeps running the current version. Try again from Settings › Start and updates.",
         ));
     }
 

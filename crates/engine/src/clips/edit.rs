@@ -647,7 +647,7 @@ impl Engine {
                     422,
                     "no_captions",
                     "No captions could be made: nothing was said, or no speech model is downloaded.",
-                    "Download a speech model in Settings, Studio, then try again.",
+                    "Download a speech model in Studio, under Live captions, then try again.",
                 ));
             }
             Ok(Made { output: None })

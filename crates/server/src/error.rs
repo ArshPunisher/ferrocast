@@ -134,10 +134,10 @@ impl From<ConnectorError> for ApiError {
                 a
             }
             ConnectorError::NotConnected(_) => {
-                ApiError::unavailable(message).hint("Connect the account in Settings → Accounts.")
+                ApiError::unavailable(message).hint("Connect the account in Settings → Platforms.")
             }
             ConnectorError::SignInNeeded(_) | ConnectorError::MissingScope { .. } => {
-                ApiError::unavailable(message).hint("Reconnect the account in Settings → Accounts.")
+                ApiError::unavailable(message).hint("Reconnect the account in Settings → Platforms.")
             }
             ConnectorError::NotSupported { .. } | ConnectorError::Refused { .. } => ApiError::unavailable(message),
             ConnectorError::Network { .. } => ApiError::new(StatusCode::BAD_GATEWAY, "platform_unreachable", message)

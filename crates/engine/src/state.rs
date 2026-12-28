@@ -222,7 +222,7 @@ impl ConnectorView {
             ConnectorStatus::SignInNeeded => ("sign_in_needed", Some("Sign in again to keep events coming.".into())),
             ConnectorStatus::ScopesMissing { .. } => {
                 // The scope names are the platform's own words; the streamer needs the fix, not them.
-                ("scopes_missing", Some("Needs more permission: reconnect it in Settings, Accounts.".into()))
+                ("scopes_missing", Some("Needs more permission: reconnect it in Settings, Platforms.".into()))
             }
         };
         self.state = state.into();

@@ -117,7 +117,7 @@ fn not_heard() -> EngineError {
         422,
         "speech_failed",
         "The words couldn't be made out this time.",
-        "Try again. If it keeps happening, download the speech model again in Settings, Studio.",
+        "Try again. If it keeps happening, download the speech model again in Studio, under Live captions.",
     )
 }
 
@@ -441,7 +441,7 @@ impl Engine {
                 422,
                 "no_speech_model",
                 "Captions need a speech model on this PC.",
-                "Download one in Settings, Studio, then try again.",
+                "Download one in Studio, under Live captions, then try again.",
             ));
         }
         // Every file is checked before the job starts.

@@ -2594,6 +2594,7 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
             "The file's bytes; `path` is the asset's path in the pack and may hold slashes.",
         ),
         ("GET", "/clips/{id}/captions.srt") => (&["application/x-subrip"], "The captions as SubRip text (UTF-8)."),
+        ("GET", "/pro/history/export.csv") => (&["text/csv"], "The stream history as CSV (UTF-8)."),
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
         }
@@ -2906,20 +2907,27 @@ fn build_openapi() -> Value {
                 );
             }
         }
-        if r.method == "GET" && r.rel_path == "/clips/{id}/file" {
-            let video: Map<String, Value> = ["video/mp4", "video/quicktime", "video/x-matroska"]
-                .iter()
-                .map(|t| ((*t).to_string(), json!({ "schema": BINARY() })))
-                .collect();
+        if r.method == "GET"
+            && matches!(
+                r.rel_path,
+                "/clips/{id}/file"
+                    | "/reels/media/{id}"
+                    | "/reels/{id}/proxy/{media}"
+                    | "/reels/packs/{id}/file/{path}"
+            )
+        {
+            // The same types as the whole file's answer.
+            let content =
+                responses.get("200").and_then(|whole| whole.get("content")).cloned().unwrap_or_else(|| json!({}));
             responses.insert(
                 "206".into(),
                 json!({
-                    "description": "The part of the clip the `Range` header asked for.",
+                    "description": "The part of the file the `Range` header asked for.",
                     "headers": {
                         "Content-Range": { "description": "`bytes <first>-<last>/<size>`.", "schema": { "type": "string" } },
                         "Accept-Ranges": { "description": "`bytes`.", "schema": { "type": "string" } }
                     },
-                    "content": video
+                    "content": content
                 }),
             );
             responses.insert(
