@@ -4283,6 +4283,7 @@ impl DesktopStudio {
             detail: None,
             recovered: None,
             safe_mode: None,
+            sponsor_layer_active: h.collection.as_ref().map(|c| c.has_sponsor_layer()),
         }
     }
 }
@@ -4762,6 +4763,7 @@ impl StudioHost for DesktopStudio {
                 clear_non_output_held(h);
                 let guests = std::mem::take(&mut h.guests);
                 if let Some(c) = h.collection.take() {
+                    let _ = c.set_sponsor_layer(None);
                     save_confirmed(deferred, &c, &file);
                     drop(c);
                 }
@@ -6783,6 +6785,20 @@ impl StudioHost for DesktopStudio {
         ferrocast_studio::discard_delay();
     }
 
+    async fn discard_delay_ms(&self) -> u64 {
+        ferrocast_studio::discard_delay_ms()
+    }
+
+    fn clear_sponsor_layer_now(&self) {
+        let _ = self.app.run_on_main_thread(|| {
+            HELD.with(|h| {
+                if let Some(c) = h.borrow().collection.as_ref() {
+                    let _ = c.set_sponsor_layer(None);
+                }
+            });
+        });
+    }
+
     fn oops(&self) -> Result<OopsDone, OopsNo> {
         ferrocast_studio::oops().map(|c| OopsDone { cut_ms: c.cut_ms, back_ms: c.back_ms }).map_err(|e| match e {
             ferrocast_studio::OopsRefused::NotArmed => OopsNo::NotArmed,
@@ -6793,6 +6809,73 @@ impl StudioHost for DesktopStudio {
     fn oops_state(&self) -> Option<OopsNow> {
         let s = ferrocast_studio::oops_state();
         s.armed.then_some(OopsNow { ready: s.ready, back_ms: s.back_ms, why_not_ready: s.why_not_ready })
+    }
+
+    fn oops_covering(&self) -> bool {
+        ferrocast_studio::oops_covering()
+    }
+
+    async fn set_sponsor_layer(
+        &self,
+        layer: Option<ferrocast_engine::studio_host::SponsorLayerSpec>,
+    ) -> Result<(), String> {
+        let Some(spec) = layer else {
+            return self
+                .on_main(|h| match h.collection.as_ref() {
+                    Some(c) => c.set_sponsor_layer(None).map_err(|e| e.to_string()),
+                    None => Ok(()),
+                })
+                .await?;
+        };
+        let canvas = self
+            .on_main(|h| {
+                h.collection.as_ref().map(|c| (c.canvas().width, c.canvas().height)).ok_or_else(|| STOPPED.to_string())
+            })
+            .await??;
+        let pos = match spec.position {
+            ferrocast_engine::sponsor_counter::SponsorPosition::TopLeft => ferrocore::sponsor::SponsorPos::TopLeft,
+            ferrocast_engine::sponsor_counter::SponsorPosition::TopRight => ferrocore::sponsor::SponsorPos::TopRight,
+            ferrocast_engine::sponsor_counter::SponsorPosition::BottomLeft => {
+                ferrocore::sponsor::SponsorPos::BottomLeft
+            }
+            ferrocast_engine::sponsor_counter::SponsorPosition::BottomRight => {
+                ferrocore::sponsor::SponsorPos::BottomRight
+            }
+        };
+        let scale = match spec.size {
+            ferrocast_engine::sponsor_counter::SponsorSize::Small => ferrocore::sponsor::SponsorScale::Small,
+            ferrocast_engine::sponsor_counter::SponsorSize::Medium => ferrocore::sponsor::SponsorScale::Medium,
+            ferrocast_engine::sponsor_counter::SponsorSize::Large => ferrocore::sponsor::SponsorScale::Large,
+        };
+        let card = tokio::task::spawn_blocking(move || {
+            ferrocore::sponsor::compose_card(&spec.image_bytes, &spec.disclosure_label, scale, canvas)
+                .map_err(|e| e.message().to_string())
+        })
+        .await
+        .map_err(|e| format!("sponsor card worker failed: {e}"))??;
+        self.on_main(move |h| {
+            let c = h.collection.as_ref().ok_or_else(|| STOPPED.to_string())?;
+            c.set_sponsor_layer(Some((card, pos))).map_err(|e| e.to_string())
+        })
+        .await?
+    }
+
+    async fn sponsor_screenshot_jpeg(&self) -> Result<Vec<u8>, String> {
+        let job = self
+            .on_main(|h| {
+                h.collection
+                    .as_ref()
+                    .ok_or_else(|| STOPPED.to_string())?
+                    .screenshot_program_job()
+                    .map_err(|e| e.to_string())
+            })
+            .await??;
+        tokio::task::spawn_blocking(move || {
+            let (px, (w, h)) = job().map_err(|e| e.to_string())?;
+            ferrocore::sponsor::encode_program_thumbnail_jpeg(&px, w, h, 1280, 80).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("sponsor screenshot worker failed: {e}"))?
     }
 
     async fn stream_stop(&self) -> Result<(), String> {

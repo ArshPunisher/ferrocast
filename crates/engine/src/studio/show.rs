@@ -422,6 +422,7 @@ impl Engine {
         };
         *self.studio().brb_from.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.studio().brb_holds.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.wake_sponsors_if_active();
         self.studio().auto_brb.lock().unwrap_or_else(|p| p.into_inner()).clear();
         if let Some(run) = emit {
             self.emit_show(Some(run));

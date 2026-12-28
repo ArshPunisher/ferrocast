@@ -78,6 +78,7 @@ mod sleep;
 pub mod sound_in;
 pub mod sound_pump;
 pub mod source;
+pub mod sponsor;
 mod transform;
 pub mod video;
 

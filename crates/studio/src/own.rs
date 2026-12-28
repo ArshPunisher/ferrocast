@@ -839,6 +839,17 @@ pub(crate) fn oops_state() -> OopsState {
     oops_state_at(std::time::Instant::now())
 }
 
+pub(crate) fn oops_covering() -> bool {
+    let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
+    prune_oops_list(&mut list);
+    list.iter().any(|entry| {
+        let OopsEntry::Armed(w) = entry else { return false };
+        let Some(arc) = w.upgrade() else { return false };
+        let g = arc.lock().unwrap_or_else(|p| p.into_inner());
+        !g.ended && g.oops.is_covering()
+    })
+}
+
 fn oops_at(now: std::time::Instant) -> Result<OopsCut, OopsRefused> {
     let mut gates_to_cancel = Vec::new();
     let res = {
@@ -1019,14 +1030,26 @@ struct DrainState {
 /// Drains in progress (every stream's tail), so a new stream can end them.
 static DRAINS: Mutex<Vec<std::sync::Weak<DrainGate>>> = Mutex::new(Vec::new());
 
+fn discard_drains_in(drains: &mut Vec<std::sync::Weak<DrainGate>>, now: std::time::Instant) -> u64 {
+    drains.retain(|w| w.strong_count() > 0);
+    let mut cut_ms = 0u64;
+    for g in drains.iter().filter_map(std::sync::Weak::upgrade) {
+        cut_ms = cut_ms.max(g.cancel_returning_active_ms(now));
+    }
+    cut_ms
+}
+
+/// Ends every delayed tail still being sent (a new stream starts, or the streamer chose to stop
+/// at once): what's left of the delay is dropped, returning the maximum cut milliseconds.
+pub(crate) fn discard_delay_ms() -> u64 {
+    let mut drains = DRAINS.lock().unwrap_or_else(|p| p.into_inner());
+    discard_drains_in(&mut drains, std::time::Instant::now())
+}
+
 /// Ends every delayed tail still being sent (a new stream starts, or the streamer chose to stop
 /// at once): what's left of the delay is dropped.
 pub(crate) fn discard_delay() {
-    let mut drains = DRAINS.lock().unwrap_or_else(|p| p.into_inner());
-    drains.retain(|w| w.strong_count() > 0);
-    for g in drains.iter().filter_map(std::sync::Weak::upgrade) {
-        g.cancel();
-    }
+    let _ = discard_delay_ms();
 }
 
 /// A delayed tail being sent now: seconds to go and megabytes left (None when there is none).
@@ -1040,6 +1063,19 @@ pub(crate) fn delay_drain() -> Option<(f64, f64)> {
 }
 
 impl DrainGate {
+    fn cancel_returning_active_ms(&self, now: std::time::Instant) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let was_active = st.running && !st.cancel;
+        st.cancel = true;
+        self.cv.notify_all();
+        drop(st);
+        if !was_active {
+            return 0;
+        }
+        let ends = *self.ends_at.lock().unwrap_or_else(|p| p.into_inner());
+        ends.map_or(0, |t| t.saturating_duration_since(now).as_millis() as u64)
+    }
+
     fn cancel(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).cancel = true;
         self.cv.notify_all();
@@ -1812,6 +1848,7 @@ impl OwnStream {
                     height: sh,
                     scene: vertical_on_air(doc),
                     scaled_from: Some((VERTICAL_SIZE.0, VERTICAL_SIZE.1, filter)),
+                    is_vertical: true,
                     ..AvCanvas::main(config)
                 }
             }
@@ -1819,6 +1856,7 @@ impl OwnStream {
                 width: VERTICAL_SIZE.0,
                 height: VERTICAL_SIZE.1,
                 scene: vertical_on_air(doc),
+                is_vertical: true,
                 ..AvCanvas::main(config)
             },
             (false, Some((w, h))) => AvCanvas::scaled_with(config, w.max(2) & !1, h.max(2) & !1, filter),
@@ -4616,6 +4654,29 @@ mod tests {
                 std::thread::yield_now();
             }
             assert_eq!(oops_on(&mut unarmed_list, std::time::Instant::now(), &mut cancel), Err(OopsRefused::NotLive));
+        }
+
+        #[test]
+        fn discard_delay_ms_returns_cancelled_tail_ms_without_double_counting() {
+            let hub = Hub::new();
+            let begin = Arc::new(Begin::default());
+            begin.set(|h| h.start());
+            let gate = Arc::new(DrainGate::default());
+            let mut delay =
+                Delayed::new(hub, Arc::new(Counts::default()), Duration::from_secs(30), gate.clone(), begin);
+            delay.send(vid_frame(0, true, 1, 0));
+            drop(delay);
+            assert!(gate.is_running());
+
+            let mut local_drains = vec![Arc::downgrade(&gate)];
+            let cut_ms = super::super::discard_drains_in(&mut local_drains, std::time::Instant::now());
+            assert!((25_000..=30_500).contains(&cut_ms), "expected ~30s discarded tail, got {cut_ms}ms");
+            assert_eq!(
+                super::super::discard_drains_in(&mut local_drains, std::time::Instant::now()),
+                0,
+                "cancelling already-cancelled drain must not double-cut"
+            );
+            gate.wait_done();
         }
 
         #[test]

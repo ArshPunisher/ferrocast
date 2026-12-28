@@ -603,6 +603,8 @@ pub struct Canvas {
     /// Whose picture it is: an output takes it from what it is (`start_output_with`). Matters
     /// only while an item is shown just on the stream or just in the recording.
     pub audience: Audience,
+    /// True for vertical-canvas outputs (never receives main-stream sponsor overlays).
+    pub is_vertical: bool,
 }
 
 impl Canvas {
@@ -619,6 +621,7 @@ impl Canvas {
             track_names: Vec::new(),
             video_tracks: Vec::new(),
             audience: Audience::Everyone,
+            is_vertical: false,
         }
     }
 
@@ -1647,6 +1650,8 @@ struct State {
     on_air: Option<String>,
     /// A scene drawn over whatever is on air, transitions included (the top layer).
     top: Option<String>,
+    /// Program-only Sponsor Desk picture overlay drawn over every program frame (never scene-local).
+    sponsor_overlay: Option<crate::sponsor::ProgramOverlay>,
     /// A transition under way: from which scene, how, when it began and how long it lasts (ns).
     moving: Option<(String, TransitionKind, u64, u64)>,
     /// A stinger under way: the scene it came from, when it started, when the scene changes
@@ -1920,6 +1925,8 @@ struct Preview {
     /// the same rest as `paused`, but its own reason, so Performance mode (the owner's switch)
     /// is never undone by a window coming back, nor set by one going away.
     hidden: bool,
+    /// Vertical preview (never shows main-stream sponsor overlays even when no vertical scene is set).
+    vertical: bool,
 }
 
 impl Preview {
@@ -2057,6 +2064,7 @@ pub struct Engine {
     preview: Mutex<HashMap<u64, PreviewThread>>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     next_preview: AtomicU64,
+    sponsor_overlay_op: Mutex<()>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -2385,6 +2393,7 @@ impl Engine {
             scenes: BTreeMap::new(),
             on_air: None,
             top: None,
+            sponsor_overlay: None,
             moving: None,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             stinger: None,
@@ -2482,6 +2491,7 @@ impl Engine {
             sleep,
             preview: Mutex::new(HashMap::new()),
             next_preview: AtomicU64::new(1),
+            sponsor_overlay_op: Mutex::new(()),
         })
     }
 
@@ -2913,6 +2923,41 @@ impl Engine {
     /// Music quieter while the voices talk (None: off).
     pub fn set_ducking(&self, ducking: Option<crate::level::Ducking>) {
         self.audio.send(AudioCmd::SetDucking(ducking));
+    }
+
+    /// Shows or clears the program-only Sponsor Desk overlay (never stored inside any scene).
+    /// Sets or clears the engine-level sponsor overlay rendered on main live program output only (S1).
+    pub fn set_sponsor_overlay(
+        &self,
+        overlay: Option<(crate::Picture, crate::sponsor::SponsorPos)>,
+    ) -> Result<(), AvError> {
+        // Serialize overlay transitions outside `self.lock()` so GPU uploads/forgets never
+        // contend with or invert lock order against the frame render loop.
+        let _op = self.sponsor_overlay_op.lock().unwrap_or_else(|e| e.into_inner());
+        match overlay {
+            Some((pic, pos)) => {
+                let (base_width, base_height) = {
+                    let st = self.lock();
+                    (st.video.width, st.video.height)
+                };
+                self.gpu.upload(SPONSOR_OVERLAY, &pic)?;
+                let mut st = self.lock();
+                st.sponsor_overlay = Some(crate::sponsor::ProgramOverlay {
+                    width: pic.width,
+                    height: pic.height,
+                    base_width,
+                    base_height,
+                    pos,
+                });
+            }
+            None => {
+                {
+                    self.lock().sponsor_overlay = None;
+                }
+                self.gpu.forget(SPONSOR_OVERLAY);
+            }
+        }
+        Ok(())
     }
 
     /// Every track steered to `target_lufs` and kept under -1 dBFS (None: off).
@@ -3959,7 +4004,15 @@ impl Engine {
         let id = self.next_preview.fetch_add(1, Ordering::Relaxed);
         self.lock().previews.insert(
             id,
-            Preview { look: Default::default(), scene, size, multiview: None, paused: false, hidden: false },
+            Preview {
+                look: Default::default(),
+                scene,
+                size,
+                multiview: None,
+                paused: false,
+                hidden: false,
+                vertical: false,
+            },
         );
         let signal = Arc::new(PreviewSignal {
             resize: surface.pending_resize(),
@@ -3996,7 +4049,15 @@ impl Engine {
         let id = self.next_preview.fetch_add(1, Ordering::Relaxed);
         self.lock().previews.insert(
             id,
-            Preview { look: Default::default(), scene, size, multiview: None, paused: false, hidden: false },
+            Preview {
+                look: Default::default(),
+                scene,
+                size,
+                multiview: None,
+                paused: false,
+                hidden: false,
+                vertical: false,
+            },
         );
         let signal = Arc::new(PreviewSignal {
             resize: Arc::new(crate::preview::PendingResize::new()),
@@ -4129,6 +4190,13 @@ impl Engine {
     pub fn set_preview_scene(&self, id: u64, scene: Option<String>) {
         if let Some(p) = self.lock().previews.get_mut(&id) {
             p.scene = scene;
+        }
+    }
+
+    /// Marks whether this preview shows the vertical canvas (never receives main-stream sponsors).
+    pub fn set_preview_vertical(&self, id: u64, vertical: bool) {
+        if let Some(p) = self.lock().previews.get_mut(&id) {
+            p.vertical = vertical;
         }
     }
 
@@ -4794,7 +4862,7 @@ impl Engine {
     pub fn snapshot(&self) -> Result<Vec<u8>, AvError> {
         let frame = {
             let st = self.lock();
-            what_to_draw(&st, self.config.width, self.config.height, None, now_ns(), Audience::Everyone)
+            what_to_draw(&st, self.config.width, self.config.height, None, now_ns(), Audience::Everyone, true)
         };
         match frame {
             Draw::Scene(s) => self.gpu.render(&s),
@@ -5197,8 +5265,9 @@ fn preview_next(state: &Mutex<State>, id: u64) -> (bool, Option<(PreviewDraw, cr
     // Paused: nothing is composed (no scene walk, no GPU pass) until it is let go.
     let paused = found.is_some_and(Preview::at_rest);
     let next = found.filter(|p| !p.at_rest()).map(|p| {
+        let want_sponsor = st.sponsor_overlay.is_some() && !p.vertical && p.scene.is_none() && p.multiview.is_none();
         let shown = match &p.multiview {
-            None => shown_canvas(&st.shown_canvases, p.size, p.scene.as_deref(), now_ns()),
+            None => shown_canvas(&st.shown_canvases, p.size, p.scene.as_deref(), want_sponsor, now_ns()),
             Some(_) => None,
         };
         let draw = match (shown, &p.multiview) {
@@ -5212,6 +5281,7 @@ fn preview_next(state: &Mutex<State>, id: u64) -> (bool, Option<(PreviewDraw, cr
                 p.scene.as_deref(),
                 now_ns(),
                 Audience::Everyone,
+                want_sponsor,
             )),
         };
         // The outlines from the same items, at the same moment, as the picture: drawn
@@ -5415,10 +5485,24 @@ enum Draw {
 /// The stinger's own source id (it plays as a source while it runs).
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const STINGER: u64 = u64::MAX - 1;
+/// Reserved GPU upload slot for Sponsor Desk's program overlay.
+const SPONSOR_OVERLAY: u64 = u64::MAX - 2;
 
 /// A canvas's frame: its own scene, or what's on air (mid-transition, perhaps), with the top
 /// layer over it.
-fn what_to_draw(st: &State, width: u32, height: u32, scene: Option<&str>, ts: u64, aud: Audience) -> Draw {
+fn canvas_allows_sponsor(canvas: &Canvas, is_stream_output: bool) -> bool {
+    is_stream_output && !canvas.is_vertical && canvas.track != crate::mix::VERTICAL_BUS && canvas.scene.is_none()
+}
+
+fn what_to_draw(
+    st: &State,
+    width: u32,
+    height: u32,
+    scene: Option<&str>,
+    ts: u64,
+    aud: Audience,
+    allow_sponsor: bool,
+) -> Draw {
     if let Some(name) = scene {
         return Draw::Scene(build(st, width, height, Some(name), ts, aud));
     }
@@ -5436,6 +5520,23 @@ fn what_to_draw(st: &State, width: u32, height: u32, scene: Option<&str>, ts: u6
             Draw::Moving(t) => {
                 t.from.items.extend(item());
                 t.to.items.extend(item());
+            }
+        }
+    }
+    if allow_sponsor && let Some(sponsor) = st.sponsor_overlay.as_ref() {
+        let mut item = Item::picture(Picture::solid(1, 1, [0, 0, 0, 0]), sponsor.placement(width, height));
+        item.content = Content::Uploaded {
+            id: SPONSOR_OVERLAY,
+            width: sponsor.width,
+            height: sponsor.height,
+            premultiplied: false,
+        };
+        item.filter = Filter::Bicubic;
+        match &mut draw {
+            Draw::Scene(s) => s.items.push(item),
+            Draw::Moving(t) => {
+                t.from.items.push(item.clone());
+                t.to.items.push(item);
             }
         }
     }
@@ -5597,11 +5698,12 @@ fn scaled(scene: Scene, width: u32, height: u32, filter: Filter) -> Scene {
 /// `canvas` made from the bigger picture it copies, when that was drawn this frame.
 fn copy_drawn(
     gpu: &Compositor,
-    drawn: &[(Canvas, Result<crate::compose::PendingNv12, String>)],
+    drawn: &[(Canvas, bool, Result<crate::compose::PendingNv12, String>)],
     canvas: &Canvas,
+    allow_sponsor: bool,
 ) -> Option<Result<crate::compose::PendingNv12, String>> {
     let (base, filter) = copy_of(canvas)?;
-    let (_, from) = drawn.iter().find(|(c, _)| same_picture(c, &base))?;
+    let (_, _, from) = drawn.iter().find(|(c, a, _)| *a == allow_sponsor && same_picture(c, &base))?;
     let from = from.as_ref().ok()?;
     Some(gpu.begin_scaled_nv12(from, canvas.width, canvas.height, filter).map_err(|e| e.to_string()))
 }
@@ -7355,6 +7457,7 @@ const _: () = assert!(IN_FLIGHT >= 3);
 #[derive(Debug, Clone)]
 struct ShownCanvas {
     canvas: Canvas,
+    sponsor_drawn: bool,
     drawn: crate::compose::DrawnCanvas,
     /// The frame it belongs to (a preview draws each once), and when it was drawn (ns).
     frame: u64,
@@ -7374,6 +7477,7 @@ fn shown_canvas<'a>(
     shown: &'a [ShownCanvas],
     size: (u32, u32),
     scene: Option<&str>,
+    want_sponsor: bool,
     now: u64,
 ) -> Option<&'a ShownCanvas> {
     shown.iter().find(|s| {
@@ -7381,6 +7485,9 @@ fn shown_canvas<'a>(
             && s.canvas.scene.as_deref() == scene
             && s.canvas.scaled_from.is_none()
             && s.canvas.every == 1
+            // The vertical canvas with no scene of its own is not the main picture.
+            && !(s.canvas.is_vertical && s.canvas.scene.is_none())
+            && s.sponsor_drawn == want_sponsor
             && s.canvas.audience == Audience::Everyone
             && now.saturating_sub(s.at_ns) < SHOWN_FRESH_NS
     })
@@ -7463,9 +7570,9 @@ struct InFlight {
     blocks: Vec<crate::mix::Block>,
     outputs: Vec<u64>,
     taps: Vec<u64>,
-    drawn: Vec<(Canvas, Result<PendingNv12, String>)>,
-    /// What differed for each output's and tap's canvas when this frame was drawn (`view`).
-    sides: Vec<(u64, Sides)>,
+    drawn: Vec<(Canvas, bool, Result<PendingNv12, String>)>,
+    /// What differed for each output's and tap's canvas when this frame was drawn (`view`), and whether it allows sponsor overlay.
+    sides: Vec<(u64, Sides, bool)>,
 }
 
 /// Hands the frames that came back to their outputs and taps, oldest first: those ready, and
@@ -7551,7 +7658,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
         st.stats.encode_ms = 0.0;
     }
     while let Some(front) = st.in_flight.front() {
-        let ready = front.drawn.iter().all(|(_, f)| f.as_ref().map_or(true, PendingNv12::ready));
+        let ready = front.drawn.iter().all(|(_, _, f)| f.as_ref().map_or(true, PendingNv12::ready));
         if !(ready || flush || st.in_flight.len() > IN_FLIGHT) {
             break;
         }
@@ -7562,13 +7669,13 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
         }
         let Some(e) = st.in_flight.pop_front() else { break };
         let InFlight { ts, blocks, outputs, taps, drawn, sides } = e;
-        let sides_of = |id: u64| sides.iter().find(|(i, _)| *i == id).map_or(Sides::default(), |s| s.1);
+        let info_of = |id: u64| sides.iter().find(|(i, ..)| *i == id).map_or((Sides::default(), false), |s| (s.1, s.2));
         // A frame the card drew into a pooled surface stays one (no copy): the encoders share it,
         // and a tap that needs host bytes makes them once.
         clock = Timer::start();
-        let drawn: Vec<(Canvas, Result<crate::Drawn, String>)> = drawn
+        let drawn: Vec<(Canvas, bool, Result<crate::Drawn, String>)> = drawn
             .into_iter()
-            .map(|(c, f)| (c, f.and_then(|p| gpu.finish_drawn(p).map_err(|e| e.to_string()))))
+            .map(|(c, a, f)| (c, a, f.and_then(|p| gpu.finish_drawn(p).map_err(|e| e.to_string()))))
             .collect();
         let waited = clock.lap(Stage::GpuWait);
         st.stats.gpu_wait_us += waited.as_micros() as u64;
@@ -7600,8 +7707,9 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             }
             let counted_out = !st.uncounted_outputs.contains(id);
             let mut out_encoding = Duration::ZERO;
+            let (side, allow) = info_of(*id);
             let mut tags = Vec::new();
-            if let Some((_, frame)) = drawn.iter().find(|(c, _)| *c == view(canvas, sides_of(*id))) {
+            if let Some((_, _, frame)) = drawn.iter().find(|(c, a, _)| *c == view(canvas, side) && *a == allow) {
                 match frame {
                     Ok(f) => {
                         let w = canvas.width as usize;
@@ -7620,8 +7728,8 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                     Err(e) => failed = Some(e.clone()),
                 }
                 for (i, &(w, h, _)) in canvas.video_tracks.iter().enumerate() {
-                    let c = view(&canvas.track(w, h), sides_of(*id));
-                    if let Some((_, Ok(f))) = drawn.iter().find(|(d, _)| *d == c) {
+                    let c = view(&canvas.track(w, h), side);
+                    if let Some((_, _, Ok(f))) = drawn.iter().find(|(d, a, _)| *d == c && *a == allow) {
                         let s = w as usize;
                         let t0 = Instant::now();
                         match pipe.video_track(i, f.as_frame(s), ts) {
@@ -7683,7 +7791,8 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             if !taps.contains(id) {
                 continue;
             }
-            if let Some((_, Ok(f))) = drawn.iter().find(|(c, _)| *c == view(canvas, sides_of(*id)))
+            let (side, _) = info_of(*id);
+            if let Some((_, _, Ok(f))) = drawn.iter().find(|(c, a, _)| *c == view(canvas, side) && !*a)
                 && let Some(host) = f.host()
             {
                 sink(host, ts);
@@ -8094,31 +8203,41 @@ fn frame(
         // back while the next frames are drawn (`deliver`): waiting for it here stalled the loop
         // whenever a game kept the card busy (owner, 15 Nov: 35 of 60 fps, 46% skipped).
         let index = st.stats.frames;
+        let sponsor_active = st.sponsor_overlay.is_some();
         // The stream and the recording are one picture, drawn once, unless an item that shows on
-        // that canvas differs between them; then each is drawn for its own audience.
-        let all: Vec<(u64, Canvas, Sides)> = st
+        // that canvas — or a live-only sponsor overlay — differs between them.
+        let all: Vec<(u64, Canvas, Sides, bool)> = st
             .outputs
             .iter()
-            .map(|(id, .., c)| (*id, c))
-            .chain(st.taps.iter().map(|(id, c, _)| (*id, c)))
-            .map(|(id, c)| (id, c.clone(), sides(&st, c)))
+            .map(|(id, _, kind, c)| {
+                (
+                    *id,
+                    c.clone(),
+                    sides(&st, c),
+                    sponsor_active && canvas_allows_sponsor(c, matches!(kind, OutputKind::Stream(_))),
+                )
+            })
+            .chain(st.taps.iter().map(|(id, c, _)| (*id, c.clone(), sides(&st, c), false)))
             .collect();
-        let sides_of = |id: u64| all.iter().find(|(i, ..)| *i == id).map_or(Sides::default(), |s| s.2);
-        let mut drawn: Vec<(Canvas, Result<PendingNv12, String>)> = Vec::new();
+        let info_of = |id: u64| all.iter().find(|(i, ..)| *i == id).map_or((Sides::default(), false), |s| (s.2, s.3));
+        let mut drawn: Vec<(Canvas, bool, Result<PendingNv12, String>)> = Vec::new();
         // The whole pictures first, so a smaller copy of one is made from it, not drawn again.
-        let (whole, copies): (Vec<_>, Vec<_>) = all.iter().partition(|(_, c, _)| c.scaled_from.is_none());
-        for (_, canvas, side) in whole.into_iter().chain(copies) {
+        let (whole, copies): (Vec<_>, Vec<_>) = all.iter().partition(|(_, c, ..)| c.scaled_from.is_none());
+        for (_, canvas, side, allow) in whole.into_iter().chain(copies) {
             let canvas = &view(canvas, *side);
-            if !index.is_multiple_of(u64::from(canvas.every)) || drawn.iter().any(|(c, _)| c == canvas) {
+            if !index.is_multiple_of(u64::from(canvas.every)) || drawn.iter().any(|(c, a, _)| c == canvas && a == allow)
+            {
                 continue;
             }
-            if let Some(frame) = copy_drawn(gpu, &drawn, canvas) {
-                drawn.push((canvas.clone(), frame));
+            if let Some(frame) = copy_drawn(gpu, &drawn, canvas, *allow) {
+                drawn.push((canvas.clone(), *allow, frame));
                 continue;
             }
             let (w, h) = canvas.scaled_from.map_or((canvas.width, canvas.height), |(w, h, _)| (w, h));
-            let draw = match (what_to_draw(&st, w, h, canvas.scene.as_deref(), ts, canvas.audience), canvas.scaled_from)
-            {
+            let draw = match (
+                what_to_draw(&st, w, h, canvas.scene.as_deref(), ts, canvas.audience, *allow),
+                canvas.scaled_from,
+            ) {
                 (d, None) => d,
                 (Draw::Scene(s), Some((.., f))) => Draw::Scene(scaled(s, canvas.width, canvas.height, f)),
                 (Draw::Moving(mut t), Some((.., f))) => {
@@ -8131,7 +8250,7 @@ fn frame(
                 Draw::Scene(s) => gpu.begin_nv12(&s),
                 Draw::Moving(t) => gpu.begin_transition_nv12(&t),
             };
-            drawn.push((canvas.clone(), frame.map_err(|e| e.to_string())));
+            drawn.push((canvas.clone(), *allow, frame.map_err(|e| e.to_string())));
         }
         // Each extra quality's picture (Twitch Enhanced Broadcasting), drawn once like the rest.
         let mut extra = Vec::new();
@@ -8139,18 +8258,19 @@ fn frame(
             if !index.is_multiple_of(u64::from(canvas.every)) {
                 continue;
             }
+            let (side, allow) = info_of(*id);
             for &(w, h, _) in &canvas.video_tracks {
-                let c = view(&canvas.track(w, h), sides_of(*id));
-                if drawn.iter().chain(extra.iter()).any(|(d, _)| *d == c) {
+                let c = view(&canvas.track(w, h), side);
+                if drawn.iter().chain(extra.iter()).any(|(d, a, _)| *d == c && *a == allow) {
                     continue;
                 }
-                if let Some(frame) = copy_drawn(gpu, &drawn, &c) {
-                    extra.push((c, frame));
+                if let Some(frame) = copy_drawn(gpu, &drawn, &c, allow) {
+                    extra.push((c, allow, frame));
                     continue;
                 }
                 let (bw, bh) = c.scaled_from.map_or((w, h), |(bw, bh, _)| (bw, bh));
                 let f = c.scaled_from.map_or(Filter::Bicubic, |(.., f)| f);
-                let frame = match what_to_draw(&st, bw, bh, c.scene.as_deref(), ts, c.audience) {
+                let frame = match what_to_draw(&st, bw, bh, c.scene.as_deref(), ts, c.audience, allow) {
                     Draw::Scene(s) => gpu.begin_nv12(&scaled(s, w, h, f)),
                     Draw::Moving(mut t) => {
                         t.from = scaled(t.from, w, h, f);
@@ -8158,17 +8278,17 @@ fn frame(
                         gpu.begin_transition_nv12(&t)
                     }
                 };
-                extra.push((c, frame.map_err(|e| e.to_string())));
+                extra.push((c, allow, frame.map_err(|e| e.to_string())));
             }
         }
         drawn.extend(extra);
         let (frame, at_ns) = (st.stats.frames, now_ns());
         st.shown_canvases = drawn
             .iter()
-            .filter_map(|(c, f)| {
+            .filter_map(|(c, a, f)| {
                 let drawn = f.as_ref().ok()?.canvas();
                 let outlines = outlines_on(&st, c, ts);
-                Some(ShownCanvas { canvas: c.clone(), drawn, frame, at_ns, outlines })
+                Some(ShownCanvas { canvas: c.clone(), sponsor_drawn: *a, drawn, frame, at_ns, outlines })
             })
             .collect();
         clock.lap(Stage::Draw);
@@ -8186,7 +8306,7 @@ fn frame(
             outputs: st.outputs.iter().map(|(id, ..)| *id).collect(),
             taps: st.taps.iter().map(|(id, ..)| *id).collect(),
             drawn,
-            sides: all.iter().map(|(id, _, side)| (*id, *side)).collect(),
+            sides: all.iter().map(|(id, _, side, allow)| (*id, *side, *allow)).collect(),
         };
         st.in_flight.push_back(entry);
     } else {
@@ -8285,6 +8405,7 @@ mod tests {
         let pending = frame(64, 32);
         let entry = |canvas: Canvas| ShownCanvas {
             canvas,
+            sponsor_drawn: false,
             drawn: pending.canvas(),
             frame: 7,
             at_ns: 1_000_000_000,
@@ -8292,20 +8413,31 @@ mod tests {
         };
         let now = 1_010_000_000;
         let one = |c: Canvas| vec![entry(view(&c, Sides::default()))];
-        assert!(shown_canvas(&one(main.clone()), (64, 32), None, now).is_some());
-        assert!(shown_canvas(&one(main.clone()), (64, 64), None, now).is_none(), "another size");
-        assert!(shown_canvas(&one(main.clone()), (64, 32), Some("B"), now).is_none(), "Studio Mode's scene");
-        assert!(shown_canvas(&one(main.clone()), (64, 32), None, now + SHOWN_FRESH_NS).is_none(), "stale");
+        assert!(shown_canvas(&one(main.clone()), (64, 32), None, false, now).is_some());
+        assert!(shown_canvas(&one(main.clone()), (64, 64), None, false, now).is_none(), "another size");
+        assert!(shown_canvas(&one(main.clone()), (64, 32), Some("B"), false, now).is_none(), "Studio Mode's scene");
+        assert!(shown_canvas(&one(main.clone()), (64, 32), None, false, now + SHOWN_FRESH_NS).is_none(), "stale");
         let vertical = Canvas { scene: Some("V".into()), ..main.clone() };
-        assert!(shown_canvas(&one(vertical.clone()), (64, 32), Some("V"), now).is_some());
-        assert!(shown_canvas(&one(vertical), (64, 32), None, now).is_none());
+        assert!(shown_canvas(&one(vertical.clone()), (64, 32), Some("V"), false, now).is_some());
+        assert!(shown_canvas(&one(vertical.clone()), (64, 32), None, false, now).is_none());
+        // The vertical stream's own picture serves the preview of its scene, never the main one.
+        let vertical_stream = Canvas { is_vertical: true, ..vertical };
+        assert!(shown_canvas(&one(vertical_stream.clone()), (64, 32), Some("V"), false, now).is_some());
+        let no_scene = Canvas { scene: None, ..vertical_stream };
+        assert!(shown_canvas(&one(no_scene), (64, 32), None, false, now).is_none());
         let half = Canvas { every: 2, ..main.clone() };
-        assert!(shown_canvas(&one(half), (64, 32), None, now).is_none(), "half the frames");
+        assert!(shown_canvas(&one(half), (64, 32), None, false, now).is_none(), "half the frames");
         let copy = Canvas { scaled_from: Some((128, 64, Filter::Bicubic)), ..main.clone() };
-        assert!(shown_canvas(&one(copy), (64, 32), None, now).is_none(), "a scaled copy");
+        assert!(shown_canvas(&one(copy), (64, 32), None, false, now).is_none(), "a scaled copy");
         let only = Sides { recording_only: true, ..Default::default() };
         let streamed = Canvas { audience: Audience::Stream, ..main };
-        assert!(shown_canvas(&[entry(view(&streamed, only))], (64, 32), None, now).is_none(), "not what everyone sees");
+        assert!(
+            shown_canvas(&[entry(view(&streamed, only))], (64, 32), None, false, now).is_none(),
+            "not what everyone sees"
+        );
+        // With a sponsor on, the editor still shows the items that are only in the recording.
+        let with_sponsor = ShownCanvas { sponsor_drawn: true, ..entry(view(&streamed, only)) };
+        assert!(shown_canvas(&[with_sponsor], (64, 32), None, true, now).is_none());
         let _ = gpu.finish_nv12(pending);
     }
 
@@ -8332,8 +8464,15 @@ mod tests {
         for (id, scene, size) in [(1u64, None, (640u32, 360u32)), (2, Some("Vertical"), (360, 640))] {
             let look =
                 crate::preview::PreviewLook { marks: Some(marks(scene.unwrap_or("Main"))), ..Default::default() };
-            let p =
-                Preview { look, scene: scene.map(str::to_string), size, multiview: None, paused: false, hidden: false };
+            let p = Preview {
+                look,
+                scene: scene.map(str::to_string),
+                size,
+                multiview: None,
+                paused: false,
+                hidden: false,
+                vertical: false,
+            };
             e.lock().previews.insert(id, p);
         }
         assert!(e.lock().shown_canvases.is_empty());
@@ -8348,14 +8487,14 @@ mod tests {
             }
         };
         let left = |st: &State, id: u64, size: (u32, u32), scene: Option<&str>| -> Option<f32> {
-            let s = shown_canvas(&st.shown_canvases, size, scene, now_ns())?;
+            let s = shown_canvas(&st.shown_canvases, size, scene, false, now_ns())?;
             assert_eq!(s.drawn.size(), size);
             Some(s.outlines.iter().find(|(i, _)| *i == id)?.1.first()?.corners[0].0)
         };
         see(&|st| left(st, 1, (640, 360), None) == Some(10.0), "the main preview's picture and box");
         see(&|st| left(st, 2, (360, 640), Some("Vertical")) == Some(30.0), "the vertical preview's");
         // Studio Mode's scene is nobody's output: the preview draws its own.
-        assert!(shown_canvas(&e.lock().shown_canvases, (640, 360), Some("Vertical"), now_ns()).is_none());
+        assert!(shown_canvas(&e.lock().shown_canvases, (640, 360), Some("Vertical"), false, now_ns()).is_none());
         // Moved: the box moves with the picture.
         e.set_scene("Main", vec![item(50.0)]);
         see(&|st| left(st, 1, (640, 360), None) == Some(50.0), "moved with it");
@@ -8727,6 +8866,7 @@ mod tests {
             multiview: None,
             paused: false,
             hidden: false,
+            vertical: false,
         }
     }
 
@@ -12090,6 +12230,7 @@ mod tests {
                 multiview: None,
                 paused: false,
                 hidden: false,
+                vertical: false,
             },
         );
     }
@@ -15199,6 +15340,7 @@ mod tests {
             scenes: BTreeMap::new(),
             on_air: None,
             top: None,
+            sponsor_overlay: None,
             moving: None,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             stinger: None,
@@ -15434,5 +15576,138 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_file(&clip);
+    }
+
+    #[test]
+    fn sponsor_overlay_draws_only_on_main_stream_and_program_preview() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let config = EngineConfig { width: 320, height: 180, fps: 30, ..Default::default() };
+        let (pump, _rx) = crate::sound_pump::PumpTx::test_channel();
+        let mut st = test_state(pump);
+        let mut scenes = std::collections::BTreeMap::new();
+        scenes.insert("Main".to_string(), Vec::new());
+        st.scenes = scenes;
+        st.on_air = Some("Main".to_string());
+
+        let gold_logo = {
+            let buf = vec![[255u8, 220, 40, 255]; 120 * 60].into_iter().flatten().collect::<Vec<u8>>();
+            let mut png = Vec::new();
+            let enc = image::codecs::png::PngEncoder::new(&mut png);
+            image::ImageEncoder::write_image(enc, &buf, 120, 60, image::ExtendedColorType::Rgba8).unwrap();
+            crate::sponsor::compose_card(&png, "Ad", crate::sponsor::SponsorScale::Medium, (320, 180)).unwrap()
+        };
+        gpu.upload(SPONSOR_OVERLAY, &gold_logo).unwrap();
+        st.sponsor_overlay = Some(crate::sponsor::ProgramOverlay {
+            width: gold_logo.width,
+            height: gold_logo.height,
+            base_width: config.width,
+            base_height: config.height,
+            pos: crate::sponsor::SponsorPos::TopRight,
+        });
+
+        let baseline = gpu.render(&build(&st, 320, 180, Some("Main"), 0, Audience::Everyone)).unwrap();
+
+        // Recording-only canvas (`allow_sponsor = false`) must NOT draw sponsor even when following on-air!
+        assert!(!canvas_allows_sponsor(&Canvas::main(config), false));
+        let rec_draw = what_to_draw(&st, 320, 180, None, 0, Audience::Recording, false);
+        let Draw::Scene(rec_scene) = rec_draw else { panic!("expected Scene") };
+        let rec_px = gpu.render(&rec_scene).unwrap();
+        assert_eq!(rec_px, baseline, "recording output must never include sponsor overlay");
+
+        // Vertical stream canvas (by `is_vertical` or `VERTICAL_BUS` or explicit scene) must NOT allow sponsor!
+        let vert_flagged = Canvas { is_vertical: true, ..Canvas::main(config) };
+        let vert_bus = Canvas { track: crate::mix::VERTICAL_BUS, ..Canvas::main(config) };
+        let vert_scene = Canvas { scene: Some("Main".into()), ..Canvas::main(config) };
+        assert!(!canvas_allows_sponsor(&vert_flagged, true));
+        assert!(!canvas_allows_sponsor(&vert_bus, true));
+        assert!(!canvas_allows_sponsor(&vert_scene, true));
+
+        // Main stream canvas (`Audience::Stream`, `allow_sponsor = true`) MUST draw sponsor!
+        assert!(canvas_allows_sponsor(&Canvas::main(config), true));
+        let stream_draw = what_to_draw(&st, 320, 180, None, 0, Audience::Stream, true);
+        let Draw::Scene(stream_scene) = stream_draw else { panic!("expected Scene") };
+        let stream_px = gpu.render(&stream_scene).unwrap();
+        assert_ne!(stream_px, baseline, "main stream output must include sponsor overlay");
+
+        // Virtual camera (`tap_frames`) MUST NOT draw sponsor even when passing `Audience::Stream` and following on-air!
+        if let Some(eng) = engine() {
+            let _ = eng.set_source(1, SourceKind::Color { width: 640, height: 360, rgba: [10, 20, 30, 255] });
+            eng.set_scene("Main", vec![SceneItem::new(1, Placement::default())]);
+            let _ = eng.go("Main");
+            let base_snap = eng.snapshot().unwrap();
+            eng.set_sponsor_overlay(Some((gold_logo.clone(), crate::sponsor::SponsorPos::TopRight))).unwrap();
+            let live_snap = eng.snapshot().unwrap();
+            assert_ne!(live_snap, base_snap, "main snapshot must draw sponsor");
+
+            let tap_sum = Arc::new(Mutex::new(None::<Vec<u8>>));
+            let tap_slot = tap_sum.clone();
+            let tap_id = eng
+                .tap_frames(
+                    Canvas { audience: Audience::Stream, ..Canvas::main(eng.config) },
+                    Box::new(move |f: &Nv12, _| {
+                        let mut g = tap_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(f.y.clone());
+                        }
+                    }),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tap_sum.lock().unwrap_or_else(|e| e.into_inner()).is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eng.stop_tap(tap_id);
+            let y_tap = tap_sum.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("virtual cam frame");
+            eng.set_sponsor_overlay(None).unwrap();
+            let tap_clean = Arc::new(Mutex::new(None::<Vec<u8>>));
+            let tap_slot2 = tap_clean.clone();
+            let tap_id2 = eng
+                .tap_frames(
+                    Canvas::main(eng.config),
+                    Box::new(move |f: &Nv12, _| {
+                        let mut g = tap_slot2.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(f.y.clone());
+                        }
+                    }),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tap_clean.lock().unwrap_or_else(|e| e.into_inner()).is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eng.stop_tap(tap_id2);
+            let y_clean = tap_clean.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("clean tap frame");
+            assert_eq!(y_tap, y_clean, "virtual camera tap must never include sponsor overlay");
+        }
+
+        // Preview `shown_canvas` reuse must NEVER serve a recording canvas to main preview or a sponsor canvas to vertical preview.
+        let drawn_nv12 = gpu.begin_nv12(&stream_scene).unwrap();
+        let rec_shown = ShownCanvas {
+            canvas: Canvas { audience: Audience::Recording, ..Canvas::main(config) },
+            sponsor_drawn: false,
+            drawn: drawn_nv12.canvas(),
+            frame: 1,
+            at_ns: 100,
+            outlines: Vec::new(),
+        };
+        assert!(
+            shown_canvas(&[rec_shown], (320, 180), None, true, 100).is_none(),
+            "main preview wanting sponsor must not reuse recording canvas without sponsor"
+        );
+        let stream_shown = ShownCanvas {
+            canvas: Canvas::main(config),
+            sponsor_drawn: true,
+            drawn: drawn_nv12.canvas(),
+            frame: 1,
+            at_ns: 100,
+            outlines: Vec::new(),
+        };
+        assert!(shown_canvas(std::slice::from_ref(&stream_shown), (320, 180), None, true, 100).is_some());
+        assert!(
+            shown_canvas(&[stream_shown], (320, 180), None, false, 100).is_none(),
+            "vertical/scene preview must not reuse stream canvas that drew sponsor"
+        );
+        let _ = gpu.finish_nv12(drawn_nv12);
     }
 }

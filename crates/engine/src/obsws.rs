@@ -1958,8 +1958,8 @@ impl Engine {
                 }
                 let had_drain = self.studio_host().ok().is_some_and(|h| h.delay_drain().is_some());
                 self.end_live().await.map_err(obs_error)?;
-                if had_drain && let Ok(host) = self.studio_host() {
-                    host.discard_delay().await;
+                if had_drain {
+                    self.discard_studio_delay().await;
                 }
             }
             return Ok(Value::Null);

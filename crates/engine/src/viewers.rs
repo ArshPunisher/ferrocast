@@ -279,7 +279,7 @@ pub(crate) fn effective_next_deadline_since(
 }
 
 pub(crate) fn live_snapshot(engine: &Engine) -> ([bool; 3], [bool; 3]) {
-    let mut golive_ids = engine.golive_running();
+    let mut golive_ids = engine.golive_viewer_active_ids();
     golive_ids.extend(engine.golive().active_switching_ids());
     let golive_active = golive_active_platforms_from(&golive_ids, &engine.golive_config().destinations);
     let st = engine.state();
@@ -986,5 +986,32 @@ pub(crate) mod tests {
 
         stop.notify_one();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_snapshot_ignores_failed_golive_destination_and_clears_viewers() {
+        let (eng, _dir) = test_engine().await;
+        eng.state_mut().viewers.insert(Platform::Youtube, 777);
+        let yt_tx = eng.replace_running_health_for_test("youtube", crate::golive::GROUP_MAIN, 6000, 10_000);
+        let (active_live, _) = live_snapshot(&eng);
+        assert!(active_live[1], "youtube Live must be active");
+
+        yt_tx.send_modify(|h| {
+            h.state = ferrocast_golive::PushState::Failed {
+                reason: "rtmp error".into(),
+                detail: None,
+                attempts: 3,
+                refused: false,
+            };
+        });
+        let (active_failed, _) = live_snapshot(&eng);
+        assert!(!active_failed[1], "failed GoLive destination must not keep viewer polling alive");
+
+        clear_stopped_golive_viewers(&eng, active_live, active_failed);
+        assert_eq!(
+            eng.state().viewers.get(&Platform::Youtube).copied(),
+            None,
+            "stale viewers must be cleared when GoLive fails"
+        );
     }
 }

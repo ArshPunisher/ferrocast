@@ -179,6 +179,8 @@ pub struct Stage {
     low_latency: std::cell::Cell<bool>,
     /// Ferrocast's own engine with it open, once something asked for it.
     engine: RefCell<Option<Arc<own::Shared>>>,
+    /// Program-only Sponsor Desk picture overlay (never part of `doc`, undo, or exports).
+    sponsor_overlay: RefCell<Option<(ferrocore::Picture, ferrocore::sponsor::SponsorPos)>>,
     /// Web page sources, each a page rendered for our engine, with the settings it opened with.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pages: RefCell<std::collections::HashMap<String, (Value, crate::ffi::web::FedPage)>>,
@@ -847,6 +849,7 @@ impl Stage {
             true_peak: std::cell::Cell::new(false),
             low_latency: std::cell::Cell::new(false),
             engine: RefCell::new(None),
+            sponsor_overlay: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             pages: RefCell::default(),
             nets: RefCell::default(),
@@ -881,6 +884,7 @@ impl Stage {
             true_peak: std::cell::Cell::new(false),
             low_latency: std::cell::Cell::new(false),
             engine: RefCell::new(None),
+            sponsor_overlay: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             pages: RefCell::default(),
             nets: RefCell::default(),
@@ -944,6 +948,11 @@ impl Stage {
         shared.engine.set_true_peak(self.true_peak.get());
         shared.engine.set_low_latency(self.low_latency.get());
         *self.engine.borrow_mut() = Some(shared.clone());
+        if let Some(layer) = self.sponsor_overlay.borrow().clone()
+            && let Err(e) = shared.engine.set_sponsor_overlay(Some(layer))
+        {
+            tracing::warn!("sponsor overlay restore failed: {e}");
+        }
         publish_engine(Some(&shared));
         self.sync_pages();
         Ok(shared)
@@ -1331,6 +1340,34 @@ impl Stage {
     pub fn top_layer(&self) -> Option<String> {
         let top = self.doc.borrow().get("ferrocast_top_layer").and_then(Value::as_str).map(String::from)?;
         self.order().contains(&top).then_some(top)
+    }
+
+    /// Shows or clears the Sponsor Desk overlay in the program picture only (never in scene files).
+    pub fn set_sponsor_layer(
+        &self,
+        layer: Option<(ferrocore::Picture, ferrocore::sponsor::SponsorPos)>,
+    ) -> Result<(), StudioError> {
+        match layer {
+            Some(layer) => {
+                let e = self.engine()?;
+                e.engine.set_sponsor_overlay(Some(layer.clone())).map_err(|x| fail(x.to_string()))?;
+                *self.sponsor_overlay.borrow_mut() = Some(layer);
+                Ok(())
+            }
+            None => {
+                *self.sponsor_overlay.borrow_mut() = None;
+                let existing = self.engine.borrow().as_ref().cloned();
+                if let Some(e) = existing {
+                    e.engine.set_sponsor_overlay(None).map_err(|x| fail(x.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// True when the active collection expects the sponsor layer to be visible on air.
+    pub fn has_sponsor_layer(&self) -> bool {
+        self.sponsor_overlay.borrow().is_some()
     }
 
     /// Shows `scene` over every scene on air, or none.
@@ -7550,6 +7587,7 @@ impl Stage {
                 return Err(fail(format!("the preview couldn't be made: {e}")));
             }
         };
+        shared.engine.set_preview_vertical(id, vertical);
         let look = ViewLook {
             background: [10.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 1.0],
             margin: crate::edge_px(scale) as f32,
@@ -13090,5 +13128,58 @@ mod tests {
         assert_eq!(stream_out.stats().dropped, 0, "main stream must have zero drops");
         assert_eq!(stats_after.skipped, stats_before.skipped, "watch must not increment engine skipped count");
         drop(stream_out);
+    }
+
+    #[test]
+    fn sponsor_layer_draws_into_program_never_saves_to_doc_and_hides_at_once() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "BG", &json!({ "color": 0xFF90_3010u32 }), false));
+        let (before_px, size) = ok(s.screenshot_program_pixels());
+        assert_eq!(size, (320, 180));
+        let doc_before = s.save("Collection");
+
+        // Build a synthetic sponsor card Picture directly.
+        let card = ferrocore::Picture {
+            width: 80,
+            height: 40,
+            rgba: vec![255, 210, 40, 255].into_iter().cycle().take(80 * 40 * 4).collect(),
+            premultiplied: false,
+        };
+        ok(s.set_sponsor_layer(Some((card, ferrocore::sponsor::SponsorPos::TopLeft))));
+        let (shown_px, _) = ok(s.screenshot_program_pixels());
+        assert_ne!(before_px, shown_px, "sponsor layer must appear in program screenshot");
+
+        // Scene collection save JSON must never contain sponsor data.
+        let doc_during = s.save("Collection");
+        assert_eq!(doc_before, doc_during, "sponsor layer must never enter scene files");
+
+        // Hiding removes it immediately.
+        ok(s.set_sponsor_layer(None));
+        let (hidden_px, _) = ok(s.screenshot_program_pixels());
+        assert_eq!(before_px, hidden_px, "sponsor layer must disappear immediately on hide");
+    }
+
+    #[test]
+    fn sponsor_layer_none_never_boots_engine_and_failed_set_does_not_cache() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.engine.borrow().is_none());
+        // Clearing when engine isn't open must succeed without lazily booting ferrocore Engine.
+        ok(s.set_sponsor_layer(None));
+        assert!(s.engine.borrow().is_none(), "clearing sponsor layer during shutdown must not boot engine");
+
+        if s.engine().is_err() {
+            return;
+        }
+        // Attempting to upload an invalid 0x0 layer returns Err and must NOT cache a zombie overlay.
+        let bad = ferrocore::Picture { width: 0, height: 0, rgba: Vec::new(), premultiplied: false };
+        let res = s.set_sponsor_layer(Some((bad, ferrocore::sponsor::SponsorPos::TopRight)));
+        assert!(res.is_err());
+        assert!(
+            s.sponsor_overlay.borrow().is_none(),
+            "failed set_sponsor_layer must never leave a cached sponsor overlay"
+        );
     }
 }

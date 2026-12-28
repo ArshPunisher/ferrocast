@@ -1169,6 +1169,11 @@ pub fn discard_delay() {
     own::discard_delay();
 }
 
+/// Ends any delayed tail being sent and returns the maximum discarded delay duration in milliseconds.
+pub fn discard_delay_ms() -> u64 {
+    own::discard_delay_ms()
+}
+
 /// Cuts what every armed delayed stream holds and fills the gap with the cover until the next keyframe catches up.
 pub fn oops() -> Result<OopsCut, OopsRefused> {
     own::oops()
@@ -1177,6 +1182,11 @@ pub fn oops() -> Result<OopsCut, OopsRefused> {
 /// Current Oops availability and countdown for the UI.
 pub fn oops_state() -> OopsState {
     own::oops_state()
+}
+
+/// True while any Oops delay buffer is showing the cover on air.
+pub fn oops_covering() -> bool {
+    own::oops_covering()
 }
 
 fn is_zero_u32(v: &u32) -> bool {

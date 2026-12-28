@@ -106,6 +106,7 @@ impl Engine {
                         .map(|(p, c)| (platform_key(*p).to_string(), *c))
                         .collect::<std::collections::HashMap<_, _>>()
                 };
+                self.bump_viewer_fresh(e.platform);
                 self.send_overlay(OverlayFrame::new(Audience::All, e.seq, "state", &json!({ "viewers": viewers })));
                 self.send_live(LiveFrame::new("event", &e));
                 self.history_saw(&e, None);

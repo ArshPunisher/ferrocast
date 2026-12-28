@@ -1459,6 +1459,18 @@ fn dest_name(d: &DestinationConfig) -> String {
     }
 }
 
+fn sponsor_platform_key(d: &DestinationConfig) -> String {
+    match platform_of(d.kind) {
+        Some(p) => crate::platform_key(p).to_string(),
+        None => d
+            .brand
+            .as_deref()
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| PASTE_BRANDS.contains(&b.as_str()))
+            .unwrap_or_else(|| format!("custom:{}", d.id)),
+    }
+}
+
 fn cfg_cut_source(c: &GoLiveConfig) -> bool {
     c.vertical_source == VerticalSource::Cut
 }
@@ -2114,6 +2126,22 @@ impl Engine {
         lock(&self.golive().running).keys().cloned().collect()
     }
 
+    /// Running destination IDs that are still active (excludes `Failed`, `Paused`, and `Blocked`).
+    pub(crate) fn golive_viewer_active_ids(&self) -> std::collections::BTreeSet<String> {
+        let g = self.golive();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+        lock(&g.running)
+            .iter()
+            .filter(|(id, r)| {
+                !paused.contains(*id)
+                    && !blocked.contains(*id)
+                    && !matches!(r.health.borrow().state, PushState::Failed { .. })
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(crate) fn note_studio_settings(&self, s: &crate::studio_host::StudioSettings) {
         self.apply_studio_settings_snapshot(s, None, true);
     }
@@ -2176,7 +2204,13 @@ impl Engine {
     }
 
     pub(crate) fn set_studio_live(&self, on: bool) {
-        self.golive().studio_live.store(on, std::sync::atomic::Ordering::Release);
+        let was = self.golive().studio_live.swap(on, std::sync::atomic::Ordering::AcqRel);
+        if on && !was {
+            self.on_sponsor_studio_stream_started();
+        } else if !on && was {
+            self.on_sponsor_studio_stream_stopped();
+        }
+        self.wake_sponsors_if_active();
         // `golive::run` takes the change in at once and reconciles under `group_ops` alone, outside
         // the stream start's own locks (a platform's slow answer must not hold those).
         self.golive().hubs_changed.notify_one();
@@ -4523,6 +4557,7 @@ impl Engine {
         let _ = locked.guard.clear_switch();
         self.send_golive();
         self.wake_viewer_poller();
+        self.wake_sponsors_if_active();
         drop(locked);
         Ok(final_cfg)
     }
@@ -4841,6 +4876,148 @@ impl Engine {
                 Some((dest_name(d), r.health.borrow().state == PushState::Live))
             })
             .collect()
+    }
+
+    /// Platforms currently receiving Ferrocast Studio's main (wide) picture on air.
+    ///
+    /// Excludes vertical destinations/encode groups (where Sponsor Desk's overlay is not drawn),
+    /// external OBS/app streams while Studio happens to run, and backup destinations not on air.
+    /// Deduplicates by platform key so a platform with both main and vertical outputs counts once
+    /// by the main one.
+    pub(crate) fn golive_studio_main_sending_platforms(&self) -> std::collections::BTreeSet<String> {
+        let g = self.golive();
+        if !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            return std::collections::BTreeSet::new();
+        }
+        let cfg = self.golive_config();
+        let hub_vertical: std::collections::HashSet<GroupId> = g
+            .hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.canvas != Canvas::Main)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let encode_groups_active = g.encode_groups_active.load(std::sync::atomic::Ordering::Acquire);
+        let active_group_canvases: HashMap<GroupId, Canvas> =
+            lock(&g.active_groups).iter().map(|(id, spec)| (id.clone(), spec.key.canvas)).collect();
+        let uses_encode_groups = encode_groups_active || !active_group_canvases.is_empty();
+        let failing = lock(&g.backup).failing.clone();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+        let running_states: Vec<(String, GroupId, bool)> = lock(&g.running)
+            .iter()
+            .map(|(id, r)| (id.clone(), r.group_id.clone(), r.health.borrow().state == PushState::Live))
+            .collect();
+
+        let mut sending = std::collections::BTreeSet::new();
+        for (id, group_id, is_live) in &running_states {
+            if !*is_live || paused.contains(id) || blocked.contains(id) {
+                continue;
+            }
+            let Some(d) = cfg.destinations.iter().find(|d| &d.id == id) else {
+                continue;
+            };
+            if d.canvas != Canvas::Main {
+                continue;
+            }
+            if group_id == GROUP_VERTICAL
+                || group_id.starts_with("g_v_")
+                || hub_vertical.contains(group_id)
+                || active_group_canvases.get(group_id).is_some_and(|c| *c != Canvas::Main)
+            {
+                continue;
+            }
+            let is_direct = d.url.as_deref().and_then(direct_kind).is_some();
+            if uses_encode_groups && !is_direct && !active_group_canvases.contains_key(group_id) {
+                continue;
+            }
+            if !destination_sends(&cfg, &failing, d) {
+                continue;
+            }
+            sending.insert(sponsor_platform_key(d));
+        }
+        sending
+    }
+
+    /// True while Ferrocast Studio is live with at least one main-canvas output running or reconnecting.
+    pub(crate) fn golive_studio_main_session_live(&self) -> bool {
+        let g = self.golive();
+        if !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let cfg = self.golive_config();
+        let hub_vertical: std::collections::HashSet<GroupId> = g
+            .hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.canvas != Canvas::Main)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let active_group_canvases: HashMap<GroupId, Canvas> =
+            lock(&g.active_groups).iter().map(|(id, spec)| (id.clone(), spec.key.canvas)).collect();
+        let uses_encode_groups =
+            g.encode_groups_active.load(std::sync::atomic::Ordering::Acquire) || !active_group_canvases.is_empty();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+
+        // A backup that stands in for its primary sends even when it is switched off itself.
+        let failing = lock(&g.backup).failing.clone();
+        let is_main_dest = |id: &str, group_id: &GroupId| -> bool {
+            if paused.contains(id) || blocked.contains(id) {
+                return false;
+            }
+            let Some(d) = cfg.destinations.iter().find(|d| d.id == id && destination_sends(&cfg, &failing, d)) else {
+                return false;
+            };
+            if d.canvas != Canvas::Main
+                || group_id == GROUP_VERTICAL
+                || group_id.starts_with("g_v_")
+                || hub_vertical.contains(group_id)
+                || active_group_canvases.get(group_id).is_some_and(|c| *c != Canvas::Main)
+            {
+                return false;
+            }
+            let is_direct = d.url.as_deref().and_then(direct_kind).is_some();
+            if uses_encode_groups && !is_direct && !active_group_canvases.contains_key(group_id) {
+                return false;
+            }
+            true
+        };
+
+        let running_main = lock(&g.running).iter().any(|(id, r)| {
+            !matches!(r.health.borrow().state, PushState::Failed { .. }) && is_main_dest(id, &r.group_id)
+        });
+        if running_main {
+            return true;
+        }
+        g.active_switching_ids()
+            .iter()
+            .filter_map(|id| cfg.destinations.iter().find(|d| d.id == *id))
+            .any(|d| d.canvas == Canvas::Main && destination_sends(&cfg, &failing, d))
+    }
+
+    /// Collects custom destination display names (`"custom:<id>" -> streamer name`) for sponsor reports.
+    pub(crate) fn golive_sponsor_dest_names(&self) -> std::collections::BTreeMap<String, String> {
+        let g = self.golive();
+        let cfg = self.golive_config();
+        let mut names = std::collections::BTreeMap::new();
+        for (id, name) in lock(&g.dest_names).iter() {
+            if !name.trim().is_empty() {
+                names.insert(format!("custom:{id}"), name.clone());
+            }
+        }
+        for d in &cfg.destinations {
+            let key = sponsor_platform_key(d);
+            if key.starts_with("custom:") {
+                let label = dest_name(d);
+                if !label.trim().is_empty() {
+                    names.insert(key, label);
+                }
+            }
+        }
+        names
     }
 
     /// This computer's network connections, for RIST's `via=` (two at once).
@@ -5692,6 +5869,7 @@ impl Engine {
         self.send_golive();
         if running_changed {
             self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
     }
 
@@ -6008,10 +6186,13 @@ impl Engine {
                 });
             }
             let _ = host.direct_stop(id.clone()).await;
-            let mut running = lock(&engine.golive().running);
-            if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe())) {
-                running.remove(&id);
+            {
+                let mut running = lock(&engine.golive().running);
+                if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe())) {
+                    running.remove(&id);
+                }
             }
+            engine.wake_sponsors_if_active();
         });
         let (other_live, _) = watch::channel(false);
         if let Some(prev) = lock(&g.running).insert(
@@ -6206,12 +6387,17 @@ impl Engine {
             }
             out
         };
+        let any_newly_failed = !newly_failed.is_empty();
         for (name, reason, detail) in newly_failed {
             let mut alert = ferrocast_core::show::LiveAlert::raised(format!("destination:{name}"), "error", reason);
             if let Some(d) = detail {
                 alert = alert.detail(d);
             }
             self.studio_frame("live_alert", &alert);
+        }
+        if any_newly_failed {
+            self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
         if let Some(reason) = self.golive_main_failed()
             && let Ok(host) = self.studio_host()
@@ -6252,6 +6438,7 @@ impl Engine {
             // Not waited for here (this is not async); whatever starts it again waits for it.
             g.closing.stop_and_park(&id, r);
             self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
         g.sync_other_live();
         let now_ms = u64::try_from(now().0).unwrap_or(0);
@@ -7385,6 +7572,7 @@ pub(crate) async fn run(engine: Engine) {
                 engine.reconcile_locked(&group_ops).await;
                 if ended {
                     engine.wake_viewer_poller();
+                    engine.wake_sponsors_if_active();
                 }
                 #[cfg(test)]
                 g.note_run_reconciled();
@@ -7395,6 +7583,7 @@ pub(crate) async fn run(engine: Engine) {
             engine.reconcile().await;
             if any_edge {
                 engine.wake_viewer_poller();
+                engine.wake_sponsors_if_active();
             }
             #[cfg(test)]
             g.note_run_reconciled();

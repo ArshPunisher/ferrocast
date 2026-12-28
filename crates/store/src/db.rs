@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0014_store_catalog.sql"),
     include_str!("../migrations/0015_channel_totals.sql"),
     include_str!("../migrations/0016_requests.sql"),
+    include_str!("../migrations/0017_sponsors.sql"),
 ];
 
 /// Schema version this build understands.
@@ -125,6 +126,7 @@ fn connect(path: &Path, check: bool) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
     // A damaged file must stop the app with a clear error, never start it empty (R-34).
     if check {
         let ok: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -309,5 +311,13 @@ mod tests {
             .read(|c| Ok(c.query_row("SELECT value FROM counters WHERE name = 'wal_check'", [], |r| r.get(0))?))
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn secure_delete_is_enabled_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let writer_sd: i64 = s.write(|tx| Ok(tx.query_row("PRAGMA secure_delete", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(writer_sd, 1, "PRAGMA secure_delete must be ON on writer");
     }
 }

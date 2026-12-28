@@ -20,7 +20,7 @@ First version, kept small on purpose:
 - **S5 Simple timer.** Show now, Hide, and "every N minutes for N seconds". It waits while a Ferrocast alert is on screen and during Oops or Be right back. It can't see alerts from other tools or guess what a scene called "AFK" means, and doesn't pretend to. It says when fewer showings happened than planned.
 - **S6 A label that can't be removed or shrunk.** Drawn inside the sponsor picture at a fixed minimum size and contrast, picked from set words in the stream's language ("Ad", "Paid partnership", "Werbung", "Collaboration commerciale" and so on), not free text. A reminder before going live to say it aloud and to switch on the platform's paid promotion setting. The app never claims this makes a stream legal.
 - **S7 Clock and crashes.** Durations use a steady clock, not the wall clock. A showing is written when it starts and every few seconds after, so a crash loses seconds, not the log.
-- **S8 The report is one self-contained HTML file**, made on the PC. It says "Measured by Ferrocast on the streamer's computer" beside minutes and "Reported by Twitch / YouTube / Kick" beside viewers. Never "verified" or "guaranteed".
+- **S8 The report is one self-contained HTML file**, made on the PC. It says "Measured by Ferrocast on the streamer's computer" beside minutes and "Reported by Twitch / YouTube / Kick" beside viewers. Never "verified" or "guaranteed". Light, plain words, readable on a phone and on paper. A showing no viewer saw (Oops took it back) is not in it.
 - **S9 No link field yet**: a picture in a video can't be clicked. It comes with part 2, a QR code or a chat command.
 
 Order: the counter (pure, tested with a fake clock) → the layer in the Studio → the report → screens.
@@ -58,6 +58,8 @@ The owner approved building both parts on 28 Dec 2026 before those talks. Free/P
   `seconds` is a map of platform to seconds on screen (`{"twitch": 60, "youtube": 58}`), `ended_at` is null while the stream still runs.
   `GET /sponsors/reports/{session_id}/{sponsor_id}` → the HTML file (S8), as a download.
 - Live frame `sponsors`: the answer of `GET /sponsors`, when it changes.
+- A recording set to "Same as stream" is the stream's own encode, so the sponsor picture is in that file too. Every other recording,
+  the vertical canvas, the virtual camera and replays never have it.
 
 ## Contract: Creator Page (relay `/v1/pro/tips/creator`, PC `/api/v1/tips/creator`)
 - `GET`, `PUT` → `{live: bool, next: {on, at|null, title}, work: {on, text, contact|null}, links: {on, items: [{platform, url}]}}`; `DELETE` puts

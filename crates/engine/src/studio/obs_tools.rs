@@ -144,6 +144,7 @@ impl Engine {
                 *self.studio().brb_from.lock().unwrap_or_else(|p| p.into_inner()) = current;
             }
             self.studio().brb_holds.lock().unwrap_or_else(|p| p.into_inner()).insert(hold);
+            self.wake_sponsors_if_active();
             for m in cfg.brb_mute.iter().filter(|m| !keep.contains(m)) {
                 if let Err(e) = self.rig_set_muted(&rig, m, true).await {
                     tracing::warn!(error = %e, input = %m, "couldn't mute for BRB");
@@ -166,8 +167,12 @@ impl Engine {
             };
             if !should_release {
                 let still_on = !self.studio().brb_holds.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+                if !still_on {
+                    self.wake_sponsors_if_active();
+                }
                 return Ok(serde_json::json!({ "on": still_on, "scene": brb }));
             }
+            self.wake_sponsors_if_active();
             let back = self
                 .studio()
                 .brb_from

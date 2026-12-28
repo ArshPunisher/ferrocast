@@ -85,6 +85,9 @@ pub use updates::{
     AvailableUpdate, CHECK_WAIT, CURRENT_VERSION, DOWNLOAD_URL, InstallPhase, InstallState, UpdateProblem, UpdateView,
     update_channel,
 };
+pub mod sponsor_counter;
+mod sponsor_report;
+mod sponsors;
 mod tip_pro;
 pub use tip_pro::TIP_IMAGES;
 mod viewers;
@@ -114,6 +117,8 @@ pub use discord::{DiscordFailure, DiscordView};
 pub use error::EngineError;
 use frames::{LiveFrame, OverlayFrame};
 pub use obs::{ObsDetectView, ObsView, PasswordChange};
+pub use sponsor_counter::{SponsorConfig, SponsorsStateView};
+pub use sponsors::{MAX_SPONSOR_IMAGE_BYTES, SponsorInput, SponsorReportSummary};
 pub use starter::StarterResult;
 use state::{ConnectorView, EngineSettings, State};
 
@@ -171,6 +176,7 @@ struct Inner {
     /// One total write at a time, and none while an account's totals are being removed.
     totals_io: tokio::sync::Mutex<()>,
     live_epoch: [AtomicU64; 3],
+    viewer_fresh_gen: [AtomicU64; 3],
     /// The Ferrocast account sign-in in progress (or its last problem).
     account_flow: Mutex<ferro_account::Flow>,
     relay_link: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -248,6 +254,8 @@ struct Inner {
     music: music::Music,
     /// The Studio's engine, run by the desktop app (2.1, Track B).
     studio_host: studio_host::Slot,
+    /// Sponsor Desk timer, counter and reporting runtime.
+    sponsors: sponsors::Sponsors,
     /// "When X, do Y" rules and when each last ran.
     automations: Mutex<automation::Automations>,
     /// Logic plugins that are on, loaded and ready to be told about events.
@@ -394,6 +402,7 @@ impl Engine {
                 totals_task: Mutex::new(None),
                 totals_io: tokio::sync::Mutex::new(()),
                 live_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+                viewer_fresh_gen: std::array::from_fn(|_| AtomicU64::new(0)),
                 account_flow: Mutex::new(Default::default()),
                 relay_link: Mutex::new(None),
                 activity: Mutex::new(Default::default()),
@@ -441,6 +450,7 @@ impl Engine {
                 golive: Default::default(),
                 music: Default::default(),
                 studio_host: Default::default(),
+                sponsors: Default::default(),
                 automations: Mutex::new(Default::default()),
                 plugin_logic: Mutex::new(Default::default()),
                 safe_mode: Mutex::new(Default::default()),
@@ -499,6 +509,8 @@ impl Engine {
         engine.refresh_active_design().await;
         engine.resume_accounts().await;
         engine.recover_pending_auto_config_on_startup();
+        engine.load_sponsors().await;
+        tokio::spawn(sponsors::run(engine.clone()));
         Ok(engine)
     }
 
@@ -584,6 +596,24 @@ impl Engine {
             self.inner.live_epoch[0].load(Ordering::Relaxed),
             self.inner.live_epoch[1].load(Ordering::Relaxed),
             self.inner.live_epoch[2].load(Ordering::Relaxed),
+        ]
+    }
+
+    pub(crate) fn bump_viewer_fresh(&self, platform: Platform) {
+        let idx = match platform {
+            Platform::Twitch => 0,
+            Platform::Youtube => 1,
+            Platform::Kick => 2,
+            _ => return,
+        };
+        self.inner.viewer_fresh_gen[idx].fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn viewer_fresh_gens(&self) -> [u64; 3] {
+        [
+            self.inner.viewer_fresh_gen[0].load(Ordering::Acquire),
+            self.inner.viewer_fresh_gen[1].load(Ordering::Acquire),
+            self.inner.viewer_fresh_gen[2].load(Ordering::Acquire),
         ]
     }
 
