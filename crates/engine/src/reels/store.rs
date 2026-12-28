@@ -290,6 +290,9 @@ impl ReelStore {
                 "Open it again to see the newest one.",
             ));
         }
+        if s.doc != doc {
+            s.exported = None;
+        }
         s.doc = doc;
         s.rev += 1;
         s.updated = now().0;
@@ -310,8 +313,13 @@ impl ReelStore {
         self.change(id, |s| s.keep = keep)
     }
 
-    pub fn exported(&self, id: &str, clip: &str) -> Result<ReelSummary, EngineError> {
-        self.change(id, |s| s.exported = Some(clip.into()))
+    /// The finished video of revision `rev`; an edit made meanwhile has none yet.
+    pub fn exported(&self, id: &str, clip: &str, rev: u64) -> Result<ReelSummary, EngineError> {
+        self.change(id, |s| {
+            if s.rev == rev {
+                s.exported = Some(clip.into());
+            }
+        })
     }
 
     /// The title of a reel that uses this file of the user's own, if one does.
@@ -446,8 +454,10 @@ mod tests {
         assert_eq!(s.open(&id).unwrap().doc, d);
 
         assert_eq!(s.decide(&id, Some(true)).unwrap().keep, Some(true));
-        assert_eq!(s.exported(&id, "a.mp4").unwrap().rev, 2);
-        assert_eq!(s.save(&id, doc(), 2).unwrap().summary.exported.as_deref(), Some("a.mp4"));
+        assert_eq!(s.exported(&id, "a.mp4", 1).unwrap().exported, None, "it was edited meanwhile");
+        assert_eq!(s.exported(&id, "a.mp4", 2).unwrap().rev, 2);
+        assert_eq!(s.save(&id, d, 2).unwrap().summary.exported.as_deref(), Some("a.mp4"));
+        assert_eq!(s.save(&id, doc(), 3).unwrap().summary.exported, None, "the file is of an older version");
 
         assert!(s.words(&id).unwrap().is_empty());
         let w = vec![Word { at: 0, end: 300, text: "क्या".into(), key: false }];

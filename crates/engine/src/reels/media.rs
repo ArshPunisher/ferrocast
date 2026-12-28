@@ -628,7 +628,7 @@ impl Engine {
             }
             let done = clip.clone();
             // The video is made either way: a reel deleted meanwhile doesn't undo it.
-            if let Err(e) = ctx.engine.on_reels(move |s| s.exported(&id, &done)).await {
+            if let Err(e) = ctx.engine.on_reels(move |s| s.exported(&id, &done, reel.summary.rev)).await {
                 tracing::warn!(error = %e, "an export wasn't noted on its reel");
             }
             Ok(Made { output: Some(clip) })
