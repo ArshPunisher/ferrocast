@@ -86,7 +86,7 @@ impl Engine {
     /// Returns a `/v1/link` message when the PC's live state changes.
     /// `sent` is what this connection last told the relay (`None`: nothing yet).
     pub(crate) fn creator_live_frame(&self, sent: &mut Option<bool>) -> Option<String> {
-        let live = self.is_live();
+        let live = self.is_live() || self.golive_live_without_account();
         if *sent == Some(live) {
             return None;
         }
@@ -1019,6 +1019,34 @@ mod paid_menu_tests {
         let e = start().await.unwrap();
         assert!(linked(&e), "a tip page needs the link from the start");
         e.shutdown();
+    }
+
+    /// A stream sent with only a pasted key has no connected account to say "live".
+    #[tokio::test]
+    async fn live_now_counts_a_platform_stream_without_a_connected_account() {
+        use ferrocast_golive::PushState;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(ferrocast_secrets::MemorySecrets::default());
+        let e = Engine::start_with(dir.path(), secrets, PlatformApps::default()).await.unwrap();
+        let live = |e: &Engine| e.creator_live_frame(&mut None).unwrap().contains("true");
+        let set = |e: &Engine, tx: &tokio::sync::watch::Sender<ferrocast_golive::Health>, state| {
+            tx.send_modify(|h| h.state = state);
+            live(e)
+        };
+        let failed = PushState::Failed { attempts: 1, reason: "x".into(), detail: None, refused: true };
+        assert!(!live(&e));
+
+        let tx = e.replace_running_health_for_test("twitch", "main", 6000, 1000);
+        assert!(live(&e), "sending to Twitch with only a key is live");
+        assert!(!set(&e, &tx, PushState::Connecting), "not on air before it connects");
+        assert!(!set(&e, &tx, failed), "a refused key is not live");
+        assert!(set(&e, &tx, PushState::Live));
+
+        // With the account connected, the platform's own word counts (a private test isn't live).
+        let mut view = crate::state::ConnectorView::off();
+        view.state = "connected".into();
+        e.state_mut().connectors.insert("twitch".into(), view);
+        assert!(!live(&e));
     }
 
     #[tokio::test]

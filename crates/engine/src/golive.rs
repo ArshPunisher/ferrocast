@@ -2283,6 +2283,39 @@ impl Engine {
             .collect()
     }
 
+    /// Ferrocast is on air on Twitch, YouTube or Kick with only a stream key: no connected account
+    /// says so. A connected platform is left out, its own word counts (a private test isn't live),
+    /// and so is a custom server, which can be anything.
+    pub(crate) fn golive_live_without_account(&self) -> bool {
+        let active = self.golive_viewer_active_ids();
+        let stream_on = self.golive_stream_running();
+        let on_air: Vec<Service> = lock(&self.golive().running)
+            .iter()
+            .filter(|(id, r)| {
+                active.contains(*id)
+                    && match r.health.borrow().state {
+                        PushState::Live => true,
+                        // A short drop in the middle of a stream isn't its end.
+                        PushState::Connecting | PushState::Reconnecting { .. } => {
+                            stream_on && r.telemetry.borrow().reached
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|(_, r)| r.service)
+            .collect();
+        let st = self.state();
+        on_air.iter().any(|service| {
+            let account = match service {
+                Service::Twitch => "twitch",
+                Service::Youtube => "youtube",
+                Service::Kick => "kick",
+                Service::Custom => return false,
+            };
+            !st.connectors.get(account).is_some_and(|c| matches!(c.state.as_str(), "connected" | "reconnecting"))
+        })
+    }
+
     pub(crate) fn note_studio_settings(&self, s: &crate::studio_host::StudioSettings) {
         self.apply_studio_settings_snapshot(s, None, true);
     }
