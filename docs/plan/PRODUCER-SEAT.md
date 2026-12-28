@@ -84,7 +84,7 @@ that doesn't exist (404 `not_found`), and is in no list, count, event or error.
   screen, is noticed within about 100 ms. If the saved private list can't be read, everything is hidden.
 - **Removing the seat** cuts picture and control on this PC first and tells the relay after, so it also
   works without internet. A picture that is still connecting then is dropped.
-- **No hotkey removes the producer yet,** only the button. There is no fallback of stills when the direct
+- **Removing the producer** has a button and a shortcut (`remove_producer`, no key by default). There is no fallback of stills when the direct
   path is blocked: the picture says it can't connect, everything else keeps working.
 - **Chat:** a line deleted by a moderator stays on the producer's page until it is loaded again.
 - **Answers:** `POST /oops` → `{cut_ms, back_ms}`; `/brb` → `{on}`; `/replay` → `{saved}`; `/marker` → 201; `/scene`,

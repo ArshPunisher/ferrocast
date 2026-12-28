@@ -1057,10 +1057,11 @@ pub const OOPS_MIN_DELAY_S: u32 = 5;
 /// Shortcut actions with no name in them (OBS's hotkeys and Ferrocast's vertical canvas). Others:
 /// scene:, mute:, push_to_talk:, push_to_mute:, screenshot:, media_*: <name>; show:, hide:
 /// <scene>\n<source>; filter: <source>\n<filter>; quick: <1 to 10>.
-pub const HOTKEY_ACTIONS: [&str; 31] = [
+pub const HOTKEY_ACTIONS: [&str; 32] = [
     "go_live",
     "end_stream",
     "oops",
+    "remove_producer",
     "record",
     "start_record",
     "stop_record",
@@ -4970,8 +4971,8 @@ mod tests {
     }
 
     #[test]
-    fn the_performance_mode_keys_are_known_shortcut_actions() {
-        for a in ["performance_mode", "performance_mode_on", "performance_mode_off"] {
+    fn keys_added_after_obs_are_known_shortcut_actions() {
+        for a in ["oops", "remove_producer", "performance_mode", "performance_mode_on", "performance_mode_off"] {
             assert!(HOTKEY_ACTIONS.contains(&a), "{a}");
             let mut s = StudioSettings::default();
             s.hotkeys.insert(a.into(), "Alt+P".into());
