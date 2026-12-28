@@ -87,6 +87,7 @@ pub(crate) async fn session(
     hub: &Hub,
     health: &watch::Sender<Health>,
     stream: u64,
+    telemetry: Option<&watch::Sender<crate::push::PushTelemetry>>,
 ) -> Result<Ended, DirectError> {
     let a = Address::parse(&d.url)?;
     check(d, &a)?;
@@ -138,7 +139,7 @@ pub(crate) async fn session(
     let answer_fut = answer(shared.clone(), rtcp, rtcp_to, health);
     tokio::pin!(answer_fut);
     let out = tokio::select! {
-        out = feed_ts(hub, health, stream, &mut sink) => out,
+        out = feed_ts(hub, health, stream, &mut sink, telemetry) => out,
         e = &mut answer_fut => return Err(e),
     };
     if matches!(out, Ok(Ended::StreamEnded)) && shared.sent.load(Ordering::Relaxed) > 0 {

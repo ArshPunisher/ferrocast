@@ -1136,6 +1136,9 @@ pub struct StreamStats {
     /// What the stream delay holds now, in megabytes (left out without a delay).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub delay_mb: f32,
+    /// A direct destination's own totals for this run, for stream reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ferrocast_golive::PushTelemetry>,
 }
 
 fn is_zero_f32(v: &f32) -> bool {

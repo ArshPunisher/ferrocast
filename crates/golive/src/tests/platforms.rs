@@ -959,3 +959,90 @@ async fn platform_that_rejects_above_allows_within_limits_and_twitch_allows_1440
     assert_eq!(khealth.borrow().state, PushState::Live);
     assert_eq!(thealth.borrow().state, PushState::Live);
 }
+
+#[tokio::test]
+async fn push_telemetry_counts_packets_errors_and_monotonic_reconnects_across_resets() {
+    struct ResetStayGuard;
+    impl Drop for ResetStayGuard {
+        fn drop(&mut self) {
+            push::fault::STAYED_LIVE_OVERRIDE_MS.with(|c| c.set(None));
+        }
+    }
+    let _guard = ResetStayGuard;
+    push::fault::STAYED_LIVE_OVERRIDE_MS.with(|c| c.set(Some(60)));
+
+    let w = world().await;
+    let l = free_listener().await;
+    let dport = l.local_addr().unwrap().port();
+    // Server drops after 100 ms twice, then stays up. Since 100ms >= 60ms override, `attempt`
+    // resets to 0 on each drop (so Health shows attempt 1 twice), while `reconnects` climbs to 2.
+    let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut got) = mpsc::unbounded_channel();
+    let drop_count_srv = Arc::clone(&drop_count);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = l.accept().await {
+            let tx = tx.clone();
+            let n = drop_count_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                let dur = if n < 2 { Duration::from_millis(100) } else { Duration::from_secs(30) };
+                let _ = serve_platform_inspected(&mut sock, "k", &tx, false, move |ev| match ev {
+                    ServerSessionEvent::PublishStreamRequested { .. } => ServeAction::CloseAfter(dur),
+                    _ => ServeAction::Continue,
+                })
+                .await;
+                let _ = tx.send(Got::Closed);
+            });
+        }
+    });
+
+    let (htx, mut health) = watch::channel(Health {
+        state: PushState::Waiting,
+        kbps: 0,
+        dropped: 0,
+        sent: 0,
+        link: None,
+        via: None,
+        since_ms: 0,
+    });
+    let (ttx, telemetry) = watch::channel(push::PushTelemetry::default());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut d = destination(dport, "k");
+    d.retry.first = Duration::from_millis(10);
+    d.retry.max = Duration::from_millis(20);
+    let handle = tokio::spawn(push::run_with_telemetry(d, w.hub.clone(), htx, stop_rx, None, Some(ttx)));
+
+    let mut obs = Obs::publish(w.port, "live", OBS_KEY).await.unwrap();
+    obs.meta().await;
+    obs.video(0, AVC_HEADER).await;
+    obs.audio(0, AAC_HEADER).await;
+    obs.video(10, KEY).await;
+    let pump = tokio::spawn(async move {
+        let mut ts = 20u32;
+        loop {
+            obs.video(ts, if ts.is_multiple_of(200) { KEY } else { INTER }).await;
+            ts += 20;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // Wait for first Reconnecting (attempt == 1, reconnects == 1).
+    let r1 = state_within(&mut health, WAIT, |s| matches!(s, PushState::Reconnecting { .. })).await;
+    assert!(matches!(r1.state, PushState::Reconnecting { attempt: 1, .. }));
+    // Wait for Live again, then second Reconnecting (attempt resets back to 1, reconnects == 2).
+    state_within(&mut health, WAIT, |s| *s == PushState::Live).await;
+    let r2 = state_within(&mut health, WAIT, |s| matches!(s, PushState::Reconnecting { .. })).await;
+    assert!(matches!(r2.state, PushState::Reconnecting { attempt: 1, .. }), "attempt must reset after staying live");
+    // Wait for 3rd stable Live connection + some packets flowing.
+    state_within(&mut health, WAIT, |s| *s == PushState::Live).await;
+    while timeout(WAIT, got.recv()).await.unwrap().is_some_and(|g| !matches!(g, Got::Video(..))) {}
+
+    let _ = stop_tx.send(true);
+    timeout(WAIT, handle).await.unwrap().unwrap();
+    pump.abort();
+
+    let t = telemetry.borrow().clone();
+    assert!(t.reached);
+    assert!(t.sent > 0, "expected video/audio packets counted, got 0");
+    assert_eq!(t.reconnects, 2, "expected monotonic reconnect total across attempt=0 resets");
+    assert!(t.errors.contains(&push::ErrorCode::ServerClosed), "expected ServerClosed error, got {:?}", t.errors);
+}

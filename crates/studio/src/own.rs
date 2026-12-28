@@ -238,11 +238,18 @@ pub(crate) struct OwnStream {
     begin: Arc<Begin>,
     /// Armed Oops controller shared with `Delayed` when `oops: true`.
     oops_ctrl: Option<Arc<Mutex<ArmedDelayed>>>,
-    /// SRT, RIST and WHIP destinations beside the stream, by id: their stop and health.
-    directs:
-        std::collections::HashMap<String, (tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<Health>)>,
+    /// SRT, RIST and WHIP destinations beside the stream, by id.
+    directs: std::collections::HashMap<String, DirectRun>,
     /// True for Producer Seat watch outputs (clamped 250–1500 kbps, never Oops or stats-counted).
     watch: bool,
+}
+
+/// One SRT, RIST or WHIP destination being sent to.
+#[derive(Debug)]
+struct DirectRun {
+    stop: tokio::sync::watch::Sender<bool>,
+    health: tokio::sync::watch::Receiver<Health>,
+    telemetry: tokio::sync::watch::Receiver<ferrocast_golive::PushTelemetry>,
 }
 
 /// The Studio's one engine, with the collection open: every drawn output (and the preview)
@@ -2597,6 +2604,7 @@ impl OwnStream {
                 detail,
                 refused,
                 delay_mb: self.counts.delay_bytes.load(Ordering::Relaxed) as f32 / 1e6,
+                telemetry: None,
             };
         }
         StreamStats {
@@ -2612,6 +2620,7 @@ impl OwnStream {
             detail,
             refused,
             delay_mb: 0.0,
+            telemetry: None,
         }
     }
 
@@ -2662,21 +2671,22 @@ impl OwnStream {
             since_ms: 0,
         });
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
-        rt.spawn(ferrocast_golive::direct::run(d, hub.clone(), health_tx, stop_rx));
-        self.directs.insert(id.to_string(), (stop, health));
+        let (telemetry_tx, telemetry) = tokio::sync::watch::channel(ferrocast_golive::PushTelemetry::default());
+        rt.spawn(ferrocast_golive::direct::run_with_telemetry(d, hub.clone(), health_tx, stop_rx, Some(telemetry_tx)));
+        self.directs.insert(id.to_string(), DirectRun { stop, health, telemetry });
         Ok(())
     }
 
     pub(crate) fn remove_direct(&mut self, id: &str) {
-        if let Some((stop, _)) = self.directs.remove(id) {
-            let _ = stop.send(true);
+        if let Some(run) = self.directs.remove(id) {
+            let _ = run.stop.send(true);
         }
     }
 
     /// A direct destination's stats: live, trying again, or failed, and what it lost.
     pub(crate) fn direct_stats(&self, id: &str) -> Option<StreamStats> {
-        let (_, h) = self.directs.get(id)?;
-        let h = h.borrow();
+        let run = self.directs.get(id)?;
+        let h = run.health.borrow();
         let (failed, attempts, reason, detail, refused) = match &h.state {
             PushState::Reconnecting { reason, .. } => (false, 0, Some(reason.clone()), None, false),
             PushState::Failed { attempts, reason, detail, refused } => {
@@ -2697,6 +2707,7 @@ impl OwnStream {
             detail,
             refused,
             delay_mb: 0.0,
+            telemetry: Some(run.telemetry.borrow().clone()),
         })
     }
 
