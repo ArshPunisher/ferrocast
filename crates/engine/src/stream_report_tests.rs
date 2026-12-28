@@ -928,8 +928,22 @@ async fn real_relay_server_accepts_and_forgets_engine_report() {
     // Opt in with shown report_id -> real relay stores it (`201`) -> `off` forgets (`204`).
     let _ = e.stream_reports_set_choice("on", Some(&preview.id)).await.unwrap();
     e.flush_stream_reports_for_test().await;
+    let stored = || async {
+        let r = reqwest::Client::new()
+            .get(format!("{base}/admin/v1/health/reports"))
+            .bearer_auth(["0123456789abcdef"; 4].concat())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()["items"].as_array().unwrap().clone()
+    };
+    let kept = stored().await;
+    assert_eq!(kept.len(), 1, "the relay keeps the report");
+    assert_eq!(kept[0]["platforms"], json!(["youtube"]));
     let st_after_off = e.stream_reports_set_choice("off", None).await.unwrap();
     assert!(!st_after_off.forgetting, "real relay forget must return 204 and clear forgetting");
+    assert!(stored().await.is_empty(), "the relay deletes it");
 }
 
 #[test]
