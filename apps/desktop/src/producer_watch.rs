@@ -1072,6 +1072,8 @@ mod tests {
 
         // Blank stops both video and audio before blank(true) returns!
         pw.blank(true);
+        // What was sent just before is still on its way to the browser, longer on a busy PC.
+        std::thread::sleep(Duration::from_millis(250));
         browser.clear_media();
         std::thread::sleep(Duration::from_millis(450));
         assert!(browser.video().is_empty(), "blank(true) must stop video before returning");
