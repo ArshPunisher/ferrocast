@@ -1249,6 +1249,11 @@ POST `/api/v1/export` → a streamed `.ferropack` download (this install's own s
 - Setting `crash_reports`: `ask` (default) builds the report and waits for a yes; `always` also sends it at start, in the background, at most 3 tries and never again after the relay refused it for good (`too_large`, `rejected`); `never` builds nothing, sends nothing and removes a report left from before.
 - The relay's side, `POST /v1/crash-reports` (install auth `Authorization: Bearer <install_id>.<install_secret>`, like the other relay routes): a JSON body of at most 1 MB `{ version (≤32, letters digits . - _ +), os (≤64), arch (≤16), kind: "crash" | "error" | "unclean_exit" | "hang", signature (8-128 lowercase hex), cause_codes (≤8 × 64), message (≤2 KB), bundle (base64 of the gzip) }` → 201 `{ id, signature, received_ms }`. 400 `invalid_field` / `bad_json`, 401 `unauthorized`, 413 `too_large`, 429 `rate_limited` with `Retry-After` (5 an hour and 20 a day per install, 30 an hour per address, a relay-wide daily cap), 503 `storage_unavailable`; every error is `{error:{code,message,hint}}`. The relay stores the bundle as an opaque blob (never unpacked on upload), keeps the newest 3 per signature, 90 days for bundles and 1 year for the metadata, and only the Control Center's admin API (docs/ADMIN-API.md § Crash reports) reads it.
 
+**Stream reports (opt-in).** Anonymous session, encoder, frame, and Go live destination health counts saved locally under `<data>/stream-reports/` (separate from Settings, exports, backups, and cloud sync; damaged choice files fail closed and send nothing). All three routes are PC-only (`127.0.0.1` loopback, never API keys, phones, or producers):
+- `GET /api/v1/stream-reports` → `{ choice: "unset" | "on" | "off", ask: boolean, report: { id: string, text: string } | null, forgetting: boolean }`. `ask` is true only while `choice` is `unset`, not streaming, not asked yet, and `report` waits. `report.text` is the exact pretty-printed JSON with `age_days: 0`. `forgetting` is true while `POST /v1/stream-reports/forget` still awaits relay 204.
+- `POST /api/v1/stream-reports/asked` → 204. Marks the one-time prompt shown so it is never asked twice.
+- `PUT /api/v1/stream-reports/choice` `{ choice: "on" | "off", report_id?: string | null }` → updated `GET` shape (`400` for any other value). `on` with `report_id` queues that matching shown report; `on` without it (Settings) only sends future streams. `off` waits for any in-flight upload, requests `/v1/stream-reports/forget` (retried at start until 204), and erases the reporter id and local queue. Debug builds never upload unless `FERROCAST_STREAM_REPORTS_DEV=1` and the relay URL is loopback.
+
 ```ts
 type Backup = { id: string; bytes: number; created_at: number;
                 reason: "daily" | "update" | "migration" | "import" | "restore" /* the data a restore replaced */ | "manual" | "other";
@@ -1313,6 +1318,7 @@ Errors: 400 `invalid` (`token:` doesn't look like a JWT, `platform:`, no file), 
 - `golive { live, stats: StreamStats, vertical_live, vertical_stats: StreamStats, destinations: DestinationView[], encode_groups: EncodeGroupView[], encode_budget: EncodeBudgetCheck, cut_state: CutState | null, ffmpeg: FfmpegState }` (§4 Go live everywhere): every second while OBS or Studio streams, and after every change
 - `auto_config AutoConfigState` (§4 Studio): whenever the encoder benchmark progresses, completes, fails, applies, keeps, or rolls back
 - `smart_mod SmartSuggestion` (§4 Smart features): a new suggestion, or one that changed (done, undone, dismissed, an error). Never sent to a mod's phone.
+- `stream_reports { ask: boolean }` (§4 Stream reports): sent when the one-time opt-in prompt becomes due (`ask: true`) or is answered/dismissed (`ask: false`). PC session only (never sent to API keys, paired phones, or producers).
 - `resync { missed }`: the socket fell behind; refetch status, queue and events
 
 The client sends nothing but pings.

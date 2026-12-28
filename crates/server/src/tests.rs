@@ -2506,6 +2506,122 @@ async fn diagnostics_routes_reject_non_loopback_peers_and_expose_content_disposi
 }
 
 #[tokio::test]
+async fn stream_reports_routes_pc_only_choice_asked_loopback_and_api_key_guards() {
+    use axum::extract::ConnectInfo;
+    use ferrocast_core::api_keys::ApiKeyScope;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let r = start().await;
+    // Initial GET on localhost -> unset, ask false, report null, forgetting false.
+    let res = r.get("/api/v1/stream-reports").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let st: Value = res.json().await.unwrap();
+    assert_eq!(st, json!({ "choice": "unset", "ask": false, "report": null, "forgetting": false }));
+
+    // POST /asked -> 204.
+    let asked_res = r.post("/api/v1/stream-reports/asked", json!({})).await;
+    assert_eq!(asked_res.status(), StatusCode::NO_CONTENT);
+
+    // Bad choice / bad report_id / unknown field -> 400.
+    for bad in [
+        json!({ "choice": "unset" }),
+        json!({ "choice": "always" }),
+        json!({ "choice": "on", "report_id": "not-32-hex" }),
+        json!({ "choice": "on", "extra": true }),
+    ] {
+        let resp = r.put("/api/v1/stream-reports/choice", bad).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Valid `on` and `off` choices update state and return updated shape.
+    let on_res = r.put("/api/v1/stream-reports/choice", json!({ "choice": "on", "report_id": null })).await;
+    assert_eq!(on_res.status(), StatusCode::OK);
+    let on_body: Value = on_res.json().await.unwrap();
+    assert_eq!(on_body["choice"], "on");
+
+    let off_res = r.put("/api/v1/stream-reports/choice", json!({ "choice": "off" })).await;
+    assert_eq!(off_res.status(), StatusCode::OK);
+    let off_body: Value = off_res.json().await.unwrap();
+    assert_eq!(off_body["choice"], "off");
+    assert_eq!(off_body["forgetting"], false);
+
+    // API keys (every single scope at once and individually) cannot read or mutate /stream-reports*,
+    // nor receive `stream_reports` live frames.
+    let all_scopes: Vec<&str> = ApiKeyScope::ALL.iter().map(|s| s.as_str()).collect();
+    let key_v: Value = r
+        .post("/api/v1/api-keys", json!({ "name": "AllScopes", "scopes": all_scopes, "expires_at": null }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tok = key_v["token"].as_str().unwrap();
+
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/api/v1/stream-reports", None),
+        (reqwest::Method::POST, "/api/v1/stream-reports/asked", Some(json!({}))),
+        (reqwest::Method::PUT, "/api/v1/stream-reports/choice", Some(json!({ "choice": "on" }))),
+    ] {
+        let mut req = r.client.request(method.clone(), format!("{}{path}", r.base)).bearer_auth(tok);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "API key must be refused on {method} {path}");
+    }
+
+    let sr_frame = serde_json::json!({ "v": 1, "type": "stream_reports", "data": { "ask": true } }).to_string();
+    assert!(
+        !crate::routes::remote_scope::api_key_live_frame_allowed(&ApiKeyScope::ALL, &sr_frame),
+        "API key must never receive stream_reports live frames"
+    );
+
+    // Direct router check: LAN peer and missing ConnectInfo are refused with 403 on all 3 routes.
+    let dir = tempfile::tempdir().unwrap();
+    let engine =
+        Engine::start_with_secrets(dir.path(), std::sync::Arc::new(ferrocast_secrets::MemorySecrets::default()))
+            .await
+            .unwrap();
+    let sessions = std::sync::Arc::new(crate::auth::Sessions::new());
+    let paired_token = sessions.pair(&sessions.new_code()).unwrap();
+    let state = crate::AppState {
+        engine,
+        sessions,
+        guard: crate::auth::Guard { port: 47820, lan: true, dev_origins: vec![] },
+        api_limiter: crate::rate_limit::ApiKeyRateLimiter::default(),
+    };
+    let app = crate::router(state);
+    let lan_peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
+
+    for (method, path, body) in [
+        ("GET", "/api/v1/stream-reports", String::new()),
+        ("POST", "/api/v1/stream-reports/asked", "{}".into()),
+        ("PUT", "/api/v1/stream-reports/choice", r#"{"choice":"on"}"#.into()),
+    ] {
+        let mut req_lan = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "192.168.1.50:47820")
+            .header("authorization", format!("Bearer {paired_token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        req_lan.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(app.clone().oneshot(req_lan).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let req_no_ip = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:47820")
+            .header("authorization", format!("Bearer {paired_token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req_no_ip).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
 async fn overlays_validate_new_label_options_and_reject_bad_train_settings() {
     let r = start().await;
     let created: Value =

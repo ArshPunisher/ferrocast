@@ -34,6 +34,7 @@ mod schedule;
 mod smart;
 mod sponsors;
 mod store;
+mod stream_reports;
 mod studio;
 mod tip_pro;
 mod tts;
@@ -181,6 +182,9 @@ pub(crate) fn api() -> Router<AppState> {
             get(diagnostics::pending_report).delete(diagnostics::discard_pending_report),
         )
         .route("/diagnostics/pending-report/send", post(diagnostics::send_pending_report))
+        .route("/stream-reports", get(stream_reports::get))
+        .route("/stream-reports/asked", post(stream_reports::asked))
+        .route("/stream-reports/choice", put(stream_reports::set_choice))
         .route("/themes", get(app::themes))
         .route("/stats/session", get(app::session_stats))
         .route("/channel-totals", get(app::channel_totals))

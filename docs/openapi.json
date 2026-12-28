@@ -4571,6 +4571,83 @@
         ],
         "type": "object"
       },
+      "StreamReportPreview": {
+        "properties": {
+          "id": {
+            "description": "32 lowercase hex report id.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Exact pretty-printed JSON report shown to the user.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "StreamReportsChoiceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "enum": [
+              "on",
+              "off"
+            ],
+            "type": "string"
+          },
+          "report_id": {
+            "description": "Optional shown 32-hex report id; only that report is sent when switching on from the prompt.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "choice"
+        ],
+        "type": "object"
+      },
+      "StreamReportsState": {
+        "properties": {
+          "ask": {
+            "description": "True only while choice is unset, a first report waits, not streaming, and not asked yet.",
+            "type": "boolean"
+          },
+          "choice": {
+            "enum": [
+              "unset",
+              "on",
+              "off"
+            ],
+            "type": "string"
+          },
+          "forgetting": {
+            "description": "True while a forget request for the previous reporter id is still awaiting relay acknowledgement.",
+            "type": "boolean"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StreamReportPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "choice",
+          "ask",
+          "report",
+          "forgetting"
+        ],
+        "type": "object"
+      },
       "StudioEngineStats": {
         "description": "Compositor metrics, active capture issues, output status, and per-source frame load.",
         "properties": {
@@ -31925,6 +32002,192 @@
         "x-ferrocast-scopes": [
           "go_live"
         ]
+      }
+    },
+    "/api/v1/stream-reports": {
+      "get": {
+        "operationId": "get_stream_reports",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamReportsState"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Opt-in stream reports choice, one-time ask flag, newest preview JSON, and relay deletion progress (`{ choice, ask, report, forgetting }`, PC only).",
+        "tags": [
+          "Diagnostics"
+        ],
+        "x-ferrocast-scopes": [],
+        "x-pc-only": true
+      }
+    },
+    "/api/v1/stream-reports/asked": {
+      "post": {
+        "operationId": "post_stream_reports_asked",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Success (no content)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Record that the one-time stream reports question was shown so it is never asked twice (204, PC only).",
+        "tags": [
+          "Diagnostics"
+        ],
+        "x-ferrocast-scopes": [],
+        "x-pc-only": true
+      }
+    },
+    "/api/v1/stream-reports/choice": {
+      "put": {
+        "operationId": "put_stream_reports_choice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StreamReportsChoiceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamReportsState"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set opt-in stream reports choice (`on` or `off`, optionally naming the shown `report_id` whose report is queued on `on`) -> `StreamReportsState` (PC only).",
+        "tags": [
+          "Diagnostics"
+        ],
+        "x-ferrocast-scopes": [],
+        "x-pc-only": true
       }
     },
     "/api/v1/studio/engine": {

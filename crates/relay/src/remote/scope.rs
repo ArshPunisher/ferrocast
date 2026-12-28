@@ -178,6 +178,9 @@ pub const OWNER_DENIED: &[Rule] = &[
     ("*", "/sponsors"),
     ("*", "/sponsors/**"),
     ("*", "/tips/creator"),
+    // Opt-in stream reports stay strictly on the PC window (never keys or paired phones).
+    ("*", "/stream-reports"),
+    ("*", "/stream-reports/**"),
 ];
 
 /// The dashboard API's routes with a variable part, for the audit log's action names:
@@ -401,7 +404,7 @@ const PRODUCER_ONLY_FRAMES: &[&str] = &["producer", "producer_levels", "producer
 /// Frame types for the streaming PC only. `account` is the Ferrocast account (email, sessions);
 /// `producer_seat` carries the unused one-time link (as
 /// `/producer/seat` does, which no phone may read), `producer_cue` shows on the Studio screen.
-const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue", "sponsors"];
+const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue", "sponsors", "stream_reports"];
 
 /// Whether a live frame (`{ v, type, data }`, as text) may go to `role`.
 pub fn live_frame_allowed(role: Role, frame: &str) -> bool {

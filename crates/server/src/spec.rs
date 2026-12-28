@@ -2139,6 +2139,30 @@ const PLUGINS_AND_DIAGNOSTICS: &[RouteDoc] = &[
         Some("SendPendingReportRequest"),
         Some("SendPendingReportResult"),
     ),
+    doc(
+        "GET",
+        "/stream-reports",
+        "Diagnostics",
+        "Opt-in stream reports choice, one-time ask flag, newest preview JSON, and relay deletion progress (`{ choice, ask, report, forgetting }`, PC only).",
+        None,
+        Some("StreamReportsState"),
+    ),
+    doc(
+        "POST",
+        "/stream-reports/asked",
+        "Diagnostics",
+        "Record that the one-time stream reports question was shown so it is never asked twice (204, PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/stream-reports/choice",
+        "Diagnostics",
+        "Set opt-in stream reports choice (`on` or `off`, optionally naming the shown `report_id` whose report is queued on `on`) -> `StreamReportsState` (PC only).",
+        Some("StreamReportsChoiceRequest"),
+        Some("StreamReportsState"),
+    ),
 ];
 
 const PRODUCER_ROUTES: &[RouteDoc] = &[
@@ -2832,7 +2856,7 @@ fn build_openapi() -> Value {
             "POST" if r.rel_path == "/schedule" => "201",
             "POST" if r.rel_path == "/alert-rules/{id}/clone-platform" => "201",
             "POST" if matches!(r.rel_path, "/producer/marker" | "/producer/seat") => "201",
-            "POST" if matches!(r.rel_path, "/producer/scene" | "/producer/cue") => "204",
+            "POST" if matches!(r.rel_path, "/producer/scene" | "/producer/cue" | "/stream-reports/asked") => "204",
             "PUT" if r.rel_path == "/producer/sounds/{id}" => "204",
             "DELETE" => "204",
             _ => "200",
@@ -4245,6 +4269,33 @@ fn schemas() -> Value {
                 }
             }
         },
+        "StreamReportPreview": {
+            "type": "object",
+            "required": ["id", "text"],
+            "properties": {
+                "id": { "type": "string", "description": "32 lowercase hex report id." },
+                "text": { "type": "string", "description": "Exact pretty-printed JSON report shown to the user." }
+            }
+        },
+        "StreamReportsState": {
+            "type": "object",
+            "required": ["choice", "ask", "report", "forgetting"],
+            "properties": {
+                "choice": { "type": "string", "enum": ["unset", "on", "off"] },
+                "ask": { "type": "boolean", "description": "True only while choice is unset, a first report waits, not streaming, and not asked yet." },
+                "report": { "oneOf": [{ "$ref": "#/components/schemas/StreamReportPreview" }, { "type": "null" }] },
+                "forgetting": { "type": "boolean", "description": "True while a forget request for the previous reporter id is still awaiting relay acknowledgement." }
+            }
+        },
+        "StreamReportsChoiceRequest": {
+            "type": "object",
+            "required": ["choice"],
+            "additionalProperties": false,
+            "properties": {
+                "choice": { "type": "string", "enum": ["on", "off"] },
+                "report_id": { "type": ["string", "null"], "description": "Optional shown 32-hex report id; only that report is sent when switching on from the prompt." }
+            }
+        },
         "ClonePlatformRuleRequest": {
             "type": "object",
             "required": ["platform"],
@@ -5290,6 +5341,7 @@ fn build_asyncapi() -> Value {
                     "producer_seat": live_message("producer_seat", "Updated Producer Seat status for the streamer's dashboard.", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerSeatView" })),
                     "producer_cue": live_message("producer_cue", "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerCueFrame" })),
                     "sponsors": live_message("sponsors", "Current Sponsor Desk state (`sponsors`, `showing`, `waiting`, `due`), emitted when anything changes.", "PC session only (never sent to API keys, mods or producers)", json!({ "$ref": "#/components/schemas/SponsorsStateView" })),
+                    "stream_reports": live_message("stream_reports", "Stream reports opt-in prompt became due (`{ ask: true }`) or changed (`{ ask: false }`).", "PC session only (never sent to API keys, mods or producers)", json!({ "type": "object", "required": ["ask"], "properties": { "ask": { "type": "boolean" } } })),
                     "snapshot": live_message("snapshot", "Overlay reconnect full state snapshot.", "overlay channel only", json!({ "type": "object" }))
                 }
             },

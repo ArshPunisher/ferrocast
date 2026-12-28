@@ -792,6 +792,9 @@ fn the_relay_and_the_pc_have_the_same_rules() {
         "/diagnostics/report.zip",
         "/diagnostics/pending-report",
         "/diagnostics/pending-report/send",
+        "/stream-reports",
+        "/stream-reports/asked",
+        "/stream-reports/choice",
         "/store/catalog",
         "/store/installed",
         "/store/install",
@@ -834,6 +837,36 @@ fn the_relay_and_the_pc_have_the_same_rules() {
 /// wait there past the phone's timeout). Checked when the tests compile.
 const _RELAY_QUEUE_FITS_THE_PC: () =
     assert!(ferrocast_relay::remote::MAX_IN_FLIGHT <= ferrocast_engine::REMOTE_IN_FLIGHT);
+
+#[tokio::test]
+async fn stream_reports_routes_and_live_frame_refuse_owner_mod_and_producer_phones() {
+    use ferrocast_relay::remote::scope as relay;
+
+    let frame = json!({ "v": 1, "type": "stream_reports", "data": { "ask": true } }).to_string();
+    for (ours, theirs) in
+        [(Role::Owner, relay::Role::Owner), (Role::Mod, relay::Role::Mod), (Role::Producer, relay::Role::Producer)]
+    {
+        assert!(!remote_scope::live_frame_allowed(ours, &frame), "{ours} got stream_reports frame");
+        assert!(!relay::live_frame_allowed(theirs, &frame), "relay {theirs:?} got stream_reports frame");
+        for (method, path) in
+            [("GET", "/stream-reports"), ("POST", "/stream-reports/asked"), ("PUT", "/stream-reports/choice")]
+        {
+            assert!(!remote_scope::allowed(ours, method, path), "{ours} allowed {method} {path}");
+            assert!(!relay::allowed(theirs, method, path), "relay {theirs:?} allowed {method} {path}");
+        }
+    }
+
+    let (h, _dir) = handler().await;
+    for role in ["owner", "mod", "producer"] {
+        assert_eq!(ask(&h, role, "GET", "/api/v1/stream-reports", "").await.0, 403, "{role} GET");
+        assert_eq!(ask(&h, role, "POST", "/api/v1/stream-reports/asked", "{}").await.0, 403, "{role} asked");
+        assert_eq!(
+            ask(&h, role, "PUT", "/api/v1/stream-reports/choice", r#"{"choice":"on"}"#).await.0,
+            403,
+            "{role} choice"
+        );
+    }
+}
 
 #[test]
 fn media_ranges_are_cut_to_fit_one_answer() {

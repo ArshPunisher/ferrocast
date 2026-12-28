@@ -1159,6 +1159,45 @@
           "summary": "Connector and OBS health snapshots.",
           "x-ferrocast-scopes": "read_only, chat, alerts, studio_control, go_live"
         },
+        "stream_reports": {
+          "payload": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "ask": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "ask"
+                ],
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "stream_reports",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Stream reports opt-in prompt became due (`{ ask: true }`) or changed (`{ ask: false }`).",
+          "x-ferrocast-scopes": "PC session only (never sent to API keys, mods or producers)"
+        },
         "tip_requests": {
           "payload": {
             "properties": {

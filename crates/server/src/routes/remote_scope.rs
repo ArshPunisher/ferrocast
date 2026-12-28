@@ -179,6 +179,9 @@ pub const OWNER_DENIED: &[Rule] = &[
     ("*", "/sponsors"),
     ("*", "/sponsors/**"),
     ("*", "/tips/creator"),
+    // Opt-in stream reports stay strictly on the PC window (never keys or paired phones).
+    ("*", "/stream-reports"),
+    ("*", "/stream-reports/**"),
 ];
 
 /// One plain path segment: no `.`/`..`, no encoded `/`, `\`, `.` or NUL, nothing outside
@@ -265,7 +268,7 @@ const PRODUCER_ONLY_FRAMES: &[&str] = &["producer", "producer_levels", "producer
 /// Frame types for the streaming PC only. `account` is the Ferrocast account (email, sessions);
 /// `producer_seat` carries the unused one-time link (as
 /// `/producer/seat` does, which no phone may read), `producer_cue` shows on the Studio screen.
-const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue", "sponsors"];
+const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue", "sponsors", "stream_reports"];
 
 /// Whether a live frame (`{ v, type, data }`, as text) may go to `role`.
 pub fn live_frame_allowed(role: Role, frame: &str) -> bool {
@@ -371,6 +374,8 @@ pub const KEY_NEVER_ALLOWED: &[Rule] = &[
     ("*", "/producer/**"),
     ("*", "/sponsors"),
     ("*", "/sponsors/**"),
+    ("*", "/stream-reports"),
+    ("*", "/stream-reports/**"),
 ];
 
 const KEY_COMMON_READ: &[Rule] = &[("GET", "/status"), ("GET", "/openapi.json"), ("GET", "/asyncapi.json")];
@@ -734,7 +739,7 @@ pub fn api_key_live_frame_allowed(scopes: &[ferrocast_core::api_keys::ApiKeyScop
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(frame) else { return false };
     let ty = v["type"].as_str().unwrap_or("");
-    if ty == "account" {
+    if PC_ONLY_FRAMES.contains(&ty) {
         return false;
     }
     let has = |s: ApiKeyScope| scopes.contains(&s);
