@@ -1,5 +1,4 @@
 use super::*;
-use crate::clips::jobs::hidden;
 
 fn w(at: Ms, text: &str) -> Word {
     Word { at, end: at + 200, text: text.into(), key: false, line: None }
@@ -51,7 +50,7 @@ async fn a_recording_is_read_to_a_limit_and_not_waited_on_for_ever() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_hangs_on_leaving_is_stopped() {
-    use crate::clips::jobs::JobState;
+    use crate::clips::jobs::{JobState, hidden};
     let data = tempfile::tempdir().unwrap();
     let e = Engine::start_with_memory_secrets(data.path()).await.unwrap();
     for (stall, cancel, ends) in [(60, true, JobState::Cancelled), (1, false, JobState::Failed)] {

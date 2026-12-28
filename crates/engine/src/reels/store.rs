@@ -492,15 +492,16 @@ mod tests {
     fn an_id_is_never_a_path_and_a_broken_file_hides_nothing_else() {
         let t = tempfile::tempdir().unwrap();
         let s = ReelStore::new(t.path());
-        let id = s.create(vec![new()]).unwrap()[0].summary.id.clone();
+        let made = s.create(vec![new()]).unwrap();
         for bad in ["", "..", "../x", "a/b", "A", "a.b", &"a".repeat(33)] {
             assert_eq!(code(s.open(bad).unwrap_err()), "reel_not_found", "{bad}");
         }
         std::fs::write(t.path().join("reels/brokenfile.json"), b"{").unwrap();
-        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list().len(), made.len());
         assert_eq!(code(s.open("brokenfile").unwrap_err()), "reel_unreadable");
         #[cfg(unix)]
         {
+            let id = &made[0].summary.id;
             std::os::unix::fs::symlink(
                 t.path().join(format!("reels/{id}.json")),
                 t.path().join("reels/linkedfile.json"),
