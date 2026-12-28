@@ -2159,9 +2159,10 @@ fn next_main_spec_for_settings(
     was: Option<&StudioSettings>,
 ) -> EncodeGroupSpec {
     let mut next = spec.clone();
-    if was.is_none_or(|o| spec.key.width == o.width && spec.key.height == o.height) {
-        next.key.width = s.width;
-        next.key.height = s.height;
+    // The size sent, not the canvas's: Stream quality can pick a smaller one.
+    let sent = |o: &StudioSettings| o.scale.map_or((o.width, o.height), |[w, h]| (w, h));
+    if was.is_none_or(|o| (spec.key.width, spec.key.height) == sent(o)) {
+        (next.key.width, next.key.height) = sent(s);
     }
     if was.is_none_or(|o| spec.key.fps == o.fps && spec.key.fps_ntsc == o.fps_ntsc) || s.fps < spec.key.fps {
         next.key.fps = s.fps;
@@ -8476,6 +8477,47 @@ mod budget_tests {
             record_encode_capped(&s, None),
             "vod_track GROUP_MAIN cannot share with plain recording"
         );
+    }
+
+    /// The size picked in Stream quality is the stream's own, not the canvas's: changed on air it
+    /// used to stay as it was until the next stream.
+    #[test]
+    fn a_stream_size_picked_while_live_reaches_the_direct_stream() {
+        let was = StudioSettings { width: 1920, height: 1080, ..StudioSettings::default() };
+        let small = StudioSettings { scale: Some([1280, 720]), ..was.clone() };
+        let spec = |width, height| EncodeGroupSpec {
+            id: GROUP_MAIN.into(),
+            key: ferrocast_engine::studio_host::EncodeKey {
+                canvas: EncodeCanvas::Main,
+                width,
+                height,
+                fps: was.fps,
+                fps_ntsc: false,
+                kbps: was.video_kbps,
+                codec: EncodeCodec::H264,
+                keyframe_s: 2,
+                strict_cbr: false,
+                no_bframes: true,
+                audio_kbps: 160,
+            },
+            extra_tracks: Vec::new(),
+            vod_track: false,
+            is_light: false,
+            is_twitch_eb: false,
+            cap_kbps: None,
+        };
+        let down = next_main_spec_for_settings(&spec(1920, 1080), &small, None, Some(&was));
+        assert_eq!((down.key.width, down.key.height), (1280, 720));
+        assert_eq!(stream_settings_for_group(&small, &down).encode.scale, Some((1280, 720)));
+        let up = next_main_spec_for_settings(&down, &was, None, Some(&small));
+        assert_eq!((up.key.width, up.key.height), (1920, 1080));
+        assert_eq!(stream_settings_for_group(&was, &up).encode.scale, None);
+        // Another change keeps the picked size, and a size a platform asked for stays.
+        let faster = StudioSettings { video_kbps: 7_000, ..small.clone() };
+        let kept = next_main_spec_for_settings(&down, &faster, None, Some(&small));
+        assert_eq!((kept.key.width, kept.key.height), (1280, 720));
+        let fitted = next_main_spec_for_settings(&spec(1600, 900), &small, None, Some(&was));
+        assert_eq!((fitted.key.width, fitted.key.height), (1600, 900));
     }
 
     #[test]
