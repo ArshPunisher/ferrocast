@@ -3602,6 +3602,9 @@ impl Engine {
                         self.stop_all_studio_encode_groups_locked(group_ops).await;
                         *crate::golive::lock_enhanced(self) = None;
                         self.set_studio_live(false);
+                        if self.golive_config().destinations.iter().any(|d| d.enabled) {
+                            self.stream_report_record_studio_failed_start().await;
+                        }
                     }
                     return Err(failed(e));
                 }
@@ -3625,6 +3628,9 @@ impl Engine {
                         if !running {
                             *crate::golive::lock_enhanced(self) = None;
                             self.set_studio_live(false);
+                            if self.golive_config().destinations.iter().any(|d| d.enabled) {
+                                self.stream_report_record_studio_failed_start().await;
+                            }
                         }
                         return Err(failed(e));
                     }

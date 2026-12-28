@@ -258,6 +258,7 @@ impl Engine {
                 }
                 if e.origin == Origin::Live {
                     self.health_stream_started(at, e.platform).await;
+                    self.stream_report_obs_online(e.platform);
                 }
             }
             EventKind::StreamOffline => {
@@ -290,6 +291,7 @@ impl Engine {
                         self.health_end_deferred();
                     } else {
                         self.health_stream_ended(at).await;
+                        self.stream_report_platforms_offline().await;
                     }
                 }
             }

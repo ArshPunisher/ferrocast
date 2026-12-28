@@ -76,6 +76,9 @@ mod snapshot;
 pub mod speech;
 mod starter;
 pub mod store_catalog;
+pub mod stream_report;
+#[cfg(test)]
+mod stream_report_tests;
 pub mod studio;
 pub mod studio_host;
 mod timers;
@@ -273,6 +276,8 @@ struct Inner {
     crash_report_started: AtomicBool,
     /// Short-lived cache of slow OS/GPU/audio hardware enumeration for repeated diagnostics calls.
     hardware_probe_cache: diagnostics::HardwareProbeCache,
+    /// Opt-in stream telemetry session, sampling, persistence, and upload runtime.
+    stream_report: stream_report::StreamReportRuntime,
     /// Avoids repeating `/channels` handle discovery when a legacy YouTube account has no `@handle`.
     youtube_handle_checked: AtomicBool,
     /// Last `next_stream_at` timestamp broadcast to overlays, so schedule ticks detect pass-through.
@@ -312,6 +317,7 @@ impl Engine {
         engine.mark_unclean_stream_health().await;
         // After a crash: the report for a yes (or sent on its own when the person said always).
         engine.spawn_crash_report_startup();
+        engine.spawn_stream_report_startup();
         // OBS's own settings file in its usual place (`start_with` leaves this empty so
         // tests never read the developer's real OBS).
         engine.set_obs_detect_paths(ferrocast_obs::detect::default_paths());
@@ -460,6 +466,7 @@ impl Engine {
                 crash_report_op: tokio::sync::Mutex::new(()),
                 crash_report_started: AtomicBool::new(false),
                 hardware_probe_cache: Default::default(),
+                stream_report: Default::default(),
                 youtube_handle_checked: AtomicBool::new(false),
                 last_pushed_next_stream_at: Mutex::new(None),
                 chat_tts: Default::default(),
@@ -664,6 +671,7 @@ impl Engine {
     /// Flushes persistent engine state (SQLite WAL) cleanly during application quit, before
     /// deleting clean-exit markers.
     pub fn shutdown(&self) {
+        self.stream_report_shutdown();
         self.restore_pending_auto_config_on_shutdown();
         if let Err(err) = self.inner.store.checkpoint() {
             tracing::warn!(%err, "SQLite WAL checkpoint failed during engine shutdown");

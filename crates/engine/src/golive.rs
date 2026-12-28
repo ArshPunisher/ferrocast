@@ -22,7 +22,9 @@ pub use ferrocast_golive::probe::{
     Canvas, CappedInfo, CustomQuality, DestinationQuality, EncodeKey, FittedEncode, MainEncode, PlatformLimit,
     RuleCode, RuleNotice,
 };
-use ferrocast_golive::{Destination, Health, Hub, Ingest, PushState, StreamStats, Target, Verdict};
+use ferrocast_golive::{
+    Destination, ErrorCode, Health, Hub, Ingest, PushState, PushTelemetry, StreamStats, Target, Verdict,
+};
 use ferrocast_obs::control::{self as obs, StreamService};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -1257,10 +1259,19 @@ impl GoLive {
     }
 }
 
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_run_id() -> u64 {
+    NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 struct Running {
+    run_id: u64,
     stop: watch::Sender<bool>,
     health: watch::Receiver<Health>,
+    service: Service,
+    telemetry: watch::Receiver<PushTelemetry>,
     /// Encode group hub this destination is subscribed to.
     group_id: GroupId,
     /// Sending the lighter stream (it moves when that starts or stops).
@@ -1269,6 +1280,70 @@ struct Running {
     task: Option<tokio::task::JoinHandle<()>>,
     /// Sibling liveness flag passed into `push::run_with_siblings`.
     other_live: watch::Sender<bool>,
+}
+
+struct PendingRetire {
+    id: String,
+    run_id: u64,
+    service: Service,
+    telem: watch::Receiver<PushTelemetry>,
+    health: watch::Receiver<Health>,
+}
+
+/// Keeps removed forwarder telemetry receivers until `Closing::drain` finishes so exit totals are
+/// archived even when the caller awaiting drain is cancelled.
+struct PendingRetireGuard<'a> {
+    engine: &'a Engine,
+    items: Vec<PendingRetire>,
+}
+
+impl<'a> PendingRetireGuard<'a> {
+    fn new(engine: &'a Engine, capacity: usize) -> Self {
+        Self { engine, items: Vec::with_capacity(capacity) }
+    }
+
+    fn for_unparked(engine: &'a Engine, id: &str, r: &Running) -> Self {
+        Self {
+            engine,
+            items: vec![PendingRetire {
+                id: id.to_string(),
+                run_id: r.run_id,
+                service: r.service,
+                telem: r.telemetry.clone(),
+                health: r.health.clone(),
+            }],
+        }
+    }
+
+    fn push_and_park(&mut self, closing: &Arc<Closing>, id: String, r: Running) -> String {
+        let item = PendingRetire {
+            id: id.clone(),
+            run_id: r.run_id,
+            service: r.service,
+            telem: r.telemetry.clone(),
+            health: r.health.clone(),
+        };
+        closing.stop_and_park(&id, r);
+        self.items.push(item);
+        id
+    }
+
+    fn retire_first(&mut self) {
+        if !self.items.is_empty() {
+            let item = self.items.remove(0);
+            let t = item.telem.borrow().clone();
+            let h = item.health.borrow().clone();
+            self.engine.stream_report_golive_dest_retire(&item.id, item.run_id, item.service, &t, &h);
+        }
+    }
+}
+
+impl Drop for PendingRetireGuard<'_> {
+    fn drop(&mut self) {
+        while !self.items.is_empty() {
+            self.retire_first();
+        }
+    }
 }
 
 /// How long a stopped destination gets to close its connection before it is cut off.
@@ -1950,6 +2025,7 @@ impl Engine {
         };
         lock(&self.golive().failed).insert(id.to_string(), h);
         if let Some(r) = lock(&self.golive().running).remove(id) {
+            self.retire_running_dest(id, &r);
             r.stop.send_replace(true);
         }
     }
@@ -2030,10 +2106,23 @@ impl Engine {
         });
         let (stop, _) = watch::channel(false);
         let (other_live, _) = watch::channel(false);
+        let (_, telemetry) = watch::channel(PushTelemetry::default());
         let light = group_id == GROUP_LIGHT;
-        if let Some(old) = lock(&self.golive().running)
-            .insert(id.to_string(), Running { stop, health, group_id: group_id.into(), light, task: None, other_live })
-        {
+        if let Some(old) = lock(&self.golive().running).insert(
+            id.to_string(),
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: Service::Twitch,
+                telemetry,
+                group_id: group_id.into(),
+                light,
+                task: None,
+                other_live,
+            },
+        ) {
+            self.retire_running_dest(id, &old);
             old.stop.send_replace(true);
         }
         health_tx
@@ -2063,9 +2152,20 @@ impl Engine {
         health: watch::Receiver<Health>,
         other_live: watch::Sender<bool>,
     ) {
+        let (_, telemetry) = watch::channel(PushTelemetry::default());
         lock(&self.golive().running).insert(
             id.to_string(),
-            Running { stop, health, group_id: GROUP_MAIN.to_string(), light: false, task: None, other_live },
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: Service::Twitch,
+                telemetry,
+                group_id: GROUP_MAIN.to_string(),
+                light: false,
+                task: None,
+                other_live,
+            },
         );
     }
 
@@ -2115,6 +2215,47 @@ impl Engine {
     /// Whether a stream is running that a destination change would be applied to.
     pub(crate) fn health_end_deferred(&self) {
         self.golive().health_end_pending.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn golive_dest_telemetry_snapshot(&self) -> Vec<(String, u64, Service, PushTelemetry, Health)> {
+        lock(&self.golive().running)
+            .iter()
+            .map(|(id, r)| (id.clone(), r.run_id, r.service, r.telemetry.borrow().clone(), r.health.borrow().clone()))
+            .collect()
+    }
+
+    pub(crate) fn golive_primary_hub_stats(&self) -> Option<StreamStats> {
+        let g = self.golive();
+        let main = g.main_hub();
+        if main.live().borrow().on {
+            return Some(main.stats());
+        }
+        g.hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|e| e.hub.live().borrow().on)
+            .map(|e| e.hub.stats())
+    }
+
+    fn retire_running_dest(&self, id: &str, r: &Running) {
+        let telem = r.telemetry.borrow().clone();
+        let health = r.health.borrow().clone();
+        self.stream_report_golive_dest_retire(id, r.run_id, r.service, &telem, &health);
+    }
+
+    async fn drain_and_retire(&self, closing: &Arc<Closing>, to_drain: Vec<(String, Running)>) {
+        // Stop and park every task before awaiting the first drain so cancelling mid-wait never drops
+        // later tasks; keep pending retirements in a Drop guard so cancellation still archives totals.
+        let mut guard = PendingRetireGuard::new(self, to_drain.len());
+        let mut ids = Vec::with_capacity(to_drain.len());
+        for (id, r) in to_drain {
+            ids.push(guard.push_and_park(closing, id, r));
+        }
+        for id in ids {
+            closing.drain(&id).await;
+            guard.retire_first();
+        }
     }
 
     pub(crate) fn golive_stream_running(&self) -> bool {
@@ -4424,22 +4565,24 @@ impl Engine {
         // Stop and drain the old RTMP session BEFORE opening the replacement connection so platforms
         // enforcing one publisher per stream key never reject the handover.
         let old = lock(&g.running).remove(id);
-        if let Some(old) = old
-            && let Err(SwitchWaitError::Cancelled) =
-                stop_and_drain_running_cancellable(&g.closing, id, old, &stream_cancel, &dest_cancel).await
-        {
-            locked.guard.uncommitted_group = None;
-            self.cleanup_failed_switch_group_locked(&locked.ops, &target_group_id, started_new_group).await;
-            if let Some(ref old_gid) = old_group_id
-                && old_gid != &target_group_id
-            {
-                self.stop_group_if_unused_locked(&locked.ops, old_gid, &self.golive_config()).await;
+        if let Some(old) = old {
+            let mut retire_guard = PendingRetireGuard::for_unparked(self, id, &old);
+            let res = stop_and_drain_running_cancellable(&g.closing, id, old, &stream_cancel, &dest_cancel).await;
+            retire_guard.retire_first();
+            if let Err(SwitchWaitError::Cancelled) = res {
+                locked.guard.uncommitted_group = None;
+                self.cleanup_failed_switch_group_locked(&locked.ops, &target_group_id, started_new_group).await;
+                if let Some(ref old_gid) = old_group_id
+                    && old_gid != &target_group_id
+                {
+                    self.stop_group_if_unused_locked(&locked.ops, old_gid, &self.golive_config()).await;
+                }
+                return Err(refused(
+                    "golive_switch_cancelled",
+                    "The stream or destination stopped before the quality switch completed.",
+                    "Start streaming again to apply the new quality.",
+                ));
             }
-            return Err(refused(
-                "golive_switch_cancelled",
-                "The stream or destination stopped before the quality switch completed.",
-                "Start streaming again to apply the new quality.",
-            ));
         }
         let still_valid = !stream_cancel.is_cancelled()
             && !dest_cancel.is_cancelled()
@@ -4524,27 +4667,34 @@ impl Engine {
         });
         let (stop, stop_rx) = watch::channel(false);
         let (other_live, other_rx) = watch::channel(false);
+        let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
+        let service = final_cfg.destinations.iter().find(|d| d.id == id).map_or(Service::Custom, |d| d.kind);
         // A paused or cut-short earlier session of this destination is closed before the new one opens.
         g.closing.drain(id).await;
-        let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
+        let handle = tokio::spawn(ferrocast_golive::push::run_with_telemetry(
             dest,
             target_hub,
             health_tx,
             stop_rx,
             Some(other_rx),
+            Some(telem_tx),
         ));
         locked.guard.uncommitted_group = None;
         if let Some(prev) = lock(&g.running).insert(
             id.to_string(),
             Running {
+                run_id: next_run_id(),
                 stop,
                 health,
+                service,
+                telemetry,
                 group_id: target_group_id.clone(),
                 light: target_light,
                 task: Some(handle),
                 other_live,
             },
         ) {
+            self.retire_running_dest(id, &prev);
             g.closing.stop_and_park(id, prev);
         }
         g.sync_other_live();
@@ -5714,18 +5864,7 @@ impl Engine {
                 }
             }
         }
-        // All stopped (and kept) before the first is waited for, so a request that goes away
-        // mid-wait leaves none of them behind.
-        let ids: Vec<String> = to_drain
-            .into_iter()
-            .map(|(id, r)| {
-                g.closing.stop_and_park(&id, r);
-                id
-            })
-            .collect();
-        for id in ids {
-            g.closing.drain(&id).await;
-        }
+        self.drain_and_retire(&g.closing, to_drain).await;
 
         // Phase 2: Retire unreferenced stale encode groups and start newly desired groups.
         if studio_groups_mode && self.reconcile_studio_groups_locked(group_ops, &plan).await {
@@ -5777,16 +5916,7 @@ impl Engine {
                 to_drain_post.push((id, r));
             }
         }
-        let ids: Vec<String> = to_drain_post
-            .into_iter()
-            .map(|(id, r)| {
-                g.closing.stop_and_park(&id, r);
-                id
-            })
-            .collect();
-        for id in ids {
-            g.closing.drain(&id).await;
-        }
+        self.drain_and_retire(&g.closing, to_drain_post).await;
         let stream_active = g.studio_live.load(std::sync::atomic::Ordering::Acquire) || g.any_stream_hub_live();
         lock(&g.group_start_failed).retain(|id| {
             stream_active
@@ -5807,6 +5937,7 @@ impl Engine {
         // Apply stream caps (e.g. WebRTC no-B-frames) BEFORE launching new direct destinations so
         // an already-live Studio stream reshapes before WHIP subscribes to it.
         if !want.is_empty() {
+            self.stream_report_golive_open();
             self.sync_stream_cap_locked(group_ops).await;
         }
         let stream_cancel = self.current_golive_switch_cancel();
@@ -5865,6 +5996,9 @@ impl Engine {
         }
         if close_record {
             self.health_stream_ended(now()).await;
+        }
+        if !g.any_stream_hub_live() && !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            self.stream_report_close(crate::stream_report::CloseKind::GoliveNormal).await;
         }
         self.send_golive();
         if running_changed {
@@ -6029,6 +6163,7 @@ impl Engine {
     }
 
     async fn start_destination_locked(&self, group_ops: &tokio::sync::MutexGuard<'_, ()>, d: &DestinationConfig) {
+        self.stream_report_golive_open();
         if let Some(url) = d.url.as_deref().filter(|u| direct_kind(u).is_some()) {
             return self.start_direct_locked(group_ops, d, url.to_string()).await;
         }
@@ -6052,6 +6187,7 @@ impl Engine {
                 let on_light = group_id == GROUP_LIGHT || self.on_light(d);
                 let (stop, stop_rx) = watch::channel(false);
                 let (other_live, other_rx) = watch::channel(false);
+                let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
                 // A paused or cut-short earlier session of this destination is closed before the new one opens.
                 g.closing.drain(&d.id).await;
                 // The stream may have been stopped while the old one was closing.
@@ -6060,17 +6196,29 @@ impl Engine {
                 {
                     return;
                 }
-                let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
+                let handle = tokio::spawn(ferrocast_golive::push::run_with_telemetry(
                     dest,
                     hub,
                     health_tx,
                     stop_rx,
                     Some(other_rx),
+                    Some(telem_tx),
                 ));
                 if let Some(old) = lock(&g.running).insert(
                     d.id.clone(),
-                    Running { stop, health, group_id, light: on_light, task: Some(handle), other_live },
+                    Running {
+                        run_id: next_run_id(),
+                        stop,
+                        health,
+                        service: d.kind,
+                        telemetry,
+                        group_id,
+                        light: on_light,
+                        task: Some(handle),
+                        other_live,
+                    },
                 ) {
+                    self.retire_running_dest(&d.id, &old);
                     g.closing.stop_and_park(&d.id, old);
                 }
                 g.sync_other_live();
@@ -6080,6 +6228,15 @@ impl Engine {
                     && self.current_golive_switch_cancel().is_cancelled())
                 {
                     tracing::info!(dest = %d.id, %reason, "Go live: a destination can't start");
+                    let low = reason.to_ascii_lowercase();
+                    let (code, refused) = if low.contains("key") || low.contains("connect ") {
+                        (ErrorCode::RefusedKey, true)
+                    } else if low.contains("in time") || low.contains("timeout") {
+                        (ErrorCode::Timeout, false)
+                    } else {
+                        (ErrorCode::Other, false)
+                    };
+                    self.stream_report_golive_dest_blocked(&d.id, d.kind, code, refused);
                     lock(&g.blocked).insert(d.id.clone(), reason);
                 }
             }
@@ -6114,6 +6271,7 @@ impl Engine {
                     format!("Couldn't start: {why}")
                 };
                 tracing::info!(dest = %d.id, %reason, "Go live: a direct destination can't start");
+                self.stream_report_golive_dest_blocked(&d.id, d.kind, ErrorCode::ConnectFailed, false);
                 lock(&g.blocked).insert(d.id.clone(), reason);
                 return;
             }
@@ -6132,6 +6290,7 @@ impl Engine {
             since_ms: now_ms(),
         });
         let (stop, mut stop_rx) = watch::channel(false);
+        let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
         let id = d.id.clone();
         let engine = self.clone();
         tokio::spawn(async move {
@@ -6153,6 +6312,8 @@ impl Engine {
                 let bytes = st["bytes"].as_u64().unwrap_or(0);
                 let kbps = u32::try_from(bytes.saturating_sub(last_bytes) * 8 / 1000).unwrap_or(u32::MAX);
                 last_bytes = bytes;
+                let dropped_val = st["dropped"].as_u64().unwrap_or(0);
+                let refused = st["refused"].as_bool().unwrap_or(false);
                 let state = if st["failed"].as_bool().unwrap_or(false) {
                     PushState::Failed {
                         attempts: st["attempts"].as_u64().unwrap_or(0) as u32,
@@ -6160,7 +6321,7 @@ impl Engine {
                             .as_str()
                             .map_or_else(|| "Couldn't send to the server.".into(), String::from),
                         detail: st["detail"].as_str().map(String::from),
-                        refused: st["refused"].as_bool().unwrap_or(false),
+                        refused,
                     }
                 } else if st["reconnecting"].as_bool().unwrap_or(false) {
                     PushState::Reconnecting {
@@ -6175,21 +6336,27 @@ impl Engine {
                 } else {
                     PushState::Connecting
                 };
+                // The sender counts for itself: its first connection isn't a dropped one.
+                if let Ok(t) = serde_json::from_value::<PushTelemetry>(st["telemetry"].clone()) {
+                    telem_tx.send_replace(t);
+                }
                 health_tx.send_modify(|h| {
                     if std::mem::discriminant(&h.state) != std::mem::discriminant(&state) {
                         h.since_ms = now_ms();
                     }
                     h.state = state;
                     h.kbps = kbps;
-                    h.dropped = st["dropped"].as_u64().unwrap_or(0);
+                    h.dropped = dropped_val;
                     h.link = serde_json::from_value(st["link"].clone()).ok();
                 });
             }
             let _ = host.direct_stop(id.clone()).await;
             {
                 let mut running = lock(&engine.golive().running);
-                if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe())) {
-                    running.remove(&id);
+                if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe()))
+                    && let Some(r) = running.remove(&id)
+                {
+                    engine.retire_running_dest(&id, &r);
                 }
             }
             engine.wake_sponsors_if_active();
@@ -6197,8 +6364,19 @@ impl Engine {
         let (other_live, _) = watch::channel(false);
         if let Some(prev) = lock(&g.running).insert(
             d.id.clone(),
-            Running { stop, health, group_id: GROUP_MAIN.to_string(), light: false, task: None, other_live },
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: d.kind,
+                telemetry,
+                group_id: GROUP_MAIN.to_string(),
+                light: false,
+                task: None,
+                other_live,
+            },
         ) {
+            self.retire_running_dest(&d.id, &prev);
             g.closing.stop_and_park(&d.id, prev);
         }
         g.sync_other_live();
@@ -6242,7 +6420,9 @@ impl Engine {
             lock(&g.failed).remove(id);
             lock(&g.failed_alerted).remove(id);
             if let Some(r) = failed_run {
+                let mut retire_guard = PendingRetireGuard::for_unparked(self, id, &r);
                 stop_and_drain_running(&g.closing, id, r).await;
+                retire_guard.retire_first();
             }
         }
         self.unpause_locked(&group_ops, id).await;
@@ -6435,6 +6615,7 @@ impl Engine {
             return;
         }
         if let Some(r) = lock(&g.running).remove(&id) {
+            self.retire_running_dest(&id, &r);
             // Not waited for here (this is not async); whatever starts it again waits for it.
             g.closing.stop_and_park(&id, r);
             self.wake_viewer_poller();
@@ -7542,6 +7723,7 @@ pub(crate) async fn run(engine: Engine) {
                 });
             } else if main_restarted {
                 tracing::info!("Go live: the stream ended and began again");
+                engine.stream_report_close(crate::stream_report::CloseKind::GoliveNormal).await;
                 engine.clear_golive_failures(Canvas::Main);
                 g.agg_main_live.send_modify(|l| {
                     l.stream = l.stream.saturating_add(1);
