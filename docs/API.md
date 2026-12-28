@@ -1235,7 +1235,7 @@ The best moments of a recording as edited vertical videos (docs/plan/REELS.md ha
 
 Never open to a phone, a moderator, a producer or an API key.
 
-- `Sponsor { id, name, label, language, position, size, every_min, show_s, enabled, has_image, image_version }`. `label`: `ad | sponsored | paid_partnership`; `language`: `en de fr es pt it hi` (the drawn words come from a fixed table); `position`: `top_left | top_right | bottom_left | bottom_right`; `size`: `small | medium | large`; `every_min`: 5–180, or null for "only by hand"; `show_s`: 5–120. At most 20 sponsors.
+- `Sponsor { id, name, label, language, position, size, place, every_min, show_s, enabled, has_image, image_version }`. `label`: `ad | sponsored | paid_partnership`; `language`: `en de fr es pt it hi` (the drawn words come from a fixed table); `position`: `top_left | top_right | bottom_left | bottom_right`; `size`: `small | medium | large`; `place`: `{ x, y, w }` or null, fractions of the picture (top left corner and width, `w` up to 0.6): it counts instead of `position` and `size`, and a value outside the picture is brought inside; `every_min`: 5–180, or null for "only by hand"; `show_s`: 5–120. At most 20 sponsors.
 - `GET /sponsors` → `{ sponsors, showing: { id, since, until } | null, waiting: "alert" | "oops" | "brb" | "offline" | null, due: { id, at } | null }`. The live frame `sponsors` carries the same when it changes.
 - `POST /sponsors` → 201; `PUT /sponsors/{id}`; `DELETE /sponsors/{id}` → 204.
 - `PUT /sponsors/{id}/image`: raw PNG, JPEG or WebP up to 10 MB (413 too large, 415 other type, 422 damaged); `GET /sponsors/{id}/image`.

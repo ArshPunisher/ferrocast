@@ -6833,7 +6833,7 @@ impl StudioHost for DesktopStudio {
                 h.collection.as_ref().map(|c| (c.canvas().width, c.canvas().height)).ok_or_else(|| STOPPED.to_string())
             })
             .await??;
-        let pos = match spec.position {
+        let corner = match spec.position {
             ferrocast_engine::sponsor_counter::SponsorPosition::TopLeft => ferrocore::sponsor::SponsorPos::TopLeft,
             ferrocast_engine::sponsor_counter::SponsorPosition::TopRight => ferrocore::sponsor::SponsorPos::TopRight,
             ferrocast_engine::sponsor_counter::SponsorPosition::BottomLeft => {
@@ -6843,10 +6843,16 @@ impl StudioHost for DesktopStudio {
                 ferrocore::sponsor::SponsorPos::BottomRight
             }
         };
-        let scale = match spec.size {
+        let size = match spec.size {
             ferrocast_engine::sponsor_counter::SponsorSize::Small => ferrocore::sponsor::SponsorScale::Small,
             ferrocast_engine::sponsor_counter::SponsorSize::Medium => ferrocore::sponsor::SponsorScale::Medium,
             ferrocast_engine::sponsor_counter::SponsorSize::Large => ferrocore::sponsor::SponsorScale::Large,
+        };
+        let (pos, scale) = match spec.place {
+            Some(p) => {
+                (ferrocore::sponsor::SponsorPos::At { x: p.x, y: p.y }, ferrocore::sponsor::SponsorScale::Width(p.w))
+            }
+            None => (corner, size),
         };
         let card = tokio::task::spawn_blocking(move || {
             ferrocore::sponsor::compose_card(&spec.image_bytes, &spec.disclosure_label, scale, canvas)

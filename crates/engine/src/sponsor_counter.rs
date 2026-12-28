@@ -194,6 +194,41 @@ impl SponsorSize {
     }
 }
 
+/// Where a card was put by hand: its top left corner and width, in ten-thousandths of the picture.
+/// In JSON they are fractions. What is outside the picture is brought inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "PlaceWire", into = "PlaceWire")]
+pub struct SponsorPlace {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlaceWire {
+    x: f64,
+    y: f64,
+    w: f64,
+}
+
+const PLACE_UNIT: f64 = 10_000.0;
+
+impl From<PlaceWire> for SponsorPlace {
+    fn from(p: PlaceWire) -> Self {
+        let part = |v: f64, lo: f64, hi: f64| (v.clamp(lo, hi) * PLACE_UNIT).round() as u16;
+        // The label sets the real smallest width when the card is drawn (S6).
+        let w = part(p.w, 0.02, 0.6);
+        Self { x: part(p.x, 0.0, 1.0).min(10_000 - w), y: part(p.y, 0.0, 1.0), w }
+    }
+}
+
+impl From<SponsorPlace> for PlaceWire {
+    fn from(p: SponsorPlace) -> Self {
+        let part = |v: u16| f64::from(v) / PLACE_UNIT;
+        Self { x: part(p.x), y: part(p.y), w: part(p.w) }
+    }
+}
+
 /// Validated sponsor configuration held in the state machine and serialized in Contract JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SponsorConfig {
@@ -205,6 +240,8 @@ pub struct SponsorConfig {
     pub language: SponsorLang,
     pub position: SponsorPosition,
     pub size: SponsorSize,
+    /// Put by hand: counts instead of `position` and `size`.
+    pub place: Option<SponsorPlace>,
     pub every_min: Option<u32>,
     pub show_s: u32,
     pub enabled: bool,
@@ -230,6 +267,8 @@ impl SponsorConfig {
             language: SponsorLang::parse(&r.language).ok()?,
             position: SponsorPosition::parse(&r.position).ok()?,
             size: SponsorSize::parse(&r.size).ok()?,
+            // One that can't be read leaves the card in its corner.
+            place: r.place.as_deref().and_then(|p| serde_json::from_str(p).ok()),
             every_min: r.every_min,
             show_s: r.show_s,
             enabled: r.enabled,
@@ -1660,6 +1699,7 @@ mod tests {
             language: SponsorLang::En,
             position: SponsorPosition::TopRight,
             size: SponsorSize::Medium,
+            place: None,
             every_min,
             show_s,
             enabled: true,

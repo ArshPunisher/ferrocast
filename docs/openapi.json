@@ -3497,6 +3497,34 @@
             "minLength": 1,
             "type": "string"
           },
+          "place": {
+            "properties": {
+              "w": {
+                "maximum": 0.6,
+                "minimum": 0.02,
+                "type": "number"
+              },
+              "x": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "y": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "w"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "position": {
             "enum": [
               "top_left",
@@ -3527,6 +3555,7 @@
           "language",
           "position",
           "size",
+          "place",
           "every_min",
           "show_s",
           "enabled",
@@ -3594,6 +3623,28 @@
             "maxLength": 60,
             "minLength": 1,
             "type": "string"
+          },
+          "place": {
+            "properties": {
+              "w": {
+                "type": "number"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "w"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "position": {
             "default": "bottom_right",

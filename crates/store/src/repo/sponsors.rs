@@ -33,6 +33,8 @@ pub struct SponsorRow {
     pub has_image: bool,
     pub image_version: u32,
     pub image_mime: Option<String>,
+    /// Where the card was put by hand, as JSON.
+    pub place: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -44,6 +46,7 @@ pub struct SponsorNew {
     pub language: String,
     pub position: String,
     pub size: String,
+    pub place: Option<String>,
     pub every_min: Option<u32>,
     pub show_s: u32,
     pub enabled: bool,
@@ -56,6 +59,7 @@ pub struct SponsorUpdate {
     pub language: String,
     pub position: String,
     pub size: String,
+    pub place: Option<String>,
     pub every_min: Option<u32>,
     pub show_s: u32,
     pub enabled: bool,
@@ -221,11 +225,12 @@ fn read_sponsor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SponsorRow> {
         image_mime: r.get(12)?,
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
+        place: r.get(15)?,
     })
 }
 
 const SPONSOR_COLS: &str = "id, sort_order, name, label, language, position, size, every_min, \
-                            show_s, enabled, has_image, image_version, image_mime, created_at, updated_at";
+                            show_s, enabled, has_image, image_version, image_mime, created_at, updated_at, place";
 
 pub fn list(store: &Store) -> Result<Vec<SponsorRow>> {
     store.read(|c| {
@@ -261,8 +266,8 @@ pub fn create(store: &Store, input: SponsorNew) -> Result<SponsorRow> {
         }
         let sort_order: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sponsors", [], |r| r.get(0))?;
         tx.execute(
-            "INSERT INTO sponsors (id, sort_order, name, label, language, position, size, every_min, show_s, enabled, has_image, image_version, image_mime, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, ?11, ?11)",
+            "INSERT INTO sponsors (id, sort_order, name, label, language, position, size, every_min, show_s, enabled, has_image, image_version, image_mime, created_at, updated_at, place)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, ?11, ?11, ?12)",
             params![
                 id,
                 sort_order,
@@ -275,6 +280,7 @@ pub fn create(store: &Store, input: SponsorNew) -> Result<SponsorRow> {
                 i64::from(input.show_s),
                 i64::from(input.enabled),
                 now,
+                input.place,
             ],
         )?;
         tx.query_row(&format!("SELECT {SPONSOR_COLS} FROM sponsors WHERE id = ?1"), [&id], read_sponsor_row)
@@ -289,7 +295,7 @@ pub fn update(store: &Store, id: &str, input: SponsorUpdate) -> Result<SponsorRo
         let changed = c.execute(
             "UPDATE sponsors
              SET name = ?2, label = ?3, language = ?4, position = ?5, size = ?6,
-                 every_min = ?7, show_s = ?8, enabled = ?9, updated_at = ?10
+                 every_min = ?7, show_s = ?8, enabled = ?9, updated_at = ?10, place = ?11
              WHERE id = ?1",
             params![
                 id,
@@ -302,6 +308,7 @@ pub fn update(store: &Store, id: &str, input: SponsorUpdate) -> Result<SponsorRo
                 i64::from(input.show_s),
                 i64::from(input.enabled),
                 now,
+                input.place,
             ],
         )?;
         if changed == 0 {
@@ -771,10 +778,35 @@ mod tests {
             language: "en".into(),
             position: "top_right".into(),
             size: "medium".into(),
+            place: None,
             every_min: Some(15),
             show_s: 20,
             enabled: true,
         }
+    }
+
+    #[test]
+    fn a_place_is_kept_and_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let place = Some(r#"{"x":0.1,"y":0.2,"w":0.3}"#.to_string());
+        let made = create(&store, SponsorNew { place: place.clone(), ..sample_new("Acme") }).unwrap();
+        assert_eq!(made.place, place);
+        let n = sample_new("Acme");
+        let change = |place| SponsorUpdate {
+            name: n.name.clone(),
+            label: n.label.clone(),
+            language: n.language.clone(),
+            position: n.position.clone(),
+            size: n.size.clone(),
+            place,
+            every_min: n.every_min,
+            show_s: n.show_s,
+            enabled: n.enabled,
+        };
+        // A new picture doesn't move the card.
+        assert_eq!(save_image(&store, &made.id, "image/png", b"png").unwrap().place, place);
+        assert_eq!(update(&store, &made.id, change(None)).unwrap().place, None);
     }
 
     #[test]

@@ -432,6 +432,26 @@ mod tests {
         let id = created["id"].as_str().unwrap().to_string();
         assert_eq!(created["has_image"], false);
         assert_eq!(created["image_version"], 0);
+        assert_eq!(created["place"], Value::Null);
+
+        // Dragged by hand: kept as it is, and brought inside when it was let go outside.
+        let put = |place: Value| json!({ "name": "Acme Fuel", "place": place });
+        let path = format!("/sponsors/{id}");
+        for (sent, kept) in [
+            (json!({ "x": 0.25, "y": 0.1, "w": 0.3 }), json!({ "x": 0.25, "y": 0.1, "w": 0.3 })),
+            (json!({ "x": 3, "y": -1, "w": 9 }), json!({ "x": 0.4, "y": 0.0, "w": 0.6 })),
+        ] {
+            let (st, saved) = req_json(&app, &tok, Method::PUT, &path, Some(put(sent))).await;
+            assert_eq!((st, &saved["place"]), (200, &kept));
+            let (_, list) = req_json(&app, &tok, Method::GET, "/sponsors", None).await;
+            assert_eq!(list["sponsors"][0]["place"], kept);
+        }
+        let (st, _) = req_json(&app, &tok, Method::PUT, &path, Some(put(json!({ "x": "left" })))).await;
+        assert!((400..500).contains(&st), "{st}");
+        let (st, _) = req_json(&app, &tok, Method::PUT, &path, Some(put(Value::Null))).await;
+        let (_, list) = req_json(&app, &tok, Method::GET, "/sponsors", None).await;
+        assert_eq!((st, &list["sponsors"][0]["name"]), (200, &json!("Acme Fuel")));
+        assert_eq!(list["sponsors"][0]["place"], Value::Null, "back in its corner");
 
         // OBS mode (no own Studio host attached): showing answers 409 not_ready!
         let (st, err) = req_json(&app, &tok, Method::POST, &format!("/sponsors/{id}/show"), Some(json!({}))).await;

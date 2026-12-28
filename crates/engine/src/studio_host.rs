@@ -756,6 +756,7 @@ pub struct SponsorLayerSpec {
     pub disclosure_label: String,
     pub position: crate::sponsor_counter::SponsorPosition,
     pub size: crate::sponsor_counter::SponsorSize,
+    pub place: Option<crate::sponsor_counter::SponsorPlace>,
 }
 
 /// A projector to open: what's on air, one scene or source, or every scene (a multiview).

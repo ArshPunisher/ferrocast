@@ -5434,11 +5434,27 @@ fn sponsor_schemas() -> Map<String, Value> {
     let lang_enum = json!(["en", "de", "fr", "es", "pt", "it", "hi"]);
     let pos_enum = json!(["top_left", "top_right", "bottom_left", "bottom_right"]);
     let size_enum = json!(["small", "medium", "large"]);
+    // Fractions of the picture: the card's top left corner and width. Null: `position` and `size` count.
+    let place = json!({
+        "type": ["object", "null"],
+        "required": ["x", "y", "w"],
+        "properties": {
+            "x": { "type": "number", "minimum": 0, "maximum": 1 },
+            "y": { "type": "number", "minimum": 0, "maximum": 1 },
+            "w": { "type": "number", "minimum": 0.02, "maximum": 0.6 }
+        }
+    });
+    // What is sent may lie outside: it is brought inside.
+    let place_sent = json!({
+        "type": ["object", "null"],
+        "required": ["x", "y", "w"],
+        "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "w": { "type": "number" } }
+    });
     m.insert(
         "Sponsor".into(),
         json!({
             "type": "object",
-            "required": ["id", "name", "label", "language", "position", "size", "every_min", "show_s", "enabled", "has_image", "image_version"],
+            "required": ["id", "name", "label", "language", "position", "size", "place", "every_min", "show_s", "enabled", "has_image", "image_version"],
             "properties": {
                 "id": { "type": "string" },
                 "name": { "type": "string", "minLength": 1, "maxLength": 60 },
@@ -5446,6 +5462,7 @@ fn sponsor_schemas() -> Map<String, Value> {
                 "language": { "type": "string", "enum": lang_enum },
                 "position": { "type": "string", "enum": pos_enum },
                 "size": { "type": "string", "enum": size_enum },
+                "place": place,
                 "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
                 "show_s": { "type": "integer", "minimum": 5, "maximum": 120 },
                 "enabled": { "type": "boolean" },
@@ -5465,6 +5482,7 @@ fn sponsor_schemas() -> Map<String, Value> {
                 "language": { "type": ["string", "null"], "enum": ["en", "de", "fr", "es", "pt", "it", "hi", null] },
                 "position": { "type": "string", "enum": pos_enum, "default": "bottom_right" },
                 "size": { "type": "string", "enum": size_enum, "default": "medium" },
+                "place": place_sent,
                 "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
                 "show_s": { "type": "integer", "minimum": 5, "maximum": 120, "default": 15 },
                 "enabled": { "type": "boolean", "default": true }

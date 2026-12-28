@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use crate::frames::{LiveFrame, Notice, NoticeLevel};
 use crate::sponsor_counter::{
     Blockers, LayerVisibility, PRE_LIVE_REMINDER, SessionSnapshot, ShowRefused, SponsorConfig, SponsorLabel,
-    SponsorLang, SponsorPosition, SponsorSize, SponsorTracker, SponsorsStateView, TickActions, TickInput,
+    SponsorLang, SponsorPlace, SponsorPosition, SponsorSize, SponsorTracker, SponsorsStateView, TickActions, TickInput,
     validate_every_min, validate_name, validate_show_s,
 };
 use crate::sponsor_report::{build_html_report, report_filename};
@@ -125,6 +125,8 @@ pub struct SponsorInput {
     #[serde(default = "default_size")]
     pub size: String,
     #[serde(default)]
+    pub place: Option<SponsorPlace>,
+    #[serde(default)]
     pub every_min: Option<u32>,
     #[serde(default = "default_show_s")]
     pub show_s: u32,
@@ -184,6 +186,7 @@ struct ValidatedInput {
     language: SponsorLang,
     position: SponsorPosition,
     size: SponsorSize,
+    place: Option<String>,
     every_min: Option<u32>,
     show_s: u32,
     enabled: bool,
@@ -198,9 +201,10 @@ fn validate_input(input: SponsorInput, fallback_lang: &str) -> Result<ValidatedI
     };
     let position = SponsorPosition::parse(&input.position).map_err(invalid_input)?;
     let size = SponsorSize::parse(&input.size).map_err(invalid_input)?;
+    let place = input.place.map(|p| serde_json::to_string(&p)).transpose().map_err(|e| invalid_input(e.to_string()))?;
     let every_min = validate_every_min(input.every_min).map_err(invalid_input)?;
     let show_s = validate_show_s(input.show_s).map_err(invalid_input)?;
-    Ok(ValidatedInput { name, label, language, position, size, every_min, show_s, enabled: input.enabled })
+    Ok(ValidatedInput { name, label, language, position, size, place, every_min, show_s, enabled: input.enabled })
 }
 
 fn to_config(r: repo::SponsorRow) -> Option<SponsorConfig> {
@@ -386,6 +390,7 @@ async fn apply_actions(
                                 disclosure_label: sp.disclosure_label().to_string(),
                                 position: sp.position,
                                 size: sp.size,
+                                place: sp.place,
                             };
                             match h.set_sponsor_layer(Some(spec)).await {
                                 Ok(()) => {
@@ -868,6 +873,7 @@ impl Engine {
                         language: v.language.as_str().to_string(),
                         position: v.position.as_str().to_string(),
                         size: v.size.as_str().to_string(),
+                        place: v.place,
                         every_min: v.every_min,
                         show_s: v.show_s,
                         enabled: v.enabled,
@@ -901,6 +907,7 @@ impl Engine {
                         language: v.language.as_str().to_string(),
                         position: v.position.as_str().to_string(),
                         size: v.size.as_str().to_string(),
+                        place: v.place,
                         every_min: v.every_min,
                         show_s: v.show_s,
                         enabled: v.enabled,
@@ -1073,6 +1080,7 @@ impl Engine {
             disclosure_label: sponsor_cfg.disclosure_label().to_string(),
             position: sponsor_cfg.position,
             size: sponsor_cfg.size,
+            place: sponsor_cfg.place,
         };
         if host.set_sponsor_layer(Some(spec)).await.is_err() {
             return Err(not_ready_err(
@@ -1552,6 +1560,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "top_left".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: Some(5),
                 show_s: 10,
                 enabled: true,
@@ -1645,6 +1654,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "top_left".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 10,
                 enabled: true,
@@ -1764,6 +1774,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "top_left".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 10,
                 enabled: true,
@@ -1916,6 +1927,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 10,
                 enabled: true,
@@ -1991,6 +2003,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "top_left".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: Some(5),
                 show_s: 10,
                 enabled: true,
@@ -2038,6 +2051,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 20,
                 enabled: true,
@@ -2183,6 +2197,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 15,
                 enabled: true,
@@ -2238,6 +2253,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 20,
                 enabled: true,
@@ -2329,6 +2345,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 30,
                 enabled: true,
@@ -2394,6 +2411,7 @@ mod tests {
                 language: Some("en".into()),
                 position: "bottom_right".into(),
                 size: "medium".into(),
+                place: None,
                 every_min: None,
                 show_s: 30,
                 enabled: true,

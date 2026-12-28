@@ -50,6 +50,9 @@ The owner approved building both parts on 28 Dec 2026 before those talks. Free/P
 - `Sponsor {id, name, label, position, size, every_min|null, show_s, enabled, has_image, image_version}`. `label`: `ad | sponsored | paid_partnership`
   plus `language` (`en de fr es pt it hi`); the drawn words come from a fixed table. `position`: `top_left | top_right | bottom_left |
   bottom_right`; `size`: `small | medium | large`; `every_min` 5 to 180; `show_s` 5 to 120; name up to 60 characters; at most 20 sponsors.
+  `place`: `{x, y, w} | null` (28 Dec): fractions of the picture, top left corner and width; the height follows the card. `null`
+  means `position` and `size` count. Clamped inside the picture, `w` at most 0.6 and never narrower than the width where the
+  label has its smallest allowed size (S6). Not on the vertical picture.
 - `GET /sponsors` → `{sponsors, showing: {id, since, until}|null, waiting: "alert"|"oops"|"brb"|"offline"|null, due: {id, at}|null}`;
   `POST /sponsors` → 201; `PUT /sponsors/{id}`; `DELETE /sponsors/{id}` 204; `PUT /sponsors/{id}/image` (raw PNG, JPEG or WebP up to 10 MB: 413,
   415, 422 corrupt); `GET /sponsors/{id}/image`.

@@ -78,6 +78,11 @@ pub enum SponsorPos {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// The top left corner, in ten-thousandths of the picture.
+    At {
+        x: u16,
+        y: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +90,8 @@ pub enum SponsorScale {
     Small,
     Medium,
     Large,
+    /// The card's own width, in ten-thousandths of the picture's.
+    Width(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +119,10 @@ impl ProgramOverlay {
             SponsorPos::TopRight => (max_x, margin.min(max_y)),
             SponsorPos::BottomLeft => (margin.min(max_x), max_y),
             SponsorPos::BottomRight => (max_x, max_y),
+            SponsorPos::At { x, y } => (
+                (f32::from(x) / 10_000.0 * canvas_w as f32).round().min((canvas_w as f32 - draw_w).max(0.0)),
+                (f32::from(y) / 10_000.0 * canvas_h as f32).round().min((canvas_h as f32 - draw_h).max(0.0)),
+            ),
         };
         Placement {
             x,
@@ -257,30 +268,6 @@ pub fn compose_card(
     let ch = canvas.1.max(240) as f32;
     let cs = (cw / 1920.0).min(ch / 1080.0).clamp(0.35, 2.5);
 
-    let (max_w, max_h) = match scale {
-        SponsorScale::Small => ((340.0 * cs).round().max(140.0) as u32, (190.0 * cs).round().max(80.0) as u32),
-        SponsorScale::Medium => ((460.0 * cs).round().max(190.0) as u32, (260.0 * cs).round().max(110.0) as u32),
-        SponsorScale::Large => ((620.0 * cs).round().max(260.0) as u32, (350.0 * cs).round().max(150.0) as u32),
-    };
-
-    // Fit uploaded sponsor image cleanly inside its scale box preserving aspect ratio (up to 4x upscale for compact badges).
-    let (sw, sh) = (src.width().max(1), src.height().max(1));
-    let fit = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
-    let effective_fit = fit.min(4.0);
-    let img_w = ((sw as f32 * effective_fit).round() as u32).clamp(1, max_w);
-    let img_h = ((sh as f32 * effective_fit).round() as u32).clamp(1, max_h);
-    let resized = if (img_w, img_h) == (sw, sh) {
-        src
-    } else if sw > img_w.saturating_mul(2) || sh > img_h.saturating_mul(2) {
-        // Two-step resize avoids running full Lanczos3 over multi-megapixel uploads.
-        let mid_w = img_w.saturating_mul(2).min(sw).max(1);
-        let mid_h = img_h.saturating_mul(2).min(sh).max(1);
-        let mid = image::imageops::resize(&src, mid_w, mid_h, FilterType::Triangle);
-        image::imageops::resize(&mid, img_w, img_h, FilterType::Lanczos3)
-    } else {
-        image::imageops::resize(&src, img_w, img_h, FilterType::Lanczos3)
-    };
-
     // Fixed minimum readable disclosure size regardless of `SponsorScale::Small` vs `Large` (S6).
     let font_px = (18.0 * cs).max(12.0);
     let text_pic = {
@@ -314,7 +301,40 @@ pub fn compose_card(
     let pill_w = text_pic.width.saturating_add(pill_pad_x * 2).max(40);
     let pill_h = text_pic.height.saturating_add(pill_pad_y * 2).max(min_pill_h);
 
-    let card_w = img_w.max(pill_w).saturating_add(pad * 2).min(cw as u32);
+    let (max_w, max_h) = match scale {
+        SponsorScale::Small => ((340.0 * cs).round().max(140.0) as u32, (190.0 * cs).round().max(80.0) as u32),
+        SponsorScale::Medium => ((460.0 * cs).round().max(190.0) as u32, (260.0 * cs).round().max(110.0) as u32),
+        SponsorScale::Large => ((620.0 * cs).round().max(260.0) as u32, (350.0 * cs).round().max(150.0) as u32),
+        SponsorScale::Width(w) => {
+            let card = (f32::from(w) / 10_000.0 * cw).round() as u32;
+            // The picture stays inside the frame however tall it is.
+            let rest = pad * 2 + gap + pill_h;
+            (card.saturating_sub(pad * 2).max(1), canvas.1.saturating_sub(rest).max(1))
+        }
+    };
+
+    // Fit uploaded sponsor image cleanly inside its scale box preserving aspect ratio (up to 4x upscale for compact badges).
+    let (sw, sh) = (src.width().max(1), src.height().max(1));
+    let fit = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
+    // A width set by hand is kept, also for a small picture.
+    let effective_fit = if matches!(scale, SponsorScale::Width(_)) { fit } else { fit.min(4.0) };
+    let img_w = ((sw as f32 * effective_fit).round() as u32).clamp(1, max_w);
+    let img_h = ((sh as f32 * effective_fit).round() as u32).clamp(1, max_h);
+    let resized = if (img_w, img_h) == (sw, sh) {
+        src
+    } else if sw > img_w.saturating_mul(2) || sh > img_h.saturating_mul(2) {
+        // Two-step resize avoids running full Lanczos3 over multi-megapixel uploads.
+        let mid_w = img_w.saturating_mul(2).min(sw).max(1);
+        let mid_h = img_h.saturating_mul(2).min(sh).max(1);
+        let mid = image::imageops::resize(&src, mid_w, mid_h, FilterType::Triangle);
+        image::imageops::resize(&mid, img_w, img_h, FilterType::Lanczos3)
+    } else {
+        image::imageops::resize(&src, img_w, img_h, FilterType::Lanczos3)
+    };
+
+    // The width set by hand is the card's, also when the picture is too tall to fill it.
+    let inner_w = if matches!(scale, SponsorScale::Width(_)) { max_w } else { img_w };
+    let card_w = inner_w.max(pill_w).saturating_add(pad * 2).min(cw as u32);
     let card_h = pad + img_h + gap + pill_h + pad;
     let radius = (10.0 * cs).round().clamp(4.0, 18.0);
 
@@ -591,6 +611,44 @@ mod tests {
         e.set_sponsor_overlay(None).unwrap();
         let after_hide = e.snapshot().unwrap();
         assert_eq!(baseline, after_hide, "sponsor layer must disappear at once on hide");
+    }
+
+    #[test]
+    fn a_card_put_by_hand_keeps_its_width_its_label_and_stays_inside() {
+        let canvas = (1920, 1080);
+        // A small logo too: the width that was set counts.
+        for (w, h) in [(80, 40), (1600, 800)] {
+            let card = compose_card(&make_png(w, h, [255; 4]), "Ad", SponsorScale::Width(5_000), canvas).unwrap();
+            assert!(card.width.abs_diff(960) <= 1, "{}", card.width);
+        }
+        // Never narrower than its label.
+        let logo = make_png(80, 40, [255; 4]);
+        let tiny = compose_card(&logo, "Paid partnership", SponsorScale::Width(200), canvas).unwrap();
+        let small = compose_card(&logo, "Paid partnership", SponsorScale::Small, canvas).unwrap();
+        assert!(tiny.width > 100 && tiny.width < small.width, "{} {}", tiny.width, small.width);
+        // A very tall picture stays inside the frame.
+        let tall = compose_card(&make_png(20, 400, [255; 4]), "Ad", SponsorScale::Width(6_000), canvas).unwrap();
+        assert!(tall.height <= 1080 && tall.width.abs_diff(1152) <= 1, "{} {}", tall.width, tall.height);
+        let tall = compose_card(&make_png(20, 400, [255; 4]), "Ad", SponsorScale::Width(6_000), (320, 180)).unwrap();
+        assert!(tall.height <= 180, "{}", tall.height);
+
+        let at = |x, y, cw, ch| {
+            ProgramOverlay {
+                width: 960,
+                height: 500,
+                base_width: 1920,
+                base_height: 1080,
+                pos: SponsorPos::At { x, y },
+            }
+            .placement(cw, ch)
+        };
+        let p = at(1_000, 2_000, 1920, 1080);
+        assert_eq!((p.x, p.y, p.bounds_width), (192.0, 216.0, 960.0));
+        // The same spot on a smaller picture.
+        let p = at(1_000, 2_000, 960, 540);
+        assert_eq!((p.x, p.y, p.bounds_width), (96.0, 108.0, 480.0));
+        let p = at(10_000, 10_000, 1920, 1080);
+        assert_eq!((p.x, p.y), (960.0, 580.0));
     }
 
     #[test]
