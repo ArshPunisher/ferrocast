@@ -99,6 +99,7 @@ async fn fake_relay() -> (String, Shared) {
         .route("/v1/pro/smart/moderate", post(smart))
         .route("/v1/pro/smart/reply", post(smart))
         .route("/v1/pro/smart/recap", post(smart))
+        .route("/v1/pro/smart/titles", post(smart))
         .with_state(shared.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -450,4 +451,30 @@ async fn the_recap_is_written_and_kept() {
     ));
     let err = w.e.smart_recap(None).await.unwrap_err();
     assert!(matches!(err, EngineError::Refused { status: 429, code: "smart_quota", .. }), "{err:?}");
+}
+
+// ── Titles for a reel ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn titles_need_pro_and_words_and_send_only_the_words() {
+    let mut doc: crate::reels::doc::ReelDoc =
+        serde_json::from_str(include_str!("../../../../docs/plan/reels-fixtures/full.json")).unwrap();
+    let free = world(false).await;
+    let id = free.e.create_reel(doc.clone()).await.unwrap().summary.id;
+    let err = free.e.smart_titles(&id).await.unwrap_err();
+    assert!(matches!(err, EngineError::Refused { status: 402, code: "pro_required", .. }), "{err:?}");
+    assert!(free.calls("/v1/pro/smart/titles").is_empty());
+
+    let w = world(true).await;
+    let id = w.e.create_reel(doc.clone()).await.unwrap().summary.id;
+    w.relay.lock().unwrap().recap = Some((200, json!({ "titles": ["No way"], "hashtags": ["#bgmi"] })));
+    assert_eq!(w.e.smart_titles(&id).await.unwrap(), json!({ "titles": ["No way"], "hashtags": ["#bgmi"] }));
+    let sent = w.calls("/v1/pro/smart/titles");
+    let keys: Vec<_> = sent[0].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["game", "said"], "nothing else leaves the PC");
+    doc.captions = None;
+    let quiet = w.e.create_reel(doc).await.unwrap().summary.id;
+    let err = w.e.smart_titles(&quiet).await.unwrap_err();
+    assert!(matches!(err, EngineError::Refused { status: 409, code: "no_words", .. }), "{err:?}");
+    assert_eq!(w.calls("/v1/pro/smart/titles").len(), 1);
 }

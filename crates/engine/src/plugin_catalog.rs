@@ -355,17 +355,23 @@ pub fn readable_version(v: &str) -> bool {
 /// A client that follows redirects only to the allowed hosts, over https (or the tests' local
 /// server).
 pub(crate) fn client(src: &Source) -> Result<reqwest::Client, EngineError> {
+    client_from(src, reqwest::Client::builder().timeout(Duration::from_secs(30)))
+}
+
+/// For big files: no limit on the whole download, only on silence.
+pub(crate) fn download_client(src: &Source) -> Result<reqwest::Client, EngineError> {
+    let b = reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(30));
+    client_from(src, b)
+}
+
+fn client_from(src: &Source, builder: reqwest::ClientBuilder) -> Result<reqwest::Client, EngineError> {
     let base_url = src.url.clone();
     let local = src.local;
     let policy = reqwest::redirect::Policy::custom(move |a| {
         let s = Source { url: base_url.clone(), keys: Vec::new(), local };
         if a.previous().len() >= 5 || !allowed(a.url(), &s) { a.stop() } else { a.follow() }
     });
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(policy)
-        .build()
-        .map_err(|e| EngineError::Internal(e.to_string()))
+    builder.redirect(policy).build().map_err(|e| EngineError::Internal(e.to_string()))
 }
 
 /// Reads at most `max` bytes from `url`; more is refused (never all read).

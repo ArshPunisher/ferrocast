@@ -40,6 +40,12 @@ pub enum JobKind {
     Captions,
     Burn,
     Upload,
+    // Reels (docs/plan/REELS.md) share the queue.
+    Find,
+    Export,
+    Words,
+    Proxy,
+    Pack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

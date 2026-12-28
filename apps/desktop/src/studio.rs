@@ -5892,6 +5892,20 @@ impl StudioHost for DesktopStudio {
         .map_err(|e| e.to_string())
     }
 
+    async fn faces(
+        &self,
+        pictures: Vec<Vec<u8>>,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<Vec<ferrocast_engine::reels::doc::Rect>>, String> {
+        let rect = |f: ferrocast_studio::Face| ferrocast_engine::reels::doc::Rect { x: f.x, y: f.y, w: f.w, h: f.h };
+        tokio::task::spawn_blocking(move || {
+            pictures.iter().map(|p| ferrocast_studio::find_faces(p, w, h).into_iter().map(rect).collect()).collect()
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     async fn set_stream_cap(&self, cap: Option<StreamCap>) -> Result<(), String> {
         self.on_main(move |h| -> Result<(), String> {
             if h.stream_cap == cap {
@@ -6318,6 +6332,11 @@ impl StudioHost for DesktopStudio {
         use tauri_plugin_opener::OpenerExt;
         let file = self.data.join("logs").join("ferrocast.log");
         self.app.opener().reveal_item_in_dir(&file).map_err(|e| format!("The log folder didn't open: {e}"))
+    }
+
+    async fn show_file(&self, file: PathBuf) -> Result<(), String> {
+        use tauri_plugin_opener::OpenerExt;
+        self.app.opener().reveal_item_in_dir(&file).map_err(|e| format!("The folder didn't open: {e}"))
     }
 
     async fn diagnostics_studio(&self) -> Option<Value> {

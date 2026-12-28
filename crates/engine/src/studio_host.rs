@@ -410,6 +410,15 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     async fn focus(&self, _pictures: Vec<Vec<u8>>, _w: u32, _h: u32) -> Result<Vec<Option<f32>>, String> {
         Err(NOT_HERE.into())
     }
+    /// Faces in each picture (RGBA, `w`×`h`), 0 to 1 of it, biggest first.
+    async fn faces(
+        &self,
+        _pictures: Vec<Vec<u8>>,
+        _w: u32,
+        _h: u32,
+    ) -> Result<Vec<Vec<crate::reels::doc::Rect>>, String> {
+        Err(NOT_HERE.into())
+    }
     /// Tells the Studio the active shared-stream ceiling imposed by enabled main destinations
     /// (e.g. Twitch 6,000 kbps H.264 / 2 s keyframes) without altering saved user settings.
     async fn set_stream_cap(&self, _cap: Option<StreamCap>) -> Result<(), String> {
@@ -559,6 +568,10 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     }
     /// Shows the log file in Finder or Explorer (OBS's Show Log Files).
     async fn show_log(&self) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// Shows a file in Finder or Explorer.
+    async fn show_file(&self, _file: std::path::PathBuf) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
     /// Opens a web page in a window of its own (a web panel whose site won't be shown inside
@@ -878,6 +891,8 @@ pub struct Transcribe {
     pub model: std::path::PathBuf,
     pub language: String,
     pub translate: bool,
+    /// One [`Said`] per word (reels light each word up as it is said), not per sentence.
+    pub words: bool,
     /// Turns true when whoever asked has gone (a cancelled job): the transcription stops at its next
     /// step instead of running to the end of the recording on the CPU.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,

@@ -382,7 +382,7 @@ impl Engine {
     pub async fn smart_view(&self) -> Value {
         let pro = self.is_pro().await;
         let available = self.relay_has(|f| f.smart).await;
-        let quotas = self.pro_quotas(&["smart_moderation", "smart_replies", "smart_recaps"]).await;
+        let quotas = self.pro_quotas(&["smart_moderation", "smart_replies", "smart_recaps", "smart_titles"]).await;
         let m = self.smart();
         let n = now().0;
         json!({
@@ -833,6 +833,43 @@ impl Engine {
             tracing::warn!(error = %e, "couldn't keep the written recap");
         }
         Ok(out)
+    }
+
+    /// `POST /api/v1/reels/{id}/smart` → `{titles, hashtags}` from what is said in the reel. Only
+    /// those words and the game leave the PC, and only on this call.
+    pub async fn smart_titles(&self, reel: &str) -> Result<Value, EngineError> {
+        if !self.is_pro().await {
+            return Err(not_pro());
+        }
+        let doc = self.reel(reel).await?.doc;
+        let mut said = String::new();
+        for w in doc.captions.iter().flat_map(|c| &c.words) {
+            if said.chars().count() + w.text.chars().count() >= 1_990 {
+                break;
+            }
+            said.push_str(w.text.trim());
+            said.push(' ');
+        }
+        if said.trim().is_empty() {
+            return Err(refused(
+                409,
+                "no_words",
+                "There are no captions in this reel yet.",
+                "Make captions, then ask again.",
+            ));
+        }
+        if !self.relay_has(|f| f.smart).await {
+            return Err(off());
+        }
+        let saved = self.stream_info_saved().await.map(|s| s.history).unwrap_or_default();
+        let game = saved.iter().find_map(|h| h.info.category.as_ref().map(|c| c.name.clone()));
+        let body = json!({ "said": said.trim(), "game": game });
+        let v = self.pro_call(reqwest::Method::POST, "/v1/pro/smart/titles", Some(body)).await?;
+        let texts = |key: &str| -> Vec<String> {
+            let list = v[key].as_array().into_iter().flatten().filter_map(Value::as_str);
+            list.map(|t| t.chars().filter(|c| !c.is_control()).take(100).collect()).take(8).collect()
+        };
+        Ok(json!({ "titles": texts("titles"), "hashtags": texts("hashtags") }))
     }
 
     /// `GET /api/v1/recap/summary` → the last written recap, or `{summary: null}`.

@@ -570,6 +570,7 @@ impl Engine {
         let root = self.clips_folder().await?;
         let active = self.recording_now().await;
         let q = query.map(String::from);
+        let reels = self.on_reels(|s| Ok(s.exports())).await?;
         tokio::task::spawn_blocking(move || -> Result<Vec<ClipEntry>, EngineError> {
             // A folder that isn't there yet is an empty library; one that can't be read is said.
             match std::fs::read_dir(&root) {
@@ -585,6 +586,10 @@ impl Engine {
             }
             let mut all = list_in(&root, q.as_deref());
             all.retain(|c| !active.contains(&c.id));
+            // A finished reel is named after its title: only the record says it isn't a recording.
+            for c in all.iter_mut().filter(|c| reels.contains(&c.id)) {
+                c.kind = ClipKind::Edit;
+            }
             Ok(all)
         })
         .await
@@ -611,6 +616,14 @@ impl Engine {
             _ => "video/mp4",
         };
         Ok((path, mime))
+    }
+
+    /// Shows a clip in Finder or Explorer.
+    pub async fn show_clip(&self, id: &str) -> Result<(), EngineError> {
+        let path = self.clip_path(id).await?;
+        self.studio_host()?.show_file(path).await.map_err(|e| {
+            refuse(422, "folder_unavailable", &e, "Open the recordings folder yourself: Settings shows where it is.")
+        })
     }
 
     /// A clip's picture as a data URL (what the dashboard shows in a tile).
@@ -723,7 +736,8 @@ impl Engine {
         let to = root.join(&new_id);
         let from_srt = srt_beside(&path);
         let to_srt = srt_beside(&to);
-        tokio::task::spawn_blocking(move || -> Result<ClipEntry, EngineError> {
+        let (old, folder) = (id.to_string(), root.clone());
+        let mut entry = tokio::task::spawn_blocking(move || -> Result<ClipEntry, EngineError> {
             if path != to {
                 // Captions already at the new name belong to another clip (a.mkv's a.srt): the
                 // renamed clip would show them as its own.
@@ -774,7 +788,24 @@ impl Engine {
             entry_at(&root, &new_id).ok_or_else(no_such_clip)
         })
         .await
-        .map_err(|e| EngineError::Internal(e.to_string()))?
+        .map_err(|e| EngineError::Internal(e.to_string()))??;
+        // A finished reel stays one under its new name. The clip is renamed either way.
+        let name = entry.id.clone();
+        let noted = self
+            .on_reels(move |s| {
+                let finished = s.exports().contains(&old);
+                if finished {
+                    s.note_export(&name, &folder)?;
+                }
+                Ok(finished)
+            })
+            .await;
+        match noted {
+            Ok(true) => entry.kind = ClipKind::Edit,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "a renamed reel wasn't noted: it will list as a recording"),
+        }
+        Ok(entry)
     }
 
     /// Moves a clip (and its subtitle file) to the Trash: never gone for good from here.

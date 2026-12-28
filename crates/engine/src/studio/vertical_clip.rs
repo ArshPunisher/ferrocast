@@ -359,7 +359,7 @@ impl Engine {
         // The flag is the caller's: set (by it, or by this future being dropped) the transcription
         // stops at its next step.
         let _stop_when_gone = CancelOnDrop(cancel.clone());
-        let how = Transcribe { model, language: "auto".into(), translate: false, cancel };
+        let how = Transcribe { model, language: "auto".into(), translate: false, words: false, cancel };
         let said = match self.studio_host() {
             Ok(h) => h.transcribe(sound, how).await,
             Err(e) => Err(e.to_string()),

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrocast_engine::studio_host::Said;
 use ferrocast_studio::TapReader;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -179,10 +180,7 @@ fn stop_when<'a>(p: &mut FullParams<'a, '_>, cancel: &'a AtomicBool) {
 }
 
 /// What was said in a whole recording's sound (16 kHz mono) and when, for subtitles.
-pub fn transcribe(
-    sound: &[f32],
-    how: &ferrocast_engine::studio_host::Transcribe,
-) -> Result<Vec<ferrocast_engine::studio_host::Said>, String> {
+pub fn transcribe(sound: &[f32], how: &ferrocast_engine::studio_host::Transcribe) -> Result<Vec<Said>, String> {
     cpu_ok()?;
     whisper_rs::install_logging_hooks();
     if rms(sound) < SILENCE {
@@ -202,22 +200,80 @@ pub fn transcribe(
     p.set_print_realtime(false);
     p.set_print_special(false);
     p.set_print_timestamps(false);
+    if how.words {
+        // Whisper's own way to one word a segment: times for each token, cut at every word.
+        p.set_token_timestamps(true);
+        p.set_max_len(1);
+        p.set_split_on_word(true);
+    }
     // Whoever asked is gone (a cancelled job): stop at the next step instead of running on.
     stop_when(&mut p, &how.cancel);
     state.full(p, sound).map_err(|e| format!("The clip couldn't be transcribed ({e})."))?;
-    Ok(state
-        .as_iter()
-        .filter(|s| s.no_speech_probability() < NO_SPEECH)
+    // Word by word, only the first piece of a segment carries its chance of being no speech.
+    let mut silent = 0.0;
+    let heard = state.as_iter().filter(|s| spoken(&mut silent, s.no_speech_probability())).filter_map(|s| {
+        // Whisper's timestamps are hundredths of a second.
+        Some(Said {
+            start_ms: (s.start_timestamp().max(0) as u64) * 10,
+            end_ms: (s.end_timestamp().max(0) as u64) * 10,
+            text: s.to_str_lossy().ok()?.into_owned(),
+        })
+    });
+    if how.words {
+        return Ok(words(heard));
+    }
+    Ok(heard
         .filter_map(|s| {
-            let text = clean(&s.to_str_lossy().ok()?);
-            // Whisper's timestamps are hundredths of a second.
-            (!text.is_empty()).then(|| ferrocast_engine::studio_host::Said {
-                start_ms: (s.start_timestamp().max(0) as u64) * 10,
-                end_ms: (s.end_timestamp().max(0) as u64) * 10,
-                text,
-            })
+            let text = clean(&s.text);
+            (!text.is_empty()).then_some(Said { text, ..s })
         })
         .collect())
+}
+
+/// Whether a segment is speech; a piece without a chance of its own (0) has the one before's.
+fn spoken(last: &mut f32, chance: f32) -> bool {
+    if chance > 0.0 {
+        *last = chance;
+    }
+    *last < NO_SPEECH
+}
+
+/// Word segments as words: a note on the sound may be spread over several of them ("[Blank",
+/// "Audio]"), a lone mark belongs to the word before it, and no word is without a length or runs
+/// into the next one.
+fn words(heard: impl Iterator<Item = Said>) -> Vec<Said> {
+    let mut out: Vec<Said> = Vec::new();
+    let mut depth = 0i32;
+    for s in heard {
+        let mut text = String::new();
+        for c in s.text.chars() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth = (depth - 1).max(0),
+                '♪' | '♫' => {}
+                _ if depth == 0 => text.push(c),
+                _ => {}
+            }
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if !text.chars().any(char::is_alphanumeric) => last.text.push_str(text),
+            _ => out.push(Said { text: text.to_string(), ..s }),
+        }
+    }
+    // A very short word takes its time from the next one, which then starts later.
+    let mut from = 0;
+    for i in 0..out.len() {
+        let next = out.get(i + 1).map_or(u64::MAX, |n| n.start_ms);
+        let w = &mut out[i];
+        w.start_ms = w.start_ms.max(from);
+        w.end_ms = w.end_ms.min(next).max(w.start_ms + 60);
+        from = w.end_ms;
+    }
+    out
 }
 
 /// `input` at `from` Hz as `to` Hz (linear; speech needs no better).
@@ -291,6 +347,32 @@ mod tests {
     }
 
     #[test]
+    fn words_keep_their_times_and_lose_the_notes() {
+        let s = |start_ms, end_ms, text: &str| Said { start_ms, end_ms, text: text.into() };
+        let heard = vec![
+            s(0, 200, " क्या"),
+            s(200, 500, " शॉट"),
+            s(500, 500, "!"),
+            s(500, 700, " [Blank"),
+            s(700, 900, " Audio]"),
+            s(900, 1500, " bhai"),
+            s(1400, 1400, " haha"),
+        ];
+        let want = vec![s(0, 200, "क्या"), s(200, 500, "शॉट!"), s(900, 1400, "bhai"), s(1400, 1460, "haha")];
+        assert_eq!(words(heard.into_iter()), want);
+        assert_eq!(words(vec![s(0, 90, "!")].into_iter()), vec![s(0, 90, "!")]);
+        let quick = vec![s(0, 100, "time"), s(30, 200, "limit"), s(210, 300, "no")];
+        assert_eq!(words(quick.into_iter()), vec![s(0, 60, "time"), s(60, 200, "limit"), s(210, 300, "no")]);
+    }
+
+    #[test]
+    fn every_word_of_a_segment_without_speech_is_left_out() {
+        let mut last = 0.0;
+        let kept: Vec<bool> = [0.1, 0.0, 0.95, 0.0, 0.0, 0.2, 0.0].map(|c| spoken(&mut last, c)).into();
+        assert_eq!(kept, [true, true, false, false, false, true, true]);
+    }
+
+    #[test]
     #[allow(unsafe_code)]
     fn the_cancel_check_reads_the_flag_it_was_given() {
         for set in [false, true] {
@@ -298,6 +380,30 @@ mod tests {
             // SAFETY: the flag is alive for the call.
             assert_eq!(unsafe { is_set(std::ptr::from_ref(&flag).cast_mut().cast()) }, set);
         }
+    }
+
+    /// Real speech through a real model: `FERROCAST_TEST_SPEECH_MODEL` (a ggml file) and
+    /// `FERROCAST_TEST_SPEECH` (raw f32 mono 16 kHz). Skipped without them.
+    #[test]
+    fn real_speech_is_heard_word_by_word_and_a_cancel_stops_it() {
+        let (Some(model), Some(sound)) =
+            (std::env::var_os("FERROCAST_TEST_SPEECH_MODEL"), std::env::var_os("FERROCAST_TEST_SPEECH"))
+        else {
+            return;
+        };
+        let sound: Vec<f32> =
+            std::fs::read(sound).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let how = |set| ferrocast_engine::studio_host::Transcribe {
+            model: model.clone().into(),
+            language: "auto".into(),
+            translate: false,
+            words: true,
+            cancel: std::sync::Arc::new(AtomicBool::new(set)),
+        };
+        let said = transcribe(&sound, &how(false)).unwrap();
+        assert!(said.len() > 5, "{said:?}");
+        assert!(said.windows(2).all(|w| w[0].end_ms <= w[1].start_ms), "{said:?}");
+        assert!(transcribe(&sound, &how(true)).is_err());
     }
 
     #[test]

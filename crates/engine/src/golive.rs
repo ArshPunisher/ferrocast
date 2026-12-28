@@ -744,7 +744,7 @@ pub(crate) struct GoLive {
     /// The cutter for the vertical picture, while it runs (A2.4).
     cut: Mutex<Option<CutRun>>,
     /// The engine's data folder (where fetched ffmpeg lives).
-    data_dir: Mutex<Option<std::path::PathBuf>>,
+    pub(crate) data_dir: Mutex<Option<std::path::PathBuf>>,
     /// Stops the local server (for a new key) and its task, to wait for the port to free.
     ingest_task: Mutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
     /// Fetching ffmpeg: progress or why it failed (`None`: not fetching).

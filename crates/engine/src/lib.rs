@@ -61,6 +61,7 @@ pub mod speech_model;
 pub use pro::{ProStatus, ProView};
 pub mod obsws;
 mod recap;
+pub mod reels;
 mod relay;
 mod remote;
 pub mod safe_mode;
