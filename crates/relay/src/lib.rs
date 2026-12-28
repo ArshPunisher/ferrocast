@@ -31,6 +31,7 @@ mod migrate;
 pub mod quota;
 pub mod remote;
 pub mod smart;
+pub mod stream_reports;
 pub mod tips;
 pub mod tts;
 pub mod vault;
@@ -142,6 +143,8 @@ pub struct AppState {
     pub(crate) creator_live: Arc<tips::creator::LiveLinks>,
     /// Opt-in crash reports: their limits and counters.
     pub(crate) crash: Arc<crash::Runtime>,
+    /// Opt-in stream reports: limits, GitHub download sync settings, and memory windows.
+    pub(crate) stream_reports: Arc<stream_reports::Runtime>,
     /// Wakes an install's link socket when something is queued for it.
     wakers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     /// Install registrations per IP per minute.
@@ -177,6 +180,7 @@ impl AppState {
             guests: Arc::default(),
             creator_live: Arc::default(),
             crash: Arc::default(),
+            stream_reports: Arc::default(),
             wakers: Arc::default(),
             signups: Arc::default(),
             signups_hour: Arc::default(),
@@ -310,6 +314,22 @@ impl AppState {
         self
     }
 
+    /// Stream report limits and GitHub sync settings (tests use small limits and a local server).
+    pub fn with_stream_reports(
+        mut self,
+        limits: stream_reports::Limits,
+        github: stream_reports::GithubConfig,
+    ) -> AppState {
+        self.stream_reports = Arc::new(stream_reports::Runtime::new(limits, github));
+        self
+    }
+
+    /// Stream report GitHub download sync settings (`stream_reports::GithubConfig::from_env()` in production).
+    pub fn with_stream_reports_github(mut self, github: stream_reports::GithubConfig) -> AppState {
+        self.stream_reports = Arc::new(stream_reports::Runtime::new(stream_reports::Limits::default(), github));
+        self
+    }
+
     /// Cloud mode (`cloud::CloudConfig::from_env()` in production).
     pub fn with_cloud(mut self, cfg: cloud::CloudConfig) -> AppState {
         self.cloud = Arc::new(cloud::Runtime::new(cfg));
@@ -429,6 +449,7 @@ pub fn router(state: AppState) -> Router {
         .merge(cloud::routes())
         .merge(guests::routes())
         .merge(crash::routes())
+        .merge(stream_reports::routes())
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         // A streamer's own tip address (`Host` is theirs) gets only their tip pages.
         .layer(axum::middleware::from_fn_with_state(state.clone(), tips::domains::route_custom_hosts))

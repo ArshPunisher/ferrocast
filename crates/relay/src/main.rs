@@ -156,6 +156,10 @@ async fn main() {
         ),
         _ => tracing::warn!("RELAY_ADMIN_TOKEN not set: the Control Center's admin stats are off"),
     }
+    let github_counts = ferrocast_relay::stream_reports::GithubConfig::from_env();
+    if github_counts.enabled {
+        tracing::info!("health GitHub release download counts are on");
+    }
     let state = AppState::new(cfg, db)
         .with_billing(billing_cfg)
         .with_paddle(paddle_cfg)
@@ -166,6 +170,7 @@ async fn main() {
         .with_smart(smart, smart_cap)
         .with_smart_backup(smart_backup, smart_backup_cap)
         .with_admin(admin)
+        .with_stream_reports_github(github_counts)
         .with_facebook(ferrocast_relay::facebook::Config::from_env());
     let remote_cfg = ferrocast_relay::remote::RemoteConfig::from_env();
     match (&remote_cfg.origin, remote_cfg.dashboard_dir.is_some()) {
@@ -372,6 +377,14 @@ async fn main() {
         // Crash reports: bundles after 90 days, everything after a year.
         loop {
             ferrocast_relay::crash::sweep(&crash).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    let stream_reports = state.clone();
+    tokio::spawn(async move {
+        // Stream reports: freeze days older than 15 days, prune after 90, read GitHub counts daily.
+        loop {
+            ferrocast_relay::stream_reports::sweep(&stream_reports).await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });

@@ -687,3 +687,113 @@ there is none.
 
 See docs/API.md. Retention: bundles 90 days, metadata 1 year (hourly sweep). Storage: 2 GB of
 bundles, oldest first out. New tables only (migration 18); no new env vars.
+
+
+## Stream reports and Health
+
+Opt-in per-stream health reports (`POST /v1/stream-reports`, `POST /v1/stream-reports/forget`, documented in `docs/API.md` § 9.12) and the Control Center's Health endpoints. Code: `crates/relay/src/stream_reports/`. Same guard as Crash reports (Docker/private network only `403 internal_only`, `Authorization: Bearer <RELAY_ADMIN_TOKEN>` `401 unauthorized`, 60/minute `429 rate_limited`, `503 admin_off`). Responses carry `Cache-Control: no-store`.
+
+**Decisions and storage rules (migration 24)**
+
+- Tables: `stream_reports` (one row per report, retained 90 days, capped at 500,000 rows oldest day first out) and `health_days (day, name, value, count)` (totals without any id, kept permanently).
+- Hourly sweep (`stream_reports::sweep`): freezes days older than 15 days (`day < today - 15`) into `health_days` (`frozen`, `totals`, `people` day/week/28d, `os`, `platform`, `version`, `via`, `end`, `problem`, `problem_eligible`, `problem_people_day`), deletes rows older than 90 days (`day < today - 90`), and enforces the 500,000-row cap (a day is always frozen before its rows can be deleted). Freezing is idempotent; `health_days` keeps at most 50 distinct values per day per name, folding extras into `other`.
+- Deleting a reporter (`POST /v1/stream-reports/forget`) deletes its rows from `stream_reports`, changing live unfrozen days while frozen `health_days` totals stay unchanged.
+- People are counted as distinct `reporter_hash` values (one person with 25 failed starts counts as 1 person). Shares omit reports missing the required field or minimum sample size (`frames >= 1000`, `sent + dropped >= 100`); `null` when eligible count is 0.
+- GitHub download counts: off by default; enabled only with `HEALTH_GITHUB_COUNTS=1`. Reads all pages of `GET /repos/ArshPunisher/ferrocast/releases` once per UTC day with plain `User-Agent: ferrocast-relay`, no auth token, 15 s timeout, and 4 MB per-page response size cap. Only installers count (`.dmg`, `.exe`, `.msi`, `.AppImage`, `.deb`, `.rpm`): not `latest.json` (every running app reads it to check for updates), the Mac self-update archive, signatures or checksums. Windows and AppImage self-updates download the same files as new users, so those are included. Failures are logged and write nothing (never a fake `0`).
+
+### `GET /admin/v1/health/summary?days=30`
+
+`days` 1..=90 (default 30, else `400 bad_query`).
+
+```json
+{
+  "days": 30,
+  "from": "2026-11-29",
+  "to": "2026-12-28",
+  "totals": { "streams": 120, "hours": 184.5, "people": 45, "people_7d": 28, "people_28d": 42, "downloads": 510 },
+  "per_day": [
+    { "day": "2026-11-29", "frozen": true, "streams": 4, "hours": 6.25, "people": 3, "people_7d": 12, "people_28d": 30, "downloads": 490, "new_downloads": null }
+  ],
+  "versions": [ { "value": "4.5.0", "streams": 90, "people": 35 } ],
+  "os": [ { "value": "windows", "streams": 70, "people": 25 } ],
+  "platforms": [ { "value": "twitch", "streams": 80, "people": 30 } ],
+  "problems": [
+    { "problem": "late_frames", "streams": 5, "eligible_streams": 100, "stream_share": 0.05, "people": 3, "eligible_people": 40, "people_share": 0.075 }
+  ],
+  "version_comparison": {
+    "ready": true,
+    "min_people": 20,
+    "reason": null,
+    "newest": { "version": "4.5.0", "people": 25, "streams": 60 },
+    "previous": { "version": "4.4.1", "people": 22, "streams": 55 },
+    "problems": [
+      { "problem": "late_frames", "newest_people": 2, "newest_eligible_people": 24, "newest_share": 0.0833, "previous_people": 1, "previous_eligible_people": 20, "previous_share": 0.05, "delta": 0.0333 }
+    ]
+  }
+}
+```
+
+People in `totals`, `problems` and the version comparison are distinct reporters whose reports are still kept, so somebody who had their reports deleted no longer counts there; streams, hours and each day's own people count stay as saved.
+
+`version_comparison` compares the newest semver against the one immediately before it by **share of distinct people** with each problem. When fewer than two versions exist or either has fewer than 20 distinct people, `ready` is `false`, `problems` is `[]`, and `reason` explains why.
+
+### `GET /admin/v1/health/problems?days=30&version=`
+
+`days` 1..=90 (default 30), optional `version` (`400 bad_query` if malformed). Sorted worst first (`people DESC, streams DESC, problem ASC`).
+
+```json
+{
+  "days": 30,
+  "from": "2026-11-29",
+  "to": "2026-12-28",
+  "version": null,
+  "total_streams": 120,
+  "total_people": 45,
+  "items": [
+    {
+      "problem": "failed_start",
+      "streams": 10,
+      "eligible_streams": 120,
+      "stream_share": 0.0833,
+      "people": 8,
+      "eligible_people": 45,
+      "people_share": 0.1778,
+      "top_errors": [ { "value": "refused_key", "streams": 7, "people": 6 } ],
+      "by_version": [ { "value": "4.5.0", "streams": 8, "people": 6 } ],
+      "by_os": [ { "value": "windows", "streams": 7, "people": 5 } ]
+    }
+  ]
+}
+```
+
+### `GET /admin/v1/health/reports?problem=&version=&os=&limit=50&before=`
+
+Lists stored reports ordered newest day first, tie-safe (`ORDER BY day DESC, seq DESC`). `limit` 1..=200 (default 50). `before` cursor format `"<YYYY-MM-DD>:<seq>"` (opaque, tie-safe; bad filters or cursor -> `400 bad_query`).
+
+```json
+{
+  "items": [
+    {
+      "id": "0123456789abcdef0123456789abcdef",
+      "day": "2026-12-28",
+      "reporter_hash": "…",
+      "version": "4.5.0",
+      "os": "macos",
+      "os_version": "15.2",
+      "arch": "aarch64",
+      "gpu": "Apple M4",
+      "gpu_vendor": "apple",
+      "via": "ferrocast",
+      "minutes": 95,
+      "end": "normal",
+      "problems": ["reconnects"],
+      "platforms": ["twitch"]
+    }
+  ],
+  "next": "2026-12-28:42"
+}
+```
+
+### `GET /admin/v1/health/reports/{id}`
+
+Returns the full stored report (`id`, `day`, `reporter_hash`, `schema`, `version`, `os`, `os_version`, `arch`, `cpu_cores`, `memory_gb`, `gpu`, `gpu_vendor`, `via`, `age_days`, `minutes`, `end`, `width`, `height`, `fps`, `vertical`, `encoder`, `codec`, `frames`, `late`, `skipped`, `engine_restarts`, `source_restarts`, `cpu_avg`, `cpu_peak`, `gpu_avg`, `gpu_peak`, `memory_peak_mb`, `destinations`, `problems`). Unknown or non-32-hex id -> `404 not_found`.
