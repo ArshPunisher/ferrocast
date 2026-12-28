@@ -554,6 +554,16 @@ impl Engine {
                     decision = Decision::Skip { reason: "the alert design doesn't read messages aloud".into() };
                 }
             }
+            if let EventKind::Tip {
+                provider, payment_ref, status: ferrocast_core::event::PaymentStatus::Captured, ..
+            } = &e.kind
+                && let Some(sound_id) = self.resolve_menu_sound(*provider, payment_ref).await
+            {
+                alert.sound = Some(sound_id.clone());
+                if let Some(d) = &mut alert.design {
+                    d.look.sound.media_ref = Some(sound_id);
+                }
+            }
             if let Decision::Speak { text } = &decision {
                 alert.tts_text = Some(text.clone());
             } else {

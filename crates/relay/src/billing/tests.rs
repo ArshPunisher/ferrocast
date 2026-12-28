@@ -410,11 +410,11 @@ async fn status_lists_which_pro_features_this_server_has() {
     let (auth, _) = b.pro_install().await;
     let pro = b.status(&auth, false).await;
     for v in [&none, &pro] {
-        // History (M1) is built; the rest is off, and history has no counter to list.
+        // History (M1) and the tip menu need no setup; the rest is off, and history has no counter to list.
         assert_eq!(
             v["features"],
             json!({ "cloud_bot": false, "remote": false, "tts": false, "discord": false, "backups": false,
-                    "tip_brand": false, "history": true, "weekly_email": false,
+                    "tip_brand": false, "tip_menu": true, "history": true, "weekly_email": false,
                     "tip_domain": false, "smart": false }),
             "{v}"
         );

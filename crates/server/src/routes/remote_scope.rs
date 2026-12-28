@@ -93,9 +93,10 @@ pub const OWNER_DENIED: &[Rule] = &[
     // Pro and billing (including pairing more phones and the cloud backups' key).
     ("*", "/pro"),
     ("*", "/pro/**"),
-    // Secrets: tip provider secrets, the Discord webhook, the OBS password.
+    // Secrets: tip provider secrets, Paid Menu editing, the Discord webhook, the OBS password.
     ("PUT", "/tips"),
     ("DELETE", "/tips"),
+    ("PUT", "/tips/menu"),
     ("*", "/discord"),
     ("*", "/discord/**"),
     ("PUT", "/obs"),

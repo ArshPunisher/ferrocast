@@ -931,3 +931,55 @@ async fn remote_owner_and_mod_are_refused_diagnostics_end_to_end() {
         }
     }
 }
+
+#[tokio::test]
+async fn phone_owner_reads_requests_and_toggles_done_while_mod_and_menu_edits_stay_blocked() {
+    let (h, _dir) = handler().await;
+    let engine = h.engine_for_tests();
+    let p = serde_json::json!({
+        "provider": "stripe",
+        "status": "captured",
+        "payment_id": "pi_phone_1",
+        "amount_minor": 20_000,
+        "digits": 2,
+        "currency": "INR",
+        "name": "Asha",
+        "message": "Private Discord: asha#1234",
+        "at": 1_700_000_000_000i64,
+        "private": true,
+        "menu": { "code": "M1", "kind": "ask", "title": "Review VOD", "amount": 20_000, "currency": "INR" }
+    });
+    engine.ingest_tip_notice(&p).await.unwrap();
+
+    // Owner phone can read requests and mark done/open.
+    let (s, v) = ask(&h, "owner", "GET", "/api/v1/tips/requests", "").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["requests"][0]["message"], "Private Discord: asha#1234");
+    let (s, v) = ask(&h, "owner", "POST", "/api/v1/tips/requests/stripe/pi_phone_1/done", "{}").await;
+    assert_eq!((s, v["state"].as_str()), (200, Some("done")), "{v}");
+    let (s, v) = ask(&h, "owner", "POST", "/api/v1/tips/requests/stripe/pi_phone_1/open", "{}").await;
+    assert_eq!((s, v["state"].as_str()), (200, Some("open")), "{v}");
+
+    // Owner phone can read menu route (gets 402/502 from engine, NOT 403) and is blocked from PUT /tips/menu.
+    let (s, v) = ask(&h, "owner", "GET", "/api/v1/tips/menu", "").await;
+    assert_ne!(v["error"]["code"].as_str(), Some("not_allowed_for_role"), "owner GET /tips/menu: {s} {v}");
+    let (s, v) = ask(&h, "owner", "PUT", "/api/v1/tips/menu", r#"{"items":[]}"#).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "{v}");
+
+    // Mod phone is blocked from ALL Paid Menu routes and never sees private words.
+    for (method, path, body) in [
+        ("GET", "/api/v1/tips/menu", ""),
+        ("PUT", "/api/v1/tips/menu", r#"{"items":[]}"#),
+        ("GET", "/api/v1/tips/requests", ""),
+        ("POST", "/api/v1/tips/requests/stripe/pi_phone_1/done", "{}"),
+        ("POST", "/api/v1/tips/requests/stripe/pi_phone_1/open", "{}"),
+    ] {
+        let (s, v) = ask(&h, "mod", method, path, body).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")), "mod {method} {path}: {v}");
+    }
+
+    // `tip_requests` live frame is visible to owner phone, NEVER to mod phone.
+    let frame = serde_json::json!({ "v": 1, "type": "tip_requests", "data": { "open_count": 1 } }).to_string();
+    assert!(remote_scope::live_frame_allowed(Role::Owner, &frame));
+    assert!(!remote_scope::live_frame_allowed(Role::Mod, &frame));
+}

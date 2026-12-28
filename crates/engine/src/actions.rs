@@ -151,6 +151,15 @@ impl Engine {
             return Err(EngineError::Invalid("Only events that showed an alert can be replayed.".into()));
         }
         e.origin = Origin::Replay;
+        if let ferrocast_core::event::EventKind::Tip { provider, payment_ref, .. } = &e.kind {
+            let p = crate::tip_pro::tip_provider_key(*provider).to_string();
+            let pid = payment_ref.clone();
+            if let Ok(Some(req)) = self.db(move |s| repo::requests::get(s, &p, &pid)).await
+                && !req.title.is_empty()
+            {
+                e.item_title = Some(req.title);
+            }
+        }
         // A replay is a new event; keeping the platform id would make it a duplicate.
         e.source_id = None;
         e.occurred_at = Millis(0);

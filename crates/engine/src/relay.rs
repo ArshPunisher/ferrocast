@@ -223,18 +223,28 @@ impl Engine {
             if item["type"] != "item" {
                 continue;
             }
-            self.handle_relay_item(item["kind"].as_str().unwrap_or(""), &item["payload"]).await;
+            if let Err(err) = self.try_handle_relay_item(item["kind"].as_str().unwrap_or(""), &item["payload"]).await {
+                tracing::error!(%err, "couldn't process relay item; withholding ack");
+                return Err(err.to_string());
+            }
             let ack = json!({ "type": "ack", "id": item["id"] }).to_string();
             tx.send(Message::text(ack)).await.map_err(|e| e.to_string())?;
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn handle_relay_item(&self, kind: &str, payload: &Value) {
+        if let Err(err) = self.try_handle_relay_item(kind, payload).await {
+            tracing::error!(%err, "couldn't handle relay item");
+        }
+    }
+
+    pub(crate) async fn try_handle_relay_item(&self, kind: &str, payload: &Value) -> Result<(), EngineError> {
         match kind {
             "kick_event" => {
                 // Queued before a disconnect: Kick is gone now, so drop it.
                 if self.connector(Platform::Kick).is_none() {
-                    return;
+                    return Ok(());
                 }
                 let ty = payload["type"].as_str().unwrap_or("");
                 let id = payload["message_id"].as_str().unwrap_or("");
@@ -268,6 +278,9 @@ impl Engine {
                 }
             }
             "tip" => {
+                // Persist Paid Menu requests / reversals before alerting or acking so a storage
+                // failure or mid-flight crash never loses a request or acks an unsaved tip.
+                self.record_tip_request(payload).await?;
                 if let Some(e) = tip_event(payload) {
                     let _ = self.submit(e).await;
                 }
@@ -285,6 +298,7 @@ impl Engine {
             }
             other => tracing::debug!(kind = other, "ignored a relay item"),
         }
+        Ok(())
     }
 
     pub(crate) async fn connect_kick(&self) -> Result<ConnectFlow, EngineError> {
@@ -529,7 +543,10 @@ pub(crate) fn tip_event(p: &Value) -> Option<ferrocast_core::event::Event> {
     // When the relay received it: a tip held while the desktop was off belongs to that day's
     // goals and tax records, not today's. Never in the future.
     let at = Millis(p["at"].as_i64().filter(|t| *t > 0).map_or(now().0, |t| t.min(now().0)));
-    let kind = match p["status"].as_str()? {
+    let menu = p.get("menu").filter(|m| m.is_object());
+    let menu_kind = menu.and_then(|m| m["kind"].as_str()).unwrap_or("");
+    let private = p["private"].as_bool() == Some(true) || menu_kind == "ask";
+    let (item_title, kind) = match p["status"].as_str()? {
         "captured" => {
             use ferrocast_core::money::Money;
             let currency = p["currency"].as_str()?;
@@ -545,14 +562,23 @@ pub(crate) fn tip_event(p: &Value) -> Option<ferrocast_core::event::Event> {
             let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Someone");
             let mut actor = Actor::named(Platform::Tips, name);
             actor.login = None;
-            EventKind::Tip {
-                actor,
-                money,
-                message: p["message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from),
-                provider,
-                payment_ref: payment.to_string(),
-                status: PaymentStatus::Captured,
-            }
+            let title =
+                menu.and_then(|m| m["title"].as_str()).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+            (
+                title,
+                EventKind::Tip {
+                    actor,
+                    money,
+                    message: if private {
+                        None
+                    } else {
+                        p["message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from)
+                    },
+                    provider,
+                    payment_ref: payment.to_string(),
+                    status: PaymentStatus::Captured,
+                },
+            )
         }
         "refunded" => {
             return Some(Event::live(
@@ -572,7 +598,151 @@ pub(crate) fn tip_event(p: &Value) -> Option<ferrocast_core::event::Event> {
         }
         _ => return None,
     };
-    Some(Event::live(Platform::Tips, Some(key), at, kind))
+    let mut e = Event::live(Platform::Tips, Some(key), at, kind);
+    e.item_title = item_title;
+    Some(e)
+}
+
+impl Engine {
+    /// Persists Paid Menu captured requests and reversal updates in the local `requests` store,
+    /// returning an error without acking if storage fails. Emits `tip_requests` on changes.
+    pub(crate) async fn record_tip_request(&self, p: &Value) -> Result<(), EngineError> {
+        let Some(provider) = p["provider"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64) else {
+            return Ok(());
+        };
+        let Some(payment_id) = p["payment_id"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 200)
+        else {
+            return Ok(());
+        };
+        let at = p["at"].as_i64().filter(|t| *t > 0).map_or(now().0, |t| t.min(now().0));
+        let status = p["status"].as_str().unwrap_or("");
+        let provider_own = provider.to_string();
+        let payment_own = payment_id.to_string();
+
+        let outcome = match status {
+            "captured" => {
+                let menu = p.get("menu").filter(|m| m.is_object());
+                let private =
+                    p["private"].as_bool() == Some(true) || menu.and_then(|m| m["kind"].as_str()) == Some("ask");
+                if menu.is_none() && !private {
+                    return Ok(());
+                }
+                let Some(currency) = p["currency"].as_str() else {
+                    return Ok(());
+                };
+                let money = match (p["amount_minor"].as_i64(), p["digits"].as_u64()) {
+                    (Some(minor), Some(digits)) => u32::try_from(digits)
+                        .ok()
+                        .and_then(|d| ferrocast_core::money::Money::from_scaled(minor, d, currency).ok()),
+                    _ => p["amount"]
+                        .as_str()
+                        .and_then(|a| ferrocast_core::money::Money::parse_decimal_lenient(a, currency).ok()),
+                };
+                let Some(money) = money.filter(|m| m.minor > 0) else {
+                    return Ok(());
+                };
+                let (code, kind, title, price, done_immediately) = if let Some(m) = menu {
+                    let kind = m["kind"].as_str().unwrap_or("").trim().to_string();
+                    let code = m["code"].as_str().unwrap_or("").trim().to_string();
+                    let title = m["title"].as_str().unwrap_or("").trim().to_string();
+                    let price = m["amount"].as_i64().unwrap_or(0).max(0);
+                    let done = kind == "sound";
+                    (code, kind, title, price, done)
+                } else {
+                    (String::new(), String::new(), String::new(), 0, false)
+                };
+                let viewer = p["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Someone").to_string();
+                let message = p["message"].as_str().unwrap_or("").to_string();
+                let cur_own = money.currency;
+                let paid = money.minor;
+                self.db(move |s| {
+                    let req = repo::requests::NewTipRequest {
+                        provider: &provider_own,
+                        payment_id: &payment_own,
+                        code: &code,
+                        kind: &kind,
+                        title: &title,
+                        price,
+                        currency: &cur_own,
+                        paid,
+                        viewer: &viewer,
+                        message: &message,
+                        done_immediately,
+                        created_at: at,
+                    };
+                    repo::requests::insert_captured(s, &req)
+                })
+                .await
+            }
+            "partially_refunded" => {
+                let refund_id = p["refund_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let amount_minor = p["amount_minor"].as_i64();
+                let total_refunded_minor = p["total_refunded_minor"].as_i64();
+                let digits = p["digits"].as_u64().and_then(|d| u32::try_from(d).ok());
+                let currency = p["currency"].as_str().unwrap_or("").trim().to_ascii_uppercase();
+                let event_key = if let Some(rid) = refund_id {
+                    format!("partial:{rid}")
+                } else if let Some(total) = total_refunded_minor {
+                    format!("partial:total:{total}")
+                } else if let Some(amt) = amount_minor {
+                    format!("partial:amt:{amt}")
+                } else {
+                    "partial:unknown".into()
+                };
+                self.db(move |s| {
+                    let rev = repo::requests::ReversalInput {
+                        provider: &provider_own,
+                        payment_id: &payment_own,
+                        event_key: &event_key,
+                        kind: "partial",
+                        amount_minor,
+                        total_refunded_minor,
+                        digits,
+                        currency: &currency,
+                        at,
+                    };
+                    repo::requests::record_reversal(s, &rev)
+                })
+                .await
+            }
+            "refunded" | "disputed" => {
+                let rev_kind = status.to_string();
+                let event_key = format!("status:{status}");
+                self.db(move |s| {
+                    let rev = repo::requests::ReversalInput {
+                        provider: &provider_own,
+                        payment_id: &payment_own,
+                        event_key: &event_key,
+                        kind: &rev_kind,
+                        amount_minor: None,
+                        total_refunded_minor: None,
+                        digits: None,
+                        currency: "",
+                        at,
+                    };
+                    repo::requests::record_reversal(s, &rev)
+                })
+                .await
+            }
+            other => {
+                tracing::debug!(status = other, provider, "ignored unknown tip status from relay");
+                return Ok(());
+            }
+        };
+
+        let outcome = outcome.inspect_err(|err| {
+            tracing::error!(%err, status, provider, "couldn't save Paid Menu request");
+        })?;
+        if outcome.changed {
+            self.send_live(LiveFrame::new("tip_requests", &json!({ "open_count": outcome.open_count })));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn ingest_tip_notice(&self, payload: &Value) -> Result<(), EngineError> {
+        self.try_handle_relay_item("tip", payload).await
+    }
 }
 
 #[cfg(test)]

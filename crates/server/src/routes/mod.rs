@@ -152,6 +152,11 @@ pub(crate) fn api() -> Router<AppState> {
         // Pro: tip page branding and goal (the images are in `uploads`)
         .route("/tips/brand", get(tip_pro::brand).put(tip_pro::save_brand).delete(tip_pro::reset_brand))
         .route("/tips/goal", get(tip_pro::goal).put(tip_pro::save_goal).delete(tip_pro::delete_goal))
+        // Pro: Paid Menu items (relay) merged with local PC sound choices, plus local requests list.
+        .route("/tips/menu", get(tip_pro::menu).put(tip_pro::save_menu))
+        .route("/tips/requests", get(tip_pro::requests))
+        .route("/tips/requests/{provider}/{payment_id}/done", post(tip_pro::mark_request_done))
+        .route("/tips/requests/{provider}/{payment_id}/open", post(tip_pro::mark_request_open))
         // Pro: the tip page's own address (Cloudflare for SaaS on the relay)
         .route("/pro/tips/domain", get(tip_pro::domain).put(tip_pro::save_domain).delete(tip_pro::delete_domain))
         // Discord go-live posts

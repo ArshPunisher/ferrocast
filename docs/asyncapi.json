@@ -968,6 +968,46 @@
           "summary": "Connector and OBS health snapshots.",
           "x-ferrocast-scopes": "read_only, chat, alerts, studio_control, go_live"
         },
+        "tip_requests": {
+          "payload": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "open_count": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "open_count"
+                ],
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "tip_requests",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Paid Menu requests list changed (`{ open_count }`).",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to API keys or mods"
+        },
         "tts_pending": {
           "payload": {
             "properties": {

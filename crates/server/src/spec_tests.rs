@@ -163,7 +163,9 @@ async fn every_openapi_operation_dispatches_in_real_axum_router() {
             .replace("{filter}", "Color")
             .replace("{name}", "Mic")
             .replace("{channel}", "desktop")
-            .replace("{token}", "tok_1");
+            .replace("{token}", "tok_1")
+            .replace("{provider}", "stripe")
+            .replace("{payment_id}", "pi_1");
         let method = Method::from_bytes(method_str.as_bytes()).unwrap();
         let req = Request::builder()
             .method(method)

@@ -1805,6 +1805,46 @@ const ACCOUNTS_AND_PRO: &[RouteDoc] = &[
     doc("GET", "/tips/goal", "Accounts & Pro", "Tip page progress goal (PC only).", None, None),
     doc("PUT", "/tips/goal", "Accounts & Pro", "Save tip page progress goal (PC only).", None, None),
     doc("DELETE", "/tips/goal", "Accounts & Pro", "Delete tip page progress goal (PC only).", None, None),
+    doc(
+        "GET",
+        "/tips/menu",
+        "Accounts & Pro",
+        "Paid Menu items from relay merged with local PC sound choices (Pro).",
+        None,
+        Some("TipMenuView"),
+    ),
+    doc(
+        "PUT",
+        "/tips/menu",
+        "Accounts & Pro",
+        "Save Paid Menu items on relay and update local PC sound choices (PC only, Pro).",
+        Some("TipMenuPut"),
+        Some("TipMenuView"),
+    ),
+    doc(
+        "GET",
+        "/tips/requests",
+        "Accounts & Pro",
+        "Paid Menu requests (`open` first, then newest) with cursor pagination and `open_count`. Works without Pro.",
+        None,
+        Some("TipRequestsPage"),
+    ),
+    doc(
+        "POST",
+        "/tips/requests/{provider}/{payment_id}/done",
+        "Accounts & Pro",
+        "Mark a Paid Menu request as done. Works without Pro.",
+        None,
+        Some("TipRequest"),
+    ),
+    doc(
+        "POST",
+        "/tips/requests/{provider}/{payment_id}/open",
+        "Accounts & Pro",
+        "Mark a finished Paid Menu request back as open. Works without Pro.",
+        None,
+        Some("TipRequest"),
+    ),
     doc("GET", "/discord", "Accounts & Pro", "Discord go-live webhook configuration (PC only).", None, None),
     doc("PUT", "/discord", "Accounts & Pro", "Save Discord webhook URL and template (PC only).", None, None),
     doc("POST", "/discord/test", "Accounts & Pro", "Send a test Discord webhook notification (PC only).", None, None),
@@ -2337,6 +2377,22 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "description": "The `updated_at` of the design as you loaded it. If the stored design has changed since, nothing is written and the answer is 409 `design_changed`. Leave it out to save without the check.",
             "schema": { "type": "integer", "format": "int64" }
         })],
+        ("GET", "/tips/requests") => vec![
+            json!({
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "description": "How many requests to answer with; more than 200 gives 200. `0` or not a number is a 400.",
+                "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+            }),
+            json!({
+                "name": "cursor",
+                "in": "query",
+                "required": false,
+                "description": "`next_cursor` of the page before. Anything else is a 400.",
+                "schema": { "type": "string" }
+            }),
+        ],
         ("GET", "/store/catalog") => vec![json!({
             "name": "fresh",
             "in": "query",
@@ -2622,6 +2678,28 @@ fn build_openapi() -> Value {
                     "description": "`design_changed`: the design changed since `base_updated_at` (reload it); `built_in` for a built-in; `conflict` when the kind would change.",
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                 }),
+            );
+        }
+        let paid_menu: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("GET", "/tips/menu") => &[
+                ("402", "`pro_required`: the Paid Menu needs Ferrocast Pro."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("PUT", "/tips/menu") => &[
+                ("400", "An item, a page currency or a chosen sound isn't valid."),
+                ("402", "`pro_required`: the Paid Menu needs Ferrocast Pro."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("GET", "/tips/requests") => &[("400", "`limit` or `cursor` isn't valid.")],
+            ("POST", "/tips/requests/{provider}/{payment_id}/done" | "/tips/requests/{provider}/{payment_id}/open") => {
+                &[("404", "There's no such request.")]
+            }
+            _ => &[],
+        };
+        for (code, desc) in paid_menu {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
             );
         }
         responses.insert("401".into(), json!({ "description": "Missing, invalid, revoked, or expired credentials.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }));
@@ -3835,8 +3913,106 @@ fn schemas() -> Value {
         map.extend(schedule_schemas());
         map.extend(links_and_labels_schemas());
         map.extend(poll_schemas());
+        map.extend(paid_menu_schemas());
     }
     doc
+}
+
+fn paid_menu_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    let item = |require_code: bool| {
+        let required: Vec<&str> = if require_code {
+            vec!["code", "kind", "title", "amount", "currency", "on"]
+        } else {
+            vec!["kind", "title", "amount", "currency", "on"]
+        };
+        json!({
+            "type": "object",
+            "required": required,
+            "properties": {
+                "code": { "type": ["string", "null"] },
+                "kind": { "type": "string", "enum": ["ask", "sound"] },
+                "title": { "type": "string" },
+                "amount": { "type": "integer", "minimum": 1, "description": "Price in the currency's smallest minor unit." },
+                "currency": { "type": "string" },
+                "ask": { "type": ["string", "null"] },
+                "on": { "type": "boolean" },
+                "sound": { "type": ["string", "null"], "description": "Local PC audio media library id for `sound` items." }
+            }
+        })
+    };
+    let pages = json!({
+        "type": "object",
+        "description": "The currency each payment page takes; `null` leaves the page out of the menu.",
+        "properties": {
+            "razorpay": { "type": ["string", "null"] },
+            "stripe": { "type": ["string", "null"] }
+        }
+    });
+    m.insert(
+        "TipMenuPut".into(),
+        json!({
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "pages": pages,
+                "items": { "type": "array", "maxItems": 20, "items": item(false) }
+            }
+        }),
+    );
+    m.insert(
+        "TipMenuView".into(),
+        json!({
+            "type": "object",
+            "required": ["pages", "items", "updated_at"],
+            "properties": {
+                "pages": pages,
+                "items": { "type": "array", "items": item(true) },
+                "updated_at": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    m.insert(
+        "TipRequest".into(),
+        json!({
+            "type": "object",
+            "required": [
+                "provider", "payment_id", "code", "kind", "title", "price", "currency",
+                "paid", "viewer", "message", "state", "refund_state", "refunded",
+                "created_at", "done_at"
+            ],
+            "properties": {
+                "provider": { "type": "string" },
+                "payment_id": { "type": "string" },
+                "code": { "type": "string" },
+                "kind": { "type": "string", "enum": ["ask", "sound"] },
+                "title": { "type": "string" },
+                "price": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "currency": { "type": "string" },
+                "paid": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "viewer": { "type": "string" },
+                "message": { "type": "string" },
+                "state": { "type": "string", "enum": ["open", "done"] },
+                "refund_state": { "type": "string", "enum": ["none", "partial", "refunded", "disputed"] },
+                "refunded": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "created_at": { "type": "integer" },
+                "done_at": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    m.insert(
+        "TipRequestsPage".into(),
+        json!({
+            "type": "object",
+            "required": ["requests", "next_cursor", "open_count"],
+            "properties": {
+                "requests": { "type": "array", "items": { "$ref": "#/components/schemas/TipRequest" } },
+                "next_cursor": { "type": ["string", "null"] },
+                "open_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m
 }
 
 fn poll_schemas() -> Map<String, Value> {
@@ -4353,6 +4529,7 @@ fn build_asyncapi() -> Value {
                     "counter": live_message("counter", "Updated bot counter (`{ name, value }`).", "read_only, chat, studio_control", json!({ "type": "object" })),
                     "show": live_message("show", "Show countdown and live rundown state (`{ show }`).", "read_only, studio_control, go_live", json!({ "type": "object" })),
                     "auto_config": live_message("auto_config", "Encoder auto-config progress and result: the same `AutoConfigView` the `/studio/engine/auto-config` routes return. Sent on connect only while a run is not idle.", "PC session and the owner's remote only; never sent to API keys", json!({ "$ref": "#/components/schemas/AutoConfigView" })),
+                    "tip_requests": live_message("tip_requests", "Paid Menu requests list changed (`{ open_count }`).", "PC session and the owner's remote only; never sent to API keys or mods", json!({ "type": "object", "required": ["open_count"], "properties": { "open_count": { "type": "integer", "minimum": 0 } } })),
                     "snapshot": live_message("snapshot", "Overlay reconnect full state snapshot.", "overlay channel only", json!({ "type": "object" }))
                 }
             },

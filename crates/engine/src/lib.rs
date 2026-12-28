@@ -178,6 +178,8 @@ struct Inner {
     points_cooldown: Mutex<loyalty::PointsCooldowns>,
     poll: Mutex<polls::PollSlot>,
     poll_op: tokio::sync::Mutex<()>,
+    /// Held while the Paid Menu and its sounds are saved.
+    menu_save: tokio::sync::Mutex<()>,
     giveaway: tokio::sync::Mutex<giveaways::GiveawaySlot>,
     highlight: Mutex<widgets::HighlightSlot>,
     /// When the last welcome went out (they're spaced out during raids).
@@ -395,6 +397,7 @@ impl Engine {
                 points_cooldown: Mutex::new(Default::default()),
                 poll: Mutex::new(Default::default()),
                 poll_op: tokio::sync::Mutex::new(()),
+                menu_save: tokio::sync::Mutex::new(()),
                 giveaway: tokio::sync::Mutex::new(Default::default()),
                 highlight: Mutex::new(Default::default()),
                 last_welcome: Mutex::new(None),
@@ -843,6 +846,12 @@ async fn prune(engine: Engine) {
             Ok(n) if n > 0 => tracing::info!(removed = n, "pruned old tts audio"),
             Ok(_) => {}
             Err(err) => tracing::warn!(%err, "couldn't prune old tts audio"),
+        }
+        let req_cutoff = now().0 - repo::requests::RETENTION_MS;
+        match engine.db(move |s| repo::requests::prune(s, req_cutoff)).await {
+            Ok(n) if n > 0 => tracing::info!(removed = n, "pruned finished Paid Menu requests"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(%err, "couldn't prune finished Paid Menu requests"),
         }
         if let Some(dir) = engine.transcript_dir() {
             let now_ms = now().0;

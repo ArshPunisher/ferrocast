@@ -14,6 +14,7 @@ pub mod loyalty;
 pub mod media;
 pub mod overlays;
 pub mod recap;
+pub mod requests;
 pub mod rules;
 pub mod settings;
 pub mod store_catalog;
