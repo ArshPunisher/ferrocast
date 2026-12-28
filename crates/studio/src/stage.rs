@@ -4126,6 +4126,14 @@ impl Stage {
         self.stream_drawing(None, Some(hub), fps, s)
     }
 
+    /// Starts the isolated Producer Seat watch output of the main program into `hub`: H.264
+    /// Baseline without B-frames, fit to `<= 960x540` (never upscaled), `<= 30 fps`, 800 kbps
+    /// starting bitrate (250–1500 kbps live updates), zero stream delay, and excluded from Oops
+    /// and global streaming/stats accounting.
+    pub fn watch_output(&self, hub: Arc<ferrocast_golive::Hub>) -> Result<StageOutput, StudioError> {
+        Ok(StageOutput::new(own::OwnStream::watch(self.engine()?, hub)?, None, self.canvas))
+    }
+
     /// Records what's on air (or `solo`, one scene or source on its own) to a file named as
     /// `plan` says → the recording; `StageOutput::path` says where.
     pub fn record(&self, plan: &RecordPlan, solo: Option<&str>) -> Result<StageOutput, StudioError> {
@@ -6284,6 +6292,11 @@ impl Stage {
     // libobs's housekeeping, which our engine doesn't need: kept so the app calls the same.
 
     /// A Move transition under way: our engine plays it itself.
+    /// Whether a fade, a stinger or any other scene transition is still in the picture.
+    pub fn transitioning(&self) -> bool {
+        self.engine.borrow().as_ref().is_some_and(|e| e.engine.transitioning())
+    }
+
     pub fn moving(&self) -> bool {
         false
     }
@@ -7272,6 +7285,16 @@ impl StageOutput {
     /// A new video bitrate while live.
     pub fn set_video_kbps(&self, kbps: u32) {
         self.own.set_video_kbps(kbps);
+    }
+
+    /// Requests a keyframe on the next encoded frame where supported (no-op if stopped).
+    pub fn request_keyframe(&self) {
+        self.own.request_keyframe();
+    }
+
+    /// Current video target bitrate in kbps while running.
+    pub fn video_kbps(&self) -> Option<u32> {
+        self.own.video_kbps()
     }
 
     /// A new encoder, output size and frame rate while live, without stopping (Optimize).
@@ -12873,5 +12896,199 @@ mod tests {
         assert_eq!(gate.on_live_resize(true), (Some(true), false));
         assert!(!gate.on_resize(false));
         assert_eq!(gate.on_live_resize(false), (Some(false), false));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watch_output_leaves_oops_working_while_running() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() || !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "Color", &json!({ "color": 0xFF22_66CCu32 }), false));
+        let enc_id = if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+        let stream_settings = StreamSettings {
+            encode: crate::EncodeSettings { video_kbps: 1200, ..crate::EncodeSettings::with_encoder(enc_id) },
+            reconnect: None,
+            delay_s: 5,
+            oops: true,
+            vod_track: None,
+            own_encoder: false,
+            video_tracks: Vec::new(),
+        };
+        let main_hub = ferrocast_golive::Hub::new();
+        let mut main_sub = main_hub.subscribe();
+        let stream_out = ok(s.stream_to_hub(main_hub.clone(), &stream_settings));
+        let before_oops_entries = own::oops_output_count_for_test();
+        assert_eq!(before_oops_entries, 1, "only the armed stream should be on the Oops list");
+
+        // Wait until Oops cover builds and the 5 s delay buffer starts sending frames live.
+        let mut main_live = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+        while std::time::Instant::now() < deadline && !(crate::oops_state().ready && main_live) {
+            while let Ok(f) = main_sub.rx.try_recv() {
+                if let ferrocast_golive::hub::Frame::Video { data, .. } = f
+                    && !ferrocast_golive::flv::video_is_header(&data)
+                {
+                    main_live = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(crate::oops_state().armed, "stream oops should be armed");
+        assert!(
+            crate::oops_state().ready && main_live,
+            "stream oops should be ready & live: {:?}",
+            crate::oops_state()
+        );
+
+        let watch_hub = ferrocast_golive::Hub::new();
+        let mut watch_sub = watch_hub.subscribe();
+        let watch_out = ok(s.watch_output(watch_hub));
+        assert_eq!(
+            own::oops_output_count_for_test(),
+            before_oops_entries,
+            "watch_output must NEVER call register_unarmed or touch the Oops list"
+        );
+        assert!(crate::oops_state().armed && crate::oops_state().ready, "Oops must stay ready while watch runs");
+
+        // Verify watch output produces Baseline H.264 without reordering.
+        let mut got_baseline = false;
+        let mut got_audio = false;
+        let deadline_watch = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline_watch && !(got_baseline && got_audio) {
+            if let Ok(frame) = watch_sub.rx.try_recv() {
+                match frame {
+                    ferrocast_golive::hub::Frame::Video { data, .. } => {
+                        if ferrocast_golive::flv::video_is_header(&data) && data.len() >= 7 {
+                            assert_eq!(data[6], 66, "expected H.264 Baseline profile_idc (66), got {}", data[6]);
+                            got_baseline = true;
+                        } else if data.len() >= 5 && data[1] == 1 {
+                            assert_eq!(&data[2..5], &[0, 0, 0], "watch output must have zero CTS / no reordering");
+                        }
+                    }
+                    ferrocast_golive::hub::Frame::Audio { .. } => got_audio = true,
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            got_baseline && got_audio,
+            "watch output must deliver Baseline video & audio: v={got_baseline} a={got_audio}"
+        );
+
+        // Trigger Oops while watch output is actively running!
+        let cut = crate::oops().unwrap_or_else(|e| panic!("Oops failed while watch_output ran: {e:?}"));
+        assert!(
+            cut.cut_ms > 0 && cut.back_ms > 0,
+            "Oops cut should cover live delayed stream while watch runs: {cut:?}"
+        );
+        assert!(stream_out.active());
+        assert!(watch_out.active());
+        drop(watch_out);
+        drop(stream_out);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watch_output_leaves_running_stream_frames_and_stats_alone() {
+        let s = Stage::new(Canvas { width: 1280, height: 720, fps: 60 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() || !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "Color", &json!({ "color": 0xFF33_9933u32 }), false));
+        let enc_id = if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+        let stream_settings = StreamSettings {
+            encode: crate::EncodeSettings { video_kbps: 2000, ..crate::EncodeSettings::with_encoder(enc_id) },
+            reconnect: None,
+            delay_s: 0,
+            oops: false,
+            vod_track: None,
+            own_encoder: false,
+            video_tracks: Vec::new(),
+        };
+        let main_hub = ferrocast_golive::Hub::new();
+        let mut main_sub = main_hub.subscribe();
+        let stream_out = ok(s.stream_to_hub(main_hub, &stream_settings));
+
+        // Let main stream emit initial frames.
+        let mut main_frames_before = 0u64;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(3) && main_frames_before < 15 {
+            while let Ok(f) = main_sub.rx.try_recv() {
+                if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                    main_frames_before += 1;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(main_frames_before >= 15, "main stream should be flowing: {main_frames_before}");
+        let stats_before = s.stats();
+
+        // Start watch output (720p60 canvas must scale to 960x540 @ <= 30fps, 800 kbps).
+        let watch_hub = ferrocast_golive::Hub::new();
+        let mut watch_sub = watch_hub.subscribe();
+        let watch_out = ok(s.watch_output(watch_hub));
+        let mut saw_header_960x540 = false;
+        let mut watch_frames = 0u64;
+        let t1 = std::time::Instant::now();
+        while t1.elapsed() < std::time::Duration::from_secs(2) && !(saw_header_960x540 && watch_frames >= 10) {
+            while let Ok(f) = watch_sub.rx.try_recv() {
+                if let ferrocast_golive::hub::Frame::Video { data, .. } = f {
+                    if ferrocast_golive::flv::video_is_header(&data) {
+                        if let Some((w, h)) = ferrocast_golive::flv::avcc_sps_dimensions(&data) {
+                            assert_eq!((w, h), (960, 540), "720p canvas must produce 960x540 watch output");
+                        }
+                        assert_eq!(data.get(6).copied(), Some(66), "watch SPS must be H.264 Baseline (66)");
+                        saw_header_960x540 = true;
+                    } else {
+                        assert_eq!(&data[2..5], &[0, 0, 0], "watch frame CTS must be 0");
+                        watch_frames += 1;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_header_960x540 && watch_frames >= 10,
+            "watch failed: hdr={saw_header_960x540} frames={watch_frames}"
+        );
+
+        // Exercise on-demand keyframe and clamped bitrate updates while running.
+        watch_out.request_keyframe();
+        watch_out.set_video_kbps(400);
+        watch_out.set_video_kbps(50);
+        watch_out.set_video_kbps(9999);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(watch_out.active() && stream_out.active());
+
+        let mut main_frames_during = main_frames_before;
+        while let Ok(f) = main_sub.rx.try_recv() {
+            if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                main_frames_during += 1;
+            }
+        }
+        assert!(main_frames_during > main_frames_before, "main stream must keep delivering while watch runs");
+
+        // Stop watch output and verify main stream and stats stay undisturbed.
+        let watch_drain = watch_out.own.drain_handle_for_test();
+        drop(watch_out);
+        assert!(!watch_drain.is_running(), "stopping watch output must never start a stream delay drain");
+        assert_eq!(std::sync::Arc::strong_count(&watch_drain), 1, "watch output must not leak a drain gate");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let mut main_frames_after = main_frames_during;
+        while let Ok(f) = main_sub.rx.try_recv() {
+            if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                main_frames_after += 1;
+            }
+        }
+        let stats_after = s.stats();
+        assert!(main_frames_after > main_frames_during, "main stream must continue after watch stops");
+        assert!(stream_out.active() && stream_out.last_error().is_none());
+        assert_eq!(stream_out.stats().dropped, 0, "main stream must have zero drops");
+        assert_eq!(stats_after.skipped, stats_before.skipped, "watch must not increment engine skipped count");
+        drop(stream_out);
     }
 }

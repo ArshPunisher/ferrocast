@@ -470,6 +470,10 @@ impl Encoder {
         Self::new_inner(cfg, true, false)
     }
 
+    pub(crate) fn new_isolated(cfg: &VideoConfig) -> Result<Self, AvError> {
+        Self::new_inner(cfg, false, false)
+    }
+
     pub(crate) fn new_for_benchmark(cfg: &VideoConfig) -> Result<Self, AvError> {
         Self::new_inner(cfg, false, false)
     }

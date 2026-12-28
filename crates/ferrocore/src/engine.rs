@@ -1680,6 +1680,8 @@ struct State {
     /// started, and an edit then cut the fade off).
     lingering: Vec<String>,
     outputs: Vec<(u64, Pipeline, OutputKind, Canvas)>,
+    /// Outputs whose encoding time and sleep demand stay excluded from engine stats (watch output).
+    uncounted_outputs: std::collections::HashSet<u64>,
     next_output: u64,
     /// Pictures handed out as drawn, not encoded (the virtual camera): id, canvas, sink.
     taps: Vec<(u64, Canvas, FrameSink)>,
@@ -1797,7 +1799,10 @@ fn same_reopen_device(a: &Option<SourceKind>, b: &Option<SourceKind>) -> bool {
 
 impl State {
     fn sleep_ticket(&mut self) -> Option<(u64, bool)> {
-        let want = self.outputs.iter().any(|(_, pipe, kind, _)| output_needs_awake(pipe, kind));
+        let want = self
+            .outputs
+            .iter()
+            .any(|(id, pipe, kind, _)| !self.uncounted_outputs.contains(id) && output_needs_awake(pipe, kind));
         if want == self.sleep_want {
             return None;
         }
@@ -2393,6 +2398,7 @@ impl Engine {
             loaded: None,
             lingering: Vec::new(),
             outputs: Vec::new(),
+            uncounted_outputs: std::collections::HashSet::new(),
             next_output: 1,
             taps: Vec::new(),
             video: VideoConfig {
@@ -3694,6 +3700,29 @@ impl Engine {
         video: VideoConfig,
         audio: AudioConfig,
     ) -> Result<u64, AvError> {
+        self.start_output_internal(kind, canvas, video, audio, false)
+    }
+
+    /// Starts an internal watch output (isolated drop tracking, excluded from engine stats and
+    /// sleep inhibition) sending FLV tags to `sink`.
+    pub fn start_watch_output(
+        &self,
+        canvas: Canvas,
+        video: VideoConfig,
+        audio: AudioConfig,
+        sink: Box<dyn FnMut(Tag) + Send>,
+    ) -> Result<u64, AvError> {
+        self.start_output_internal(OutputKind::Stream(sink), canvas, video, audio, true)
+    }
+
+    fn start_output_internal(
+        &self,
+        kind: OutputKind,
+        canvas: Canvas,
+        video: VideoConfig,
+        audio: AudioConfig,
+        isolated: bool,
+    ) -> Result<u64, AvError> {
         if canvas.every == 0
             || canvas.track >= crate::mix::BUSES
             || canvas.more_tracks.iter().any(|t| *t >= crate::mix::TRACKS)
@@ -3729,7 +3758,11 @@ impl Engine {
             _ => None,
         };
         let more = canvas.more_tracks.len();
-        let mut pipe = Pipeline::with_tracks(video, audio, record.as_deref(), more)?;
+        let mut pipe = if isolated {
+            Pipeline::new_isolated(video, audio)?
+        } else {
+            Pipeline::with_tracks(video, audio, record.as_deref(), more)?
+        };
         pipe.set_track_names(canvas.track_names.clone());
         // The AAC work off the render thread (FERROCORE_AAC_ON_RENDER_THREAD keeps it there, to compare).
         if std::env::var_os("FERROCORE_AAC_ON_RENDER_THREAD").is_none()
@@ -3784,6 +3817,9 @@ impl Engine {
         // A stream draws what the stream shows, a recording what the recording shows.
         let canvas = Canvas { audience: audience_of(&kind), ..canvas };
         st.outputs.push((id, pipe, kind, canvas));
+        if isolated {
+            st.uncounted_outputs.insert(id);
+        }
         sync_heard(&mut st, &self.audio.cmd_sender());
         self.show(&st);
         let ticket = st.sleep_ticket();
@@ -3841,6 +3877,14 @@ impl Engine {
     /// (constant quality).
     pub fn set_output_kbps(&self, id: u64, kbps: u32) -> Result<bool, AvError> {
         self.with_output(id, |pipe| pipe.set_video_kbps(kbps))
+    }
+
+    /// Requests a keyframe on the next video frame of output `id`.
+    pub fn request_output_keyframe(&self, id: u64) -> Result<(), AvError> {
+        self.with_output(id, |pipe| {
+            pipe.request_keyframe();
+            Ok(())
+        })
     }
 
     /// Shows another scene on an output with a canvas of its own (None: what's on air), cut.
@@ -4344,6 +4388,7 @@ impl Engine {
             deliver(&mut st, &self.gpu, true, &self.recycle_tx);
             tracing::info!(id, at_ms = t.elapsed().as_millis() as u64, "an output stops: its last frames handed over");
             let taken = st.outputs.iter().position(|(i, ..)| *i == id).map(|at| st.outputs.remove(at));
+            st.uncounted_outputs.remove(&id);
             st.errors.remove(&id);
             st.heal.remove(&id);
             st.encode_ms.remove(&id);
@@ -7553,6 +7598,7 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
             if dead.contains(id) {
                 continue;
             }
+            let counted_out = !st.uncounted_outputs.contains(id);
             let mut out_encoding = Duration::ZERO;
             let mut tags = Vec::new();
             if let Some((_, frame)) = drawn.iter().find(|(c, _)| *c == view(canvas, sides_of(*id))) {
@@ -7564,10 +7610,12 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                             Ok(t) => tags = t,
                             Err(e) => keep_first(&mut failed, &e),
                         }
-                        let dt = t0.elapsed();
-                        out_encoding += dt;
-                        encoding += dt;
-                        crate::frame_stages::add(Stage::Encode, dt);
+                        if counted_out {
+                            let dt = t0.elapsed();
+                            out_encoding += dt;
+                            encoding += dt;
+                            crate::frame_stages::add(Stage::Encode, dt);
+                        }
                     }
                     Err(e) => failed = Some(e.clone()),
                 }
@@ -7580,10 +7628,12 @@ fn deliver(st: &mut State, gpu: &Compositor, flush: bool, recycle_tx: &mpsc::Syn
                             Ok(t) => tags.extend(t),
                             Err(e) => keep_first(&mut failed, &e),
                         }
-                        let dt = t0.elapsed();
-                        out_encoding += dt;
-                        encoding += dt;
-                        crate::frame_stages::add(Stage::Encode, dt);
+                        if counted_out {
+                            let dt = t0.elapsed();
+                            out_encoding += dt;
+                            encoding += dt;
+                            crate::frame_stages::add(Stage::Encode, dt);
+                        }
                     }
                 }
             }
@@ -15162,6 +15212,7 @@ mod tests {
             loaded: None,
             lingering: Vec::new(),
             outputs: Vec::new(),
+            uncounted_outputs: std::collections::HashSet::new(),
             next_output: 1,
             taps: Vec::new(),
             video: VideoConfig {

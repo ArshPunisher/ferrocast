@@ -816,13 +816,16 @@ fn the_picked_h264_profile_reaches_the_encoder() {
     if !encodes() {
         return;
     }
-    for (profile, idc) in [
-        (ferrocore::video::H264Profile::Baseline, 66u8),
-        (ferrocore::video::H264Profile::Main, 77),
-        (ferrocore::video::H264Profile::High, 100),
+    for (profile, bframes, idc) in [
+        (ferrocore::video::H264Profile::Baseline, true, 66u8),
+        // An ordinary stream too: it takes whatever encoder this PC has, also the software one.
+        (ferrocore::video::H264Profile::Baseline, false, 66),
+        (ferrocore::video::H264Profile::Main, true, 77),
+        (ferrocore::video::H264Profile::High, true, 100),
     ] {
-        let mut enc = VideoEncoder::new(VideoConfig { profile, ..config(VideoCodec::H264, PixelFormat::Nv12) })
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut enc =
+            VideoEncoder::new(VideoConfig { profile, bframes, ..config(VideoCodec::H264, PixelFormat::Nv12) })
+                .unwrap_or_else(|e| panic!("{e}"));
         let (y, uv) = (vec![100u8; 640 * 360], vec![128u8; 640 * 180]);
         for i in 0..20u32 {
             let f = Frame::Nv12 { y: &y, y_stride: 640, uv: &uv, uv_stride: 640 };
@@ -830,7 +833,7 @@ fn the_picked_h264_profile_reaches_the_encoder() {
         }
         enc.flush().unwrap_or_else(|e| panic!("{e}"));
         let header = enc.header().unwrap_or_else(|| panic!("a codec header"));
-        assert_eq!(header[1], idc, "{profile:?}: avcC says profile {}", header[1]);
+        assert_eq!(header[1], idc, "{profile:?} bframes={bframes}: avcC says profile {}", header[1]);
     }
 }
 

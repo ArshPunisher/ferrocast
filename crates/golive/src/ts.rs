@@ -35,8 +35,8 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// The video's parameter sets, as Annex B, and how long its NAL lengths are.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct VideoSetup {
-    pub(crate) hevc: bool,
+pub struct VideoSetup {
+    pub hevc: bool,
     length_size: usize,
     /// SPS and PPS (H.264), or VPS, SPS and PPS (HEVC), each with its start code.
     params: Vec<u8>,
@@ -119,7 +119,7 @@ fn pes_time(prefix: u8, t: u64) -> [u8; 5] {
 }
 
 /// The video's setup from its header tag (H.264 or HEVC), or None for anything else.
-pub(crate) fn video_setup(header: &[u8]) -> Option<VideoSetup> {
+pub fn video_setup(header: &[u8]) -> Option<VideoSetup> {
     match flv::video_codec(header) {
         Some(flv::VideoCodec::H264) => header.get(5..).and_then(avcc),
         Some(flv::VideoCodec::Hevc) => header.get(5..).and_then(hvcc),
@@ -130,7 +130,7 @@ pub(crate) fn video_setup(header: &[u8]) -> Option<VideoSetup> {
 /// A frame tag as Annex B (with the parameter sets before a keyframe, and an access unit
 /// delimiter first when `aud`): whether it's a keyframe, its composition offset (ms), and the
 /// bytes. None for anything that isn't a coded frame.
-pub(crate) fn annex_b(setup: &VideoSetup, data: &[u8], aud: bool) -> Option<(bool, i32, Vec<u8>)> {
+pub fn annex_b(setup: &VideoSetup, data: &[u8], aud: bool) -> Option<(bool, i32, Vec<u8>)> {
     let key = flv::video_is_keyframe(data);
     let &b = data.first()?;
     // Classic AVC: type, packet type, 3-byte CTS. Enhanced: header, FourCC, then a CTS only for

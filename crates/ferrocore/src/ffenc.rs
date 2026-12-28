@@ -18,6 +18,7 @@ use crate::video::{Frame, PixelFormat, RateControl, VideoCodec, VideoConfig, Vid
 
 static FFMPEG: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ENCODER: OnceLock<Option<String>> = OnceLock::new();
+static BASELINE_HW: OnceLock<Option<String>> = OnceLock::new();
 
 /// Where FFmpeg is (the app passes the one it ships); else `ffmpeg` on the PATH.
 pub fn set_ffmpeg(path: &Path) {
@@ -136,6 +137,77 @@ fn probe_with(ff: &Path, e: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+fn probe_baseline_with(ff: &Path, enc: &str) -> bool {
+    let Ok(out) = hidden(Command::new(ff))
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x144:r=30"])
+        .args(["-frames:v", "4", "-c:v", enc])
+        .args(must_have(enc))
+        .args(["-pix_fmt", "yuv420p", "-bf", "0", "-profile:v", "baseline", "-fps_mode", "passthrough"])
+        .args(["-f", "flv", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    flv_is_baseline_no_bframes(&out.stdout)
+}
+
+/// Checks an FLV byte stream for an H.264 Baseline `avcC` sequence header (`profile_idc == 66`)
+/// and coded frames with zero composition-time offset (no frame reordering / B-frames).
+fn flv_is_baseline_no_bframes(flv: &[u8]) -> bool {
+    if flv.len() < 13 || &flv[..3] != b"FLV" {
+        return false;
+    }
+    let mut at = 13usize;
+    let mut baseline_sps = false;
+    let mut coded_frames = 0usize;
+    while at + 11 <= flv.len() {
+        let kind = flv[at] & 0x1F;
+        let size = u32::from_be_bytes([0, flv[at + 1], flv[at + 2], flv[at + 3]]) as usize;
+        at += 11;
+        let Some(body) = flv.get(at..at + size) else {
+            break;
+        };
+        at += size + 4;
+        if kind == 9 && body.len() >= 5 && (body[0] & 0x0F) == 7 {
+            match body[1] {
+                // `avcC`: version (1 byte), AVCProfileIndication (66 = Baseline).
+                0 if body.len() >= 7 => baseline_sps = body[6] == 66,
+                1 => {
+                    if body[2..5] != [0, 0, 0] {
+                        return false;
+                    }
+                    coded_frames += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    baseline_sps && coded_frames > 0
+}
+
+/// Returns the first hardware H.264 FFmpeg encoder confirmed to emit Baseline profile without
+/// B-frame reordering, or `None` if software `libx264` should be used.
+pub fn hw_h264_baseline_no_bframes() -> Option<String> {
+    if let Ok(e) = std::env::var("FERROCAST_AV_FFMPEG_ENCODER")
+        && !e.is_empty()
+    {
+        return (e != "libx264").then_some(e).filter(|enc| ffmpeg().is_some_and(|ff| probe_baseline_with(&ff, enc)));
+    }
+    BASELINE_HW
+        .get_or_init(|| {
+            let ff = ffmpeg()?;
+            let hw: Vec<&str> = candidates().iter().copied().filter(|&e| e != "libx264").collect();
+            select_h264_from(&hw, |e| probe_baseline_with(&ff, e)).map(String::from)
+        })
+        .clone()
 }
 
 /// Lists every H.264 encoder FFmpeg can open here (hardware first, then `libx264`).
@@ -606,21 +678,32 @@ impl std::fmt::Debug for Video {
 
 impl Video {
     pub(crate) fn new(cfg: &VideoConfig) -> Result<Self, AvError> {
-        Self::new_inner(cfg, true)
+        Self::new_inner(cfg, true, h264_encoder)
+    }
+
+    /// For the picture a friend watches: a hardware encoder is only taken when it really makes
+    /// Baseline without reordering (a browser drops the rest).
+    pub(crate) fn new_isolated(cfg: &VideoConfig) -> Result<Self, AvError> {
+        Self::new_inner(cfg, false, hw_h264_baseline_no_bframes)
     }
 
     pub(crate) fn new_benchmark(cfg: &VideoConfig) -> Result<Self, AvError> {
-        Self::new_inner(cfg, false)
+        Self::new_inner(cfg, false, h264_encoder)
     }
 
-    fn new_inner(cfg: &VideoConfig, record_global_drops: bool) -> Result<Self, AvError> {
+    /// `pick`: the encoder unless `cfg` asks for the software one.
+    fn new_inner(
+        cfg: &VideoConfig,
+        record_global_drops: bool,
+        pick: impl FnOnce() -> Option<String>,
+    ) -> Result<Self, AvError> {
         if cfg.codec != VideoCodec::H264 {
             return Err(AvError::Encoder("HEVC through FFmpeg isn't done yet: H.264 is".into()));
         }
         let enc = if cfg.software {
             "libx264".to_string()
         } else {
-            h264_encoder().ok_or_else(|| AvError::Encoder("no H.264 encoder works here through FFmpeg".into()))?
+            pick().ok_or_else(|| AvError::Encoder("no H.264 encoder works here through FFmpeg".into()))?
         };
         let mut video = Self::with_proc(Proc::spawn(&args(cfg, &enc), frame_bytes(cfg))?, cfg, enc, false);
         video.record_global_drops = record_global_drops;
@@ -1749,5 +1832,25 @@ sleep $slow"#;
         assert!(should_log_lag(1_000, None, true, 0, 8), "dropped frame triggers first warn");
         assert!(!should_log_lag(4_000, Some(1_000), true, 8, 8), "suppressed within 5s rate limit");
         assert!(should_log_lag(6_000, Some(1_000), true, 8, 8), "emits again after 5s");
+    }
+
+    #[test]
+    fn flv_is_baseline_no_bframes_checks_profile_and_cts() {
+        fn flv_tag(kind: u8, body: &[u8]) -> Vec<u8> {
+            let size = body.len() as u32;
+            let mut tag = vec![kind, (size >> 16) as u8, (size >> 8) as u8, size as u8, 0, 0, 0, 0, 0, 0, 0];
+            tag.extend_from_slice(body);
+            tag.extend_from_slice(&(11 + size).to_be_bytes());
+            tag
+        }
+        let build = |profile_idc: u8, cts: [u8; 3]| {
+            let mut flv = vec![b'F', b'L', b'V', 1, 1, 0, 0, 0, 9, 0, 0, 0, 0];
+            flv.extend(flv_tag(9, &[0x17, 0x00, 0, 0, 0, 1, profile_idc, 0xE0, 0x1F]));
+            flv.extend(flv_tag(9, &[0x17, 0x01, cts[0], cts[1], cts[2], 0, 0, 0, 1, 0x65]));
+            flv
+        };
+        assert!(flv_is_baseline_no_bframes(&build(66, [0, 0, 0])), "Baseline with CTS=0 must pass");
+        assert!(!flv_is_baseline_no_bframes(&build(100, [0, 0, 0])), "High profile must fail");
+        assert!(!flv_is_baseline_no_bframes(&build(66, [0, 0, 33])), "nonzero CTS B-frame reordering must fail");
     }
 }

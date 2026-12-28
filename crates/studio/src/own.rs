@@ -241,6 +241,8 @@ pub(crate) struct OwnStream {
     /// SRT, RIST and WHIP destinations beside the stream, by id: their stop and health.
     directs:
         std::collections::HashMap<String, (tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<Health>)>,
+    /// True for Producer Seat watch outputs (clamped 250–1500 kbps, never Oops or stats-counted).
+    watch: bool,
 }
 
 /// The Studio's one engine, with the collection open: every drawn output (and the preview)
@@ -751,16 +753,66 @@ enum OopsEntry {
     Armed(std::sync::Weak<Mutex<ArmedDelayed>>),
 }
 
-static OOPS_OUTPUTS: Mutex<Vec<OopsEntry>> = Mutex::new(Vec::new());
+#[cfg(not(test))]
+fn oops_outputs() -> &'static Mutex<Vec<OopsEntry>> {
+    static OOPS_OUTPUTS: Mutex<Vec<OopsEntry>> = Mutex::new(Vec::new());
+    &OOPS_OUTPUTS
+}
+
+/// Tests run side by side in one process: each has its own streams, so its own list.
+#[cfg(test)]
+fn oops_outputs() -> &'static Mutex<Vec<OopsEntry>> {
+    thread_local! {
+        static LIST: &'static Mutex<Vec<OopsEntry>> = Box::leak(Box::default());
+    }
+    LIST.with(|l| *l)
+}
+
+pub(crate) const WATCH_START_KBPS: u32 = 800;
+pub(crate) const WATCH_MIN_KBPS: u32 = 250;
+pub(crate) const WATCH_MAX_KBPS: u32 = 1500;
+
+/// Computes the watch output dimensions (`<= 960x540`, preserving canvas aspect ratio, even,
+/// never upscaling).
+pub(crate) fn watch_size(canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+    let cw = canvas_w.max(2);
+    let ch = canvas_h.max(2);
+    if cw <= 960 && ch <= 540 {
+        return ((cw & !1).max(2), (ch & !1).max(2));
+    }
+    if u64::from(cw) * 540 >= u64::from(ch) * 960 {
+        let h = ((960 * u64::from(ch) + u64::from(cw) / 2) / u64::from(cw)) as u32;
+        let h = ((h + 1) & !1).clamp(2, 540.min(ch & !1).max(2));
+        (960, h)
+    } else {
+        let w = ((540 * u64::from(cw) + u64::from(ch) / 2) / u64::from(ch)) as u32;
+        let w = ((w + 1) & !1).clamp(2, 960.min(cw & !1).max(2));
+        (w, 540)
+    }
+}
+
+/// Computes the engine frame divisor so watch output stays at or below 30 fps.
+pub(crate) fn watch_fps_divisor(canvas_fps: u32) -> u32 {
+    canvas_fps.max(1).div_ceil(30).max(1)
+}
+
+/// Picks hardware encoding when it supports H.264 Baseline without B-frame reordering, else x264.
+pub(crate) fn watch_use_software() -> bool {
+    if cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg") {
+        // Native VideoToolbox supports H.264 Baseline with AllowFrameReordering = false.
+        return false;
+    }
+    ferrocore::ffenc::hw_h264_baseline_no_bframes().is_none()
+}
 
 fn register_unarmed(token: &Arc<()>) {
-    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
     prune_oops_list(&mut list);
     list.push(OopsEntry::Unarmed(Arc::downgrade(token)));
 }
 
 fn register_armed(ctrl: &Arc<Mutex<ArmedDelayed>>) {
-    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
     prune_oops_list(&mut list);
     list.push(OopsEntry::Armed(Arc::downgrade(ctrl)));
 }
@@ -770,6 +822,13 @@ fn prune_oops_list(list: &mut Vec<OopsEntry>) {
         OopsEntry::Unarmed(w) => w.strong_count() > 0,
         OopsEntry::Armed(w) => w.strong_count() > 0,
     });
+}
+
+#[cfg(test)]
+pub(crate) fn oops_output_count_for_test() -> usize {
+    let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
+    prune_oops_list(&mut list);
+    list.len()
 }
 
 pub(crate) fn oops() -> Result<OopsCut, OopsRefused> {
@@ -783,7 +842,7 @@ pub(crate) fn oops_state() -> OopsState {
 fn oops_at(now: std::time::Instant) -> Result<OopsCut, OopsRefused> {
     let mut gates_to_cancel = Vec::new();
     let res = {
-        let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
         oops_on(&mut list, now, &mut gates_to_cancel)
     };
     for gate in gates_to_cancel {
@@ -837,7 +896,7 @@ fn oops_on(
 }
 
 fn oops_state_at(now: std::time::Instant) -> OopsState {
-    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list = oops_outputs().lock().unwrap_or_else(|p| p.into_inner());
     oops_state_on(&mut list, now)
 }
 
@@ -943,7 +1002,7 @@ impl Begin {
 /// A stream's delayed tail being sent after it ended: lets the stream's owner wait for it, and
 /// whoever starts the next stream (or discards the delay) cut it short.
 #[derive(Debug, Default)]
-struct DrainGate {
+pub(crate) struct DrainGate {
     state: Mutex<DrainState>,
     cv: std::sync::Condvar,
     /// When the last held tag is sent, and how many bytes are still to go (for the status).
@@ -986,7 +1045,7 @@ impl DrainGate {
         self.cv.notify_all();
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).running
     }
 
@@ -1940,6 +1999,108 @@ impl OwnStream {
             begin,
             oops_ctrl,
             directs: Default::default(),
+            watch: false,
+        })
+    }
+
+    /// Starts the Producer Seat watch output of the main program into `hub`: H.264 Baseline,
+    /// no B-frames, `<= 960x540`, `<= 30 fps`, 800 kbps CBR, zero delay, never Oops, never
+    /// registered for Oops, and excluded from global stats/drops.
+    pub(crate) fn watch(shared: Arc<Shared>, hub: Arc<Hub>) -> Result<Self, StudioError> {
+        let fail = |e: String| StudioError::Failed(format!("Producer watch output couldn't start: {e}"));
+        let config = shared.engine.config();
+        let (w, h) = watch_size(config.width, config.height);
+        let every = watch_fps_divisor(config.fps);
+        let eff_fps = (config.fps / every).max(1);
+        let scaled_from = ((w, h) != (config.width, config.height)).then_some((
+            config.width,
+            config.height,
+            ferrocore::Filter::Bicubic,
+        ));
+        let out = AvCanvas { width: w, height: h, every, scaled_from, ..AvCanvas::main(config) };
+        let mut video = VideoConfig {
+            codec: VideoCodec::H264,
+            input: PixelFormat::Nv12,
+            width: w,
+            height: h,
+            fps_num: if config.ntsc { eff_fps * 1000 } else { eff_fps },
+            fps_den: if config.ntsc { 1001 } else { 1 },
+            bitrate_kbps: WATCH_START_KBPS,
+            rate: RateControl::Cbr,
+            keyframe_secs: 2,
+            software: watch_use_software(),
+            profile: ferrocore::video::H264Profile::Baseline,
+            bframes: false,
+            preset: ferrocore::video::x264_index(&ferrocore::video::X264_PRESETS, "ultrafast"),
+            tune: ferrocore::video::x264_index(&ferrocore::video::X264_TUNES, "zerolatency"),
+        };
+        let audio = AudioConfig { sample_rate: config.sample_rate, channels: 2, bitrate_kbps: 128 };
+        let counts = Arc::new(Counts { running: AtomicBool::new(true), ..Default::default() });
+        let drain = Arc::new(DrainGate::default());
+        let begin = Arc::new(Begin::default());
+
+        struct HubGuard(Option<Arc<Hub>>);
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.end();
+                }
+            }
+        }
+        hub.start();
+        hub.metadata(metadata_of(&video, &audio, w, h, fps_f32(eff_fps, config.ntsc)));
+        let mut hub_guard = HubGuard(Some(hub.clone()));
+
+        let make_sink = || {
+            let h = hub.clone();
+            let c = counts.clone();
+            let b = begin.clone();
+            Box::new(move |t: Tag| pass(&h, &c, &b, t))
+        };
+        let output = match shared.engine.start_watch_output(out.clone(), video, audio, make_sink()) {
+            Ok(id) => id,
+            Err(first_err) if !video.software => {
+                tracing::warn!(error = %first_err, "hardware watch encoder unavailable; falling back to x264 ultrafast/zerolatency");
+                video.software = true;
+                shared.engine.start_watch_output(out, video, audio, make_sink()).map_err(|e| fail(e.to_string()))?
+            }
+            Err(e) => return Err(fail(e.to_string())),
+        };
+        let begun = shared.engine.stats();
+        hub_guard.0 = None;
+        tracing::info!(
+            width = w,
+            height = h,
+            fps = eff_fps,
+            kbps = video.bitrate_kbps,
+            software = video.software,
+            "Producer watch output started"
+        );
+        Ok(Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            counts,
+            health: None,
+            stop_push: None,
+            runtime: None,
+            drawn: Some(Drawn {
+                lease: Arc::new(Lease { shared: shared.clone(), output }),
+                role: Role::Alone,
+                shared,
+                output,
+                plan: None,
+                solo: None,
+                from: (begun.frames, begun.skipped),
+                video: Mutex::new(video),
+                audio,
+                oops: false,
+            }),
+            hub: Some(hub),
+            drain,
+            begin,
+            oops_ctrl: None,
+            directs: Default::default(),
+            watch: true,
         })
     }
 
@@ -1988,6 +2149,7 @@ impl OwnStream {
             begin: Arc::new(Begin::default()),
             oops_ctrl: None,
             directs: Default::default(),
+            watch: false,
         })
     }
 
@@ -2154,6 +2316,7 @@ impl OwnStream {
             begin,
             oops_ctrl,
             directs: Default::default(),
+            watch: false,
         })
     }
 
@@ -2222,8 +2385,28 @@ impl OwnStream {
         Ok(())
     }
 
+    /// Requests a keyframe on the next encoded frame when supported by the encoder.
+    pub(crate) fn request_keyframe(&self) {
+        if let Some(d) = &self.drawn
+            && let Err(e) = d.shared.engine.request_output_keyframe(d.output)
+        {
+            tracing::warn!("Producer watch keyframe request failed: {e}");
+        }
+    }
+
+    /// Current video target bitrate in kbps while running.
+    pub(crate) fn video_kbps(&self) -> Option<u32> {
+        self.drawn.as_ref().map(|d| d.video.lock().unwrap_or_else(|p| p.into_inner()).bitrate_kbps)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_handle_for_test(&self) -> Arc<DrainGate> {
+        self.drain.clone()
+    }
+
     /// A new video bitrate while live (the stream doctor's lighter one, a manual change).
     pub(crate) fn set_video_kbps(&self, kbps: u32) {
+        let kbps = if self.watch { kbps.clamp(WATCH_MIN_KBPS, WATCH_MAX_KBPS) } else { kbps };
         match &self.drawn {
             Some(d) => {
                 // The cover's settings change first: a header the new bitrate brings can start a
@@ -2540,6 +2723,7 @@ impl OwnStream {
             begin: Arc::new(Begin::default()),
             oops_ctrl: None,
             directs: std::collections::HashMap::new(),
+            watch: false,
         }
     }
 }
@@ -4393,7 +4577,7 @@ mod tests {
             let st_after = oops_state_on(&mut list, t0 + Duration::from_secs(8));
             assert!(st_after.back_ms > 0);
 
-            // Also smoke-test the public crate::oops_state() / crate::oops() wrapper via OOPS_OUTPUTS.
+            // Also smoke-test the public crate::oops_state() / crate::oops() wrapper via `oops_outputs`.
             register_armed(&a1);
             register_armed(&a2);
             let st_pub = crate::oops_state();
@@ -4432,6 +4616,36 @@ mod tests {
                 std::thread::yield_now();
             }
             assert_eq!(oops_on(&mut unarmed_list, std::time::Instant::now(), &mut cancel), Err(OopsRefused::NotLive));
+        }
+
+        #[test]
+        fn watch_size_fits_canvas_even_never_upscales() {
+            assert_eq!(super::super::watch_size(1920, 1080), (960, 540));
+            assert_eq!(super::super::watch_size(3840, 2160), (960, 540));
+            assert_eq!(super::super::watch_size(1280, 720), (960, 540));
+            assert_eq!(super::super::watch_size(1080, 1920), (304, 540));
+            assert_eq!(super::super::watch_size(800, 600), (720, 540));
+            assert_eq!(super::super::watch_size(640, 360), (640, 360));
+            assert_eq!(super::super::watch_size(321, 181), (320, 180));
+            assert_eq!(super::super::watch_size(1001, 501), (960, 480));
+            for (cw, ch) in [(1920, 1080), (1080, 1920), (1280, 800), (640, 480), (480, 854), (320, 240)] {
+                let (w, h) = super::super::watch_size(cw, ch);
+                assert!(w <= 960 && h <= 540, "{cw}x{ch} -> {w}x{h}");
+                assert!(w <= cw && h <= ch, "never upscale {cw}x{ch} -> {w}x{h}");
+                assert_eq!((w % 2, h % 2), (0, 0), "even dims {w}x{h}");
+            }
+        }
+
+        #[test]
+        fn watch_fps_divisor_caps_at_30() {
+            for fps in [15, 24, 25, 30, 48, 50, 60, 120, 144] {
+                let d = super::super::watch_fps_divisor(fps);
+                assert!(fps / d <= 30 && d >= 1, "fps={fps} d={d}");
+            }
+            assert_eq!(super::super::watch_fps_divisor(60), 2);
+            assert_eq!(super::super::watch_fps_divisor(50), 2);
+            assert_eq!(super::super::watch_fps_divisor(30), 1);
+            assert_eq!(super::super::watch_fps_divisor(24), 1);
         }
     }
 }

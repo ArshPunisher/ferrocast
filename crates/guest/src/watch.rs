@@ -279,6 +279,11 @@ impl Watcher {
         self.wake.wake();
     }
 
+    /// Whether the picture and sound are held back right now.
+    pub fn blanked(&self) -> bool {
+        self.shared.blank.load(Ordering::Acquire)
+    }
+
     /// Snapshot of connection state, bitrate, packet/frame loss, and round-trip time.
     pub fn status(&self) -> Status {
         let s = &self.shared;

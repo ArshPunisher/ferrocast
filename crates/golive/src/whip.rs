@@ -6,25 +6,20 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use crate::aac_opus::Sound;
+use crate::direct::{Direct, DirectError};
+use crate::hub::{Frame, Hub, Subscription};
+use crate::push::{Ended, Health, Link, PushState, set_state};
+use crate::ts::{VideoSetup, annex_b, video_setup};
 use str0m::change::SdpAnswer;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt, Rid, Rids, Simulcast, SimulcastLayer};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
-use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
-use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
-use symphonia_core::packet::Packet;
-use symphonia_core::units::{Duration as Dur, Timestamp};
+
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, watch};
 
-use crate::direct::{Direct, DirectError};
-use crate::hub::{Frame, Hub, Subscription};
-use crate::push::{Ended, Health, Link, PushState, set_state};
-use crate::ts::{VideoSetup, annex_b, video_setup};
-
-/// Opus frames: 20 ms at 48 kHz.
-const OPUS_FRAME: usize = 960;
 /// How long to wait for the endpoint, and for the connection after it answered.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
@@ -41,100 +36,6 @@ async fn local_ip(host: &str, port: u16) -> Option<IpAddr> {
     let probe = UdpSocket::bind(any).await.ok()?;
     probe.connect(to).await.ok()?;
     probe.local_addr().ok().map(|a| a.ip())
-}
-
-/// The stream's AAC decoded and made Opus, 20 ms at a time, timed in 48 kHz samples.
-struct Sound {
-    aac: symphonia_codec_aac::AacDecoder,
-    opus: opus::Encoder,
-    /// Decoded, interleaved stereo waiting for a whole Opus frame.
-    pcm: Vec<f32>,
-    /// Samples sent (the RTP clock), from the first frame's time.
-    samples: u64,
-    channels: usize,
-    /// The stream's sound rate (made 48 kHz on the way) and where the resampling is between
-    /// the last two input frames.
-    rate: u32,
-    pos: f64,
-    last: [f32; 2],
-}
-
-impl Sound {
-    /// From AAC's AudioSpecificConfig (any rate: made 48 kHz).
-    fn new(asc: &[u8], kbps: u32) -> Result<Self, DirectError> {
-        let bad = |why: String| DirectError::Refused(format!("WebRTC's sound couldn't be made: {why}."));
-        let mut p = AudioCodecParameters::new();
-        p.for_codec(CODEC_ID_AAC).with_extra_data(asc.to_vec().into_boxed_slice());
-        let aac = symphonia_codec_aac::AacDecoder::try_new(&p, &AudioDecoderOptions::default())
-            .map_err(|e| bad(e.to_string()))?;
-        let rate = aac.codec_params().sample_rate.unwrap_or(0);
-        if !(8_000..=96_000).contains(&rate) {
-            return Err(bad(format!("the stream's sound is {rate} Hz")));
-        }
-        let channels = aac.codec_params().channels.as_ref().map_or(2, |c| c.count()).clamp(1, 2);
-        let mut opus = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
-            .map_err(|e| bad(e.to_string()))?;
-        let _ = opus.set_bitrate(opus::Bitrate::Bits((kbps.clamp(32, 256) * 1000) as i32));
-        Ok(Self {
-            aac,
-            opus,
-            pcm: Vec::with_capacity(OPUS_FRAME * 4),
-            samples: 0,
-            channels,
-            rate,
-            pos: 0.0,
-            last: [0.0; 2],
-        })
-    }
-
-    /// One AAC frame in → the Opus packets now whole, each with its RTP time.
-    fn push(&mut self, frame: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        let packet = Packet::new(0, Timestamp::new(0), Dur::new(1024), frame.to_vec());
-        let mut decoded: Vec<f32> = Vec::new();
-        match self.aac.decode(&packet) {
-            Ok(buf) => buf.copy_to_vec_interleaved(&mut decoded),
-            // A frame that won't decode: left out (as a lost packet would be).
-            Err(_) => return Vec::new(),
-        }
-        let stereo: Vec<f32> =
-            if self.channels == 1 { decoded.iter().flat_map(|v| [*v, *v]).collect() } else { decoded };
-        if self.rate == 48_000 {
-            self.pcm.extend_from_slice(&stereo);
-        } else {
-            self.resample(&stereo);
-        }
-        let mut out = Vec::new();
-        while self.pcm.len() >= OPUS_FRAME * 2 {
-            let chunk: Vec<f32> = self.pcm.drain(..OPUS_FRAME * 2).collect();
-            if let Ok(p) = self.opus.encode_vec_float(&chunk, 4000) {
-                out.push((self.samples, p));
-            }
-            self.samples += OPUS_FRAME as u64;
-        }
-        out
-    }
-
-    /// Stereo at the stream's rate onto the 48 kHz queue, by straight lines between samples
-    /// (carried across frames, so there's no seam).
-    fn resample(&mut self, stereo: &[f32]) {
-        let step = f64::from(self.rate) / 48_000.0;
-        let frames = stereo.len() / 2;
-        // Frame -1 is the last one of the frame before.
-        let at = |i: isize, c: usize| if i < 0 { self.last[c] } else { stereo[i as usize * 2 + c] };
-        while self.pos < frames as f64 - 1.0 {
-            let i = self.pos.floor() as isize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..2 {
-                let (a, b) = (at(i, c), at(i + 1, c));
-                self.pcm.push(a + (b - a) * t);
-            }
-            self.pos += step;
-        }
-        self.pos -= frames as f64;
-        if frames > 0 {
-            self.last = [stereo[(frames - 1) * 2], stereo[(frames - 1) * 2 + 1]];
-        }
-    }
 }
 
 pub(crate) async fn session(
@@ -337,7 +238,7 @@ async fn stream_to(
     if let Some(a) = &headers.audio
         && a.get(1) == Some(&0)
     {
-        sound = Some(Sound::new(a.get(2..).unwrap_or_default(), kbps)?);
+        sound = Some(Sound::new(a.get(2..).unwrap_or_default(), kbps).map_err(DirectError::Refused)?);
     }
     let (vpt, hpt, apt) =
         (pt_for(rtc, vmid, Codec::H264), pt_for(rtc, vmid, Codec::H265), pt_for(rtc, amid, Codec::Opus));
@@ -513,7 +414,7 @@ async fn stream_to(
                             continue;
                         }
                         if data.get(1) == Some(&0) {
-                            sound = Some(Sound::new(data.get(2..).unwrap_or_default(), kbps)?);
+                            sound = Some(Sound::new(data.get(2..).unwrap_or_default(), kbps).map_err(DirectError::Refused)?);
                             // Its clock starts again from the next frame's time.
                             audio_base = None;
                             continue;
