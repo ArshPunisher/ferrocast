@@ -474,6 +474,8 @@ impl Engine {
                 blocked_pending_tts_users: Mutex::new(Default::default()),
             }),
         };
+        // Before the pipeline and the accounts: a platform that still says live starts a new report.
+        engine.stream_report_load_leftover().await;
         tokio::spawn(prune(engine.clone()));
         tokio::spawn(backups::run(engine.clone()));
         tokio::spawn(pipeline::run(engine.clone(), rx));

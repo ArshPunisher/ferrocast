@@ -1489,3 +1489,116 @@ async fn a_waiting_forget_is_retried_before_the_next_report_goes_out() {
     assert_eq!(g.uploads.len(), 1, "the report never went out: {:?}", g.ops);
     assert_eq!(g.ops.last(), Some(&"upload"), "forget first, then upload: {:?}", g.ops);
 }
+
+/// After a crash, a platform that still says live opens a new report before the recovery ran:
+/// neither one may take the other's place.
+#[tokio::test]
+async fn a_stream_that_starts_before_the_recovery_keeps_both_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || Engine::start_with(dir.path(), Arc::new(MemorySecrets::default()), PlatformApps::default());
+    let e1 = start().await.unwrap();
+    e1.set_stream_report_system_for_test(test_sys_profile());
+    e1.stream_report_golive_open();
+    e1.add_stream_report_duration_for_test(Duration::from_secs(300));
+    e1.write_stream_report_checkpoint_for_test().await;
+    let cp = stream_reports_dir(dir.path()).join("checkpoint.json");
+    let id_of = |p: &std::path::Path| {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        v["snap"]["report_id"].as_str().unwrap().to_string()
+    };
+    let crashed = id_of(&cp);
+    e1.stop_stream_report_sampler_for_test().await;
+    drop(e1);
+
+    let e2 = start().await.unwrap();
+    e2.set_stream_report_system_for_test(test_sys_profile());
+    e2.stream_report_obs_online(Platform::Twitch);
+    e2.write_stream_report_checkpoint_for_test().await;
+    let running = id_of(&cp);
+    e2.stream_report_startup().await;
+
+    let rec = e2.stream_reports_state().await.report.expect("the crashed stream's report");
+    assert_eq!(rec.id, crashed);
+    let v: Value = serde_json::from_str(&rec.text).unwrap();
+    assert_eq!(v["end"], "unclean");
+    assert_eq!(id_of(&cp), running, "the running stream's checkpoint must stay");
+}
+
+/// The Studio's stream is already off when its report closes: the last seconds still count. An
+/// engine that stopped meanwhile adds nothing, and isn't a restart.
+#[tokio::test]
+async fn the_last_seconds_of_a_studio_stream_count() {
+    let at = |frames: u64| {
+        VecDeque::from([json!({ "engine": { "frames": frames, "lagged": 0, "skipped": 0, "restarts": 0 } })])
+    };
+    let host = FakeReportHost::new(StudioSettings::default(), vec![]);
+    let (e, _dir) = test_engine(None).await;
+    e.set_studio_host(host.clone());
+    for (last, want) in [(1300, 300), (0, 0)] {
+        host.0.lock().unwrap().stats_seq = at(1000);
+        e.set_studio_live(true);
+        e.stream_report_golive_open();
+        e.sample_stream_report_for_test(true).await;
+        host.0.lock().unwrap().stats_seq = at(last);
+        e.set_studio_live(false);
+        e.add_stream_report_duration_for_test(Duration::from_secs(60));
+        e.stream_report_close(CloseKind::GoliveNormal).await;
+        let v: Value = serde_json::from_str(&e.stream_reports_state().await.report.unwrap().text).unwrap();
+        assert_eq!(v["frames"], want);
+        assert_eq!(v["engine_restarts"], 0);
+    }
+}
+
+/// The main stream restarts while another one keeps running: its next report starts from where
+/// the last one ended.
+#[tokio::test]
+async fn a_sender_that_keeps_running_is_not_counted_twice() {
+    let (e, _dir) = test_engine(None).await;
+    let host = FakeReportHost::new(StudioSettings::default(), vec![Value::Null]);
+    let sent = |n: u64, errors: Value| {
+        VecDeque::from([json!({ "active": true, "reconnecting": false, "bytes": 1, "frames": 0, "dropped": 0,
+            "telemetry": { "reached": true, "sent": n, "dropped": 3, "reconnects": 1, "errors": errors } })])
+    };
+    host.0.lock().unwrap().direct_seq = sent(480, json!(["network_lost"]));
+    e.set_studio_host(host.clone());
+    let v = e.add_golive_destination("SRT", "srt://192.0.2.7:9000", "", crate::golive::Canvas::Main).await.unwrap();
+    let d = e.golive_config().destinations.into_iter().find(|d| d.id == v.id).unwrap();
+    e.stream_report_golive_open();
+    e.start_direct_for_test(&d, "srt://192.0.2.7:9000".into()).await;
+    for (total, want_sent, want_dropped, want_reconnects, want_errors) in
+        [(480, 480, 3, 1, json!(["network_lost"])), (700, 220, 0, 0, Value::Null)]
+    {
+        host.0.lock().unwrap().direct_seq = sent(total, json!(["network_lost"]));
+        for _ in 0..400 {
+            if e.golive_dest_telemetry_snapshot().iter().any(|t| t.3.sent == total) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        e.add_stream_report_duration_for_test(Duration::from_secs(60));
+        e.stream_report_close(CloseKind::GoliveNormal).await;
+        let v: Value = serde_json::from_str(&e.stream_reports_state().await.report.unwrap().text).unwrap();
+        let got = &v["destinations"][0];
+        assert_eq!(got["sent"], want_sent);
+        assert_eq!(got["dropped"], want_dropped);
+        assert_eq!(got["reconnects"], want_reconnects);
+        assert_eq!(got["errors"], want_errors);
+        e.stream_report_golive_open();
+    }
+}
+
+#[test]
+fn a_destination_that_cant_start_gets_the_right_code() {
+    use crate::golive::start_error_code as code;
+    for (why, want) in [
+        ("This server's stream key is missing: remove it and add it again.", (ErrorCode::RefusedKey, true)),
+        ("YouTube refused to start the stream: Live streaming is not enabled.", (ErrorCode::RefusedOther, true)),
+        ("Connect Twitch in Settings, Accounts first.", (ErrorCode::RefusedOther, true)),
+        ("Twitch needs you to sign in again in Settings, Accounts.", (ErrorCode::RefusedOther, true)),
+        ("Kick needs one more permission: reconnect it in Settings, Accounts.", (ErrorCode::RefusedOther, true)),
+        ("Twitch didn't answer in time. Try again in a moment.", (ErrorCode::Timeout, false)),
+        ("Couldn't prepare Kick: can't connect to the token endpoint", (ErrorCode::Other, false)),
+    ] {
+        assert_eq!(code(why), want, "{why}");
+    }
+}

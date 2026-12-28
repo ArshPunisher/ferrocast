@@ -6261,14 +6261,7 @@ impl Engine {
                     && self.current_golive_switch_cancel().is_cancelled())
                 {
                     tracing::info!(dest = %d.id, %reason, "Go live: a destination can't start");
-                    let low = reason.to_ascii_lowercase();
-                    let (code, refused) = if low.contains("key") || low.contains("connect ") {
-                        (ErrorCode::RefusedKey, true)
-                    } else if low.contains("in time") || low.contains("timeout") {
-                        (ErrorCode::Timeout, false)
-                    } else {
-                        (ErrorCode::Other, false)
-                    };
+                    let (code, refused) = start_error_code(&reason);
                     self.stream_report_golive_dest_blocked(&d.id, d.kind, code, refused);
                     lock(&g.blocked).insert(d.id.clone(), reason);
                 }
@@ -7664,6 +7657,24 @@ async fn http_upload_kbps() -> Result<u32, String> {
     let rough = send(1_000_000).await?;
     let size = ((rough * 1000.0 / 8.0) * 4.0).clamp(1_000_000.0, 25_000_000.0) as usize;
     Ok(send(size).await? as u32)
+}
+
+/// Why a destination couldn't start, as a stream report's fixed code (from this file's own
+/// messages, see `resolve` and `format_platform_error`), and whether that was a refusal.
+pub(crate) fn start_error_code(reason: &str) -> (ErrorCode, bool) {
+    let low = reason.to_ascii_lowercase();
+    let refused = low.contains(" refused to start the stream")
+        || low.contains(" in settings, accounts")
+        || low.contains(" is temporarily rate-limited");
+    if low.contains("stream key is missing") {
+        (ErrorCode::RefusedKey, true)
+    } else if refused {
+        (ErrorCode::RefusedOther, true)
+    } else if low.contains("in time") || low.contains("timeout") || low.contains("timed out") {
+        (ErrorCode::Timeout, false)
+    } else {
+        (ErrorCode::Other, false)
+    }
 }
 
 /// One-line error message when checking or preparing a platform destination.

@@ -137,6 +137,10 @@ struct ActiveSession {
     retired_dests: HashMap<String, DestAccum>,
     live_dests: HashMap<String, DestAccum>,
     retired_run_ids: HashSet<u64>,
+    /// Counted in the report before this one (see `RuntimeInner::run_bases`).
+    run_bases: HashMap<u64, PushTelemetry>,
+    /// The Studio streamed during this report, so its counters belong here.
+    studio_seen: bool,
     last_counters: Option<CounterSample>,
     stats_observed: bool,
     frames: u64,
@@ -175,6 +179,8 @@ impl ActiveSession {
             retired_dests: HashMap::new(),
             live_dests: HashMap::new(),
             retired_run_ids: HashSet::new(),
+            run_bases: HashMap::new(),
+            studio_seen: false,
             last_counters: None,
             stats_observed: false,
             frames: 0,
@@ -215,7 +221,9 @@ impl ActiveSession {
         }
     }
 
-    fn record_engine_stats(&mut self, engine_val: &Value) {
+    /// `closing`: the Studio's stream is already off, so an engine that starts from 0 has stopped
+    /// with it and isn't a restart.
+    fn record_engine_stats(&mut self, engine_val: &Value, closing: bool) {
         let cur_frames = engine_val.get("frames").and_then(Value::as_u64);
         let cur_lagged = engine_val.get("lagged").and_then(Value::as_u64);
         let cur_skipped = engine_val.get("skipped").and_then(Value::as_u64);
@@ -228,6 +236,9 @@ impl ActiveSession {
                     || cur.lagged < prev.lagged
                     || cur.skipped < prev.skipped
                     || cur.restarts < prev.restarts;
+                if restarted && closing {
+                    return;
+                }
                 if restarted {
                     self.engine_restarts = self.engine_restarts.saturating_add(1);
                     self.frames = self.frames.saturating_add(cur.frames);
@@ -276,12 +287,41 @@ impl ActiveSession {
         }
     }
 
+    /// What a sender counted during this report only.
+    fn since_base(&self, run_id: u64, telem: &PushTelemetry, health: &Health) -> PushTelemetry {
+        let mut t = telem.clone();
+        t.dropped = t.dropped.max(health.dropped);
+        if let Some(base) = self.run_bases.get(&run_id) {
+            t.sent = t.sent.saturating_sub(base.sent);
+            t.dropped = t.dropped.saturating_sub(base.dropped);
+            t.reconnects = t.reconnects.saturating_sub(base.reconnects);
+            t.errors.retain(|e| !base.errors.contains(e));
+        }
+        t
+    }
+
+    /// The totals of the senders still running at the end of this report.
+    fn bases_for_next(&self) -> HashMap<u64, PushTelemetry> {
+        self.live_dests
+            .values()
+            .map(|d| {
+                let mut t = self.run_bases.get(&d.run_id).cloned().unwrap_or_default();
+                t.sent = t.sent.saturating_add(d.sent);
+                t.dropped = t.dropped.saturating_add(d.dropped);
+                t.reconnects = t.reconnects.saturating_add(d.reconnects);
+                t.errors.extend(d.errors.iter().copied());
+                (d.run_id, t)
+            })
+            .collect()
+    }
+
     fn update_live_dests(&mut self, live_runs: &[(String, u64, Service, PushTelemetry, Health)], sample_kbps: bool) {
         for (id, run_id, service, telem, health) in live_runs {
             if self.retired_run_ids.contains(run_id) {
                 continue;
             }
             self.ensure_dest_order(id);
+            let telem = self.since_base(*run_id, telem, health);
             let entry = self.live_dests.entry(id.clone()).or_insert_with(|| DestAccum::new(*service, *run_id));
             if entry.run_id != *run_id {
                 *entry = DestAccum::new(*service, *run_id);
@@ -290,7 +330,7 @@ impl ActiveSession {
             let live_now = matches!(health.state, PushState::Live);
             entry.reached = entry.reached || telem.reached || live_now;
             entry.sent = telem.sent;
-            entry.dropped = telem.dropped.max(health.dropped);
+            entry.dropped = telem.dropped;
             entry.reconnects = telem.reconnects;
             entry.push_errors(&telem.errors);
             if sample_kbps && live_now && health.kbps > 0 {
@@ -307,6 +347,7 @@ impl ActiveSession {
             return;
         }
         self.ensure_dest_order(id);
+        let telem = self.since_base(run_id, telem, health);
         let live_kbps = if self.live_dests.get(id).is_some_and(|l| l.run_id == run_id) {
             self.live_dests.remove(id).map(|l| (l.kbps_sum, l.kbps_samples)).unwrap_or((0, 0))
         } else {
@@ -317,7 +358,7 @@ impl ActiveSession {
         let run_reached = telem.reached || matches!(health.state, PushState::Live);
         acc.reached |= run_reached;
         acc.sent = acc.sent.saturating_add(telem.sent);
-        acc.dropped = acc.dropped.saturating_add(telem.dropped.max(health.dropped));
+        acc.dropped = acc.dropped.saturating_add(telem.dropped);
         acc.reconnects = acc.reconnects.saturating_add(telem.reconnects);
         acc.push_errors(&telem.errors);
         acc.kbps_sum = acc.kbps_sum.saturating_add(live_kbps.0);
@@ -446,6 +487,10 @@ struct RuntimeInner {
     active: Option<ActiveSession>,
     cached_system: Option<SystemProfile>,
     retry_until: Option<Instant>,
+    /// The report a crash left open, read before anything can go live (`stream_report_load_leftover`).
+    leftover: Option<CheckpointRecord>,
+    /// What senders that outlived the last report had counted by its end, by run.
+    run_bases: HashMap<u64, PushTelemetry>,
     #[cfg(test)]
     test_dev_env: Option<Option<&'static str>>,
 }
@@ -612,6 +657,14 @@ impl Engine {
         guard.cached_system.get_or_insert_with(|| probed.clone()).clone()
     }
 
+    /// Takes the checkpoint a crash left behind out of the file, before a new stream can write its
+    /// own there. The file goes before the report is queued, so one stream never reports twice.
+    pub(crate) async fn stream_report_load_leftover(&self) {
+        let dir = stream_reports_dir(&self.inner.data_dir);
+        let left = tokio::task::spawn_blocking(move || take_checkpoint(&dir)).await.ok().flatten();
+        self.inner.stream_report.inner.lock().unwrap_or_else(|p| p.into_inner()).leftover = left;
+    }
+
     /// Startup hook: recovers any unended checkpoint as `unclean`, prunes expired reports, retries
     /// any pending `forget` request on the relay, and flushes queued reports if opted in.
     pub(crate) async fn stream_report_startup(&self) {
@@ -625,9 +678,8 @@ impl Engine {
             let _io = self.inner.stream_report.io_lock.lock().await;
             let streaming = self.stream_report_is_streaming();
             let opt_out_blocked = self.inner.stream_report.is_opt_out_blocked();
+            let recovered_cp = self.inner.stream_report.inner.lock().unwrap_or_else(|p| p.into_inner()).leftover.take();
             tokio::task::spawn_blocking(move || {
-                // Remove checkpoint first BEFORE queueing unclean so one stream can never double-report.
-                let recovered_cp = take_checkpoint(&dir);
                 let choice_load = load_choice(&dir);
                 let ChoiceLoad::Loaded(mut rec) = choice_load else {
                     return (false, false, false);
@@ -766,7 +818,8 @@ impl Engine {
                     active.via = SessionVia::Ferrocast;
                 }
                 None
-            } else if let Some(sess) = ActiveSession::new(SessionVia::Ferrocast) {
+            } else if let Some(mut sess) = ActiveSession::new(SessionVia::Ferrocast) {
+                sess.run_bases = std::mem::take(&mut guard.run_bases);
                 let cancel = sess.sampler_cancel.subscribe();
                 guard.active = Some(sess);
                 Some(cancel)
@@ -882,7 +935,7 @@ impl Engine {
 
         let mut shutdown = self.inner.stream_report.shutdown.subscribe();
         let sys = self.stream_report_system_profile().await;
-        self.sample_session_once(false).await;
+        self.sample_session_once(false, false).await;
         self.write_session_checkpoint(&sys).await;
 
         let mut tick = tokio::time::interval(SAMPLE_EVERY);
@@ -906,7 +959,7 @@ impl Engine {
                     if *cancel.borrow() || *shutdown.borrow() {
                         break;
                     }
-                    self.sample_session_once(true).await;
+                    self.sample_session_once(true, false).await;
                     if last_cp.elapsed() >= CHECKPOINT_EVERY {
                         self.write_session_checkpoint(&sys).await;
                         last_cp = Instant::now();
@@ -916,15 +969,17 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn sample_session_once(&self, sample_kbps: bool) {
-        let expected_report_id = {
+    /// `closing`: the last sample of a report, when the Studio's stream is already off.
+    async fn sample_session_once(&self, sample_kbps: bool, closing: bool) {
+        let (expected_report_id, studio_seen) = {
             let guard = self.inner.stream_report.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(active) = guard.active.as_ref() else {
                 return;
             };
-            active.report_id.clone()
+            (active.report_id.clone(), active.studio_seen)
         };
-        let studio_owns = self.is_studio_live();
+        let studio_live = self.is_studio_live();
+        let studio_owns = studio_live || (closing && studio_seen);
         let live_dests = self.golive_dest_telemetry_snapshot();
         let hub_stats = self.golive_primary_hub_stats();
 
@@ -942,13 +997,14 @@ impl Engine {
             return;
         };
 
+        active.studio_seen |= studio_live;
         if !live_dests.is_empty() && active.via == SessionVia::Ferrocast {
             active.update_live_dests(&live_dests, sample_kbps);
         }
 
         if let Some(st) = studio_stats.as_ref() {
             if let Some(engine_val) = st.get("engine") {
-                active.record_engine_stats(engine_val);
+                active.record_engine_stats(engine_val, !studio_live);
             }
             if active.width.is_none() || active.height.is_none() {
                 let cw = st
@@ -1062,7 +1118,7 @@ impl Engine {
         }
 
         if !matches!(kind, CloseKind::ObsOffline) {
-            self.sample_session_once(false).await;
+            self.sample_session_once(false, true).await;
         }
 
         let taken = {
@@ -1075,6 +1131,7 @@ impl Engine {
             if should_take && let Some(active) = guard.active.take() {
                 let _ = active.sampler_cancel.send(true);
                 let snap = active.snapshot();
+                guard.run_bases = active.bases_for_next();
                 Some((snap, guard.cached_system.clone()))
             } else {
                 None
@@ -1427,6 +1484,6 @@ impl Engine {
     }
 
     pub(crate) async fn sample_stream_report_for_test(&self, sample_kbps: bool) {
-        self.sample_session_once(sample_kbps).await;
+        self.sample_session_once(sample_kbps, false).await;
     }
 }
