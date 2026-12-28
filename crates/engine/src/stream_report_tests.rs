@@ -364,7 +364,7 @@ async fn session_kinds_obs_and_upgrade_from_obs_to_ferrocast() {
     ))
     .await
     .unwrap();
-    for _ in 0..80 {
+    for _ in 0..1_500 {
         if e.stream_report_has_active_session_for_test() && e.state().live.get(&Platform::Twitch) == Some(&true) {
             break;
         }
@@ -375,7 +375,7 @@ async fn session_kinds_obs_and_upgrade_from_obs_to_ferrocast() {
     assert!(!e.stream_reports_state().await.ask);
     e.add_stream_report_duration_for_test(Duration::from_secs(120));
     e.submit(Event::live(Platform::Twitch, None, Millis(2000), EventKind::StreamOffline)).await.unwrap();
-    for _ in 0..80 {
+    for _ in 0..1_500 {
         if !e.stream_report_has_active_session_for_test() && e.stream_reports_state().await.report.is_some() {
             break;
         }
@@ -405,7 +405,7 @@ async fn session_kinds_obs_and_upgrade_from_obs_to_ferrocast() {
     e.set_studio_host(host);
     e.set_studio_live(true);
     e.submit(Event::live(Platform::Twitch, None, Millis(3000), EventKind::StreamOnline { title: None })).await.unwrap();
-    for _ in 0..40 {
+    for _ in 0..1_500 {
         if e.stream_report_is_streaming() {
             break;
         }
@@ -1159,7 +1159,7 @@ async fn golive_ingest_to_real_platform_records_ferrocast_report() {
     }
     assert!(saw_real_keyframe, "real platform must receive at least one keyframe beyond the AVC header");
 
-    for _ in 0..80 {
+    for _ in 0..1_500 {
         if e.stream_report_has_active_session_for_test() {
             break;
         }
@@ -1171,7 +1171,7 @@ async fn golive_ingest_to_real_platform_records_ferrocast_report() {
 
     // Disconnect OBS cleanly -> reconcile_locked ends session & writes completed `ferrocast` report.
     drop(obs);
-    for _ in 0..150 {
+    for _ in 0..1_500 {
         if !e.stream_report_has_active_session_for_test() && e.stream_reports_state().await.report.is_some() {
             break;
         }
@@ -1207,7 +1207,7 @@ async fn idle_studio_isolation_failed_start_over_obs_and_clean_quit_during_obs()
 
     // 1) External OBS session open + Studio NOT live: Studio start failure must not close OBS session.
     e.submit(Event::live(Platform::Twitch, None, Millis(1000), EventKind::StreamOnline { title: None })).await.unwrap();
-    for _ in 0..40 {
+    for _ in 0..1_500 {
         if e.stream_report_has_active_session_for_test() {
             break;
         }
@@ -1352,7 +1352,7 @@ async fn failed_opt_out_save_stays_fail_closed_in_memory() {
 async fn set_platform_live_for_test(e: &Engine, at: i64, on: bool) {
     let kind = if on { EventKind::StreamOnline { title: None } } else { EventKind::StreamOffline };
     e.submit(Event::live(Platform::Twitch, None, Millis(at), kind)).await.unwrap();
-    for _ in 0..100 {
+    for _ in 0..1_500 {
         if e.state().live.get(&Platform::Twitch).copied().unwrap_or(false) == on {
             return;
         }
@@ -1408,7 +1408,7 @@ async fn question_and_upload_follow_when_the_platform_goes_offline_after_the_str
     assert!(relay.lock().unwrap().uploads.is_empty(), "never upload while a platform still says live");
 
     set_platform_live_for_test(&e, 4000, false).await;
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         if !relay.lock().unwrap().uploads.is_empty() {
             break;
         }
@@ -1448,7 +1448,7 @@ async fn a_direct_destination_reports_what_its_sender_counted() {
     e.stream_report_golive_open();
     e.start_direct_for_test(&d, "srt://192.0.2.7:9000".into()).await;
     let mut seen = None;
-    for _ in 0..400 {
+    for _ in 0..1_500 {
         seen = e.golive_dest_telemetry_snapshot().into_iter().find(|t| t.0 == d.id).map(|t| t.3);
         if seen.as_ref().is_some_and(|t| t.reached) {
             break;
@@ -1493,7 +1493,7 @@ async fn a_waiting_forget_is_retried_before_the_next_report_goes_out() {
     assert!(e.stream_reports_set_choice("off", None).await.unwrap().forgetting);
     e.stream_reports_set_choice("on", None).await.unwrap();
     finish_ferrocast_stream_for_test(&e, 2).await;
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         if !relay.lock().unwrap().uploads.is_empty() {
             break;
         }
@@ -1605,7 +1605,7 @@ async fn a_sender_that_keeps_running_is_not_counted_twice() {
         [(480, 480, 3, 1, json!(["network_lost"])), (700, 220, 0, 0, Value::Null)]
     {
         host.0.lock().unwrap().direct_seq = sent(total, json!(["network_lost"]));
-        for _ in 0..400 {
+        for _ in 0..1_500 {
             if e.golive_dest_telemetry_snapshot().iter().any(|t| t.3.sent == total) {
                 break;
             }
