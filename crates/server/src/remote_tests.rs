@@ -1058,6 +1058,17 @@ mod producer_seat_tests {
 
     use super::*;
 
+    /// The app's own loop may end the seat first, so the picture can stop a moment after a tick.
+    async fn stopped(watch: &FakeWatch, why: &str) {
+        for _ in 0..1_000 {
+            if !watch.watching() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{why}");
+    }
+
     #[derive(Debug)]
     struct FakeWatch {
         watching: AtomicBool,
@@ -1110,8 +1121,8 @@ mod producer_seat_tests {
         }
 
         fn stop(&self) {
-            self.watching.store(false, Ordering::SeqCst);
             self.stops.fetch_add(1, Ordering::SeqCst);
+            self.watching.store(false, Ordering::SeqCst);
         }
 
         fn blank(&self, blank: bool) {
@@ -2341,7 +2352,7 @@ mod producer_seat_tests {
         // Stream ends -> PC removes seat automatically and calls Watch::stop().
         studio.set_streaming(false);
         w.engine.producer_tick().await;
-        assert!(!watch.watching(), "stream ending must stop Watch");
+        stopped(&watch, "stream ending must stop Watch").await;
         assert_eq!(w.phone(Method::GET, "/r/api/v1/producer/show", &tok, None).await.0, 401);
 
         // Re-enable Pro offline, create seat, join, watch, then Pro ends while NOT live -> stops Watch & removes seat.
@@ -2451,7 +2462,7 @@ mod producer_seat_tests {
             .unwrap();
         let _ = w.desk(Method::POST, "/pro/refresh", Some(json!({}))).await;
         w.engine.producer_tick().await;
-        assert!(!watch.watching(), "Pro ending outside stream must stop Watch");
+        stopped(&watch, "Pro ending outside stream must stop Watch").await;
         assert_eq!(w.phone(Method::GET, "/r/api/v1/producer/show", &tok2, None).await.0, 401);
 
         // Fresh seat on stream -> ending stream removes it and calls Watch::stop().
@@ -2493,7 +2504,7 @@ mod producer_seat_tests {
         assert!(watch.watching());
         studio.set_streaming(false);
         w.engine.producer_tick().await;
-        assert!(!watch.watching(), "stream ending must stop Watch");
+        stopped(&watch, "stream ending must stop Watch").await;
         assert_eq!(w.phone(Method::GET, "/r/api/v1/producer/show", &tok3, None).await.0, 401);
     }
 }

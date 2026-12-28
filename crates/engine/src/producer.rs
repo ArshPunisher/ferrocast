@@ -2082,8 +2082,8 @@ mod tests {
         }
 
         fn stop(&self) {
-            self.watching.store(false, Ordering::SeqCst);
             self.stops.fetch_add(1, Ordering::SeqCst);
+            self.watching.store(false, Ordering::SeqCst);
         }
 
         fn blank(&self, _blank: bool) {}
@@ -2209,7 +2209,14 @@ mod tests {
         // Somebody looking at the seat first must not hide from the tick that it ran out.
         assert!(engine.producer_seat().await.unwrap().person.is_none());
         engine.producer_tick().await;
-        assert!(!watch.watching(), "8-hour expiry must call Watch::stop()");
+        // The app's own loop may have ended it first, and is still stopping the picture.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while watch.watching() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("8-hour expiry must call Watch::stop()");
         assert_eq!(watch.stops.load(Ordering::SeqCst), 1);
         assert!(engine.producer_seat().await.unwrap().person.is_none());
     }
