@@ -724,7 +724,7 @@ Opt-in per-stream health reports (`POST /v1/stream-reports`, `POST /v1/stream-re
     "ready": true,
     "min_people": 20,
     "reason": null,
-    "newest": { "version": "4.5.0", "people": 25, "streams": 60 },
+    "newest": { "version": "5.0.0", "people": 25, "streams": 60 },
     "previous": { "version": "4.4.1", "people": 22, "streams": 55 },
     "problems": [
       { "problem": "late_frames", "newest_people": 2, "newest_eligible_people": 24, "newest_share": 0.0833, "previous_people": 1, "previous_eligible_people": 20, "previous_share": 0.05, "delta": 0.0333 }
