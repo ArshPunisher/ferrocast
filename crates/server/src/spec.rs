@@ -890,6 +890,14 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
     ),
     doc("POST", "/studio/engine/black", "Studio Engine", "Fade program output to black.", None, None),
     doc(
+        "POST",
+        "/studio/engine/oops",
+        "Studio Engine",
+        "Oops: take back what the stream delay still holds, on every stream (409 not_live or not_armed).",
+        None,
+        None,
+    ),
+    doc(
         "PUT",
         "/studio/engine/scenes/{scene}/items/{id}/transition",
         "Studio Engine",
@@ -2676,6 +2684,15 @@ fn build_openapi() -> Value {
                 "409".into(),
                 json!({
                     "description": "`design_changed`: the design changed since `base_updated_at` (reload it); `built_in` for a built-in; `conflict` when the kind would change.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+        }
+        if r.rel_path == "/studio/engine/oops" {
+            responses.insert(
+                "409".into(),
+                json!({
+                    "description": "`not_live`: nothing is streaming; `not_armed`: Oops is off for a running stream or isn't ready yet. Nothing was cut.",
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                 }),
             );

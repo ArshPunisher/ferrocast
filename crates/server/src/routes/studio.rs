@@ -67,6 +67,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/studio/engine/studio-mode/swap", post(engine_swap_scenes))
         .route("/studio/engine/studio-mode/tbar", put(engine_tbar))
         .route("/studio/engine/black", post(engine_fade_to_black))
+        .route("/studio/engine/oops", post(engine_oops))
         .route("/studio/engine/scenes/{scene}/items/{id}/transition", put(engine_item_transition))
         .route("/studio/engine/scenes/{scene}/items/{id}/group", put(engine_item_group))
         .route("/studio/engine/scenes/{scene}/items/{id}/ungroup", post(engine_ungroup))
@@ -513,6 +514,11 @@ async fn engine_stream(State(app): State<AppState>, Body(b): Body<StreamBody>) -
         return Ok(Json(app.engine.studio_stream(true).await?));
     }
     Ok(Json(app.engine.studio_stream_stop(b.discard_delay).await?))
+}
+
+/// Oops: takes back what viewers haven't seen yet, on every stream at once.
+async fn engine_oops(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::json!(app.engine.studio_oops()?)))
 }
 
 async fn engine_stream_stats(State(app): State<AppState>) -> ApiResult<Json<Value>> {

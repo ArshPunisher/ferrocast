@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use ferrocast_engine::golive::{GROUP_LIGHT, GROUP_MAIN};
 use ferrocast_engine::studio_host::{
     AudioCanvas, CaptionsSet, EncodeCanvas, EncodeCodec, EncodeGroupSpec, FilePick, FilterEdit, FollowSet,
-    HostBudgetInfo, Hub, ItemEdit as Edit, Monitor as Hear, PreviewRect, ProjectorReq, STOPPED, ShelfAct, StreamCap,
-    StudioAct, StudioHost, StudioSettings, StudioStatus,
+    HostBudgetInfo, Hub, ItemEdit as Edit, Monitor as Hear, OopsDone, OopsNo, OopsNow, PreviewRect, ProjectorReq,
+    STOPPED, ShelfAct, StreamCap, StudioAct, StudioHost, StudioSettings, StudioStatus,
 };
 // The Studio's scenes kept by Ferrocast's own engine (ENGINE.md step 3): no libobs.
 use ferrocast_studio::stage::Stage as Collection;
@@ -343,6 +343,8 @@ struct Held {
     /// What the main stream was started with (a recording "Same as stream" may share its
     /// encoder: `can_share`).
     stream_with: Option<ferrocast_studio::StreamSettings>,
+    /// The delay and Oops the running streams started with: one that joins them takes the same.
+    live_delay: (u32, bool),
     /// What the main recording was started with, and whether its quality was "Same as stream"
     /// then (a stream may share its encoder; never by a choice saved since; CodeRabbit).
     record_with: Option<(ferrocast_studio::RecordPlan, bool)>,
@@ -2017,10 +2019,25 @@ fn stream_settings(s: &StudioSettings, cap: Option<StreamCap>) -> StreamSettings
         encode: effective_stream_encode(s, cap, None),
         reconnect: s.reconnect.then_some((s.reconnect_tries, s.reconnect_every_s)),
         delay_s: s.delay_s,
+        oops: s.oops && s.delay_s >= ferrocast_engine::studio_host::OOPS_MIN_DELAY_S,
         vod_track: (s.twitch_vod_track >= 2).then_some(s.twitch_vod_track),
         own_encoder: s.own_encoder,
         video_tracks: Vec::new(),
     }
+}
+
+/// Oops takes back what every stream holds, so a stream that joins running ones takes their delay and
+/// Oops, not what was saved since. Without Oops on either side nothing changes.
+fn join_live_delay(h: &mut Held, settings: &mut StreamSettings) {
+    let live = any_stream_group_active(h);
+    (settings.delay_s, settings.oops) = joined_delay(live, h.live_delay, (settings.delay_s, settings.oops));
+    if !live {
+        h.live_delay = (settings.delay_s, settings.oops);
+    }
+}
+
+fn joined_delay(live: bool, running: (u32, bool), saved: (u32, bool)) -> (u32, bool) {
+    if live && (running.1 || saved.1) { running } else { saved }
 }
 
 /// Builds [`StreamSettings`] matching an [`EncodeGroupSpec`] without mutating saved Studio settings.
@@ -6591,6 +6608,7 @@ impl StudioHost for DesktopStudio {
                 tracing::info!("B-frames turned off for this stream: a WebRTC (WHIP) destination can't carry them");
             }
             let mut settings = stream_settings(&s, h.stream_cap);
+            join_live_delay(h, &mut settings);
             settings.video_tracks = tracks;
             tracing::info!(encoder = %settings.encode.video_encoder, kbps = settings.encode.video_kbps, qualities = settings.video_tracks.len() + 1, "the Studio starts streaming into Go live");
             // Ferrocast's own engine draws what goes out; what it can't do yet is refused with
@@ -6645,6 +6663,18 @@ impl StudioHost for DesktopStudio {
         ferrocast_studio::discard_delay();
     }
 
+    fn oops(&self) -> Result<OopsDone, OopsNo> {
+        ferrocast_studio::oops().map(|c| OopsDone { cut_ms: c.cut_ms, back_ms: c.back_ms }).map_err(|e| match e {
+            ferrocast_studio::OopsRefused::NotArmed => OopsNo::NotArmed,
+            ferrocast_studio::OopsRefused::NotLive => OopsNo::NotLive,
+        })
+    }
+
+    fn oops_state(&self) -> Option<OopsNow> {
+        let s = ferrocast_studio::oops_state();
+        s.armed.then_some(OopsNow { ready: s.ready, back_ms: s.back_ms, why_not_ready: s.why_not_ready })
+    }
+
     async fn stream_stop(&self) -> Result<(), String> {
         let app = self.app.clone();
         let data = self.data.clone();
@@ -6681,7 +6711,8 @@ impl StudioHost for DesktopStudio {
             }
             h.groups.remove(&spec.id);
             let s = h.settings.clone().unwrap_or_default();
-            let settings = stream_settings_for_group(&s, &spec);
+            let mut settings = stream_settings_for_group(&s, &spec);
+            join_live_delay(h, &mut settings);
             let c = h.collection.as_ref().ok_or(STOPPED)?;
             let output = if spec.key.canvas == EncodeCanvas::Vertical {
                 if c.vertical().is_none() {
@@ -6837,7 +6868,9 @@ impl StudioHost for DesktopStudio {
                     "B-frames turned off for the lighter stream: a WebRTC (WHIP) destination can't carry them"
                 );
             }
-            let settings = light_stream_settings(&s, studio.canvas(), no_bframes);
+            let canvas = studio.canvas();
+            let mut settings = light_stream_settings(&s, canvas, no_bframes);
+            join_live_delay(h, &mut settings);
             tracing::info!(kbps = settings.encode.video_kbps, "the Studio's lighter stream starts into Go live");
             let c = h.collection.as_ref().ok_or(STOPPED)?;
             h.lstream = Some(c.stream_drawn(&server, &key, &settings).map_err(|e| e.to_string())?);
@@ -6873,7 +6906,9 @@ impl StudioHost for DesktopStudio {
             }
             h.vstream = None;
             let s = h.settings.clone().unwrap_or_default();
-            let settings = stream_settings(&s, None);
+            let mut settings = stream_settings(&s, None);
+            join_live_delay(h, &mut settings);
+            let c = h.collection.as_ref().ok_or(STOPPED)?;
             tracing::info!(
                 kbps = settings.encode.video_kbps,
                 "the Studio's vertical picture starts streaming into Go live"
@@ -7797,6 +7832,16 @@ mod budget_tests {
         };
         let sw_b = encode_budget_with_host(&s_sw, None, None, Some(&cpu8), Also::default());
         assert_eq!((sw_b["budget_mpx"].as_f64(), sw_b["level"].as_str()), (Some(180.0), Some("ok")), "{sw_b}");
+    }
+
+    #[test]
+    fn a_stream_that_joins_running_ones_takes_their_delay_and_oops() {
+        // Oops switched off, or on, after the first stream started.
+        assert_eq!(joined_delay(true, (20, true), (0, false)), (20, true));
+        assert_eq!(joined_delay(true, (0, false), (20, true)), (0, false));
+        // Nothing runs, or Oops is on nowhere: as saved.
+        assert_eq!(joined_delay(false, (20, true), (0, false)), (0, false));
+        assert_eq!(joined_delay(true, (20, false), (5, false)), (5, false));
     }
 
     #[test]

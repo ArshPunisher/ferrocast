@@ -819,7 +819,8 @@ fn oops_on(
     if active_count == 0 {
         return Err(if has_unarmed { OopsRefused::NotArmed } else { OopsRefused::NotLive });
     }
-    if guards.iter().any(|g| !g.ended && !g.can_cut()) {
+    // Never a cut that says it worked while another stream goes on showing it.
+    if has_unarmed || guards.iter().any(|g| !g.ended && !g.can_cut()) {
         return Err(OopsRefused::NotArmed);
     }
     let mut max_cut_ms = 0u32;
@@ -856,6 +857,10 @@ fn oops_state_on(list: &mut Vec<OopsEntry>, now: std::time::Instant) -> OopsStat
     let mut all_ready = true;
     let mut max_back_ms = 0u32;
     let mut why_not_ready = None;
+    if list.iter().any(|e| matches!(e, OopsEntry::Unarmed(w) if w.strong_count() > 0)) {
+        all_ready = false;
+        why_not_ready = Some("Another stream started without Oops.".to_string());
+    }
     for arc in armed_arcs {
         let g = arc.lock().unwrap_or_else(|p| p.into_inner());
         if g.ended {
@@ -4366,6 +4371,15 @@ mod tests {
 
             // Clear error on output 2 -> both ready, single oops() cuts both simultaneously.
             a2.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover(cov);
+
+            // A third stream without Oops would go on showing it: refused, and said beforehand.
+            let plain = Arc::new(());
+            list.push(OopsEntry::Unarmed(Arc::downgrade(&plain)));
+            let mixed = oops_state_on(&mut list, t0 + Duration::from_secs(6));
+            assert!(mixed.armed && !mixed.ready && mixed.why_not_ready.is_some());
+            assert_eq!(oops_on(&mut list, t0 + Duration::from_secs(6), &mut cancel), Err(OopsRefused::NotArmed));
+            assert!(c1.delay_bytes.load(Ordering::Relaxed) > 0);
+            drop(plain);
             d1.send_at(vid_frame(7000, true, 2, 0), t0 + Duration::from_secs(7));
             d2.send_at(vid_frame(7500, true, 2, 0), t0 + Duration::from_millis(7500));
             let st_ok = oops_state_on(&mut list, t0 + Duration::from_secs(8));

@@ -395,3 +395,21 @@ async fn scene_step_dispatches_set_current_through_studio_host() {
     e.ingest(live(EventKind::Follow { actor: Actor::named(Platform::Twitch, "Ada") })).await;
     until(|| did(&studio).contains(&"scene BRB".to_string())).await;
 }
+
+#[test]
+fn oops_is_only_for_the_streamer_and_moderators_in_chat() {
+    let cmd = |anyone| When::Chat { text: "!oops".into(), anyone };
+    assert!(check(&[rule("a", cmd(false), vec![Step::Oops])]).is_ok());
+    // Nothing a viewer can do sets it off.
+    for when in [cmd(true), When::Follow, When::Support, When::Raid { min: 1 }, When::Every { minutes: 5 }] {
+        let why = refused(check(&[rule("b", when, vec![Step::Wait { seconds: 1 }, Step::Oops])]));
+        assert!(why.contains("only you and your moderators"), "{why}");
+    }
+    let twice = refused(check(&[rule("d", cmd(false), vec![Step::Oops, Step::Wait { seconds: 1 }, Step::Oops])]));
+    assert!(twice.contains("once"), "{twice}");
+    let mut fast = rule("c", cmd(false), vec![Step::Oops]);
+    fast.cooldown_s = 5;
+    assert!(refused(check(&[fast])).contains("once in 10 seconds"));
+    // A plugin can't ask for it either.
+    assert!(!crate::plugins::ACTIONS.contains(&"oops"));
+}
