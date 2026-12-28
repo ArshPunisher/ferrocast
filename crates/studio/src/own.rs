@@ -4528,6 +4528,29 @@ mod tests {
         }
 
         #[test]
+        fn oops_before_anything_is_on_air_keeps_late_sound_from_before_it_out() {
+            let t0 = std::time::Instant::now();
+            let (mut delayed, armed, _hub, _counts, _gate, mut sub) =
+                armed_delayed(5, 0, Some(marker_cover(0)), false, t0);
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            for ms in (0..1_900u32).step_by(100) {
+                delayed.send_at(vid_frame(ms, ms == 0, 99, 0), at(u64::from(ms)));
+            }
+            let mut cancel = Vec::new();
+            let _ = armed.lock().unwrap_or_else(|p| p.into_inner()).cut_at(at(2_000), &mut cancel);
+            // The new keyframe comes first, then sound that was made before the press.
+            delayed.send_at(vid_frame(2_020, true, 1, 0), at(2_020));
+            delayed.send_at(aud_frame(1_900, 0, 99, 0), at(2_050));
+            for ms in (2_100..9_000u32).step_by(100) {
+                delayed.send_at(vid_frame(ms, false, 1, 0), at(u64::from(ms)));
+                delayed.send_at(aud_frame(ms, 0, 1, 0), at(u64::from(ms) + 5));
+            }
+            let sent = drain_sub(&mut sub);
+            assert!(sent.iter().any(|t| marker_of(t) == Some(1)), "the stream goes on");
+            assert!(sent.iter().all(|t| marker_of(t) != Some(99)), "nothing from before the press is sent");
+        }
+
+        #[test]
         fn oops_sends_the_qualities_in_time_order_when_one_encoder_is_slower() {
             let t0 = std::time::Instant::now();
             let (mut delayed, _armed, _hub, _counts, _gate, mut sub) =
