@@ -641,17 +641,19 @@ fn blank_stops_queued_media_immediately_and_resumes_on_keyframe() {
     // 1. Queued paced audio packets still inside Watcher must be wiped immediately by blank(true).
     browser.clear_media();
     let t_q = Instant::now();
-    for seq in 20..=29u32 {
-        // 10 packets * 20ms = 180ms pacing span, so most remain queued when blank(true) returns.
+    for seq in 20..=35u32 {
+        // 16 packets * 20ms = 300ms pacing span, so most remain queued when blank(true) returns.
         watcher.send_audio(&make_opus_packet(seq), t_q + Duration::from_millis(u64::from(seq - 20) * 20));
     }
     std::thread::sleep(Duration::from_millis(15));
     watcher.blank(true);
-    std::thread::sleep(Duration::from_millis(250));
+    // A busy computer sleeps longer than asked: what was due before the blank may have left.
+    let first_held = 24 + u32::try_from(t_q.elapsed().as_millis() / 20).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
     let audio_after_blank = browser.audio();
     assert!(
-        !audio_after_blank.iter().any(|a| opus_seq(a) >= 24),
-        "queued audio packets must not leave after blank(true); got {:?}",
+        !audio_after_blank.iter().any(|a| opus_seq(a) >= first_held),
+        "queued audio packets must not leave after blank(true); held from {first_held}, got {:?}",
         audio_after_blank.iter().map(opus_seq).collect::<Vec<_>>()
     );
 
