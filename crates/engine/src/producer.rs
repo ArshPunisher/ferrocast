@@ -2025,7 +2025,9 @@ impl Engine {
             return;
         }
         // P11: if cached Pro status explicitly reports Pro ended while NOT live, end the seat & stop().
+        // Once: the relay is told again by the retry above.
         if !live_now
+            && !self.producer_seat_ending()
             && let Ok(Some(cached_pro)) = self.db(|s| repo::settings::get::<ProStatus>(s, "pro_status")).await
             && !still_pro(&cached_pro, now().0)
             && (has_seat || in_use)

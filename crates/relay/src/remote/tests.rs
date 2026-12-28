@@ -1378,6 +1378,26 @@ async fn producer_only_sees_producer_marked_frames_and_urgent_actions_bypass_dev
         200
     );
 
+    // The same sent in chunks, without a length, still counts as urgent; a big one is refused.
+    let chunked = async |body: String| -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host = w.base.trim_start_matches("http://");
+        let mut c = tokio::net::TcpStream::connect(host).await.unwrap();
+        let req = format!(
+            "PUT /r/api/v1/producer/sounds/abcd1234ef567890 HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {prod}\r\n\
+             content-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+             {:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        out.split(' ').nth(1).unwrap_or("").to_string()
+    };
+    assert_eq!(chunked(json!({ "muted": true }).to_string()).await, "200");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(chunked(json!({ "muted": true, "pad": "x".repeat(4000) }).to_string()).await, "413");
+
     // Audit log recorded all mutations with the hashed id stripped out.
     let audit = w.audit("i1");
     assert!(audit.contains(&("POST /producer/oops".to_string(), 201)), "{audit:?}");
