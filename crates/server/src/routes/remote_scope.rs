@@ -140,6 +140,8 @@ pub const OWNER_DENIED: &[Rule] = &[
     // Clips are files on the PC: browsing, editing, deleting and sending them to YouTube stay here.
     ("*", "/clips"),
     ("*", "/clips/**"),
+    ("*", "/reels"),
+    ("*", "/reels/**"),
     // Planning a stream spends YouTube quota and makes broadcasts on the platforms (the OpenAPI
     // spec says x-pc-only): the PC only.
     ("*", "/schedule"),
@@ -804,6 +806,10 @@ mod tests {
             ("DELETE", "/clips/a.mp4"),
             ("POST", "/clips/compile"),
             ("POST", "/clips/a.mp4/upload"),
+            ("GET", "/reels"),
+            ("POST", "/reels/media"),
+            ("GET", "/reels/abc/proxy/main"),
+            ("POST", "/reels/packs/essentials"),
             // Planning a stream spends YouTube quota and makes broadcasts: the PC only.
             ("GET", "/schedule"),
             ("POST", "/schedule"),
@@ -933,6 +939,10 @@ mod tests {
             ("DELETE", "/clips/a.mp4"),
             ("POST", "/clips/compile"),
             ("POST", "/clips/a.mp4/upload"),
+            ("GET", "/reels"),
+            ("POST", "/reels/media"),
+            ("GET", "/reels/abc/proxy/main"),
+            ("POST", "/reels/packs/essentials"),
             // Planning a stream spends YouTube quota and makes broadcasts: the PC only.
             ("GET", "/schedule"),
             ("POST", "/schedule"),

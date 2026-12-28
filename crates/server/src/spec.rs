@@ -407,6 +407,41 @@ const CLIPS_ROUTES: &[RouteDoc] = &[
     doc("GET", "/clips/{id}/captions.srt", "Clips", "The captions as a .srt download.", None, None),
     doc("POST", "/clips/{id}/captions/burn", "Clips", "Burn the captions into a new copy (a job).", None, None),
     doc("POST", "/clips/{id}/upload", "Clips", "Send the clip to YouTube (a job; private by default).", None, None),
+    doc("GET", "/reels", "Reels", "The reels on this PC, the last changed first.", None, None),
+    doc("POST", "/reels", "Reels", "Make a reel of a clip, or keep an edited document.", None, None),
+    doc(
+        "POST",
+        "/reels/find",
+        "Reels",
+        "Find the best moments of a recording and make a reel of each (a job).",
+        None,
+        None,
+    ),
+    doc("GET", "/reels/{id}", "Reels", "One reel with its document.", None, None),
+    doc("PUT", "/reels/{id}", "Reels", "Save a reel's document (409 when it changed elsewhere).", None, None),
+    doc("DELETE", "/reels/{id}", "Reels", "Move a reel to the Trash.", None, None),
+    doc("POST", "/reels/{id}/decision", "Reels", "Keep or skip a reel.", None, None),
+    doc("GET", "/reels/{id}/thumbnail", "Reels", "A small picture of a reel.", None, None),
+    doc("POST", "/reels/{id}/frame", "Reels", "One frame of a reel as the export draws it.", None, None),
+    doc("POST", "/reels/{id}/export", "Reels", "Make the finished video, a new clip (a job).", None, None),
+    doc("GET", "/reels/{id}/words", "Reels", "What was heard in a reel, with times.", None, None),
+    doc("POST", "/reels/{id}/words", "Reels", "Write down what is said in a reel (a job).", None, None),
+    doc("GET", "/reels/{id}/proxy", "Reels", "Which small copies the editor can play.", None, None),
+    doc("POST", "/reels/{id}/proxy", "Reels", "Make the small copies the editor plays (a job).", None, None),
+    doc("GET", "/reels/{id}/proxy/{media}", "Reels", "A small copy's bytes (byte ranges supported).", None, None),
+    doc("GET", "/reels/{id}/peaks/{media}", "Reels", "The waveform of one of a reel's files.", None, None),
+    doc("DELETE", "/reels/media/{id}", "Reels", "Put one of your own files in the Trash.", None, None),
+    doc("POST", "/clips/{id}/show", "Clips", "Show a clip in Finder or Explorer.", None, None),
+    doc("POST", "/reels/{id}/smart", "Reels", "Title and hashtag ideas for a reel (Pro).", None, None),
+    doc("GET", "/reels/media", "Reels", "The user's own files for reels.", None, None),
+    doc("POST", "/reels/media", "Reels", "Add a video, picture, sound or font (checked by its bytes).", None, None),
+    doc("GET", "/reels/media/{id}", "Reels", "An added file's bytes (byte ranges supported).", None, None),
+    doc("GET", "/reels/packs", "Reels", "The resource packs and which are installed.", None, None),
+    doc("POST", "/reels/packs/{id}", "Reels", "Download and install a resource pack (a job).", None, None),
+    doc("DELETE", "/reels/packs/{id}", "Reels", "Take a resource pack off this PC.", None, None),
+    doc("GET", "/reels/packs/{id}/file/{path}", "Reels", "A file of an installed pack.", None, None),
+    doc("GET", "/reels/styles", "Reels", "The user's saved reel styles.", None, None),
+    doc("PUT", "/reels/styles", "Reels", "Save the user's reel styles.", None, None),
 ];
 
 const SCHEDULE_ROUTES: &[RouteDoc] = &[
@@ -2192,6 +2227,37 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
             &["video/mp4", "video/quicktime", "video/x-matroska"],
             "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).",
         ),
+        ("GET", "/reels/{id}/proxy/{media}") => {
+            (&["video/mp4"], "The small copy's bytes. A `Range` header gets `206`.")
+        }
+        ("GET", "/reels/media/{id}") => (
+            &[
+                "video/mp4",
+                "video/quicktime",
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/wav",
+                "font/ttf",
+                "font/otf",
+            ],
+            "The file's bytes; the type follows what its bytes are. A `Range` header gets `206`.",
+        ),
+        ("GET", "/reels/packs/{id}/file/{path}") => (
+            &[
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "audio/wav",
+                "audio/mp4",
+                "font/ttf",
+                "font/otf",
+                "application/octet-stream",
+            ],
+            "The file's bytes; `path` is the asset's path in the pack and may hold slashes.",
+        ),
         ("GET", "/clips/{id}/captions.srt") => (&["application/x-subrip"], "The captions as SubRip text (UTF-8)."),
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
@@ -2254,7 +2320,10 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "description": "`main` or `vertical`: take the sound off that picture only (the other keeps it; a sound left on neither is deleted). Leave it out to take it off both. Anything else is a 400.",
             "schema": { "type": "string", "enum": ["main", "vertical"] }
         })],
-        ("GET", "/clips/{id}/file") => vec![json!({
+        (
+            "GET",
+            "/clips/{id}/file" | "/reels/{id}/proxy/{media}" | "/reels/media/{id}" | "/reels/packs/{id}/file/{path}",
+        ) => vec![json!({
             "name": "Range",
             "in": "header",
             "required": false,

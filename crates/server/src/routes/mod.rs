@@ -27,6 +27,7 @@ mod plugins;
 mod polls;
 mod pro;
 mod recap;
+mod reels;
 pub(crate) mod remote_scope;
 mod schedule;
 mod smart;
@@ -244,6 +245,8 @@ pub(crate) fn api() -> Router<AppState> {
         .merge(studio::routes())
         // Clips and highlights: browse, trim, compile, caption, send to YouTube
         .merge(clips::routes())
+        // Reels: moments of a recording as edited vertical videos
+        .merge(reels::routes())
         // Go live everywhere: destinations, OBS setup, the upload check
         .merge(golive::routes())
         // Stream scheduler: plans, scheduled broadcasts, reminders (routes/schedule.rs)
@@ -291,6 +294,7 @@ pub(crate) fn uploads() -> Router<AppState> {
                 .route("/tips/brand/{kind}", put(tip_pro::save_image).delete(tip_pro::delete_image))
                 .layer(axum::extract::DefaultBodyLimit::max(tip_pro::MAX_IMAGE_BODY)),
         )
+        .merge(reels::uploads())
         .merge(Router::new().route("/import", post(media::import)).layer(axum::extract::DefaultBodyLimit::max(
             usize::try_from(ferrocast_store::pack::MAX_PACK).unwrap_or(usize::MAX).saturating_add(64 * 1024),
         )))

@@ -94,7 +94,8 @@ fn extract_router_rest_operations() -> BTreeSet<(String, String)> {
                 [("get(", "GET"), ("post(", "POST"), ("put(", "PUT"), ("delete(", "DELETE"), ("patch(", "PATCH")]
             {
                 if rest.contains(needle) {
-                    ops.insert((method.to_string(), format!("/api/v1{route_path}")));
+                    // OpenAPI has no word for a path that may hold slashes.
+                    ops.insert((method.to_string(), format!("/api/v1{}", route_path.replace("{*", "{"))));
                 }
             }
         }
@@ -263,6 +264,12 @@ fn asyncapi_3_0_covers_every_emitted_live_frame_and_overlay_frame() {
 #[test]
 fn checked_in_spec_files_match_generated_specs() {
     let root = repo_root();
+    // `WRITE_SPEC=1 cargo test -p ferrocast-server checked_in_spec` brings the files up to date.
+    if std::env::var_os("WRITE_SPEC").is_some() {
+        for (file, spec) in [("docs/openapi.json", spec::openapi()), ("docs/asyncapi.json", spec::asyncapi())] {
+            std::fs::write(root.join(file), format!("{}\n", serde_json::to_string_pretty(spec).unwrap())).unwrap();
+        }
+    }
     let openapi_disk: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("docs/openapi.json")).unwrap()).unwrap();
     let asyncapi_disk: Value =

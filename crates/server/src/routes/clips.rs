@@ -20,7 +20,7 @@ use crate::extract::{Body, OptionalBody};
 
 /// Clips are this PC's own: a paired phone or browser on the network holds a session token too,
 /// and is turned away here (the relay's tunnel is turned away by `remote_scope`).
-async fn at_this_pc(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn at_this_pc(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let from_elsewhere = req.extensions().get::<crate::remote::RemotePrincipal>().is_some()
         || req
             .extensions()
@@ -44,6 +44,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/clips/{id}", get(probe).put(rename).delete(remove))
         .route("/clips/{id}/thumbnail", get(thumbnail))
         .route("/clips/{id}/file", get(file))
+        .route("/clips/{id}/show", post(show))
         .route("/clips/{id}/trim", post(trim))
         .route("/clips/{id}/captions", get(captions).put(save_captions).post(make_captions))
         .route("/clips/{id}/captions.srt", get(captions_srt))
@@ -90,6 +91,12 @@ async fn file(State(app): State<AppState>, Path(id): Path<String>, headers: Head
 #[serde(deny_unknown_fields)]
 struct RenameBody {
     name: String,
+}
+
+/// `POST /clips/{id}/show` → 204: the clip in Finder or Explorer.
+async fn show(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    app.engine.show_clip(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /clips/{id}` `{ name }` → the clip under its new name (its captions go with it).
