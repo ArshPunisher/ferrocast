@@ -467,6 +467,19 @@ impl Engine {
         false
     }
 
+    /// At start: the relay link opens when there is a tip page, so tips reach this PC without
+    /// an account, Kick or guest links.
+    pub(crate) async fn tips_at_start(&self) {
+        if self.relay_url().is_err() {
+            return;
+        }
+        match self.db(|s| repo::settings::get::<Value>(s, "tips")).await {
+            Ok(Some(_)) => self.ensure_relay_link(),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "couldn't read the tip page settings at start"),
+        }
+    }
+
     /// Sends the tip page settings to the relay; returns the page and webhook URLs.
     pub async fn save_tips(&self, cfg: &Value) -> Result<Value, EngineError> {
         let url = self.relay_url()?;

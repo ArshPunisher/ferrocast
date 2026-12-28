@@ -962,4 +962,30 @@ mod paid_menu_tests {
 
         engine2.shutdown();
     }
+
+    /// A streamer with only a tip page (no account, no Kick, no guests) gets their tips after
+    /// the app starts again.
+    #[tokio::test]
+    async fn the_relay_link_opens_at_start_when_there_is_a_tip_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("http://{}", listener.local_addr().unwrap());
+        let secrets = Arc::new(ferrocast_secrets::MemorySecrets::default());
+        secrets.set("relay-install", "inst1.secret").unwrap();
+        let start = || {
+            let apps = PlatformApps { relay_url: Some(relay.clone()), ..Default::default() };
+            Engine::start_with(dir.path(), secrets.clone(), apps)
+        };
+        let linked = |e: &Engine| e.inner.relay_link.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+
+        let e = start().await.unwrap();
+        assert!(!linked(&e), "nothing needs the link yet");
+        e.db(|s| repo::settings::set(s, "tips", &json!({ "handle": "nova" }))).await.unwrap();
+        e.shutdown();
+        drop(e);
+
+        let e = start().await.unwrap();
+        assert!(linked(&e), "a tip page needs the link from the start");
+        e.shutdown();
+    }
 }
