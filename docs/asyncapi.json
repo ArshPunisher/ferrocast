@@ -763,6 +763,166 @@
           "summary": "Active poll progress or end state.",
           "x-ferrocast-scopes": "read_only, chat"
         },
+        "producer": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerShow"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Current Producer Seat show state (same payload as `GET /producer/show`, at most 8/s).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_chat": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerChatLine"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_chat",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "One filtered public chat line (`{ platform, name, colour, text }`).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_cue": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerCueFrame"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_cue",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to producers or mods"
+        },
+        "producer_levels": {
+          "payload": {
+            "properties": {
+              "data": {
+                "additionalProperties": {
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_levels",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Per-sound audio meter levels (`{ id: level }`, 0 to 1, at most 8/s while a producer live socket is open).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_seat": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerSeatView"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_seat",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Updated Producer Seat status for the streamer's dashboard.",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to producers or mods"
+        },
         "queue": {
           "payload": {
             "properties": {
@@ -2400,6 +2560,287 @@
           "live_kbps",
           "dropped_frames",
           "encode_ms"
+        ],
+        "type": "object"
+      },
+      "ProducerAlerts": {
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          },
+          "waiting": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "paused",
+          "waiting"
+        ],
+        "type": "object"
+      },
+      "ProducerChatLine": {
+        "properties": {
+          "colour": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "name",
+          "colour",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ProducerCueFrame": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cue": {
+            "enum": [
+              "mic",
+              "camera",
+              "loud",
+              "wrap",
+              "chat"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "cue",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ProducerOops": {
+        "properties": {
+          "back_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "why_not_ready": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ready",
+          "back_ms"
+        ],
+        "type": "object"
+      },
+      "ProducerPrivate": {
+        "properties": {
+          "scenes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sounds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scenes",
+          "sounds"
+        ],
+        "type": "object"
+      },
+      "ProducerScene": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatLink": {
+        "properties": {
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatPerson": {
+        "properties": {
+          "joined_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "watching": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "joined_at",
+          "watching"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatView": {
+        "properties": {
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerSeatLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "person": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerSeatPerson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "private": {
+            "$ref": "#/components/schemas/ProducerPrivate"
+          }
+        },
+        "required": [
+          "link",
+          "person",
+          "private"
+        ],
+        "type": "object"
+      },
+      "ProducerShow": {
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/ProducerAlerts"
+          },
+          "brb": {
+            "type": "boolean"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "live_since": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "on_air": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oops": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerOops"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replay": {
+            "type": "boolean"
+          },
+          "scenes": {
+            "items": {
+              "$ref": "#/components/schemas/ProducerScene"
+            },
+            "type": "array"
+          },
+          "sounds": {
+            "items": {
+              "$ref": "#/components/schemas/ProducerSound"
+            },
+            "type": "array"
+          },
+          "streamer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "live",
+          "live_since",
+          "on_air",
+          "scenes",
+          "sounds",
+          "alerts",
+          "brb",
+          "oops",
+          "replay",
+          "streamer"
+        ],
+        "type": "object"
+      },
+      "ProducerSound": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "muted": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "volume": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "volume",
+          "muted"
         ],
         "type": "object"
       },

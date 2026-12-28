@@ -2117,6 +2117,154 @@ const PLUGINS_AND_DIAGNOSTICS: &[RouteDoc] = &[
     ),
 ];
 
+const PRODUCER_ROUTES: &[RouteDoc] = &[
+    doc(
+        "GET",
+        "/producer/show",
+        "Producer Seat",
+        "Producer-safe live show view (`on_air`, non-private scenes/sounds, alert state, Oops readiness, replay buffer, streamer display name).",
+        None,
+        Some("ProducerShow"),
+    ),
+    doc(
+        "POST",
+        "/producer/scene",
+        "Producer Seat",
+        "Switch the scene on air by its run-scoped hashed id (204). Private or unknown ids return 404; streamer conflicts within 3 s return 409 `streamer_busy`; over 8 changes/s returns 429.",
+        Some("ProducerSceneRequest"),
+        None,
+    ),
+    doc(
+        "PUT",
+        "/producer/sounds/{id}",
+        "Producer Seat",
+        "Adjust volume (`0.0` to `1.0`) and/or mute a non-private sound by its hashed id (204). Volume changes are limited to 8/s; mute-only changes are exempt from rate limits; streamer conflicts within 3 s return 409 `streamer_busy`.",
+        Some("ProducerSoundRequest"),
+        None,
+    ),
+    doc(
+        "POST",
+        "/producer/oops",
+        "Producer Seat",
+        "Cut the stream delay back immediately via Studio Oops (never rate-limited).",
+        None,
+        Some("ProducerOopsDone"),
+    ),
+    doc(
+        "POST",
+        "/producer/brb",
+        "Producer Seat",
+        "Turn the BRB scene on or off (never rate-limited; blanks the producer picture before entering a private BRB scene).",
+        Some("ProducerBrbRequest"),
+        Some("ProducerBrb"),
+    ),
+    doc(
+        "POST",
+        "/producer/replay",
+        "Producer Seat",
+        "Save the replay buffer without exposing local file paths.",
+        None,
+        Some("ProducerReplaySaved"),
+    ),
+    doc(
+        "POST",
+        "/producer/marker",
+        "Producer Seat",
+        "Drop a stream timeline marker (201) without exposing local clip paths.",
+        None,
+        Some("ProducerMarkerSaved"),
+    ),
+    doc("POST", "/producer/alerts/pause", "Producer Seat", "Pause alert queue playback.", None, Some("ProducerAlerts")),
+    doc(
+        "POST",
+        "/producer/alerts/resume",
+        "Producer Seat",
+        "Resume alert queue playback.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/alerts/skip",
+        "Producer Seat",
+        "Skip the currently playing alert.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/alerts/again",
+        "Producer Seat",
+        "Replay the most recent alertable stream event.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/cue",
+        "Producer Seat",
+        "Send a silent cue (`mic`, `camera`, `loud`, `wrap`, or `chat`) to the streamer's Studio screen (204).",
+        Some("ProducerCueRequest"),
+        None,
+    ),
+    doc(
+        "GET",
+        "/producer/chat",
+        "Producer Seat",
+        "Last 100 public chat lines (`platform`, `name`, `colour`, `text`); never includes tips or moderator notes.",
+        None,
+        Some("ProducerChatLines"),
+    ),
+    doc(
+        "POST",
+        "/producer/watch",
+        "Producer Seat",
+        "Start low-latency WebRTC video/audio preview from an SDP offer (503 `picture_unavailable` when no video provider is attached).",
+        Some("ProducerWatchOffer"),
+        Some("ProducerWatchAnswer"),
+    ),
+    doc(
+        "DELETE",
+        "/producer/watch",
+        "Producer Seat",
+        "Stop the active WebRTC producer preview (204; 503 `picture_unavailable` when no video provider is attached).",
+        None,
+        None,
+    ),
+    doc(
+        "GET",
+        "/producer/seat",
+        "Producer Seat",
+        "Inspect active producer link, joined producer, and private scene/sound lists (PC only).",
+        None,
+        Some("ProducerSeatView"),
+    ),
+    doc(
+        "POST",
+        "/producer/seat",
+        "Producer Seat",
+        "Create a single-use 2-hour producer invite link (201; 402 without Pro, 409 `seat_taken` unless `replace: true`; PC only).",
+        None,
+        Some("ProducerSeatCreated"),
+    ),
+    doc(
+        "DELETE",
+        "/producer/seat",
+        "Producer Seat",
+        "Remove the producer seat, disconnect any active socket, and stop video at once (204; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/producer/private",
+        "Producer Seat",
+        "Set private scene and sound names kept out of producer lists, actions, and preview picture (PC only).",
+        Some("ProducerPrivate"),
+        Some("ProducerPrivate"),
+    ),
+];
+
 /// Every HTTP REST route registered on `/api/v1`.
 pub fn all_rest_routes() -> impl Iterator<Item = &'static RouteDoc> {
     CORE_AND_KEYS
@@ -2134,6 +2282,7 @@ pub fn all_rest_routes() -> impl Iterator<Item = &'static RouteDoc> {
         .chain(ACCOUNTS_AND_PRO)
         .chain(PLUGINS_AND_DIAGNOSTICS)
         .chain(STORE_ROUTES)
+        .chain(PRODUCER_ROUTES)
 }
 
 static OPENAPI: LazyLock<Value> = LazyLock::new(build_openapi);
@@ -2467,6 +2616,8 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
 fn optional_req_schema(method: &str, rel_path: &str) -> Option<&'static str> {
     match (method, rel_path) {
         ("POST", "/studio/engine/sources/{name}/screenshot") => Some("StudioSourceScreenshotRequest"),
+        ("POST", "/producer/marker") => Some("ProducerMarkerRequest"),
+        ("POST", "/producer/seat") => Some("ProducerSeatCreateRequest"),
         _ => None,
     }
 }
@@ -2548,6 +2699,9 @@ fn build_openapi() -> Value {
             "POST" if r.rel_path == "/store/install" => "201",
             "POST" if r.rel_path == "/schedule" => "201",
             "POST" if r.rel_path == "/alert-rules/{id}/clone-platform" => "201",
+            "POST" if matches!(r.rel_path, "/producer/marker" | "/producer/seat") => "201",
+            "POST" if matches!(r.rel_path, "/producer/scene" | "/producer/cue") => "204",
+            "PUT" if r.rel_path == "/producer/sounds/{id}" => "204",
             "DELETE" => "204",
             _ => "200",
         };
@@ -2714,6 +2868,51 @@ fn build_openapi() -> Value {
             _ => &[],
         };
         for (code, desc) in paid_menu {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
+        let producer_errs: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("POST", "/producer/scene") => &[
+                ("400", "Missing or invalid scene id."),
+                ("404", "`not_found`: scene does not exist or is marked private."),
+                ("409", "`streamer_busy`: the streamer changed scenes in the last 3 seconds."),
+                ("429", "`producer_rate`: more than 8 scene/fader changes per second."),
+            ],
+            ("PUT", "/producer/sounds/{id}") => &[
+                ("400", "Missing fields or `volume` outside `0.0..=1.0`."),
+                ("404", "`not_found`: sound does not exist or is marked private."),
+                ("409", "`streamer_busy`: the streamer adjusted this fader in the last 3 seconds."),
+                ("429", "`producer_rate`: more than 8 fader changes per second (mute-only changes are exempt)."),
+            ],
+            ("POST", "/producer/oops") => {
+                &[("409", "`oops_not_ready` / `oops_not_live`: Oops is not ready or nothing is streaming.")]
+            }
+            ("POST", "/producer/brb") => {
+                &[("422", "`no_brb_scene` / `no_return_scene`: no BRB or return scene configured.")]
+            }
+            ("POST", "/producer/replay") => &[("422", "`studio_replay_off`: the replay buffer is turned off.")],
+            ("POST", "/producer/alerts/again") => &[("404", "`not_found`: no recent alertable stream event exists.")],
+            ("POST", "/producer/cue") => &[("400", "Invalid cue value (`mic`, `camera`, `loud`, `wrap`, or `chat`).")],
+            ("POST", "/producer/watch") => &[
+                ("400", "Invalid or empty WebRTC SDP offer."),
+                ("409", "`busy`: another watch session is already active."),
+                ("503", "`picture_unavailable`: Studio has no WebRTC watch provider attached."),
+            ],
+            ("DELETE", "/producer/watch") => {
+                &[("503", "`picture_unavailable`: Studio has no WebRTC watch provider attached.")]
+            }
+            ("POST", "/producer/seat") => &[
+                ("400", "Invalid seat name or flag."),
+                ("402", "`pro_required`: Ferrocast Pro is required to create producer links."),
+                ("409", "`seat_taken`: an active seat or unused link already exists unless `replace: true`."),
+                ("503", "`remote_unavailable`: relay unavailable or remote host unconfigured."),
+            ],
+            ("PUT", "/producer/private") => &[("400", "Invalid private scene or sound names.")],
+            _ => &[],
+        };
+        for (code, desc) in producer_errs {
             responses.insert(
                 (*code).into(),
                 json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
@@ -3931,6 +4130,7 @@ fn schemas() -> Value {
         map.extend(links_and_labels_schemas());
         map.extend(poll_schemas());
         map.extend(paid_menu_schemas());
+        map.extend(producer_schemas());
     }
     doc
 }
@@ -4026,6 +4226,273 @@ fn paid_menu_schemas() -> Map<String, Value> {
                 "requests": { "type": "array", "items": { "$ref": "#/components/schemas/TipRequest" } },
                 "next_cursor": { "type": ["string", "null"] },
                 "open_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m
+}
+
+fn producer_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "ProducerScene".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSound".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name", "volume", "muted"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerAlerts".into(),
+        json!({
+            "type": "object",
+            "required": ["paused", "waiting"],
+            "properties": {
+                "paused": { "type": "boolean" },
+                "waiting": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerOops".into(),
+        json!({
+            "type": "object",
+            "required": ["ready", "back_ms"],
+            "properties": {
+                "ready": { "type": "boolean" },
+                "back_ms": { "type": "integer", "minimum": 0 },
+                "why_not_ready": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerShow".into(),
+        json!({
+            "type": "object",
+            "required": ["live", "live_since", "on_air", "scenes", "sounds", "alerts", "brb", "oops", "replay", "streamer"],
+            "properties": {
+                "live": { "type": "boolean" },
+                "live_since": { "type": ["integer", "null"], "format": "int64" },
+                "on_air": { "type": ["string", "null"] },
+                "scenes": { "type": "array", "items": { "$ref": "#/components/schemas/ProducerScene" } },
+                "sounds": { "type": "array", "items": { "$ref": "#/components/schemas/ProducerSound" } },
+                "alerts": { "$ref": "#/components/schemas/ProducerAlerts" },
+                "brb": { "type": "boolean" },
+                "oops": { "oneOf": [{ "$ref": "#/components/schemas/ProducerOops" }, { "type": "null" }] },
+                "replay": { "type": "boolean" },
+                "streamer": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSceneRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": { "id": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerSoundRequest".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerOopsDone".into(),
+        json!({
+            "type": "object",
+            "required": ["cut_ms", "back_ms"],
+            "properties": {
+                "cut_ms": { "type": "integer", "minimum": 0 },
+                "back_ms": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerBrbRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["on"],
+            "properties": { "on": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerBrb".into(),
+        json!({
+            "type": "object",
+            "required": ["on"],
+            "properties": { "on": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerReplaySaved".into(),
+        json!({
+            "type": "object",
+            "required": ["saved"],
+            "properties": { "saved": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerMarkerRequest".into(),
+        json!({
+            "type": "object",
+            "properties": { "label": { "type": "string", "maxLength": 100 } }
+        }),
+    );
+    m.insert(
+        "ProducerMarkerSaved".into(),
+        json!({
+            "type": "object",
+            "required": ["saved", "at"],
+            "properties": {
+                "saved": { "type": "boolean" },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerCueRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["cue"],
+            "properties": {
+                "cue": { "type": "string", "enum": ["mic", "camera", "loud", "wrap", "chat"] }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerCueFrame".into(),
+        json!({
+            "type": "object",
+            "required": ["cue", "at"],
+            "properties": {
+                "cue": { "type": "string", "enum": ["mic", "camera", "loud", "wrap", "chat"] },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerChatLine".into(),
+        json!({
+            "type": "object",
+            "required": ["platform", "name", "colour", "text"],
+            "properties": {
+                "platform": { "type": "string" },
+                "name": { "type": "string" },
+                "colour": { "type": ["string", "null"] },
+                "text": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerChatLines".into(),
+        json!({
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProducerChatLine" }
+        }),
+    );
+    m.insert(
+        "ProducerWatchOffer".into(),
+        json!({
+            "type": "object",
+            "required": ["offer"],
+            "properties": { "offer": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerWatchAnswer".into(),
+        json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerSeatLink".into(),
+        json!({
+            "type": "object",
+            "required": ["url", "expires_at"],
+            "properties": {
+                "url": { "type": "string" },
+                "expires_at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatCreateRequest".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "maxLength": 40 },
+                "replace": { "type": "boolean", "default": false }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatCreated".into(),
+        json!({
+            "type": "object",
+            "required": ["url", "expires_at", "name"],
+            "properties": {
+                "url": { "type": "string" },
+                "expires_at": { "type": "integer", "format": "int64" },
+                "name": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatPerson".into(),
+        json!({
+            "type": "object",
+            "required": ["name", "joined_at", "watching"],
+            "properties": {
+                "name": { "type": "string" },
+                "joined_at": { "type": "integer", "format": "int64" },
+                "watching": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerPrivate".into(),
+        json!({
+            "type": "object",
+            "required": ["scenes", "sounds"],
+            "properties": {
+                "scenes": { "type": "array", "items": { "type": "string" } },
+                "sounds": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatView".into(),
+        json!({
+            "type": "object",
+            "required": ["link", "person", "private"],
+            "properties": {
+                "link": { "oneOf": [{ "$ref": "#/components/schemas/ProducerSeatLink" }, { "type": "null" }] },
+                "person": { "oneOf": [{ "$ref": "#/components/schemas/ProducerSeatPerson" }, { "type": "null" }] },
+                "private": { "$ref": "#/components/schemas/ProducerPrivate" }
             }
         }),
     );
@@ -4547,6 +5014,11 @@ fn build_asyncapi() -> Value {
                     "show": live_message("show", "Show countdown and live rundown state (`{ show }`).", "read_only, studio_control, go_live", json!({ "type": "object" })),
                     "auto_config": live_message("auto_config", "Encoder auto-config progress and result: the same `AutoConfigView` the `/studio/engine/auto-config` routes return. Sent on connect only while a run is not idle.", "PC session and the owner's remote only; never sent to API keys", json!({ "$ref": "#/components/schemas/AutoConfigView" })),
                     "tip_requests": live_message("tip_requests", "Paid Menu requests list changed (`{ open_count }`).", "PC session and the owner's remote only; never sent to API keys or mods", json!({ "type": "object", "required": ["open_count"], "properties": { "open_count": { "type": "integer", "minimum": 0 } } })),
+                    "producer": live_message("producer", "Current Producer Seat show state (same payload as `GET /producer/show`, at most 8/s).", "producer role only", json!({ "$ref": "#/components/schemas/ProducerShow" })),
+                    "producer_levels": live_message("producer_levels", "Per-sound audio meter levels (`{ id: level }`, 0 to 1, at most 8/s while a producer live socket is open).", "producer role only", json!({ "type": "object", "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 } })),
+                    "producer_chat": live_message("producer_chat", "One filtered public chat line (`{ platform, name, colour, text }`).", "producer role only", json!({ "$ref": "#/components/schemas/ProducerChatLine" })),
+                    "producer_seat": live_message("producer_seat", "Updated Producer Seat status for the streamer's dashboard.", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerSeatView" })),
+                    "producer_cue": live_message("producer_cue", "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerCueFrame" })),
                     "snapshot": live_message("snapshot", "Overlay reconnect full state snapshot.", "overlay channel only", json!({ "type": "object" }))
                 }
             },
@@ -4609,6 +5081,17 @@ fn build_asyncapi() -> Value {
         "EncodeGroupView",
         "EncodeBudgetCheck",
         "DestinationView",
+        "ProducerShow",
+        "ProducerScene",
+        "ProducerSound",
+        "ProducerAlerts",
+        "ProducerOops",
+        "ProducerChatLine",
+        "ProducerCueFrame",
+        "ProducerSeatView",
+        "ProducerSeatLink",
+        "ProducerSeatPerson",
+        "ProducerPrivate",
     ] {
         if let Some(def) = all.get(name) {
             shared.insert(name.to_string(), def.clone());

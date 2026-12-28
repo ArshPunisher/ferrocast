@@ -3423,7 +3423,17 @@ impl Engine {
         }
         let starts_vertical = matches!(act, StudioAct::StartVertical { .. });
         let stops_vertical = matches!(act, StudioAct::StopVertical);
-        let out = self.studio_host()?.act(act).await.map_err(failed)?;
+        // A friend watching from their browser never sees a private scene (docs/plan/PRODUCER-SEAT.md).
+        let host = self.studio_host()?;
+        let blank = self.producer_before_act(&act).await;
+        let note = self.producer_act_note(&act).await;
+        let out = host.act(act).await.map_err(failed);
+        // Before the picture may come back: what is private now has to be known by then.
+        if let Some(note) = note {
+            self.producer_after_act(note, out.is_ok()).await;
+        }
+        drop(blank);
+        let out = out?;
         if starts_vertical {
             // Turned on while live: clear quarantined vertical destinations and recover vertical encode.
             self.recover_vertical_after_start().await;

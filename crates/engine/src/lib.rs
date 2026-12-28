@@ -57,6 +57,7 @@ pub mod plugin_logic;
 pub mod plugins;
 mod polls;
 mod pro;
+pub mod producer;
 pub mod speech_model;
 pub use pro::{ProStatus, ProView};
 pub mod obsws;
@@ -232,6 +233,8 @@ struct Inner {
     cloud_tts: speech::CloudTts,
     /// Pro dashboard from anywhere: the tunnel to the relay and the server's handler.
     remote: remote::Remote,
+    /// Producer Seat runtime state (run-scoped IDs, P7 conflict tracker, watch & seat state).
+    producer: producer::Producer,
     obsws: obsws::Runtime,
     /// Pro 24/7 cloud bot: the pushed config's version and hashes, counters seen.
     cloud_bot: cloud_bot::CloudBot,
@@ -430,6 +433,7 @@ impl Engine {
                 cloud_backup: Default::default(),
                 cloud_tts: Default::default(),
                 remote: Default::default(),
+                producer: Default::default(),
                 obsws: Default::default(),
                 cloud_bot: Default::default(),
                 cloud_sync: Mutex::new(Default::default()),

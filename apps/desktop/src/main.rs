@@ -35,6 +35,7 @@ mod mac_quit;
 #[cfg(target_os = "macos")]
 mod mac_update;
 mod menu;
+mod producer_watch;
 mod quit;
 mod store;
 mod studio;
@@ -387,7 +388,9 @@ fn main() {
             app.manage(running);
             app.manage(studio_keys::StudioKeys::new(engine.clone()));
             engine.watch_saves();
-            engine.set_studio_host(Arc::new(studio::DesktopStudio::new(app.handle().clone(), dir.clone())));
+            let desk = studio::DesktopStudio::new(app.handle().clone(), dir.clone());
+            engine.set_watch(Arc::new(desk.seat_watch()));
+            engine.set_studio_host(Arc::new(desk));
             // The Studio's saved shortcuts work from the start, Studio running or not.
             {
                 let (app, engine) = (app.handle().clone(), engine.clone());

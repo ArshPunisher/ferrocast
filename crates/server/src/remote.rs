@@ -41,8 +41,11 @@ pub struct RemotePrincipal {
 
 /// 403 `not_allowed_for_role`, the same answer the relay gives.
 pub(crate) fn not_allowed(role: Role) -> ApiError {
-    let message =
-        if role == Role::Mod { "Mods can't do that from here." } else { "That only works on the streaming PC." };
+    let message = match role {
+        Role::Mod => "Mods can't do that from here.",
+        Role::Producer => "Producers can't do that.",
+        Role::Owner => "That only works on the streaming PC.",
+    };
     ApiError::new(StatusCode::FORBIDDEN, "not_allowed_for_role", message)
         .hint("Accounts, secrets, Pro, export and import stay on the PC itself.")
 }
@@ -138,6 +141,12 @@ impl RemoteHandler for Handler {
         // Checked here and again in `api_guard` (the router's own gate).
         if !remote_scope::allowed(role, method.as_str(), rel) {
             return error_response(not_allowed(role));
+        }
+        if role == Role::Producer && !self.engine.producer_device_allowed(&r.device_id) {
+            return error_response(
+                ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "This producer seat was ended.")
+                    .hint("Ask the streamer for a new link if you still need access."),
+            );
         }
         // Owners may change settings from a phone, but not open this PC to the network.
         if method == Method::PUT && rel == "/settings" && lan_change(&self.engine, &r.body) {

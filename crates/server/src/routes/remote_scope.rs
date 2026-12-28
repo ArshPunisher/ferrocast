@@ -11,6 +11,8 @@
 //!   owners unless it's added to [`OWNER_DENIED`] here and on the relay.**
 //! - `mod`: chat (read), ban, timeout, delete, unban, held messages (approve or remove),
 //!   panic on and off, and the viewer card. Nothing else, ever, without adding it here.
+//! - `producer`: live show snapshot, scene switching, non-private faders & mutes, Oops, BRB,
+//!   replay save, markers, alert pause/resume/skip/again, cues, filtered chat, WebRTC watch.
 
 use std::fmt;
 
@@ -19,6 +21,7 @@ use std::fmt;
 pub enum Role {
     Owner,
     Mod,
+    Producer,
 }
 
 impl Role {
@@ -26,6 +29,7 @@ impl Role {
         match s {
             "owner" => Some(Role::Owner),
             "mod" => Some(Role::Mod),
+            "producer" => Some(Role::Producer),
             _ => None,
         }
     }
@@ -34,6 +38,7 @@ impl Role {
         match self {
             Role::Owner => "owner",
             Role::Mod => "mod",
+            Role::Producer => "producer",
         }
     }
 }
@@ -63,6 +68,25 @@ pub const MOD_ALLOWED: &[Rule] = &[
     ("POST", "/mod/panic"),
     ("GET", "/viewers/*/*"),
     ("GET", "/viewers/*/*/note"),
+];
+
+/// Everything a producer may do: written from nothing as the exact P-routes of PRODUCER-SEAT.md.
+pub const PRODUCER_ALLOWED: &[Rule] = &[
+    ("GET", "/producer/show"),
+    ("POST", "/producer/scene"),
+    ("PUT", "/producer/sounds/*"),
+    ("POST", "/producer/oops"),
+    ("POST", "/producer/brb"),
+    ("POST", "/producer/replay"),
+    ("POST", "/producer/marker"),
+    ("POST", "/producer/alerts/pause"),
+    ("POST", "/producer/alerts/resume"),
+    ("POST", "/producer/alerts/skip"),
+    ("POST", "/producer/alerts/again"),
+    ("POST", "/producer/cue"),
+    ("GET", "/producer/chat"),
+    ("POST", "/producer/watch"),
+    ("DELETE", "/producer/watch"),
 ];
 
 /// Exceptions inside [`OWNER_DENIED`] an owner's phone may still use: reading the weekly
@@ -147,6 +171,10 @@ pub const OWNER_DENIED: &[Rule] = &[
     // spec says x-pc-only): the PC only.
     ("*", "/schedule"),
     ("*", "/schedule/**"),
+    // Producer Seat: both management (/seat, /private) and remote producer controls stay off
+    // owner phones (and mod phones allow only MOD_ALLOWED).
+    ("*", "/producer"),
+    ("*", "/producer/**"),
 ];
 
 /// One plain path segment: no `.`/`..`, no encoded `/`, `\`, `.` or NUL, nothing outside
@@ -210,6 +238,7 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
     }
     match role {
         Role::Mod => MOD_ALLOWED.iter().any(|(m, p)| method_is(m, method) && matches(p, &segs)),
+        Role::Producer => PRODUCER_ALLOWED.iter().any(|(m, p)| method_is(m, method) && matches(p, &segs)),
         Role::Owner => {
             OWNER_ALLOWED.iter().any(|(m, p)| method_is(m, method) && matches(p, &segs))
                 || !OWNER_DENIED.iter().any(|(m, p)| method_is(m, method) && matches(p, &segs))
@@ -220,25 +249,40 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
 /// Event kinds a mod's live socket gets (`event` frames): chat and what mods do to it.
 pub const MOD_EVENT_KINDS: &[&str] = &["chat_message", "message_deleted", "user_messages_cleared", "ban"];
 
-/// Live socket frame types a mod gets; owners get every frame.
+/// Live socket frame types a mod gets; owners get every non-producer frame.
 pub const MOD_FRAMES: &[&str] = &["hello", "resync", "status", "event", "held", "held_resolved", "panic", "chatter"];
+
+/// Live socket frame types a producer gets (and ONLY these).
+pub const PRODUCER_FRAMES: &[&str] = &["hello", "producer", "producer_levels", "producer_chat"];
+
+/// Frame types sent exclusively to producers (never to owner or mod phones).
+const PRODUCER_ONLY_FRAMES: &[&str] = &["producer", "producer_levels", "producer_chat"];
+
+/// Frame types for the streaming PC only. `account` is the Ferrocast account (email, sessions);
+/// `producer_seat` carries the unused one-time link (as
+/// `/producer/seat` does, which no phone may read), `producer_cue` shows on the Studio screen.
+const PC_ONLY_FRAMES: &[&str] = &["account", "producer_seat", "producer_cue"];
 
 /// Whether a live frame (`{ v, type, data }`, as text) may go to `role`.
 pub fn live_frame_allowed(role: Role, frame: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(frame) else { return role == Role::Owner };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(frame) else {
+        return false;
+    };
     let ty = v["type"].as_str().unwrap_or("");
-    // The Ferrocast account (email, sessions) stays on the PC, like its `/pro/account` routes.
-    if ty == "account" {
+    if PC_ONLY_FRAMES.contains(&ty) {
         return false;
     }
-    if role == Role::Owner {
-        return true;
-    }
-    match ty {
-        "event" => v.pointer("/data/kind/type").and_then(|t| t.as_str()).is_some_and(|k| MOD_EVENT_KINDS.contains(&k)),
-        // Only the panic notice; others can name accounts, files or settings.
-        "notice" => v.pointer("/data/key").and_then(|k| k.as_str()) == Some("panic"),
-        t => MOD_FRAMES.contains(&t),
+    match role {
+        Role::Producer => PRODUCER_FRAMES.contains(&ty),
+        Role::Owner => !PRODUCER_ONLY_FRAMES.contains(&ty),
+        Role::Mod => match ty {
+            "event" => {
+                v.pointer("/data/kind/type").and_then(|t| t.as_str()).is_some_and(|k| MOD_EVENT_KINDS.contains(&k))
+            }
+            // Only the panic notice; others can name accounts, files or settings.
+            "notice" => v.pointer("/data/key").and_then(|k| k.as_str()) == Some("panic"),
+            t => MOD_FRAMES.contains(&t),
+        },
     }
 }
 
@@ -319,6 +363,8 @@ pub const KEY_NEVER_ALLOWED: &[Rule] = &[
     ("*", "/studio/engine/keys/capture"),
     ("POST", "/speech/models/*"),
     ("DELETE", "/speech/models/*"),
+    ("*", "/producer"),
+    ("*", "/producer/**"),
 ];
 
 const KEY_COMMON_READ: &[Rule] = &[("GET", "/status"), ("GET", "/openapi.json"), ("GET", "/asyncapi.json")];
@@ -986,6 +1032,13 @@ mod tests {
         assert!(!live_frame_allowed(Role::Mod, &ev("tip")));
         assert!(!live_frame_allowed(Role::Mod, &ev("follow")));
         assert!(live_frame_allowed(Role::Owner, &ev("tip")));
+        // The one-time link and the cues stay on the PC.
+        for ty in ["producer_seat", "producer_cue", "account"] {
+            let frame = format!(r#"{{"v":1,"type":"{ty}","data":{{}}}}"#);
+            for role in [Role::Owner, Role::Mod, Role::Producer] {
+                assert!(!live_frame_allowed(role, &frame), "{ty}");
+            }
+        }
         assert!(live_frame_allowed(Role::Mod, r#"{"v":1,"type":"panic","data":{}}"#));
         assert!(live_frame_allowed(Role::Mod, r#"{"v":1,"type":"notice","data":{"key":"panic"}}"#));
         assert!(!live_frame_allowed(Role::Mod, r#"{"v":1,"type":"notice","data":{"key":"account:twitch"}}"#));

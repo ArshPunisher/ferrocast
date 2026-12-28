@@ -26,6 +26,7 @@ mod moderation;
 mod plugins;
 mod polls;
 mod pro;
+mod producer;
 mod recap;
 mod reels;
 pub(crate) mod remote_scope;
@@ -260,6 +261,8 @@ pub(crate) fn api() -> Router<AppState> {
         .merge(autoreplies::routes())
         // Pro dashboard from anywhere: devices, pairing links (see crate::remote)
         .merge(crate::remote::routes())
+        // Producer Seat: browser co-producer control & seat management (routes/producer.rs)
+        .merge(producer::routes())
         // Plugins: effects others make (see routes/plugins.rs; installing is an upload)
         .merge(plugins::routes())
         // "When X, do Y" rules (routes/automations.rs)

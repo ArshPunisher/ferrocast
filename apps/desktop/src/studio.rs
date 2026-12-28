@@ -431,6 +431,8 @@ struct Held {
     live_pct: Option<u8>,
     /// Shared-stream ceiling pushed by Go live (Twitch 6,000 / Kick 8,000 kbps H.264 2 s).
     stream_cap: Option<StreamCap>,
+    /// Producer Seat watch controller stopped cleanly across collection switches and Studio exit.
+    producer_watch: Option<std::sync::Weak<crate::producer_watch::ProducerWatch>>,
     /// Kept LAST so Rust's implicit drop order always drops outputs before the collection.
     collection: Option<Collection>,
     /// True in Safe Mode when a temporary empty collection is running until the user confirms
@@ -1741,6 +1743,9 @@ fn try_apply_canvas(
     // They send the old engine's picture: stopped (turned on again by hand).
     h.ndi = None;
     h.virtualcam = None;
+    if let Some(pw) = h.producer_watch.as_ref().and_then(std::sync::Weak::upgrade) {
+        pw.stop();
+    }
     let changed = match h.collection.as_mut() {
         Some(c) => c.set_canvas(canvas),
         None => return Err((STOPPED.into(), prev_projectors, had_engine)),
@@ -2457,6 +2462,9 @@ fn swap_collection_releasing(
     // NDI and the virtual camera send the old collection's picture: they stop with it.
     h.ndi = None;
     h.virtualcam = None;
+    if let Some(pw) = h.producer_watch.as_ref().and_then(std::sync::Weak::upgrade) {
+        pw.stop();
+    }
     h.history.clear();
     h.selected = None;
     h.frames = None;
@@ -2700,6 +2708,9 @@ fn take_outputs_from_held(h: &mut Held) -> Vec<Box<dyn FnOnce() + Send>> {
     push_opt_drain(&mut jobs, &mut h.replay);
     push_opt_drain(&mut jobs, &mut h.virtualcam);
     push_opt_drain(&mut jobs, &mut h.ndi);
+    if let Some(pw) = h.producer_watch.as_ref().and_then(std::sync::Weak::upgrade) {
+        jobs.push(Box::new(move || pw.stop()));
+    }
     sync_local_capture_flags(h);
     jobs
 }
@@ -3905,11 +3916,102 @@ where
     apply_some(h, preview, program, vertical)
 }
 
+#[derive(Debug)]
+struct DesktopWatchBackend {
+    app: AppHandle,
+    watch: std::sync::OnceLock<std::sync::Weak<crate::producer_watch::ProducerWatch>>,
+}
+
+impl crate::producer_watch::WatchBackend for DesktopWatchBackend {
+    fn start_output(&self, hub: std::sync::Arc<ferrocast_golive::Hub>) -> crate::producer_watch::WatchStartFuture<'_> {
+        let app = self.app.clone();
+        let watch = self.watch.get().cloned();
+        Box::pin(async move {
+            run_on_main(&app, move |h| {
+                let col = h.collection.as_ref().ok_or_else(|| STOPPED.to_string())?;
+                h.producer_watch = watch;
+                let out = col.watch_output(hub).map_err(|e| e.to_string())?;
+                Ok(Box::new(out) as Box<dyn crate::producer_watch::WatchOutputHandle>)
+            })
+            .await?
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopStudio {
     app: AppHandle,
     data: PathBuf,
     shelf_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    producer_watch: std::sync::Arc<crate::producer_watch::ProducerWatch>,
+}
+
+/// [`crate::producer_watch::ProducerWatch`] for the engine (`Engine::set_watch`).
+#[derive(Debug)]
+pub struct SeatWatch {
+    studio: DesktopStudio,
+    /// Counts the blank and unblank calls: only the newest one counts.
+    turn: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+/// A frame drawn before the transition ended can still be in the encoder this long.
+const AFTER_TRANSITION: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[async_trait::async_trait]
+impl ferrocast_engine::producer::Watch for SeatWatch {
+    async fn start(&self, offer: String) -> Result<String, ferrocast_engine::producer::WatchNo> {
+        use ferrocast_engine::producer::WatchNo;
+        let ok = serde_json::from_str::<Value>(&offer)
+            .is_ok_and(|v| v["type"].as_str() == Some("offer") && v["sdp"].as_str().is_some_and(|s| !s.is_empty()));
+        if !ok {
+            return Err(WatchNo::InvalidOffer("offer: the browser's own WebRTC offer is needed.".into()));
+        }
+        self.studio.producer_watch.start(&offer).await.map_err(|e| {
+            if e == STOPPED {
+                return WatchNo::Unavailable("The streamer's Studio isn't open.".into());
+            }
+            tracing::warn!(error = %e, "the producer's picture couldn't start");
+            WatchNo::Failed("The picture couldn't start.".into())
+        })
+    }
+
+    fn stop(&self) {
+        self.studio.producer_watch.stop();
+    }
+
+    /// Showing the picture again waits for the transition: a private scene is still in it while
+    /// it fades out.
+    fn blank(&self, blank: bool) {
+        let mine = {
+            let mut turn = self.turn.lock().unwrap_or_else(|p| p.into_inner());
+            *turn += 1;
+            if blank {
+                self.studio.producer_watch.blank(true);
+                return;
+            }
+            *turn
+        };
+        let (studio, turn) = (self.studio.clone(), self.turn.clone());
+        tauri::async_runtime::spawn(async move {
+            // A Studio that is closed shows nothing.
+            while studio
+                .on_main(|h| h.collection.as_ref().is_some_and(Collection::transitioning))
+                .await
+                .unwrap_or(false)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(AFTER_TRANSITION).await;
+            let turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+            if *turn == mine {
+                studio.producer_watch.blank(false);
+            }
+        });
+    }
+
+    fn watching(&self) -> bool {
+        self.studio.producer_watch.watching()
+    }
 }
 
 fn act_shortcut_epoch(act: &StudioAct) -> Option<u64> {
@@ -3950,7 +4052,12 @@ impl DesktopStudio {
         }
         ferrocast_store::durable::remove_with_backup(&file);
         let _ = SESSION.set(file);
-        let me = DesktopStudio { app, data, shelf_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())) };
+        let watch_backend =
+            std::sync::Arc::new(DesktopWatchBackend { app: app.clone(), watch: std::sync::OnceLock::new() });
+        let producer_watch = std::sync::Arc::new(crate::producer_watch::ProducerWatch::new(watch_backend.clone()));
+        let _ = watch_backend.watch.set(std::sync::Arc::downgrade(&producer_watch));
+        let me =
+            DesktopStudio { app, data, shelf_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())), producer_watch };
         let watcher = me.clone();
         tauri::async_runtime::spawn(async move { watcher.session_loop().await });
         let follower = me.clone();
@@ -4031,52 +4138,65 @@ impl DesktopStudio {
             .map_err(|e| format!("The list couldn't be read: {e}"))
     }
 
-    async fn on_main<T: Send + 'static>(&self, f: impl FnOnce(&mut Held) -> T + Send + 'static) -> Result<T, String> {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        // 0 waiting, 1 started, 2 given up: a task given up on never runs later (the caller was
-        // told it failed), and one that started is waited for however long it takes.
-        let state = std::sync::Arc::new(AtomicU8::new(0));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let posted = std::time::Instant::now();
-        let st = state.clone();
-        self.app
-            .run_on_main_thread(move || {
-                if st.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                    return;
-                }
-                let late = posted.elapsed();
-                if late > MAIN_LATE {
-                    tracing::warn!(
-                        waited_ms = late.as_millis() as u64,
-                        "the window's thread took a while to get to a Studio task"
-                    );
-                }
-                let _ = started_tx.send(());
-                let out = HELD.with(|h| {
-                    let mut h = h.borrow_mut();
-                    let out = f(&mut h);
-                    sync_local_capture_flags(&h);
-                    out
-                });
-                let _ = tx.send(out);
-            })
-            .map_err(|e| format!("The window isn't ready: {e}"))?;
-        // Started within the time, or the window is stuck: said, never a silent wait (Windows
-        // runner, 19 Nov: every call through the window's thread waited forever). A task that
-        // started may take its time (finishing a recording waits for its file).
-        if tokio::time::timeout(MAIN_START_WITHIN, started_rx).await.is_err()
-            && state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
-        {
-            tracing::warn!(seconds = MAIN_START_WITHIN.as_secs(), "the window's thread didn't get to a Studio task");
-            return Err(format!(
-                "The window is busy: it didn't get to this in {} s. Try again, or restart Ferrocast if it stays stuck.",
-                MAIN_START_WITHIN.as_secs()
-            ));
-        }
-        rx.await.map_err(|_| "The window closed.".to_string())
+    /// The picture and sound for a producer's browser, as the engine drives it.
+    pub fn seat_watch(&self) -> SeatWatch {
+        SeatWatch { studio: self.clone(), turn: Default::default() }
     }
 
+    async fn on_main<T: Send + 'static>(&self, f: impl FnOnce(&mut Held) -> T + Send + 'static) -> Result<T, String> {
+        run_on_main(&self.app, f).await
+    }
+}
+
+async fn run_on_main<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut Held) -> T + Send + 'static,
+) -> Result<T, String> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 waiting, 1 started, 2 given up: a task given up on never runs later (the caller was
+    // told it failed), and one that started is waited for however long it takes.
+    let state = std::sync::Arc::new(AtomicU8::new(0));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let posted = std::time::Instant::now();
+    let st = state.clone();
+    app.run_on_main_thread(move || {
+        if st.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let late = posted.elapsed();
+        if late > MAIN_LATE {
+            tracing::warn!(
+                waited_ms = late.as_millis() as u64,
+                "the window's thread took a while to get to a Studio task"
+            );
+        }
+        let _ = started_tx.send(());
+        let out = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            let out = f(&mut h);
+            sync_local_capture_flags(&h);
+            out
+        });
+        let _ = tx.send(out);
+    })
+    .map_err(|e| format!("The window isn't ready: {e}"))?;
+    // Started within the time, or the window is stuck: said, never a silent wait (Windows
+    // runner, 19 Nov: every call through the window's thread waited forever). A task that
+    // started may take its time (finishing a recording waits for its file).
+    if tokio::time::timeout(MAIN_START_WITHIN, started_rx).await.is_err()
+        && state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        tracing::warn!(seconds = MAIN_START_WITHIN.as_secs(), "the window's thread didn't get to a Studio task");
+        return Err(format!(
+            "The window is busy: it didn't get to this in {} s. Try again, or restart Ferrocast if it stays stuck.",
+            MAIN_START_WITHIN.as_secs()
+        ));
+    }
+    rx.await.map_err(|_| "The window closed.".to_string())
+}
+
+impl DesktopStudio {
     /// Puts collection or profile `id` in use. Refused while any output is active (stream,
     /// recording, source record, replay, virtual camera, NDI) so switching never orphans or
     /// blacks out live outputs (M9-01). Callers must hold `self.shelf_lock`.
@@ -11153,6 +11273,96 @@ mod collection_profile_tests {
         assert!(h.record.is_none(), "engine replacement must drop inactive outputs");
 
         ferrocast_store::durable::flush_saves(std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn producer_watch_ends_cleanly_on_collection_switch_and_studio_stop() {
+        use crate::producer_watch::{ProducerWatch, WatchBackend, WatchOutputHandle, WatchStartFuture};
+        use ferrocast_golive::str0m::media::{Direction, MediaKind};
+        use ferrocast_golive::str0m::{Candidate, Rtc};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct TestOut {
+            ended: Arc<AtomicBool>,
+        }
+        impl WatchOutputHandle for TestOut {
+            fn request_keyframe(&self) {}
+            fn set_video_kbps(&self, _kbps: u32) {}
+        }
+        impl Drop for TestOut {
+            fn drop(&mut self) {
+                self.ended.store(true, Ordering::Release);
+            }
+        }
+        #[derive(Debug)]
+        struct TestBackend(Arc<AtomicBool>);
+        impl WatchBackend for TestBackend {
+            fn start_output(&self, _hub: std::sync::Arc<ferrocast_golive::Hub>) -> WatchStartFuture<'_> {
+                let ended = Arc::clone(&self.0);
+                Box::pin(async move { Ok(Box::new(TestOut { ended }) as Box<dyn WatchOutputHandle>) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let canvas = Canvas { width: 640, height: 360, fps: 30 };
+        let scenes_a = dir.path().join("a.json");
+        let scenes_b = dir.path().join("b.json");
+        let doc = make_collection_doc(canvas, "MainA", "PreviewA", None, "SharedColor");
+        std::fs::write(&scenes_a, serde_json::to_vec(&doc).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&scenes_b, serde_json::to_vec(&doc).unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let make_offer = || {
+            let mut rtc = Rtc::builder().build(std::time::Instant::now());
+            let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap_or_else(|e| panic!("{e}"));
+            rtc.add_local_candidate(
+                Candidate::host(sock.local_addr().unwrap_or_else(|e| panic!("{e}")), "udp")
+                    .unwrap_or_else(|e| panic!("{e}")),
+            );
+            let mut ch = rtc.sdp_api();
+            ch.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            ch.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+            let (offer, _) = ch.apply().unwrap_or_else(|| panic!("empty sdp offer"));
+            serde_json::to_string(&offer).unwrap_or_else(|e| panic!("{e}"))
+        };
+
+        let ended = Arc::new(AtomicBool::new(false));
+        let pw = Arc::new(ProducerWatch::new(Arc::new(TestBackend(Arc::clone(&ended)))));
+        let _ans = rt
+            .block_on(pw.start_on(&make_offer(), Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(pw.watching());
+        assert!(!ended.load(Ordering::Acquire));
+
+        let col = Collection::load(canvas, &doc, FIRST_SCENE).unwrap_or_else(|e| panic!("{e}"));
+        let mut h = Held { collection: Some(col), producer_watch: Some(Arc::downgrade(&pw)), ..Held::default() };
+        assert!(!outputs_busy_for_switch(&h), "ProducerWatch must never block scene collection switches");
+        swap_collection(ViewCtx::Test, &mut h, dir.path(), &scenes_a, &scenes_b)
+            .unwrap_or_else(|e| panic!("collection switch must succeed while watching: {e}"));
+        assert!(!pw.watching(), "collection switch must stop active ProducerWatch");
+        assert!(ended.load(Ordering::Acquire), "collection switch must drop watch output before old collection drops");
+
+        // Now test Studio stop (`take_outputs_from_held`).
+        let ended2 = Arc::new(AtomicBool::new(false));
+        let pw2 = Arc::new(ProducerWatch::new(Arc::new(TestBackend(Arc::clone(&ended2)))));
+        h.producer_watch = Some(Arc::downgrade(&pw2));
+        let _ans2 = rt
+            .block_on(pw2.start_on(&make_offer(), Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(pw2.watching());
+        let jobs = take_outputs_from_held(&mut h);
+        assert!(drain_outputs_bounded(jobs, QUIT_DRAIN_TIMEOUT));
+        assert!(!pw2.watching(), "Studio stop must end active ProducerWatch");
+        assert!(ended2.load(Ordering::Acquire), "Studio stop must drop watch output");
+        drop(h.collection.take());
     }
 }
 

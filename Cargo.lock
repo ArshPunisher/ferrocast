@@ -2252,6 +2252,7 @@ dependencies = [
  "dirs 6.0.0",
  "ferrocast-core",
  "ferrocast-engine",
+ "ferrocast-golive",
  "ferrocast-guest",
  "ferrocast-server",
  "ferrocast-store",
