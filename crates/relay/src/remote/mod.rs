@@ -51,14 +51,20 @@ use scope::Role;
 const DAY_MS: i64 = 86_400_000;
 /// A pairing code works once, for this long.
 pub const CODE_TTL_MS: i64 = 10 * 60_000;
+/// A producer pairing link works once, for 2 hours unused (Contract).
+pub const PRODUCER_CODE_TTL_MS: i64 = 2 * 3_600_000;
 /// A device token lasts this long after its last use.
 pub const TOKEN_TTL_MS: i64 = 30 * DAY_MS;
+/// A producer seat lasts 8 hours from joining, never longer by use (Contract).
+pub const PRODUCER_SEAT_TTL_MS: i64 = 8 * 3_600_000;
 /// The expiry slides at most once a minute (one write, not one per request).
 const TOUCH_EVERY_MS: i64 = 60_000;
 /// Owner devices (the streamer's own phones and browsers) per PC, codes not yet used included.
 pub const MAX_OWNER_DEVICES: i64 = 5;
 /// Mods per PC, codes not yet used included.
 pub const MAX_MOD_DEVICES: i64 = 10;
+/// Producer seats per PC (P8).
+pub const MAX_PRODUCER_DEVICES: i64 = 1;
 /// Pairing tries per address (IPv6: per /64) in [`PAIR_WINDOW_MS`], as a token bucket: five
 /// at once, then one every two minutes.
 pub const PAIR_TRIES: u32 = 5;
@@ -71,6 +77,8 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 pub const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Requests (and live socket opens) per device per second.
 pub const DEVICE_RATE: u32 = 20;
+/// Dedicated per-second allowance on the relay for a producer's urgent controls (oops, brb, mute).
+pub const PRODUCER_URGENT_RATE: u32 = 10;
 /// Live sockets one device may have open (tabs); a newer one closes the oldest.
 pub const MAX_LIVE_PER_DEVICE: usize = 3;
 /// A live socket's ticket (`POST /r/v1/ticket {for:"live"}`): single use, this long.
@@ -313,6 +321,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/pro/remote/codes", post(create_code))
         .route("/v1/pro/remote/devices", get(list_devices))
         .route("/v1/pro/remote/devices/{id}", delete(delete_device))
+        .route("/v1/pro/producer/seat", get(producer_seat).post(create_producer_seat).delete(delete_producer_seat))
         // The phone's side (on the remote host only).
         .route("/r/v1/pair", post(proxy::pair))
         .route("/r/v1/me", get(proxy::me))
@@ -427,6 +436,7 @@ fn limit_for(role: Role) -> i64 {
     match role {
         Role::Owner => MAX_OWNER_DEVICES,
         Role::Mod => MAX_MOD_DEVICES,
+        Role::Producer => MAX_PRODUCER_DEVICES,
     }
 }
 
@@ -452,7 +462,7 @@ async fn create_code(
         return Err(unavailable());
     }
     let v = json_body(&headers, &body)?;
-    let role = v["role"].as_str().and_then(Role::parse).ok_or_else(|| {
+    let role = v["role"].as_str().and_then(Role::parse).filter(|r| *r != Role::Producer).ok_or_else(|| {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid", "role: \"owner\" (your own phone) or \"mod\".")
     })?;
     let name = match &v["name"] {
@@ -464,6 +474,7 @@ async fn create_code(
         match role {
             Role::Owner => "My phone".to_string(),
             Role::Mod => "Mod".to_string(),
+            Role::Producer => "Producer".to_string(),
         }
     } else {
         name
@@ -487,6 +498,7 @@ async fn create_code(
         let what = match role {
             Role::Owner => format!("{max} of your own devices"),
             Role::Mod => format!("{max} mods"),
+            Role::Producer => format!("{max} producer"),
         };
         return Err(ApiError::new(StatusCode::CONFLICT, "too_many_devices", format!("This PC already has {what}."))
             .hint(
@@ -552,6 +564,113 @@ async fn delete_device(
     st.db.remote_delete_device(&d.id, Some(&install)).map_err(ApiError::db)?;
     let _ = st.db.remote_audit(&d.sub_id, &install, &d.id, &d.name, "REVOKE device", 204, now_ms());
     proxy::close_device(&st, &install, &d.id);
+    tell_counts(&st, &install);
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn seat_taken_err() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "seat_taken", "Someone is already in the producer seat or has an unused link.")
+        .hint("Pass replace: true to remove them and make a new link.")
+}
+
+/// `GET /v1/pro/producer/seat` → `{link, person}`. Install auth only so a stream ending can
+/// always inspect the seat even if Pro lapsed mid-stream.
+async fn producer_seat(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let install = authed(&st, &headers)?;
+    let now = now_ms();
+    let seat = st.db.remote_producer_seat(&install, now).map_err(ApiError::db)?;
+    let mut res = axum::Json(json!({
+        "link": seat.link.map(|l| json!({ "expires_at": l.expires_at, "name": l.name })),
+        "person": seat.person.map(|d| json!({
+            "id": d.id,
+            "name": d.name,
+            "joined_at": d.created_at,
+            "expires_at": d.expires_at,
+        })),
+    }))
+    .into_response();
+    res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// `POST /v1/pro/producer/seat {name?, replace?}` → 201 `{code, url, expires_at, expires_in, role, name}`.
+/// Strictly requires active Pro; refuses with 409 `seat_taken` unless `replace: true`.
+async fn create_producer_seat(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let pro = crate::billing::gate::require_pro(&st, &headers).await?;
+    if !available(&st) {
+        return Err(unavailable());
+    }
+    let v = json_body(&headers, &body)?;
+    let name = match &v["name"] {
+        Value::Null => String::new(),
+        Value::String(s) => clean_name(s),
+        _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid", "name: text, up to 40 characters.")),
+    };
+    let name = if name.is_empty() { "Producer".to_string() } else { name };
+    let replace = match &v["replace"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid", "replace: true or false.")),
+    };
+    let now = now_ms();
+    if !replace {
+        let seat = st.db.remote_producer_seat(&pro.install, now).map_err(ApiError::db)?;
+        if seat.link.is_some() || seat.person.is_some() {
+            return Err(seat_taken_err());
+        }
+    }
+    if let Err(wait) = st.remote.take("codes", &pro.install, CODES_PER_HOUR, 3_600_000) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "That's a lot of links in an hour.")
+            .hint("Wait a few minutes, then make a new one.")
+            .header(axum::http::header::RETRY_AFTER, wait.to_string()));
+    }
+    let code = new_code();
+    let hash = st.remote.cfg.hash(&code).ok_or_else(unavailable)?;
+    let expires_at = now + PRODUCER_CODE_TTL_MS;
+    let replaced = match st
+        .db
+        .remote_create_producer_code(&hash, &pro.install, &pro.sub_id, &name, now, expires_at, replace)
+        .map_err(ApiError::db)?
+    {
+        store::CreateProducerResult::Created { replaced } => replaced,
+        store::CreateProducerResult::SeatTaken => return Err(seat_taken_err()),
+    };
+    for d in replaced {
+        let _ = st.db.remote_audit(&d.sub_id, &pro.install, &d.id, &d.name, "REVOKE device", 204, now);
+        proxy::close_device(&st, &pro.install, &d.id);
+    }
+    tell_counts(&st, &pro.install);
+    let origin = st.remote.cfg.page_origin().unwrap_or_default().to_string();
+    let mut res = (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "code": code,
+            // The producer's own small page, not the dashboard.
+            "url": format!("{origin}/app/producer.html#pair={code}"),
+            "expires_at": expires_at,
+            "expires_in": PRODUCER_CODE_TTL_MS / 1000,
+            "role": Role::Producer.as_str(),
+            "name": name,
+        })),
+    )
+        .into_response();
+    res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// `DELETE /v1/pro/producer/seat` → 204. Cuts any producer socket and deletes any waiting link.
+async fn delete_producer_seat(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let install = authed(&st, &headers)?;
+    let now = now_ms();
+    let removed = st.db.remote_delete_producer_seat(&install).map_err(ApiError::db)?;
+    for d in removed {
+        let _ = st.db.remote_audit(&d.sub_id, &install, &d.id, &d.name, "REVOKE device", 204, now);
+        proxy::close_device(&st, &install, &d.id);
+    }
     tell_counts(&st, &install);
     Ok(StatusCode::NO_CONTENT.into_response())
 }

@@ -787,6 +787,7 @@ async fn the_phone_page_is_the_dashboard_with_its_config() {
     .unwrap();
     std::fs::write(dist.path().join("assets/app-1.js"), "console.log(1)").unwrap();
     std::fs::write(dist.path().join("theme-boot.js"), "1").unwrap();
+    std::fs::write(dist.path().join("producer.html"), "<!doctype html><title>Run the show</title>").unwrap();
     let w = world_with(true, Some(dist.path().to_path_buf())).await;
     let get = |p: &str| w.http.get(format!("{}{p}", w.base)).send();
     let res = get("/app/").await.unwrap();
@@ -804,6 +805,14 @@ async fn the_phone_page_is_the_dashboard_with_its_config() {
     let asset = get("/app/assets/app-1.js").await.unwrap();
     assert_eq!(asset.headers()["content-type"], "text/javascript; charset=utf-8");
     assert!(asset.headers()["cache-control"].to_str().unwrap().contains("immutable"));
+    // The producer's page is its own file, under the same rules.
+    let page = get("/app/producer.html").await.unwrap();
+    assert_eq!(page.status().as_u16(), 200);
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(page.headers()["content-security-policy"].to_str().unwrap(), csp);
+    assert_eq!(page.headers()["cache-control"], "no-cache");
+    assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+    assert!(page.text().await.unwrap().contains("Run the show"));
     // A route of the app is the app; a missing file and anything outside are 404.
     assert!(get("/app/settings").await.unwrap().text().await.unwrap().contains("ferrocast-remote.js"));
     assert_eq!(get("/app/nope.js").await.unwrap().status().as_u16(), 404);
@@ -917,7 +926,7 @@ async fn a_stuck_phone_is_dropped_and_a_removal_closes_it_even_with_a_full_queue
     // The phone stops reading; the PC keeps sending big frames (one shared copy in memory).
     let big = format!(r#"{{"v":1,"type":"status","data":{{"x":"{}"}}}}"#, "a".repeat(64 * 1024));
     for _ in 0..4_000 {
-        proxy::fan_out(&w.state, "i1", None, false, &big);
+        proxy::fan_out(&w.state, "i1", None, proxy::LiveTarget::OwnerAndMod, &big);
         if proxy::tests_phone_count(&w.state, "i1") == 0 {
             break;
         }
@@ -941,7 +950,7 @@ async fn a_stuck_phone_is_dropped_and_a_removal_closes_it_even_with_a_full_queue
     // A removed device closes with 4401 at once, however full its queue is.
     let second = phone(&w, &owner).await;
     for _ in 0..(proxy::PHONE_QUEUE - 1) {
-        proxy::fan_out(&w.state, "i1", None, false, r#"{"v":1,"type":"status","data":{}}"#);
+        proxy::fan_out(&w.state, "i1", None, proxy::LiveTarget::OwnerAndMod, r#"{"v":1,"type":"status","data":{}}"#);
     }
     let id = World::device_id(&owner);
     w.send(Method::DELETE, &format!("/v1/pro/remote/devices/{id}"), Some(&pro), None).await;
@@ -1063,4 +1072,394 @@ async fn a_lapsed_pro_says_so_and_keeps_the_phone_paired() {
     assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")));
     assert!(v["error"]["hint"].as_str().unwrap().contains("stays paired"), "{v}");
     assert!(w.db.remote_device(&World::device_id(&owner)).unwrap().is_some(), "not removed");
+}
+
+#[test]
+fn producer_scope_and_owner_mod_producer_denial() {
+    // The one-time link and the cues stay on the PC.
+    for ty in ["producer_seat", "producer_cue", "account"] {
+        let frame = json!({ "v": 1, "type": ty, "data": {} }).to_string();
+        for role in [Role::Owner, Role::Mod, Role::Producer] {
+            assert!(!scope::live_frame_allowed(role, &frame), "{ty}");
+        }
+    }
+    use scope::{PRODUCER_ALLOWED, allowed};
+    let expected = [
+        ("GET", "/producer/show"),
+        ("POST", "/producer/scene"),
+        ("PUT", "/producer/sounds/deadbeef12345678"),
+        ("POST", "/producer/oops"),
+        ("POST", "/producer/brb"),
+        ("POST", "/producer/replay"),
+        ("POST", "/producer/marker"),
+        ("POST", "/producer/alerts/pause"),
+        ("POST", "/producer/alerts/resume"),
+        ("POST", "/producer/alerts/skip"),
+        ("POST", "/producer/alerts/again"),
+        ("POST", "/producer/cue"),
+        ("GET", "/producer/chat"),
+        ("POST", "/producer/watch"),
+        ("DELETE", "/producer/watch"),
+    ];
+    assert_eq!(PRODUCER_ALLOWED.len(), 15);
+    for (m, p) in expected {
+        assert!(allowed(Role::Producer, m, p), "producer should reach {m} {p}");
+        for bad_m in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
+            if !expected.iter().any(|(em, ep)| *em == bad_m && *ep == p) {
+                assert!(!allowed(Role::Producer, bad_m, p), "producer wrong method {bad_m} {p}");
+            }
+        }
+        assert!(!allowed(Role::Producer, m, &format!("{p}/")), "trailing slash {m} {p}/");
+        assert!(!allowed(Role::Owner, m, p), "owner must be refused {m} {p}");
+        assert!(!allowed(Role::Mod, m, p), "mod must be refused {m} {p}");
+    }
+    // PC-only producer endpoints & odd paths are refused for all phone roles.
+    for role in [Role::Producer, Role::Owner, Role::Mod] {
+        for (m, p) in [
+            ("GET", "/producer"),
+            ("GET", "/producer/seat"),
+            ("POST", "/producer/seat"),
+            ("DELETE", "/producer/seat"),
+            ("PUT", "/producer/private"),
+            ("GET", "/producer/../settings"),
+            ("GET", "/producer//show"),
+            ("GET", "/producer%2fshow"),
+            ("PUT", "/producer/sounds/a%2Fb"),
+            ("PUT", "/producer/sounds/.."),
+            ("GET", "/producer/sounds/x/extra"),
+        ] {
+            assert!(!allowed(role, m, p), "{role:?} should be refused {m} {p}");
+        }
+    }
+    assert_eq!(scope::action("PUT", "/producer/sounds/deadbeef12345678", true), "PUT /producer/sounds/{id}");
+    assert_eq!(scope::action("POST", "/producer/scene", true), "POST /producer/scene");
+}
+
+#[tokio::test]
+async fn producer_seat_lifecycle_preview_reload_replace_remove_expiry_and_pro_rule() {
+    let w = world().await;
+    let free = w.install("free_i");
+    let (s, v) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&free), Some(json!({ "name": "Sam" }))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")));
+
+    let pro = w.pro("i1", "sub_1");
+    // /v1/pro/remote/codes refuses role=producer.
+    let (s, v) = w.code(&pro, "producer").await;
+    assert_eq!((s, v["error"]["code"].as_str()), (400, Some("invalid")));
+
+    // Creating link requires Pro, succeeds with 2h unused TTL.
+    let (s, link) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Sam" }))).await;
+    assert_eq!(s, 201, "{link}");
+    assert_eq!(link["expires_in"], PRODUCER_CODE_TTL_MS / 1000);
+    assert_eq!(link["name"], "Sam");
+    let code = link["code"].as_str().unwrap().to_string();
+    let link_url = link["url"].as_str().unwrap().to_string();
+    assert_eq!(link_url, format!("{}/app/producer.html#pair={code}", w.base), "the producer's own page");
+
+    // A preview GET on the link URL or /r/v1/pair uses nothing up.
+    let res = w.http.get(&link_url).send().await.unwrap();
+    assert_ne!(res.status().as_u16(), 200);
+    let get_pair = w.http.get(format!("{}/r/v1/pair", w.base)).send().await.unwrap();
+    assert_eq!(get_pair.status().as_u16(), 405);
+    assert_eq!(w.db.remote_totals("i1", now_ms()).unwrap(), (0, 1));
+
+    // Duplicate seat creation without replace: true returns 409 seat_taken.
+    let (s, v) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Other" }))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (409, Some("seat_taken")));
+
+    let (s, joined) = w.pair(&code).await;
+    assert_eq!(s, 200, "{joined}");
+    assert_eq!(joined["role"], "producer");
+    assert_eq!(joined["name"], "Sam");
+    let tok = joined["token"].as_str().unwrap().to_string();
+    let did = World::device_id(&tok);
+    let dev = w.db.remote_device(&did).unwrap().unwrap();
+    let fixed_expiry = dev.expires_at;
+    assert_eq!(fixed_expiry - dev.created_at, PRODUCER_SEAT_TTL_MS);
+
+    // Used code fails twice just like any unknown code (404 not_found).
+    let (s, v) = w.pair(&code).await;
+    assert_eq!(s, 404);
+    assert!(v["error"]["hint"].as_str().unwrap().contains("Ask the streamer for a new link"), "{v}");
+
+    // Reload: saved token fetches /r/v1/me without account/history/cloud fields, and expiry never slides.
+    w.db.remote_touch(&did, dev.created_at - 120_000, fixed_expiry).unwrap();
+    w.db.c().execute("UPDATE remote_devices SET last_used_at = created_at - 120000 WHERE id = ?1", [&did]).unwrap();
+    let (s, me) = w.send(Method::GET, "/r/v1/me", Some(&tok), None).await;
+    assert_eq!(s, 200, "{me}");
+    assert_eq!(me["role"], "producer");
+    assert!(me.get("cloud").is_none() && me.get("history").is_none(), "{me}");
+    assert_eq!(w.db.remote_device(&did).unwrap().unwrap().expires_at, fixed_expiry, "expiry never extends");
+
+    // Producer cannot mint media tickets; owners cannot touch /producer/*.
+    let (s, v) = w.send(Method::POST, "/r/v1/ticket", Some(&tok), Some(json!({ "for": "media" }))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (403, Some("not_allowed_for_role")));
+    let owner = w.device(&pro, "owner").await;
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&owner), None).await.0, 403);
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/seat", Some(&tok), None).await.0, 403);
+    assert_eq!(w.send(Method::GET, "/r/api/v1/status", Some(&tok), None).await.0, 403);
+
+    // P11: Pro ends while an active producer is in the seat -> producer keeps working until removed.
+    let _pc = connect_pc(&w, &pro, PcMode::Echo).await;
+    tunnel_is(&w, "i1", true).await;
+    let ws = phone(&w, &tok).await;
+    w.set_sub("sub_1", "halted", Some(now_ms() - 10 * DAY_MS));
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&tok), None).await.0, 200);
+    assert_eq!(w.send(Method::GET, "/r/api/v1/status", Some(&owner), None).await.0, 402);
+
+    // Replace active seat: cuts open WS at once, revokes old token, creates new link when Pro is restored.
+    w.set_sub("sub_1", "active", Some(now_ms() + 30 * DAY_MS));
+    let (s, link2) = w
+        .send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Alex", "replace": true })))
+        .await;
+    assert_eq!(s, 201, "{link2}");
+    assert_eq!(phone_next(&ws).await, Err(Some(proxy::CLOSE_REVOKED)));
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&tok), None).await.0, 401);
+
+    // Expired unused link returns 404.
+    w.db.c().execute("UPDATE remote_codes SET expires_at = 1 WHERE role = 'producer'", []).unwrap();
+    assert_eq!(w.pair(link2["code"].as_str().unwrap()).await.0, 404);
+
+    // New seat joined -> deleted cleanly -> WS cuts & next call fails.
+    let (s, link3) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Morgan" }))).await;
+    assert_eq!(s, 201);
+    let (_, j3) = w.pair(link3["code"].as_str().unwrap()).await;
+    let tok3 = j3["token"].as_str().unwrap().to_string();
+    let ws3 = phone(&w, &tok3).await;
+    let (s, _) = w.send(Method::DELETE, "/v1/pro/producer/seat", Some(&pro), None).await;
+    assert_eq!(s, 204);
+    assert_eq!(phone_next(&ws3).await, Err(Some(proxy::CLOSE_REVOKED)));
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&tok3), None).await.0, 401);
+}
+
+/// The seat is removed or replaced while a friend's browser is joining: nobody is left in it.
+#[tokio::test]
+async fn a_seat_removed_while_somebody_joins_lets_nobody_in() {
+    let w = world().await;
+    let pro = w.pro("i1", "sub_1");
+    let now = now_ms();
+    let device = |id: &str| super::store::Device {
+        id: id.into(),
+        install_id: "i1".into(),
+        sub_id: "sub_1".into(),
+        role: "producer".into(),
+        name: "Sam".into(),
+        token_hash: "h".into(),
+        created_at: now,
+        last_used_at: now,
+        expires_at: now + PRODUCER_SEAT_TTL_MS,
+    };
+    let make = async || {
+        let body = json!({ "name": "Sam", "replace": true });
+        let (s, link) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(body)).await;
+        assert_eq!(s, 201, "{link}");
+        w.db.c().query_row("SELECT code_hash FROM remote_codes WHERE role = 'producer'", [], |r| r.get(0)).unwrap()
+    };
+    // Looked up, then removed, then joined.
+    let hash: String = make().await;
+    assert!(w.db.remote_code(&hash, now).unwrap().is_some());
+    assert_eq!(w.send(Method::DELETE, "/v1/pro/producer/seat", Some(&pro), None).await.0, 204);
+    assert!(!w.db.remote_pair_producer(&hash, &device("dv_a"), now).unwrap());
+    assert!(w.db.remote_device("dv_a").unwrap().is_none());
+
+    // Replaced meanwhile: only the new link lets somebody in, and only one.
+    let old: String = make().await;
+    let new: String = make().await;
+    assert!(!w.db.remote_pair_producer(&old, &device("dv_b"), now).unwrap());
+    assert!(w.db.remote_pair_producer(&new, &device("dv_c"), now).unwrap());
+    assert!(!w.db.remote_pair_producer(&new, &device("dv_d"), now).unwrap());
+    assert_eq!(w.db.remote_devices("i1", now).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn producer_only_sees_producer_marked_frames_and_urgent_actions_bypass_device_rate() {
+    let w = world().await;
+    let pro = w.pro("i1", "sub_1");
+    let owner = w.device(&pro, "owner").await;
+    let moder = w.device(&pro, "mod").await;
+    let (_, link) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "P" }))).await;
+    let (_, paired) = w.pair(link["code"].as_str().unwrap()).await;
+    let prod = paired["token"].as_str().unwrap().to_string();
+
+    let pc = connect_pc(&w, &pro, PcMode::Echo).await;
+    tunnel_is(&w, "i1", true).await;
+
+    let owner_ws = phone(&w, &owner).await;
+    let mod_ws = phone(&w, &moder).await;
+    let prod_ws = phone(&w, &prod).await;
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&owner), None).await.0, 403);
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&moder), None).await.0, 403);
+    // Drain initial `remote` frame sent to owner/mod only; producer got zero unsolicited relay frames.
+    assert_eq!(phone_next(&owner_ws).await.unwrap()["type"], "remote");
+    assert_eq!(phone_next(&mod_ws).await.unwrap()["type"], "remote");
+    phone_quiet(&prod_ws).await;
+
+    // Simulate an older PC sending every existing frame kind unmarked (and owner-only).
+    for kind in [
+        "status",
+        "queue",
+        "panic",
+        "chatter",
+        "held",
+        "held_resolved",
+        "account",
+        "brb",
+        "obs_health",
+        "live_alert",
+        "lane",
+        "marker",
+        "counter",
+        "show",
+        "auto_config",
+        "tip_requests",
+        "resync",
+        "producer_seat",
+        "producer_cue",
+        // Even a `producer` payload unmarked by an older PC must NOT reach a producer socket.
+        "producer",
+    ] {
+        pc.live(json!({
+            "t": "live",
+            "data": json!({ "v": 1, "type": kind, "data": { "secret": "hidden" } }).to_string()
+        }));
+    }
+    pc.live(json!({
+        "t": "live",
+        "data": json!({ "v": 1, "type": "notice", "data": { "key": "panic" } }).to_string()
+    }));
+    pc.live(json!({
+        "t": "live",
+        "data": json!({ "v": 1, "type": "event", "data": { "kind": { "type": "chat_message" } } }).to_string()
+    }));
+    pc.live(json!({
+        "t": "live",
+        "role": "owner",
+        "data": json!({ "v": 1, "type": "event", "data": { "kind": { "type": "tip" } } }).to_string()
+    }));
+    phone_quiet(&prod_ws).await;
+
+    // Explicit `role: "producer"` frames reach the producer, never owner or mod.
+    for (ftype, payload) in [
+        ("hello", json!({ "seq": 1 })),
+        ("producer", json!({ "live": true, "scenes": [], "sounds": [] })),
+        ("producer_levels", json!({ "abcd1234": 0.4 })),
+        ("producer_chat", json!({ "platform": "twitch", "name": "A", "colour": null, "text": "hi" })),
+    ] {
+        pc.live(json!({
+            "t": "live",
+            "role": "producer",
+            "data": json!({ "v": 1, "type": ftype, "data": payload }).to_string()
+        }));
+        let got = phone_next(&prod_ws).await.unwrap();
+        assert_eq!(got["type"], ftype);
+    }
+
+    // Drain owner/mod and check neither received any producer-only frame.
+    let mut saw_producer_type = false;
+    while let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(80), phone_next(&owner_ws)).await {
+        if matches!(msg["type"].as_str(), Some("producer" | "producer_levels" | "producer_chat")) {
+            saw_producer_type = true;
+        }
+    }
+    assert!(!saw_producer_type);
+
+    // Exhaust the general 20/s device rate bucket; urgent actions (oops, brb, mute-only) still succeed.
+    for _ in 0..DEVICE_RATE {
+        let (s, _) = w.send(Method::GET, "/r/api/v1/producer/show", Some(&prod), None).await;
+        assert_eq!(s, 200);
+    }
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(&prod), None).await.0, 429);
+    assert_eq!(w.send(Method::POST, "/r/api/v1/producer/oops", Some(&prod), Some(json!({}))).await.0, 201);
+    assert_eq!(w.send(Method::POST, "/r/api/v1/producer/brb", Some(&prod), Some(json!({ "on": true }))).await.0, 201);
+    assert_eq!(
+        w.send(Method::PUT, "/r/api/v1/producer/sounds/abcd1234ef567890", Some(&prod), Some(json!({ "muted": true })))
+            .await
+            .0,
+        200
+    );
+
+    // Audit log recorded all mutations with the hashed id stripped out.
+    let audit = w.audit("i1");
+    assert!(audit.contains(&("POST /producer/oops".to_string(), 201)), "{audit:?}");
+    assert!(audit.contains(&("POST /producer/brb".to_string(), 201)), "{audit:?}");
+    assert!(audit.contains(&("PUT /producer/sounds/{id}".to_string(), 200)), "{audit:?}");
+    assert!(!audit.iter().any(|(a, _)| a.contains("abcd1234")), "{audit:?}");
+}
+
+#[tokio::test]
+async fn producer_joins_gets_preview_and_works_without_account_when_login_is_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let dash_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dash_dir.path().join("index.html"), "<!doctype html><head></head><body>ok</body>").unwrap();
+    let db = Db::open(&dir.path().join("relay.db")).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let cfg = Config {
+        public_url: base.clone(),
+        tip_url: None,
+        kick_client_id: None,
+        kick_client_secret: None,
+        kick_id_url: base.clone(),
+        kick_api_url: base.clone(),
+    };
+    std::fs::write(dash_dir.path().join("producer.html"), "<!doctype html><title>Run the show</title>").unwrap();
+    let rc = RemoteConfig::new(Some(&base), Some(PEPPER), Some(dash_dir.path().to_path_buf()));
+    let state = AppState::new(cfg, db).with_remote(rc).with_accounts(crate::accounts::AccountsConfig {
+        remote_login: crate::accounts::RemoteLogin::Required,
+        ..Default::default()
+    });
+    let w = World {
+        base: base.clone(),
+        db: state.db.clone(),
+        http: reqwest::Client::new(),
+        state: state.clone(),
+        _dir: dir,
+    };
+    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(l, app).await });
+
+    let pro = w.pro("i1", "sub_1");
+    let _pc = connect_pc(&w, &pro, PcMode::Echo).await;
+    tunnel_is(&w, "i1", true).await;
+
+    let (s, link) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Taylor" }))).await;
+    assert_eq!(s, 201, "{link}");
+    let code = link["code"].as_str().unwrap().to_string();
+    let url = link["url"].as_str().unwrap().to_string();
+
+    // Preview GET on the invite URL returns the page without consuming the link.
+    let preview = w.http.get(&url).send().await.unwrap();
+    assert_eq!(preview.status().as_u16(), 200);
+    assert_eq!(w.db.remote_totals("i1", now_ms()).unwrap(), (0, 1));
+
+    // Pressing Join requires NO streamer account cookie even when RemoteLogin::Required is active,
+    // while owner pairing without a cookie still fails with 403 login_required.
+    let (_, owner_code) = w.code(&pro, "owner").await;
+    let (s_owner, err_owner) = w.pair(owner_code["code"].as_str().unwrap()).await;
+    assert_eq!((s_owner, err_owner["error"]["code"].as_str()), (403, Some("login_required")));
+
+    let (s, joined) = w.pair(&code).await;
+    assert_eq!(s, 200, "{joined}");
+    let tok = joined["token"].as_str().unwrap();
+    assert_eq!(w.send(Method::GET, "/r/v1/me", Some(tok), None).await.0, 200);
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(tok), None).await.0, 200);
+
+    // Real HTTP checks on relay proxy: wrong method, trailing slash, .., //, %2f are refused with 403.
+    for (m, p) in [
+        (Method::PUT, "/r/api/v1/producer/scene"),
+        (Method::GET, "/r/api/v1/producer/show/"),
+        (Method::GET, "/r/api/v1/producer//show"),
+        (Method::GET, "/r/api/v1/producer/../status"),
+        (Method::GET, "/r/api/v1/producer%2fshow"),
+    ] {
+        let res = w.http.request(m.clone(), format!("{}{p}", w.base)).bearer_auth(tok).send().await.unwrap();
+        assert_eq!(res.status().as_u16(), 403, "relay HTTP {m} {p}");
+    }
+
+    // Seat ends after 8 hours even if touched right before.
+    let did = World::device_id(tok);
+    w.db.c()
+        .execute("UPDATE remote_devices SET expires_at = ?1 WHERE id = ?2", rusqlite::params![now_ms() - 1, did])
+        .unwrap();
+    assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(tok), None).await.0, 401);
 }

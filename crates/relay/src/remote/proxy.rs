@@ -33,7 +33,8 @@ use super::store::Device;
 use super::tunnel::{Failed, Tunnel};
 use super::{
     AppState, DEVICE_RATE, LIVE_TICKET_TTL_MS, MAX_BODY, MAX_LIVE_PER_DEVICE, MAX_RESPONSE, MEDIA_TICKET_TTL_MS,
-    PAIR_TRIES, PAIR_WINDOW_MS, TOKEN_TTL_MS, TOUCH_EVERY_MS, available, json_body, limits, normal_code,
+    PAIR_TRIES, PAIR_WINDOW_MS, PRODUCER_SEAT_TTL_MS, PRODUCER_URGENT_RATE, TOKEN_TTL_MS, TOUCH_EVERY_MS, available,
+    json_body, limits, normal_code,
 };
 use crate::billing::gate::pro_required;
 use crate::{ApiError, client_ip, now_ms};
@@ -62,11 +63,20 @@ pub(crate) const CLOSE_TOO_MANY: u16 = 4409;
 pub(crate) struct Phone {
     pub sock: u64,
     pub device_id: String,
+    pub name: String,
     /// The device's subscription: the cloud bot's chat lines reach it while its PC is off.
     pub sub_id: String,
     pub role: Role,
     tx: mpsc::Sender<Arc<str>>,
     kill: oneshot::Sender<u16>,
+}
+
+/// Which connected live phones should receive a live frame from the PC tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveTarget {
+    OwnerAndMod,
+    OwnerOnly,
+    ProducerOnly,
 }
 
 impl Phone {
@@ -109,7 +119,7 @@ fn gate(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
 
 fn unauthorized() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "This device isn't paired any more.")
-        .hint("Ask for a new link: Settings › Dashboard anywhere on the streaming PC.")
+        .hint("Ask the streamer for a new link. On the streaming PC it's in Settings › Dashboard anywhere.")
 }
 
 /// 401 `device_moved`: the PC's Pro now runs on another subscription than this phone's.
@@ -158,8 +168,11 @@ fn device_for(st: &AppState, headers: &HeaderMap) -> Result<(Device, Role), ApiE
         return Err(unauthorized());
     }
     let ok = device_ok(st, d)?;
-    // The web dashboard needs the account that paired this device (docs/ACCOUNTS.md §7).
-    crate::accounts::device_account_ok(st, headers, &ok.0.id)?;
+    // The web dashboard needs the account that paired this device (docs/ACCOUNTS.md §7);
+    // the producer seat is opened via a single-use invite link with no Ferrocast account.
+    if ok.1 != Role::Producer {
+        crate::accounts::device_account_ok(st, headers, &ok.0.id)?;
+    }
     Ok(ok)
 }
 
@@ -181,6 +194,14 @@ fn device_ok(st: &AppState, d: Device) -> Result<(Device, Role), ApiError> {
     }
     let role = Role::parse(&d.role).ok_or_else(unauthorized)?;
     let mut d = d;
+    if role == Role::Producer {
+        // P11: once joined, an active producer seat stays until the stream ends or 8 h pass;
+        // expiry never slides on use.
+        if now - d.last_used_at >= TOUCH_EVERY_MS {
+            let _ = st.db.remote_touch(&d.id, now, d.expires_at);
+        }
+        return Ok((d, role));
+    }
     match super::access_key(st, &d.install_id).map_err(ApiError::db)? {
         Some(key) if key != d.sub_id => {
             // Between a free account and Pro on the same PC the phone stays paired (same
@@ -208,6 +229,20 @@ fn device_ok(st: &AppState, d: Device) -> Result<(Device, Role), ApiError> {
 /// 20 requests a second per device (live socket opens and tickets count too).
 fn rate(st: &AppState, d: &Device) -> Result<(), ApiError> {
     st.remote.take("device", &d.id, DEVICE_RATE, 1_000).map_err(|wait| {
+        api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "remote_rate",
+            "That's a lot of requests at once.",
+            "Wait a second and try again.",
+        )
+        .header(header::RETRY_AFTER, wait.to_string())
+    })
+}
+
+/// Separate small per-second allowance for producer emergency/mute actions (`POST /producer/oops`,
+/// `POST /producer/brb`, mute-only `PUT /producer/sounds/{id}`), never sharing the 20/s device bucket.
+fn rate_producer_urgent(st: &AppState, d: &Device) -> Result<(), ApiError> {
+    st.remote.take("producer_urgent", &d.id, PRODUCER_URGENT_RATE, 1_000).map_err(|wait| {
         api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "remote_rate",
@@ -267,21 +302,47 @@ fn pair_inner(
             .hint(format!("Wait {mins} minute{}, then scan a fresh code.", if mins == 1 { "" } else { "s" }))
             .header(header::RETRY_AFTER, wait.to_string()));
     }
-    let account = crate::accounts::pairing_account(st, headers)?;
+    let now = now_ms();
+    let parsed_code = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v["code"].as_str().map(normal_code))
+        .filter(|c| c.len() == super::CODE_LEN)
+        .and_then(|c| st.remote.cfg.hash(&c));
+    let producer = parsed_code
+        .as_deref()
+        .and_then(|h| st.db.remote_code(h, now).ok().flatten())
+        .filter(|c| c.role == Role::Producer.as_str());
+    let account = if producer.is_some() { None } else { crate::accounts::pairing_account(st, headers)? };
     let v = json_body(headers, body)?;
     let miss = || {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", "That link has expired or was already used.")
-            .hint("Make a new one on the streaming PC: Settings › Dashboard anywhere.")
+            .hint("Ask the streamer for a new link. On the streaming PC it's in Settings › Dashboard anywhere.")
     };
     let code = normal_code(v["code"].as_str().unwrap_or(""));
-    if code.len() != super::CODE_LEN {
+    let Some(hash) = (code.len() == super::CODE_LEN).then(|| st.remote.cfg.hash(&code)).flatten() else {
         return Err(miss());
+    };
+    if let Some(code) = producer {
+        // P11: Producer links require active Pro (free accounts do not qualify).
+        let pro = st
+            .db
+            .pro_sub_for_install(&code.install_id)
+            .map_err(ApiError::db)?
+            .is_some_and(|s| crate::billing::access::is_pro(&s.access(), now));
+        if !pro {
+            return Err(miss());
+        }
+        let (d, secret) = new_device(st, &code, Role::Producer, now)?;
+        if !st.db.remote_pair_producer(&hash, &d, now).map_err(ApiError::db)? {
+            return Err(miss());
+        }
+        return Ok(axum::Json(paired(st, &d, &secret, Role::Producer, now)).into_response());
     }
-    let hash = st.remote.cfg.hash(&code).ok_or_else(super::unavailable)?;
-    let now = now_ms();
     let taken = st.db.remote_take_code(&hash, now).map_err(ApiError::db)?.ok_or_else(miss)?;
-    let pro_ok = super::access_key(st, &taken.install_id).map_err(ApiError::db)?.is_some();
-    if !pro_ok || Role::parse(&taken.role).is_none() {
+    // A producer's code only pairs above.
+    if !Role::parse(&taken.role).is_some_and(|r| r != Role::Producer)
+        || super::access_key(st, &taken.install_id).map_err(ApiError::db)?.is_none()
+    {
         return Err(miss());
     }
     let v = mint_device(st, taken, account.as_deref(), now)?;
@@ -320,32 +381,43 @@ pub(crate) fn connect_owner(st: &AppState, install: &str, account: &str, name: &
 /// Makes the device a taken code stands for; the pair answer.
 fn mint_device(st: &AppState, taken: super::store::Code, account: Option<&str>, now: i64) -> Result<Value, ApiError> {
     let role = Role::parse(&taken.role).ok_or_else(unauthorized)?;
-    let id = format!("dv_{}", hex16());
-    let secret = crate::random(32);
-    let d = Device {
-        id: id.clone(),
-        install_id: taken.install_id.clone(),
-        sub_id: taken.sub_id.clone(),
-        role: role.as_str().to_string(),
-        name: taken.name.clone(),
-        token_hash: st.remote.cfg.hash(&secret).ok_or_else(super::unavailable)?,
-        created_at: now,
-        last_used_at: now,
-        expires_at: now + TOKEN_TTL_MS,
-    };
+    let (d, secret) = new_device(st, &taken, role, now)?;
     st.db.remote_add_device(&d).map_err(ApiError::db)?;
     if let Some(a) = account {
         st.db.account_bind_device(&d.id, a, now).map_err(ApiError::db)?;
     }
+    Ok(paired(st, &d, &secret, role, now))
+}
+
+/// The device a code stands for (not kept yet) and its secret.
+fn new_device(st: &AppState, code: &super::store::Code, role: Role, now: i64) -> Result<(Device, String), ApiError> {
+    let id = format!("dv_{}", hex16());
+    let secret = crate::random(32);
+    let d = Device {
+        id,
+        install_id: code.install_id.clone(),
+        sub_id: code.sub_id.clone(),
+        role: role.as_str().to_string(),
+        name: code.name.clone(),
+        token_hash: st.remote.cfg.hash(&secret).ok_or_else(super::unavailable)?,
+        created_at: now,
+        last_used_at: now,
+        expires_at: now + if role == Role::Producer { PRODUCER_SEAT_TTL_MS } else { TOKEN_TTL_MS },
+    };
+    Ok((d, secret))
+}
+
+/// A device was added: notes it, tells the PC → the pair answer.
+fn paired(st: &AppState, d: &Device, secret: &str, role: Role, now: i64) -> Value {
     let _ = st.db.remote_audit(&d.sub_id, &d.install_id, &d.id, &d.name, "PAIR device", 200, now);
     super::tell_counts(st, &d.install_id);
-    Ok(json!({
-        "token": format!("fcr_{id}.{secret}"),
-        "device_id": id,
+    json!({
+        "token": format!("fcr_{}.{secret}", d.id),
+        "device_id": d.id,
         "role": role.as_str(),
         "name": d.name,
         "expires_at": d.expires_at,
-    }))
+    })
 }
 
 fn hex16() -> String {
@@ -361,6 +433,16 @@ pub(crate) async fn me(State(st): State<AppState>, headers: HeaderMap) -> Respon
     done((|| -> Result<Response, ApiError> {
         gate(&st, &headers)?;
         let (d, role) = device_for(&st, &headers)?;
+        if role == Role::Producer {
+            return Ok(axum::Json(json!({
+                "device_id": d.id,
+                "name": d.name,
+                "role": role.as_str(),
+                "expires_at": d.expires_at,
+                "pc_online": st.remote.pc_online(&d.install_id),
+            }))
+            .into_response());
+        }
         let cloud = crate::bot::cloud_state(&st, &d.sub_id);
         Ok(axum::Json(json!({
             "device_id": d.id, "name": d.name, "role": role.as_str(),
@@ -402,11 +484,19 @@ pub(crate) async fn forget(State(st): State<AppState>, headers: HeaderMap) -> Re
 pub(crate) async fn ticket(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     done((|| -> Result<Response, ApiError> {
         gate(&st, &headers)?;
-        let (d, _) = device_for(&st, &headers)?;
+        let (d, role) = device_for(&st, &headers)?;
         rate(&st, &d)?;
         let v = json_body(&headers, &body)?;
         let (ticket, ttl) = match v["for"].as_str() {
             Some("live") => (st.remote.new_live_ticket(&d.id), LIVE_TICKET_TTL_MS),
+            Some("media") if role == Role::Producer => {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "not_allowed_for_role",
+                    "Producers can't open media files.",
+                    "Use /api/v1/producer/* endpoints.",
+                ));
+            }
             Some("media") => (st.remote.new_media_ticket(&d.id), MEDIA_TICKET_TTL_MS),
             _ => {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid", "for: \"live\" or \"media\"."));
@@ -499,7 +589,53 @@ async fn api_inner(
             device_by_id(st, &id)?
         }
     };
-    rate(st, &device)?;
+    let is_mute_only_sound_put = |body: &[u8]| -> bool {
+        let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !ct.starts_with("application/json") {
+            return false;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return false };
+        v.get("muted").and_then(Value::as_bool).is_some() && v.get("volume").is_none_or(Value::is_null)
+    };
+    let urgent_endpoint = role == Role::Producer
+        && ((method == Method::POST && (path == "/producer/oops" || path == "/producer/brb"))
+            || (method == Method::PUT && scope::allowed(role, "PUT", &path)));
+    let declared =
+        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let too_big = || {
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Requests from a phone can be up to 2 MB.")
+            .hint("Send something smaller, or do this on the PC itself.")
+    };
+    let prebuffered_body = if role == Role::Producer && method == Method::PUT && scope::allowed(role, "PUT", &path) {
+        if declared.is_some_and(|n| n > 1024) {
+            rate(st, &device)?;
+            None
+        } else {
+            let body = unread.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            // Read before it is counted, so never more than a sound change needs (a length may be
+            // missing).
+            let Ok(body) = read_capped(body, 1024).await else {
+                rate(st, &device)?;
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too_large",
+                    "That change can be up to 1 KB.",
+                ));
+            };
+            if is_mute_only_sound_put(&body) {
+                rate_producer_urgent(st, &device)?;
+            } else {
+                rate(st, &device)?;
+            }
+            Some(body)
+        }
+    } else if urgent_endpoint {
+        rate_producer_urgent(st, &device)?;
+        None
+    } else {
+        rate(st, &device)?;
+        None
+    };
     let audit_from = |status: u16, known: bool, source: &str| {
         let action = scope::action(method.as_str(), &path, known);
         // Refusals: one line per device and route a minute, however often it's tried.
@@ -523,8 +659,11 @@ async fn api_inner(
         if method != Method::GET {
             audit(403, false);
         }
-        let what =
-            if role == Role::Mod { "Mods can't do that from here." } else { "That only works on the streaming PC." };
+        let what = match role {
+            Role::Mod => "Mods can't do that from here.",
+            Role::Producer => "Producers can't do that.",
+            Role::Owner => "That only works on the streaming PC.",
+        };
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "not_allowed_for_role",
@@ -532,18 +671,20 @@ async fn api_inner(
             "Accounts, secrets, Pro, export and import stay on the PC itself.",
         ));
     }
-    let too_big = || {
-        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Requests from a phone can be up to 2 MB.")
-            .hint("Send something smaller, or do this on the PC itself.")
-    };
-    let declared =
-        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > MAX_BODY as u64) {
         return Err(too_big());
     }
-    let body = unread.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    let body = read_capped(body, MAX_BODY).await.map_err(|_| too_big())?;
+    let body = match prebuffered_body {
+        Some(b) => b,
+        None => {
+            let raw = unread.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            read_capped(raw, MAX_BODY).await.map_err(|_| too_big())?
+        }
+    };
     let Some(tunnel) = st.remote.tunnel(&device.install_id) else {
+        if role == Role::Producer {
+            return Err(pc_offline());
+        }
         // The PC is off: the relay answers chat, moderation, history and the cloud bot's
         // switch itself (M10); everything else is 503 `pc_offline`.
         let (res, answered) =
@@ -568,7 +709,7 @@ async fn api_inner(
     let frame = json!({
         "t": "req", "id": id, "method": method.as_str(), "path": full_path, "headers": fwd,
         "body_b64": base64::engine::general_purpose::STANDARD.encode(&body),
-        "device_id": device.id, "role": role.as_str(),
+        "device_id": device.id, "device_name": device.name, "role": role.as_str(),
     });
     drop(body);
     let res = match tunnel.request(id, frame, st.remote.pc_timeout()).await {
@@ -713,21 +854,34 @@ async fn phone_loop(st: AppState, device: Device, role: Role, since: Option<u64>
     register(
         &st,
         &install,
-        Phone { sock, device_id: device.id.clone(), sub_id: device.sub_id.clone(), role, tx: tx_q, kill },
+        Phone {
+            sock,
+            device_id: device.id.clone(),
+            name: device.name.clone(),
+            sub_id: device.sub_id.clone(),
+            role,
+            tx: tx_q,
+            kill,
+        },
     );
     let (mut tx, mut rx) = socket.split();
     let tunnel = st.remote.tunnel(&install);
-    let first = remote_frame(&st, tunnel.is_some(), role, cloud);
     let close = |code: u16| Message::Close(Some(CloseFrame { code, reason: "".into() }));
-    let mut opened = tx.send(Message::Text(Utf8Bytes::from(first.as_ref()))).await.is_ok();
-    if opened && tunnel.is_none() && cloud.on {
-        // The PC is off and the cloud's chat stands in: the phone fetches it (`GET /chat`)
-        // after this, so a line that came while the socket opened isn't missed.
-        opened = tx.send(Message::Text(Utf8Bytes::from(resync_frame().as_ref()))).await.is_ok();
-    }
+    let opened = if role == Role::Producer {
+        true
+    } else {
+        let first = remote_frame(&st, tunnel.is_some(), role, cloud);
+        let mut ok = tx.send(Message::Text(Utf8Bytes::from(first.as_ref()))).await.is_ok();
+        if ok && tunnel.is_none() && cloud.on {
+            // The PC is off and the cloud's chat stands in: the phone fetches it (`GET /chat`)
+            // after this, so a line that came while the socket opened isn't missed.
+            ok = tx.send(Message::Text(Utf8Bytes::from(resync_frame().as_ref()))).await.is_ok();
+        }
+        ok
+    };
     if opened {
         if let Some(t) = &tunnel {
-            t.send(&open_frame(sock, &device.id, role, since));
+            t.send(&open_frame(sock, &device.id, &device.name, role, since));
         }
         let mut ping = tokio::time::interval(PHONE_PING);
         ping.tick().await;
@@ -758,14 +912,21 @@ async fn phone_loop(st: AppState, device: Device, role: Role, since: Option<u64>
                     // Still paired and still Pro? (A removed device's socket is closed at once;
                     // this catches expiry and a lapse.)
                     let paired = matches!(st.db.remote_device(&device.id), Ok(Some(d)) if d.expires_at > now_ms());
-                    let key = super::access_key(&st, &install);
-                    let pro = matches!(&key, Ok(Some(_)));
-                    // Pro restored onto another subscription: this phone pairs again.
-                    let paired = paired && !matches!(&key, Ok(Some(k)) if k != &device.sub_id
-                        && !k.starts_with(super::ACCOUNT_KEY) && !device.sub_id.starts_with(super::ACCOUNT_KEY));
-                    if !paired || !pro {
-                        let _ = tx.send(close(if paired { CLOSE_PRO } else { CLOSE_REVOKED })).await;
-                        break;
+                    if role == Role::Producer {
+                        if !paired {
+                            let _ = tx.send(close(CLOSE_REVOKED)).await;
+                            break;
+                        }
+                    } else {
+                        let key = super::access_key(&st, &install);
+                        let pro = matches!(&key, Ok(Some(_)));
+                        // Pro restored onto another subscription: this phone pairs again.
+                        let paired = paired && !matches!(&key, Ok(Some(k)) if k != &device.sub_id
+                            && !k.starts_with(super::ACCOUNT_KEY) && !device.sub_id.starts_with(super::ACCOUNT_KEY));
+                        if !paired || !pro {
+                            let _ = tx.send(close(if paired { CLOSE_PRO } else { CLOSE_REVOKED })).await;
+                            break;
+                        }
                     }
                     if tx.send(Message::Ping(Default::default())).await.is_err() { break }
                 }
@@ -790,8 +951,15 @@ async fn phone_loop(st: AppState, device: Device, role: Role, since: Option<u64>
     }
 }
 
-fn open_frame(sock: u64, device_id: &str, role: Role, since: Option<u64>) -> Value {
-    json!({ "t": "live_open", "sock": sock, "device_id": device_id, "role": role.as_str(), "since": since })
+fn open_frame(sock: u64, device_id: &str, device_name: &str, role: Role, since: Option<u64>) -> Value {
+    json!({
+        "t": "live_open",
+        "sock": sock,
+        "device_id": device_id,
+        "device_name": device_name,
+        "role": role.as_str(),
+        "since": since,
+    })
 }
 
 /// A new tunnel: tell its phones the PC is back, and ask the PC for their live frames.
@@ -799,9 +967,11 @@ pub(crate) fn tunnel_up(st: &AppState, install: &str, tunnel: &Tunnel) {
     let cloud = phones_sub(st, install).map(|s| crate::bot::cloud_state(st, &s)).unwrap_or_default();
     let m = st.remote.phones.lock().unwrap_or_else(|p| p.into_inner());
     for p in m.get(install).into_iter().flatten() {
-        let _ = p.tx.try_send(remote_frame(st, true, p.role, cloud));
+        if p.role != Role::Producer {
+            let _ = p.tx.try_send(remote_frame(st, true, p.role, cloud));
+        }
         // The phone's seq is unknown here: the PC sends `hello` and `resync`, so it refetches.
-        tunnel.send(&open_frame(p.sock, &p.device_id, p.role, Some(0)));
+        tunnel.send(&open_frame(p.sock, &p.device_id, &p.name, p.role, Some(0)));
     }
 }
 
@@ -811,6 +981,9 @@ pub(crate) fn tunnel_down(st: &AppState, install: &str) {
     let cloud = phones_sub(st, install).map(|s| crate::bot::cloud_state(st, &s)).unwrap_or_default();
     let m = st.remote.phones.lock().unwrap_or_else(|p| p.into_inner());
     for p in m.get(install).into_iter().flatten() {
+        if p.role == Role::Producer {
+            continue;
+        }
         let _ = p.tx.try_send(remote_frame(st, false, p.role, cloud));
         if cloud.on {
             let _ = p.tx.try_send(resync_frame());
@@ -873,7 +1046,7 @@ pub(crate) fn fan_out_offline(st: &AppState, sub: &str, frames: impl Fn(Role) ->
         let Some(list) = m.get_mut(&install) else { continue };
         let mut behind = Vec::new();
         for (i, p) in list.iter().enumerate() {
-            if p.sub_id != sub {
+            if p.sub_id != sub || p.role == Role::Producer {
                 continue;
             }
             let frames = if p.role == Role::Owner { &for_owner } else { &for_mod };
@@ -890,19 +1063,25 @@ pub(crate) fn fan_out_offline(st: &AppState, sub: &str, frames: impl Fn(Role) ->
     }
 }
 
-/// A live frame from the PC to its phones (`to`: one socket; `owners_only`: owner devices).
-/// Each frame is checked against the phone's role here too. A phone whose queue is full is
-/// taken out and closed with [`CLOSE_LAGGED`] (it reconnects and refetches).
-pub(crate) fn fan_out(st: &AppState, install: &str, to: Option<u64>, owners_only: bool, data: &str) {
+/// A live frame from the PC to its phones (`to`: one socket; `target`: intended audience).
+/// Producers NEVER receive unmarked or owner/mod frames (they require explicit
+/// [`LiveTarget::ProducerOnly`]), and owner/mod phones NEVER receive producer frames.
+/// A phone whose queue is full is taken out and closed with [`CLOSE_LAGGED`].
+pub(crate) fn fan_out(st: &AppState, install: &str, to: Option<u64>, target: LiveTarget, data: &str) {
     let text: Arc<str> = Arc::from(data);
     let mut m = st.remote.phones.lock().unwrap_or_else(|p| p.into_inner());
     let Some(list) = m.get_mut(install) else { return };
     let mut behind = Vec::new();
     for (i, p) in list.iter().enumerate() {
-        if to.is_some_and(|s| s != p.sock) || (owners_only && p.role != Role::Owner) {
+        if to.is_some_and(|s| s != p.sock) {
             continue;
         }
-        if !scope::live_frame_allowed(p.role, data) {
+        let target_ok = match target {
+            LiveTarget::ProducerOnly => p.role == Role::Producer,
+            LiveTarget::OwnerOnly => p.role == Role::Owner,
+            LiveTarget::OwnerAndMod => p.role == Role::Owner || p.role == Role::Mod,
+        };
+        if !target_ok || !scope::live_frame_allowed(p.role, data) {
             continue;
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = p.tx.try_send(text.clone()) {
