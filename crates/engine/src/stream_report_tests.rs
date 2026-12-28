@@ -1524,6 +1524,28 @@ async fn a_stream_that_starts_before_the_recovery_keeps_both_reports() {
     assert_eq!(id_of(&cp), running, "the running stream's checkpoint must stay");
 }
 
+/// Switching reports off throws the crashed stream's report away too: switching them on again
+/// before the recovery ran doesn't bring it back.
+#[tokio::test]
+async fn off_forgets_a_crashed_streams_report_that_waits_for_the_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || Engine::start_with(dir.path(), Arc::new(MemorySecrets::default()), PlatformApps::default());
+    let e1 = start().await.unwrap();
+    e1.set_stream_report_system_for_test(test_sys_profile());
+    e1.stream_report_golive_open();
+    e1.add_stream_report_duration_for_test(Duration::from_secs(300));
+    e1.write_stream_report_checkpoint_for_test().await;
+    e1.stop_stream_report_sampler_for_test().await;
+    drop(e1);
+
+    let e2 = start().await.unwrap();
+    e2.set_stream_report_system_for_test(test_sys_profile());
+    e2.stream_reports_set_choice("off", None).await.unwrap();
+    e2.stream_reports_set_choice("on", None).await.unwrap();
+    e2.stream_report_startup().await;
+    assert!(e2.stream_reports_state().await.report.is_none());
+}
+
 /// The Studio's stream is already off when its report closes: the last seconds still count. An
 /// engine that stopped meanwhile adds nothing, and isn't a restart.
 #[tokio::test]
@@ -1583,6 +1605,8 @@ async fn a_sender_that_keeps_running_is_not_counted_twice() {
         assert_eq!(got["dropped"], want_dropped);
         assert_eq!(got["reconnects"], want_reconnects);
         assert_eq!(got["errors"], want_errors);
+        // A platform that says live in between opens OBS's report first: Go live takes it over.
+        e.stream_report_obs_online(Platform::Twitch);
         e.stream_report_golive_open();
     }
 }

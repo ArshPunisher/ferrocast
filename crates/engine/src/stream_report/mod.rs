@@ -302,6 +302,10 @@ impl ActiveSession {
 
     /// The totals of the senders still running at the end of this report.
     fn bases_for_next(&self) -> HashMap<u64, PushTelemetry> {
+        // OBS's report counts no senders: what it was handed goes on to the next one.
+        if self.via == SessionVia::Obs {
+            return self.run_bases.clone();
+        }
         self.live_dests
             .values()
             .map(|d| {
@@ -866,6 +870,7 @@ impl Engine {
                 None
             } else if let Some(mut sess) = ActiveSession::new(SessionVia::Obs) {
                 sess.note_obs_platform(platform);
+                sess.run_bases = std::mem::take(&mut guard.run_bases);
                 let cancel = sess.sampler_cancel.subscribe();
                 guard.active = Some(sess);
                 Some(cancel)
@@ -1357,6 +1362,7 @@ impl Engine {
         let persist_result = {
             let dir_c = dir.clone();
             let _io = self.inner.stream_report.io_lock.lock().await;
+            self.inner.stream_report.inner.lock().unwrap_or_else(|p| p.into_inner()).leftover = None;
             let done = tokio::task::spawn_blocking(move || {
                 let prev = match load_choice(&dir_c) {
                     ChoiceLoad::Loaded(r) => r,
