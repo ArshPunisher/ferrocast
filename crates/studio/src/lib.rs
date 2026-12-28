@@ -16,6 +16,8 @@ mod naming;
 mod ndi_io;
 mod netmedia;
 pub use ndi_io::NdiOut;
+mod oops;
+pub use oops::{OopsCut, OopsRefused, OopsState};
 mod own;
 pub use own::matching_camera_holds_session;
 // Remove background: Vision through objc2 on a Mac (the same unsafe calls as ffi's), RVM on Windows.
@@ -886,6 +888,10 @@ pub struct StreamSettings {
     pub reconnect: Option<(u32, u32)>,
     /// Viewers see it this many seconds later (0: no delay).
     pub delay_s: u32,
+    /// Arm Oops to cut what the delay holds and cover the gap (requires delay_s of 5 or more,
+    /// and turns frame reordering off for this stream).
+    #[serde(default)]
+    pub oops: bool,
     /// Twitch's VOD track: this audio track (2 to 6) sent too, as a second track (OBS's own
     /// way, Enhanced RTMP multitrack audio). Twitch keeps it for the VOD (music left out there)
     /// while viewers hear track 1. None: one track.
@@ -1161,6 +1167,16 @@ pub fn set_ntsc(on: bool) {
 /// Ends any delayed tail being sent (the streamer chose Stop now).
 pub fn discard_delay() {
     own::discard_delay();
+}
+
+/// Cuts what every armed delayed stream holds and fills the gap with the cover until the next keyframe catches up.
+pub fn oops() -> Result<OopsCut, OopsRefused> {
+    own::oops()
+}
+
+/// Current Oops availability and countdown for the UI.
+pub fn oops_state() -> OopsState {
+    own::oops_state()
 }
 
 fn is_zero_u32(v: &u32) -> bool {

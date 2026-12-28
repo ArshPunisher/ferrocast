@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         encode: enc,
         reconnect: None,
         delay_s: 0,
+        oops: false,
         vod_track: None,
         own_encoder: true,
         video_tracks: Vec::new(),

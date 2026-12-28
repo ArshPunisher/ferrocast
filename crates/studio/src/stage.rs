@@ -4077,6 +4077,9 @@ impl Stage {
         if let Some(why) = own::unsupported(s, true) {
             return Err(fail(format!("Ferrocast's own engine doesn't do {why} yet.")));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         for what in own::not_applied(&s.encode, "") {
             say_once(format!("the stream starts without {what}: Ferrocore's encoders don't take them"));
         }
@@ -4090,6 +4093,7 @@ impl Stage {
             encode: &s.encode,
             tracks: &tracks,
             delay_s: s.delay_s,
+            oops: s.oops,
             vertical: false,
             replay: None,
             solo: None,
@@ -4147,6 +4151,7 @@ impl Stage {
             encode: &plan.encode,
             tracks: &plan.tracks,
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: None,
             solo,
@@ -4194,8 +4199,11 @@ impl Stage {
         if !self.started(recording) {
             return Err(StudioError::Failed("The recording runs in another collection.".into()));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         let send = own::Send { server, key, reconnect: s.reconnect };
-        let own = recording.own.stream_joining(send, &s.encode, s.delay_s)?;
+        let own = recording.own.stream_joining(send, &s.encode, s.delay_s, s.oops)?;
         Ok(StageOutput::new(own, None, self.canvas))
     }
 
@@ -4209,7 +4217,10 @@ impl Stage {
         if !self.started(recording) {
             return Err(StudioError::Failed("The recording runs in another collection.".into()));
         }
-        let own = recording.own.stream_joining_to_hub(hub, &s.encode, s.delay_s)?;
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
+        let own = recording.own.stream_joining_to_hub(hub, &s.encode, s.delay_s, s.oops)?;
         Ok(StageOutput::new(own, None, self.canvas))
     }
 
@@ -4252,6 +4263,7 @@ impl Stage {
             encode: &plan.encode,
             tracks: &plan.tracks,
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: Some((plan.seconds, plan.mb)),
             solo: None,
@@ -5420,6 +5432,9 @@ impl Stage {
         if let Some(why) = own::unsupported(&s, true) {
             return Err(fail(format!("Ferrocast's own engine doesn't do {why} yet.")));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         let how = own::Drawing {
             send_to,
             hub,
@@ -5428,6 +5443,7 @@ impl Stage {
             encode: &s.encode,
             tracks: &[],
             delay_s: s.delay_s,
+            oops: s.oops,
             vertical: true,
             replay: None,
             solo: None,
@@ -8696,6 +8712,9 @@ pub fn can_share(
     let mut stream_encode = s.encode.clone();
     stream_encode.scale = None;
     stream_encode.video_kbps = plan.encode.video_kbps;
+    if s.oops {
+        stream_encode.bframes = false;
+    }
     // The rate control is compared too: a stream held strictly under a platform's limit
     // (`strict_cbr`) that joined a recording's plain CBR encoder would lose its 1x VBV and burst
     // past the limit with nothing saying so.
@@ -8826,6 +8845,7 @@ mod tests {
             encode: enc.clone(),
             reconnect: None,
             delay_s: 0,
+            oops: false,
             vod_track: None,
             own_encoder: false,
             video_tracks: Vec::new(),
@@ -8856,9 +8876,16 @@ mod tests {
         let strict = crate::EncodeSettings { strict_cbr: true, ..enc };
         let strict_stream = StreamSettings { encode: strict.clone(), ..s.clone() };
         assert!(why(&strict_stream, &plan, true, 60).contains("another way"));
-        let strict_plan = RecordPlan { encode: strict, ..plan };
+        let strict_plan = RecordPlan { encode: strict, ..plan.clone() };
         assert_eq!(can_share(&strict_stream, &strict_plan, true, 60, 60, false), Ok(()));
         assert!(why(&s, &strict_plan, true, 60).contains("another way"));
+        // Oops forces B-frames off for the stream: it cannot share a B-frames recording,
+        // and still shares when the recording also has B-frames off.
+        let bf = crate::EncodeSettings { bframes: true, ..s.encode.clone() };
+        let bf_plan = RecordPlan { encode: bf, ..plan.clone() };
+        let oops_stream = StreamSettings { delay_s: 8, oops: true, ..s.clone() };
+        assert!(why(&oops_stream, &bf_plan, true, 60).contains("another way"));
+        assert_eq!(can_share(&oops_stream, &plan, true, 60, 60, false), Ok(()));
     }
 
     /// A picked display is noted by its UUID (found again when its number changes); a window's

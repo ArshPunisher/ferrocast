@@ -22,6 +22,7 @@ use ferrocore::pipeline::Tag;
 use ferrocore::video::{PixelFormat, RateControl, VideoCodec, VideoConfig};
 
 use crate::collection::VERTICAL_SIZE;
+use crate::oops::{self, OopsCut, OopsRefused, OopsState};
 use crate::{EncodeSettings, RecordPlan, RecordStats, StreamSettings, StreamStats, StudioError};
 
 const CAMERA_PICKER_KINDS: [&str; 6] =
@@ -235,6 +236,8 @@ pub(crate) struct OwnStream {
     drain: Arc<DrainGate>,
     /// Starts a delayed stream on its hub when its first packet is let go.
     begin: Arc<Begin>,
+    /// Armed Oops controller shared with `Delayed` when `oops: true`.
+    oops_ctrl: Option<Arc<Mutex<ArmedDelayed>>>,
     /// SRT, RIST and WHIP destinations beside the stream, by id: their stop and health.
     directs:
         std::collections::HashMap<String, (tokio::sync::watch::Sender<bool>, tokio::sync::watch::Receiver<Health>)>,
@@ -501,6 +504,9 @@ struct Drawn {
     /// there (the engine's own count from when the Studio started, so a recording started
     /// later showed every frame skipped before it as its own).
     from: (u64, u64),
+    video: Mutex<VideoConfig>,
+    audio: AudioConfig,
+    oops: bool,
 }
 
 /// Where a replay buffer's saves stand: the last file written, or why the last save failed.
@@ -521,6 +527,8 @@ pub(crate) struct Drawing<'a> {
     pub tracks: &'a [u8],
     /// Seconds the stream is held back.
     pub delay_s: u32,
+    /// Arm Oops to cut what the delay holds and fill the gap with a cover.
+    pub oops: bool,
     /// The vertical picture (9:16, its own scenes) instead of the main one.
     pub vertical: bool,
     /// A replay buffer instead: seconds kept, and at most this many megabytes (0: no limit).
@@ -704,6 +712,171 @@ struct Delayed {
     capped: bool,
     gate: Arc<DrainGate>,
     begin: Arc<Begin>,
+    /// Present only when Oops is armed; plain delayed streams never enter `oops.rs`.
+    armed: Option<Arc<Mutex<ArmedDelayed>>>,
+    /// Held while an unarmed delayed stream or its draining tail is still sending.
+    live_token: Option<Arc<()>>,
+}
+
+#[derive(Debug, Clone)]
+struct CoverCfg {
+    video: VideoConfig,
+    audio: AudioConfig,
+    extra_audio_tracks: usize,
+    video_tracks: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Debug)]
+struct ArmedDelayed {
+    hub: Arc<Hub>,
+    counts: Arc<Counts>,
+    delay: Duration,
+    held: std::collections::VecDeque<(std::time::Instant, Tag)>,
+    held_bytes: usize,
+    cap: usize,
+    capped: bool,
+    gate: Arc<DrainGate>,
+    begin: Arc<Begin>,
+    oops: oops::Oops,
+    draining: bool,
+    ended: bool,
+    cover_gen: u64,
+    cover_cancel: Arc<AtomicBool>,
+    cover_cfg: Option<CoverCfg>,
+}
+
+#[derive(Debug)]
+enum OopsEntry {
+    Unarmed(std::sync::Weak<()>),
+    Armed(std::sync::Weak<Mutex<ArmedDelayed>>),
+}
+
+static OOPS_OUTPUTS: Mutex<Vec<OopsEntry>> = Mutex::new(Vec::new());
+
+fn register_unarmed(token: &Arc<()>) {
+    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    prune_oops_list(&mut list);
+    list.push(OopsEntry::Unarmed(Arc::downgrade(token)));
+}
+
+fn register_armed(ctrl: &Arc<Mutex<ArmedDelayed>>) {
+    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    prune_oops_list(&mut list);
+    list.push(OopsEntry::Armed(Arc::downgrade(ctrl)));
+}
+
+fn prune_oops_list(list: &mut Vec<OopsEntry>) {
+    list.retain(|e| match e {
+        OopsEntry::Unarmed(w) => w.strong_count() > 0,
+        OopsEntry::Armed(w) => w.strong_count() > 0,
+    });
+}
+
+pub(crate) fn oops() -> Result<OopsCut, OopsRefused> {
+    oops_at(std::time::Instant::now())
+}
+
+pub(crate) fn oops_state() -> OopsState {
+    oops_state_at(std::time::Instant::now())
+}
+
+fn oops_at(now: std::time::Instant) -> Result<OopsCut, OopsRefused> {
+    let mut gates_to_cancel = Vec::new();
+    let res = {
+        let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+        oops_on(&mut list, now, &mut gates_to_cancel)
+    };
+    for gate in gates_to_cancel {
+        gate.cancel();
+    }
+    res
+}
+
+fn oops_on(
+    list: &mut Vec<OopsEntry>,
+    now: std::time::Instant,
+    gates_to_cancel: &mut Vec<Arc<DrainGate>>,
+) -> Result<OopsCut, OopsRefused> {
+    prune_oops_list(list);
+    let mut has_unarmed = false;
+    let mut armed_arcs = Vec::new();
+    for e in &*list {
+        match e {
+            OopsEntry::Unarmed(_) => has_unarmed = true,
+            OopsEntry::Armed(w) => {
+                if let Some(a) = w.upgrade() {
+                    armed_arcs.push(a);
+                }
+            }
+        }
+    }
+    if armed_arcs.is_empty() {
+        return Err(if has_unarmed { OopsRefused::NotArmed } else { OopsRefused::NotLive });
+    }
+    let mut guards: Vec<std::sync::MutexGuard<'_, ArmedDelayed>> =
+        armed_arcs.iter().map(|a| a.lock().unwrap_or_else(|p| p.into_inner())).collect();
+    let active_count = guards.iter().filter(|g| !g.ended).count();
+    if active_count == 0 {
+        return Err(if has_unarmed { OopsRefused::NotArmed } else { OopsRefused::NotLive });
+    }
+    if guards.iter().any(|g| !g.ended && !g.can_cut()) {
+        return Err(OopsRefused::NotArmed);
+    }
+    let mut max_cut_ms = 0u32;
+    let mut max_back_ms = 0u32;
+    for g in &mut guards {
+        if g.ended {
+            continue;
+        }
+        let cut = g.cut_at(now, gates_to_cancel)?;
+        max_cut_ms = max_cut_ms.max(cut.cut_ms);
+        max_back_ms = max_back_ms.max(cut.back_ms);
+    }
+    Ok(OopsCut { cut_ms: max_cut_ms, back_ms: max_back_ms })
+}
+
+fn oops_state_at(now: std::time::Instant) -> OopsState {
+    let mut list = OOPS_OUTPUTS.lock().unwrap_or_else(|p| p.into_inner());
+    oops_state_on(&mut list, now)
+}
+
+fn oops_state_on(list: &mut Vec<OopsEntry>, now: std::time::Instant) -> OopsState {
+    prune_oops_list(list);
+    let armed_arcs: Vec<Arc<Mutex<ArmedDelayed>>> = list
+        .iter()
+        .filter_map(|e| match e {
+            OopsEntry::Armed(w) => w.upgrade(),
+            OopsEntry::Unarmed(_) => None,
+        })
+        .collect();
+    if armed_arcs.is_empty() {
+        return OopsState { armed: false, ready: false, back_ms: 0, why_not_ready: None };
+    }
+    let mut any_active = false;
+    let mut all_ready = true;
+    let mut max_back_ms = 0u32;
+    let mut why_not_ready = None;
+    for arc in armed_arcs {
+        let g = arc.lock().unwrap_or_else(|p| p.into_inner());
+        if g.ended {
+            continue;
+        }
+        any_active = true;
+        max_back_ms = max_back_ms.max(g.back_ms_at(now));
+        // Not `can_cut`: before the first picture leaves, a press works with no cover, and the
+        // button must not say it's ready only to switch off once the stream is out.
+        if !g.draining
+            && !g.oops.is_covering()
+            && let Err(why) = g.oops.readiness()
+        {
+            all_ready = false;
+            why_not_ready.get_or_insert(why);
+        }
+    }
+    if !any_active {
+        return OopsState { armed: false, ready: false, back_ms: 0, why_not_ready: None };
+    }
+    OopsState { armed: true, ready: all_ready, back_ms: max_back_ms, why_not_ready }
 }
 
 /// What starts a delayed stream on its hub (`Hub::start`, then its metadata) when its first packet is
@@ -874,6 +1047,18 @@ fn tag_len(t: &Tag) -> usize {
     }
 }
 
+struct ArmedInit {
+    gop: Duration,
+    cover_building: bool,
+    cover_cfg: Option<CoverCfg>,
+}
+
+struct SendStep {
+    out: Vec<Tag>,
+    note_idr: bool,
+    rebuild: Option<(CoverCfg, u64, Arc<AtomicBool>)>,
+}
+
 impl Delayed {
     fn new(hub: Arc<Hub>, counts: Arc<Counts>, delay: Duration, gate: Arc<DrainGate>, begin: Arc<Begin>) -> Self {
         Self {
@@ -887,10 +1072,58 @@ impl Delayed {
             capped: false,
             gate,
             begin,
+            armed: None,
+            live_token: None,
         }
     }
 
+    fn new_armed(
+        hub: Arc<Hub>,
+        counts: Arc<Counts>,
+        delay: Duration,
+        gate: Arc<DrainGate>,
+        begin: Arc<Begin>,
+        init: ArmedInit,
+    ) -> (Self, Arc<Mutex<ArmedDelayed>>) {
+        let cap = DELAY_CAP_MB.load(Ordering::Relaxed) as usize * 1024 * 1024;
+        let armed = Arc::new(Mutex::new(ArmedDelayed {
+            hub: hub.clone(),
+            counts: counts.clone(),
+            delay,
+            held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+            cap,
+            capped: false,
+            gate: gate.clone(),
+            begin: begin.clone(),
+            oops: oops::Oops::new(delay, init.gop, init.cover_building),
+            draining: false,
+            ended: false,
+            cover_gen: 0,
+            cover_cancel: Arc::new(AtomicBool::new(false)),
+            cover_cfg: init.cover_cfg,
+        }));
+        let me = Self {
+            hub,
+            counts,
+            delay,
+            held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+            cap,
+            need_key: false,
+            capped: false,
+            gate,
+            begin,
+            armed: Some(armed.clone()),
+            live_token: None,
+        };
+        (me, armed)
+    }
+
     fn send(&mut self, t: Tag) {
+        if self.armed.is_some() {
+            return self.send_at(t, std::time::Instant::now());
+        }
         if self.delay.is_zero() {
             return pass(&self.hub, &self.counts, &self.begin, t);
         }
@@ -915,6 +1148,25 @@ impl Delayed {
         }
         self.keep_under_cap();
         self.counts.delay_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
+    }
+
+    fn send_at(&mut self, t: Tag, now: std::time::Instant) {
+        let Some(armed) = &self.armed else {
+            return self.send(t);
+        };
+        let step = {
+            let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+            st.send_at(t, now)
+        };
+        if step.note_idr {
+            self.hub.note_encoded_idr();
+        }
+        if let Some((cfg, epoch, cancel)) = step.rebuild {
+            spawn_cover_build(armed.clone(), cfg, epoch, cancel);
+        }
+        for tag in step.out {
+            pass(&self.hub, &self.counts, &self.begin, tag);
+        }
     }
 
     /// Over the cap: the oldest seconds are dropped, up to the next keyframe (never a header).
@@ -949,6 +1201,251 @@ impl Delayed {
             }
         }
     }
+
+    #[cfg(test)]
+    fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+        if let Some(armed) = &self.armed {
+            armed.lock().unwrap_or_else(|p| p.into_inner()).cap = cap;
+        }
+    }
+}
+
+impl ArmedDelayed {
+    fn can_cut(&self) -> bool {
+        self.draining || self.oops.can_cut()
+    }
+
+    fn back_ms_at(&self, now: std::time::Instant) -> u32 {
+        let first_kept_at = self.held.iter().find(|(_, t)| !is_header(t)).map(|(at, _)| *at);
+        self.oops.back_ms(now, first_kept_at)
+    }
+
+    fn cut_at(
+        &mut self,
+        now: std::time::Instant,
+        gates_to_cancel: &mut Vec<Arc<DrainGate>>,
+    ) -> Result<OopsCut, OopsRefused> {
+        if self.ended {
+            return Err(OopsRefused::NotLive);
+        }
+        if self.draining {
+            let last_at = self.held.iter().rev().find(|(_, t)| !is_header(t)).map(|(at, _)| *at);
+            let cut_ms = last_at.map_or(0, |at| {
+                u32::try_from((at + self.delay).saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX)
+            });
+            self.held.clear();
+            self.held_bytes = 0;
+            self.ended = true;
+            self.cover_cancel.store(true, Ordering::Release);
+            self.gate.left_bytes.store(0, Ordering::Relaxed);
+            self.counts.delay_bytes.store(0, Ordering::Relaxed);
+            gates_to_cancel.push(self.gate.clone());
+            return Ok(OopsCut { cut_ms, back_ms: 0 });
+        }
+        let oldest_at = self.held.iter().find(|(_, t)| !is_header(t)).map(|(at, _)| *at);
+        let cut = self.oops.cut(now, oldest_at)?;
+        self.held.retain(|(_, t)| is_header(t));
+        self.held_bytes = self.held.iter().map(|(_, t)| tag_len(t)).sum();
+        self.counts.delay_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
+        Ok(cut)
+    }
+
+    /// Drops the cover being made, if any, and says what to make instead (`spawn_cover_build`).
+    fn start_cover(&mut self) -> Option<(CoverCfg, u64, Arc<AtomicBool>)> {
+        let cfg = self.cover_cfg.clone()?;
+        self.cover_cancel.store(true, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cover_cancel = cancel.clone();
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.oops.begin_cover_build(Duration::from_secs(u64::from(cfg.video.gop_secs())));
+        Some((cfg, self.cover_gen, cancel))
+    }
+
+    /// Takes the cover made for `built_kbps`. If the bitrate changed again meanwhile and the cover
+    /// no longer fits, answers with the next one to make: the header that would have asked for it
+    /// has already gone by.
+    fn cover_made(&mut self, cover: oops::Cover, built_kbps: u32) -> Option<(CoverCfg, u64, Arc<AtomicBool>)> {
+        self.oops.set_cover(cover);
+        let changed = self.cover_cfg.as_ref().is_some_and(|c| c.video.bitrate_kbps != built_kbps);
+        if changed && !self.oops.fits_stream() { self.start_cover() } else { None }
+    }
+
+    fn send_at(&mut self, t: Tag, now: std::time::Instant) -> SendStep {
+        let mut out = Vec::new();
+        let mut rebuild = None;
+        if is_header(&t) && self.oops.on_header(&t) && !self.oops.is_building() {
+            rebuild = self.start_cover();
+        }
+        self.drain_due_at(now, &mut out);
+        if !self.oops.accept_incoming(&t) {
+            self.counts.delay_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
+            return SendStep { out, note_idr: false, rebuild };
+        }
+        let note_idr = is_keyframe(&t);
+        self.held_bytes += tag_len(&t);
+        self.held.push_back((now, t));
+        self.drain_due_at(now, &mut out);
+        self.keep_under_cap();
+        self.counts.delay_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
+        SendStep { out, note_idr, rebuild }
+    }
+
+    fn drain_due_at(&mut self, now: std::time::Instant, out: &mut Vec<Tag>) {
+        loop {
+            let first_non_header =
+                self.held.iter().find(|(_, tag)| !is_header(tag)).map(|(at, tag)| (*at, oops::tag_ms(tag)));
+            if self.oops.is_covering() {
+                match first_non_header {
+                    Some((first_at, k_ms)) if now.saturating_duration_since(first_at) >= self.delay => {
+                        let return_at = first_at + self.delay;
+                        self.oops.pace_cover(return_at.min(now), Some(k_ms), out);
+                        self.oops.finish_cover(k_ms);
+                    }
+                    Some((_, k_ms)) => {
+                        self.oops.pace_cover(now, Some(k_ms), out);
+                        break;
+                    }
+                    None => {
+                        self.oops.pace_cover(now, None, out);
+                        break;
+                    }
+                }
+            }
+            let Some((first_at, _)) = first_non_header else {
+                break;
+            };
+            if now.saturating_duration_since(first_at) < self.delay {
+                break;
+            }
+            while let Some((at, tag)) = self.held.front() {
+                if is_header(tag) {
+                    let next_coded_due = self
+                        .held
+                        .iter()
+                        .find(|(_, x)| !is_header(x))
+                        .is_some_and(|(na, _)| now.saturating_duration_since(*na) >= self.delay);
+                    if !next_coded_due {
+                        break;
+                    }
+                } else if now.saturating_duration_since(*at) < self.delay {
+                    break;
+                }
+                if let Some((_, popped)) = self.held.pop_front() {
+                    self.held_bytes -= tag_len(&popped);
+                    if let Some(send_tag) = self.oops.filter_outgoing(popped) {
+                        out.push(send_tag);
+                    }
+                }
+            }
+            if self
+                .held
+                .iter()
+                .find(|(_, tag)| !is_header(tag))
+                .is_none_or(|(at, _)| now.saturating_duration_since(*at) < self.delay)
+            {
+                break;
+            }
+        }
+    }
+
+    fn next_drain_wakeup(&self) -> Option<std::time::Instant> {
+        let (first_at, k_ms) = self.held.iter().find(|(_, t)| !is_header(t)).map(|(at, t)| (*at, oops::tag_ms(t)))?;
+        let held_due = first_at + self.delay;
+        if self.oops.is_covering()
+            && let Some(cover_due) = self.oops.next_cover_due(Some(k_ms))
+        {
+            return Some(cover_due.min(held_due));
+        }
+        Some(held_due)
+    }
+
+    fn drain_step(&mut self, now: std::time::Instant) -> (Vec<Tag>, u64) {
+        let before = self.held_bytes;
+        let mut out = Vec::new();
+        self.drain_due_at(now, &mut out);
+        let popped_bytes = before.saturating_sub(self.held_bytes) as u64;
+        (out, popped_bytes)
+    }
+
+    fn keep_under_cap(&mut self) {
+        while self.held_bytes > self.cap {
+            let mut headers = Vec::new();
+            let mut dropped = false;
+            while self.held.front().is_some_and(|(_, t)| !(dropped && is_keyframe(t))) {
+                let Some((at, t)) = self.held.pop_front() else { break };
+                if is_header(&t) {
+                    headers.push((at, t));
+                } else {
+                    self.held_bytes -= tag_len(&t);
+                    dropped = true;
+                }
+            }
+            for h in headers.into_iter().rev() {
+                self.held.push_front(h);
+            }
+            if !dropped {
+                break;
+            }
+            if !self.held.iter().any(|(_, t)| is_keyframe(t)) {
+                self.oops.mark_all_need_key();
+            }
+            if !self.capped {
+                self.capped = true;
+                tracing::warn!(
+                    cap_mb = self.cap / (1024 * 1024),
+                    "the stream delay's memory is full: the oldest seconds are dropped"
+                );
+            }
+        }
+    }
+}
+
+fn spawn_cover_build(shared: Arc<Mutex<ArmedDelayed>>, cfg: CoverCfg, epoch: u64, cancel: Arc<AtomicBool>) {
+    let weak = Arc::downgrade(&shared);
+    let spawned = std::thread::Builder::new().name("ferrocast-oops-cover".into()).spawn(move || {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let built_kbps = cfg.video.bitrate_kbps;
+        // Made here, not by the caller: that can be the encoder's own thread.
+        let spec = oops::CoverSpec {
+            video: cfg.video,
+            audio: cfg.audio,
+            extra_audio_tracks: cfg.extra_audio_tracks,
+            video_tracks: cfg.video_tracks,
+            rgba: oops::dark_rgba(cfg.video.width, cfg.video.height),
+        };
+        let res = oops::make_cover(&spec, &cancel);
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(shared) = weak.upgrade() else { return };
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if st.cover_gen != epoch || st.ended {
+            return;
+        }
+        let again = match res {
+            Ok(cover) => st.cover_made(cover, built_kbps),
+            Err(why) => {
+                tracing::warn!(error = %why, "Oops cover couldn't be made; Oops stays unavailable");
+                st.oops.set_cover_error(why);
+                None
+            }
+        };
+        drop(st);
+        if let Some((cfg, epoch, cancel)) = again {
+            spawn_cover_build(shared, cfg, epoch, cancel);
+        }
+    });
+    if let Err(e) = spawned {
+        let reason = format!("Oops cover thread couldn't start ({e})");
+        tracing::warn!(error = %e, "Oops cover thread couldn't start; Oops stays unavailable");
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if st.cover_gen == epoch && !st.ended {
+            st.oops.set_cover_error(reason);
+        }
+    }
 }
 
 fn pass(hub: &Hub, counts: &Counts, begin: &Begin, t: Tag) {
@@ -967,6 +1464,10 @@ fn pass(hub: &Hub, counts: &Counts, begin: &Begin, t: Tag) {
 
 impl Drop for Delayed {
     fn drop(&mut self) {
+        if let Some(armed) = self.armed.take() {
+            drop_armed(armed);
+            return;
+        }
         if self.held.is_empty() || self.gate.is_cancelled() {
             self.held.clear();
             self.counts.delay_bytes.store(0, Ordering::Relaxed);
@@ -976,6 +1477,7 @@ impl Drop for Delayed {
         // own; the stream's owner waits for it (`gate`) before it ends the hub.
         let (hub, counts, delay, gate) = (self.hub.clone(), self.counts.clone(), self.delay, self.gate.clone());
         let begin = self.begin.clone();
+        let live_token = self.live_token.take();
         let held = std::mem::take(&mut self.held);
         *gate.ends_at.lock().unwrap_or_else(|p| p.into_inner()) = held.back().map(|(at, _)| *at + delay);
         gate.left_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
@@ -998,12 +1500,105 @@ impl Drop for Delayed {
                     // (This thread is the only writer.)
                     gate.left_bytes.store(gate.left_bytes.load(Ordering::Relaxed).saturating_sub(n), Ordering::Relaxed);
                 }
+                drop(live_token);
                 gate.finish();
             }
         });
         if spawned.is_err() {
             gate.finish();
         }
+    }
+}
+
+fn drop_armed(armed: Arc<Mutex<ArmedDelayed>>) {
+    let (hub, counts, begin, gate) = {
+        let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+        if st.ended {
+            return;
+        }
+        let has_coded = st.held.iter().any(|(_, t)| !is_header(t));
+        if !has_coded || st.gate.is_cancelled() {
+            st.held.clear();
+            st.held_bytes = 0;
+            st.ended = true;
+            st.cover_cancel.store(true, Ordering::Release);
+            st.counts.delay_bytes.store(0, Ordering::Relaxed);
+            return;
+        }
+        st.draining = true;
+        let last_at = st.held.iter().rev().find(|(_, t)| !is_header(t)).map(|(at, _)| *at);
+        *st.gate.ends_at.lock().unwrap_or_else(|p| p.into_inner()) = last_at.map(|at| at + st.delay);
+        st.gate.left_bytes.store(st.held_bytes as u64, Ordering::Relaxed);
+        st.counts.delay_bytes.store(0, Ordering::Relaxed);
+        st.gate.state.lock().unwrap_or_else(|p| p.into_inner()).running = true;
+        (st.hub.clone(), st.counts.clone(), st.begin.clone(), st.gate.clone())
+    };
+    {
+        let mut drains = DRAINS.lock().unwrap_or_else(|p| p.into_inner());
+        drains.retain(|w| w.strong_count() > 0);
+        drains.push(Arc::downgrade(&gate));
+    }
+    let spawned = std::thread::Builder::new().name("ferrocast-delay-drain".into()).spawn({
+        let armed = armed.clone();
+        let gate = gate.clone();
+        move || {
+            loop {
+                let wake = {
+                    let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.ended || st.gate.is_cancelled() {
+                        st.held.clear();
+                        st.held_bytes = 0;
+                        st.ended = true;
+                        st.cover_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    let Some(at) = st.next_drain_wakeup() else {
+                        st.held.clear();
+                        st.held_bytes = 0;
+                        st.ended = true;
+                        st.cover_cancel.store(true, Ordering::Release);
+                        break;
+                    };
+                    at
+                };
+                if !gate.wait_until(wake) {
+                    let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                    st.held.clear();
+                    st.held_bytes = 0;
+                    st.ended = true;
+                    st.cover_cancel.store(true, Ordering::Release);
+                    break;
+                }
+                let (out, popped_bytes) = {
+                    let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.ended || st.gate.is_cancelled() {
+                        st.held.clear();
+                        st.held_bytes = 0;
+                        st.ended = true;
+                        st.cover_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    st.drain_step(std::time::Instant::now())
+                };
+                for tag in out {
+                    pass(&hub, &counts, &begin, tag);
+                }
+                if popped_bytes > 0 {
+                    gate.left_bytes
+                        .store(gate.left_bytes.load(Ordering::Relaxed).saturating_sub(popped_bytes), Ordering::Relaxed);
+                }
+            }
+            gate.finish();
+        }
+    });
+    if spawned.is_err() {
+        let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+        st.held.clear();
+        st.held_bytes = 0;
+        st.ended = true;
+        st.cover_cancel.store(true, Ordering::Release);
+        gate.left_bytes.store(0, Ordering::Relaxed);
+        gate.finish();
     }
 }
 
@@ -1109,6 +1704,7 @@ impl OwnStream {
             encode: e,
             tracks,
             delay_s,
+            oops,
             vertical,
             replay,
             solo,
@@ -1116,6 +1712,12 @@ impl OwnStream {
         } = how;
         let streaming = send_to.is_some() || injected_hub.is_some();
         let fail = |e: String| StudioError::Failed(format!("Ferrocast's own engine couldn't start: {e}"));
+        if oops && (!streaming || record.is_some() || replay.is_some()) {
+            return Err(fail("Oops is only for live streams.".into()));
+        }
+        if oops && delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds.".into()));
+        }
         let target = match &send_to {
             Some(d) => Some(Target::parse(d.server).map_err(|e| fail(e.to_string()))?),
             None => None,
@@ -1125,51 +1727,15 @@ impl OwnStream {
         let every = target_fps.filter(|&f| streaming && f > 0 && f < config.fps).map_or(1, |f| (config.fps / f).max(1));
         let eff_fps = (config.fps / every).max(1);
         let video = video_config(e, config.width, config.height, eff_fps, config.ntsc);
-        let video = if streaming { for_stream(video) } else { video };
+        let mut video = if streaming { for_stream(video) } else { video };
+        if oops {
+            video.bframes = false;
+        }
         let audio =
             AudioConfig { sample_rate: config.sample_rate, channels: 2, bitrate_kbps: e.audio_kbps.clamp(64, 320) };
-        let is_injected = injected_hub.is_some();
-        let (hub, runtime, health, stop_push) = match injected_hub {
-            Some(h) => (h, None, None, None),
-            None => {
-                let h = Hub::new();
-                let (rt, hp, sp) = sender(send_to, target, &h).map_err(fail)?;
-                (h, rt, hp, sp)
-            }
-        };
         let counts = Arc::new(Counts { running: AtomicBool::new(true), ..Default::default() });
         let drain = Arc::new(DrainGate::default());
         let begin = Arc::new(Begin::default());
-        // A delayed stream is live on its hub only once its first packet is let go.
-        struct HubGuard(Option<Arc<Hub>>);
-        impl Drop for HubGuard {
-            fn drop(&mut self) {
-                if let Some(h) = self.0.take() {
-                    h.end();
-                }
-            }
-        }
-        let deferred = streaming && delay_s > 0;
-        let mut hub_guard = if streaming && !deferred {
-            hub.start();
-            HubGuard(Some(hub.clone()))
-        } else {
-            HubGuard(None)
-        };
-        let kind = match (record, replay) {
-            (_, Some((seconds, mb))) => OutputKind::Replay { seconds, mb },
-            (Some(p), None) => OutputKind::Record(p.to_path_buf()),
-            (None, None) => {
-                let mut out = Delayed::new(
-                    hub.clone(),
-                    counts.clone(),
-                    Duration::from_secs(u64::from(delay_s)),
-                    drain.clone(),
-                    begin.clone(),
-                );
-                OutputKind::Stream(Box::new(move |t: Tag| out.send(t)))
-            }
-        };
         // OBS's output resolution: the whole canvas, scaled (sides kept even for the encoder).
         let filter = ferrocore::Filter::downscale_named(&e.scale_filter).unwrap_or(ferrocore::Filter::Bicubic);
         let mut out = match (vertical, e.scale) {
@@ -1222,6 +1788,80 @@ impl OwnStream {
         if streaming && !vertical && solo.is_none() {
             out.video_tracks = video_tracks.to_vec();
         }
+        let (fps_num, fps_den) = config.frame_rate();
+        let mut cover_video = video;
+        cover_video.width = out.width;
+        cover_video.height = out.height;
+        cover_video.fps_num = (fps_num / out.every.max(1)).max(1);
+        cover_video.fps_den = fps_den;
+        let cover_cfg = CoverCfg {
+            video: cover_video,
+            audio,
+            extra_audio_tracks: out.more_tracks.len(),
+            video_tracks: out.video_tracks.clone(),
+        };
+        let is_injected = injected_hub.is_some();
+        let (hub, runtime, health, stop_push) = match injected_hub {
+            Some(h) => (h, None, None, None),
+            None => {
+                let h = Hub::new();
+                let (rt, hp, sp) = sender(send_to, target, &h).map_err(fail)?;
+                (h, rt, hp, sp)
+            }
+        };
+        // A delayed stream is live on its hub only once its first packet is let go.
+        struct HubGuard(Option<Arc<Hub>>);
+        impl Drop for HubGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.end();
+                }
+            }
+        }
+        let deferred = streaming && delay_s > 0;
+        let mut hub_guard = if streaming && !deferred {
+            hub.start();
+            HubGuard(Some(hub.clone()))
+        } else {
+            HubGuard(None)
+        };
+        let mut armed_init = None;
+        let mut unarmed_tok = None;
+        let kind = match (record, replay) {
+            (_, Some((seconds, mb))) => OutputKind::Replay { seconds, mb },
+            (Some(p), None) => OutputKind::Record(p.to_path_buf()),
+            (None, None) if oops => {
+                let (mut delayed, armed) = Delayed::new_armed(
+                    hub.clone(),
+                    counts.clone(),
+                    Duration::from_secs(u64::from(delay_s)),
+                    drain.clone(),
+                    begin.clone(),
+                    ArmedInit {
+                        gop: Duration::from_secs(u64::from(cover_video.gop_secs())),
+                        cover_building: true,
+                        cover_cfg: Some(cover_cfg.clone()),
+                    },
+                );
+                armed_init = Some((armed, cover_cfg));
+                OutputKind::Stream(Box::new(move |t: Tag| delayed.send(t)))
+            }
+            (None, None) => {
+                let mut delayed = Delayed::new(
+                    hub.clone(),
+                    counts.clone(),
+                    Duration::from_secs(u64::from(delay_s)),
+                    drain.clone(),
+                    begin.clone(),
+                );
+                if streaming {
+                    let tok = Arc::new(());
+                    delayed.live_token = Some(tok.clone());
+                    unarmed_tok = Some(tok);
+                }
+                OutputKind::Stream(Box::new(move |t: Tag| delayed.send(t)))
+            }
+        };
         if streaming {
             let meta = metadata_of(&video, &audio, out.width, out.height, fps_f32(eff_fps, config.ntsc));
             if deferred {
@@ -1251,6 +1891,17 @@ impl OwnStream {
         if vertical {
             shared.seen().vertical.push(output);
         }
+        let oops_ctrl = if let Some((armed, cfg)) = armed_init {
+            register_armed(&armed);
+            let cancel = armed.lock().unwrap_or_else(|p| p.into_inner()).cover_cancel.clone();
+            spawn_cover_build(armed.clone(), cfg, 0, cancel);
+            Some(armed)
+        } else {
+            if let Some(tok) = unarmed_tok {
+                register_unarmed(&tok);
+            }
+            None
+        };
         let begun = engine.stats();
         let from = (begun.frames, begun.skipped);
         hub_guard.0 = None;
@@ -1275,10 +1926,14 @@ impl OwnStream {
                 plan: None,
                 solo: solo.map(String::from),
                 from,
+                video: Mutex::new(cover_video),
+                audio,
+                oops,
             }),
             hub: Some(hub),
             drain,
             begin,
+            oops_ctrl,
             directs: Default::default(),
         })
     }
@@ -1319,10 +1974,14 @@ impl OwnStream {
                 plan: Some((plan.clone(), std::time::Instant::now())),
                 solo: None,
                 from: (begun.frames, begun.skipped),
+                video: Mutex::new(*d.video.lock().unwrap_or_else(|p| p.into_inner())),
+                audio: d.audio,
+                oops: false,
             }),
             hub: None,
             drain: Arc::new(DrainGate::default()),
             begin: Arc::new(Begin::default()),
+            oops_ctrl: None,
             directs: Default::default(),
         })
     }
@@ -1334,8 +1993,9 @@ impl OwnStream {
         send_to: Send<'_>,
         e: &EncodeSettings,
         delay_s: u32,
+        oops: bool,
     ) -> Result<Self, StudioError> {
-        self.stream_joining_target(Some(send_to), None, e, delay_s)
+        self.stream_joining_target(Some(send_to), None, e, delay_s, oops)
     }
 
     pub(crate) fn stream_joining_to_hub(
@@ -1343,8 +2003,9 @@ impl OwnStream {
         hub: Arc<Hub>,
         e: &EncodeSettings,
         delay_s: u32,
+        oops: bool,
     ) -> Result<Self, StudioError> {
-        self.stream_joining_target(None, Some(hub), e, delay_s)
+        self.stream_joining_target(None, Some(hub), e, delay_s, oops)
     }
 
     fn stream_joining_target(
@@ -1353,19 +2014,33 @@ impl OwnStream {
         injected_hub: Option<Arc<Hub>>,
         e: &EncodeSettings,
         delay_s: u32,
+        oops: bool,
     ) -> Result<Self, StudioError> {
         let d = self.drawn.as_ref().filter(|d| d.role == Role::Record).ok_or_else(|| {
             StudioError::Failed("Only a running recording's encoder can be shared with a stream.".into())
         })?;
         let fail = |e: String| StudioError::Failed(format!("Ferrocast's own engine couldn't start: {e}"));
+        if oops && delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds.".into()));
+        }
+        let rec_video = *d.video.lock().unwrap_or_else(|p| p.into_inner());
+        if oops && rec_video.bframes {
+            return Err(fail("Oops needs frame reordering off, which this recording has on.".into()));
+        }
         let target = match &send_to {
             Some(s) => Some(Target::parse(s.server).map_err(|err| fail(err.to_string()))?),
             None => None,
         };
         let config = d.shared.engine.config();
-        let video = for_stream(video_config(e, config.width, config.height, config.fps, config.ntsc));
+        let mut video = for_stream(video_config(e, config.width, config.height, config.fps, config.ntsc));
+        if oops {
+            video.bframes = false;
+        }
         let audio =
             AudioConfig { sample_rate: config.sample_rate, channels: 2, bitrate_kbps: e.audio_kbps.clamp(64, 320) };
+        let cover_video = VideoConfig { bitrate_kbps: e.video_kbps.max(100), ..rec_video };
+        let cover_cfg =
+            CoverCfg { video: cover_video, audio: d.audio, extra_audio_tracks: 0, video_tracks: Vec::new() };
         let is_injected = injected_hub.is_some();
         let (hub, runtime, health, stop_push) = match injected_hub {
             Some(h) => (h, None, None, None),
@@ -1389,14 +2064,37 @@ impl OwnStream {
             hub.start();
             hub.metadata(meta);
         }
-        let mut out = Delayed::new(
-            hub.clone(),
-            counts.clone(),
-            Duration::from_secs(u64::from(delay_s)),
-            drain.clone(),
-            begin.clone(),
-        );
-        if let Err(err) = d.shared.engine.stream_on(d.output, Box::new(move |t: Tag| out.send(t))) {
+        let mut armed_init = None;
+        let mut unarmed_tok = None;
+        let sink: Box<dyn FnMut(Tag) + std::marker::Send> = if oops {
+            let (mut out, armed) = Delayed::new_armed(
+                hub.clone(),
+                counts.clone(),
+                Duration::from_secs(u64::from(delay_s)),
+                drain.clone(),
+                begin.clone(),
+                ArmedInit {
+                    gop: Duration::from_secs(u64::from(cover_video.gop_secs())),
+                    cover_building: true,
+                    cover_cfg: Some(cover_cfg.clone()),
+                },
+            );
+            armed_init = Some((armed, cover_cfg));
+            Box::new(move |t: Tag| out.send(t))
+        } else {
+            let mut out = Delayed::new(
+                hub.clone(),
+                counts.clone(),
+                Duration::from_secs(u64::from(delay_s)),
+                drain.clone(),
+                begin.clone(),
+            );
+            let tok = Arc::new(());
+            out.live_token = Some(tok.clone());
+            unarmed_tok = Some(tok);
+            Box::new(move |t: Tag| out.send(t))
+        };
+        if let Err(err) = d.shared.engine.stream_on(d.output, sink) {
             // The push started above ends with it (projects-60).
             if delay_s == 0 {
                 hub.end();
@@ -1407,10 +2105,23 @@ impl OwnStream {
         if !is_injected {
             discard_delay();
         }
+        let oops_ctrl = if let Some((armed, cfg)) = armed_init {
+            register_armed(&armed);
+            let cancel = armed.lock().unwrap_or_else(|p| p.into_inner()).cover_cancel.clone();
+            spawn_cover_build(armed.clone(), cfg, 0, cancel);
+            Some(armed)
+        } else {
+            if let Some(tok) = unarmed_tok {
+                register_unarmed(&tok);
+            }
+            None
+        };
         // The shared encode takes the stream's bitrate (what "Same as stream" means): the
         // recording's file follows it from here.
         if let Err(err) = d.shared.engine.set_output_kbps(d.output, e.video_kbps) {
             tracing::warn!(error = %err, kbps = e.video_kbps, "the shared encode kept the recording's bitrate");
+        } else {
+            d.video.lock().unwrap_or_else(|p| p.into_inner()).bitrate_kbps = e.video_kbps.max(100);
         }
         let begun = d.shared.engine.stats();
         tracing::info!("the stream shares the recording's encoder");
@@ -1429,10 +2140,14 @@ impl OwnStream {
                 plan: None,
                 solo: None,
                 from: (begun.frames, begun.skipped),
+                video: Mutex::new(cover_video),
+                audio: d.audio,
+                oops,
             }),
             hub: Some(hub),
             drain,
             begin,
+            oops_ctrl,
             directs: Default::default(),
         })
     }
@@ -1457,11 +2172,37 @@ impl OwnStream {
             return Err(fail("While live, the frame rate can only go to a whole part of the canvas's (60 → 30)."));
         }
         let (w, h) = e.scale.map_or((config.width, config.height), |(w, h)| (w.max(2) & !1, h.max(2) & !1));
-        let video = for_stream(video_config(e, w, h, fps, config.ntsc));
+        let mut video = for_stream(video_config(e, w, h, fps, config.ntsc));
+        if d.oops {
+            video.bframes = false;
+        }
         d.shared
             .engine
             .reshape_output(d.output, w, h, config.fps / fps, video)
             .map_err(|e| StudioError::Failed(format!("The stream couldn't change while live: {e}")))?;
+        let (fps_num, fps_den) = config.frame_rate();
+        let mut cover_video = video;
+        cover_video.width = w;
+        cover_video.height = h;
+        cover_video.fps_num = (fps_num / (config.fps / fps).max(1)).max(1);
+        cover_video.fps_den = fps_den;
+        *d.video.lock().unwrap_or_else(|p| p.into_inner()) = cover_video;
+        if let Some(ctrl) = &self.oops_ctrl {
+            let (cfg, epoch, cancel) = {
+                let mut st = ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                st.cover_cancel.store(true, Ordering::Release);
+                let cancel = Arc::new(AtomicBool::new(false));
+                st.cover_cancel = cancel.clone();
+                st.cover_gen = st.cover_gen.wrapping_add(1);
+                let extra_audio_tracks = st.cover_cfg.as_ref().map_or(0, |c| c.extra_audio_tracks);
+                let video_tracks = st.cover_cfg.as_ref().map_or_else(Vec::new, |c| c.video_tracks.clone());
+                let cfg = CoverCfg { video: cover_video, audio: d.audio, extra_audio_tracks, video_tracks };
+                st.cover_cfg = Some(cfg.clone());
+                st.oops.begin_cover_build(Duration::from_secs(u64::from(cover_video.gop_secs())));
+                (cfg, st.cover_gen, cancel)
+            };
+            spawn_cover_build(ctrl.clone(), cfg, epoch, cancel);
+        }
         // A platform that reconnects from now on is told the new picture, not the old one.
         if let Some(hub) = &self.hub {
             let (rate, kbps, codec) = (fps_f32(fps, config.ntsc), video.bitrate_kbps, video.codec);
@@ -1480,8 +2221,21 @@ impl OwnStream {
     pub(crate) fn set_video_kbps(&self, kbps: u32) {
         match &self.drawn {
             Some(d) => {
+                // The cover's settings change first: a header the new bitrate brings can start a
+                // new cover before the engine's call is back.
+                let cover_kbps = |kbps: u32| {
+                    let ctrl = self.oops_ctrl.as_ref()?;
+                    let mut st = ctrl.lock().unwrap_or_else(|p| p.into_inner());
+                    Some(std::mem::replace(&mut st.cover_cfg.as_mut()?.video.bitrate_kbps, kbps))
+                };
+                let before = cover_kbps(kbps.max(100));
                 if let Err(e) = d.shared.engine.set_output_kbps(d.output, kbps) {
                     tracing::warn!("Ferrocast's own engine kept its bitrate: {e}");
+                    if let Some(before) = before {
+                        cover_kbps(before);
+                    }
+                } else {
+                    d.video.lock().unwrap_or_else(|p| p.into_inner()).bitrate_kbps = kbps.max(100);
                 }
             }
             None => self.counts.new_kbps.store(kbps, Ordering::Release),
@@ -1779,6 +2533,7 @@ impl OwnStream {
             hub: None,
             drain: Arc::new(DrainGate::default()),
             begin: Arc::new(Begin::default()),
+            oops_ctrl: None,
             directs: std::collections::HashMap::new(),
         }
     }
@@ -1861,6 +2616,9 @@ impl Drop for OwnStream {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        if let Some(ctrl) = self.oops_ctrl.take() {
+            ctrl.lock().unwrap_or_else(|p| p.into_inner()).cover_cancel.store(true, Ordering::Release);
+        }
         if let Some(d) = self.drawn.take() {
             // Shared: only this holder's part ends (the stream leaves, or the file is finished)
             // and the output goes on for the other; the last holder's lease stops it.
@@ -1931,6 +2689,7 @@ mod tests {
             encode: EncodeSettings::with_encoder(id),
             reconnect: None,
             delay_s: 0,
+            oops: false,
             vod_track: None,
             own_encoder: true,
             video_tracks: Vec::new(),
@@ -2184,6 +2943,7 @@ mod tests {
             encode: &enc,
             tracks: &[],
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: None,
             solo: Some("Nothing called this"),
@@ -2459,6 +3219,7 @@ mod tests {
             encode: &enc,
             tracks: &[1],
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: None,
             solo: None,
@@ -2508,6 +3269,7 @@ mod tests {
             encode: &enc,
             tracks: &[],
             delay_s: 0,
+            oops: false,
             vertical: true,
             replay: None,
             solo: None,
@@ -2590,6 +3352,7 @@ mod tests {
                 encode: &enc,
                 tracks,
                 delay_s: 0,
+                oops: false,
                 vertical,
                 replay: None,
                 solo: None,
@@ -2624,6 +3387,7 @@ mod tests {
             encode: &enc,
             tracks: &[1],
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: None,
             solo: Some("__missing_source__"),
@@ -2653,5 +3417,1007 @@ mod tests {
         drop(delayed);
         assert!(!drain.is_running(), "cancelled drain must drop held tags without spawning drain thread");
         assert_eq!(counts.delay_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    mod oops_tests {
+        use super::*;
+
+        static GLOBAL_OOPS_LOCK: Mutex<()> = Mutex::new(());
+
+        fn marker_cover(extra_audio: usize) -> oops::Cover {
+            let frames = (0..30)
+                .map(|i| oops::CoverFrame {
+                    offset_us: i * 33_333,
+                    key: i == 0,
+                    body: vec![if i == 0 { 0x17 } else { 0x27 }, 0x01, 0, 0, 0, 0xCC, i as u8],
+                })
+                .collect();
+            let mut audio = vec![oops::CoverAudioTrack {
+                track: 0,
+                header: vec![0xAF, 0x00, 0x11, 0x90],
+                frame: vec![0xAF, 0x01, 0xCC, 0x00],
+                sample_rate: 48_000,
+            }];
+            for t in 1..=extra_audio as u8 {
+                audio.push(oops::CoverAudioTrack {
+                    track: t,
+                    header: vec![0x95, 0x00, b'm', b'p', b'4', b'a', t, 0x11, 0x90],
+                    frame: vec![0x95, 0x01, b'm', b'p', b'4', b'a', t, 0xCC, 0x00],
+                    sample_rate: 48_000,
+                });
+            }
+            oops::Cover {
+                video_header: vec![0x17, 0x00, 0, 0, 0, 1, 2, 3],
+                frames,
+                group_dur_us: 1_000_000,
+                extra_video: Vec::new(),
+                audio,
+            }
+        }
+
+        fn vid_hdr(ver: u8) -> Tag {
+            Tag::Video { ms: 0, body: vec![0x17, 0x00, 0, 0, 0, 1, 2, ver] }
+        }
+
+        fn vid_frame(ms: u32, key: bool, marker: u8, seq: u8) -> Tag {
+            Tag::Video { ms, body: vec![if key { 0x17 } else { 0x27 }, 0x01, 0, 0, 0, marker, seq] }
+        }
+
+        fn aud_hdr(track: u8) -> Tag {
+            if track == 0 {
+                Tag::Audio { ms: 0, body: vec![0xAF, 0x00, 0x11, 0x90] }
+            } else {
+                Tag::Audio { ms: 0, body: vec![0x95, 0x00, b'm', b'p', b'4', b'a', track, 0x11, 0x90] }
+            }
+        }
+
+        fn aud_frame(ms: u32, track: u8, marker: u8, seq: u8) -> Tag {
+            if track == 0 {
+                Tag::Audio { ms, body: vec![0xAF, 0x01, marker, seq] }
+            } else {
+                Tag::Audio { ms, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', track, marker, seq] }
+            }
+        }
+
+        type ArmedHarness = (
+            Delayed,
+            Arc<Mutex<ArmedDelayed>>,
+            Arc<Hub>,
+            Arc<Counts>,
+            Arc<DrainGate>,
+            ferrocast_golive::hub::Subscription,
+        );
+
+        fn armed_delayed_at_ms(
+            delay_s: u32,
+            extra_audio: usize,
+            cover: Option<oops::Cover>,
+            cover_building: bool,
+            t0: std::time::Instant,
+            hdr_ms: u32,
+        ) -> ArmedHarness {
+            let hub = Hub::new();
+            let sub = hub.subscribe();
+            let counts = Arc::new(Counts::default());
+            let drain = Arc::new(DrainGate::default());
+            let begin = Arc::new(Begin::default());
+            begin.set(|h| h.start());
+            let (mut delayed, armed) = Delayed::new_armed(
+                hub.clone(),
+                counts.clone(),
+                Duration::from_secs(u64::from(delay_s)),
+                drain.clone(),
+                begin,
+                ArmedInit { gop: Duration::from_secs(2), cover_building, cover_cfg: None },
+            );
+            if let Some(cov) = cover {
+                delayed.send_at(Tag::Video { ms: hdr_ms, body: vec![0x17, 0x00, 0, 0, 0, 1, 2, 3] }, t0);
+                for t in 0..=extra_audio as u8 {
+                    let Tag::Audio { body, .. } = aud_hdr(t) else { continue };
+                    delayed.send_at(Tag::Audio { ms: hdr_ms, body }, t0);
+                }
+                armed.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover(cov);
+            }
+            (delayed, armed, hub, counts, drain, sub)
+        }
+
+        fn armed_delayed(
+            delay_s: u32,
+            extra_audio: usize,
+            cover: Option<oops::Cover>,
+            cover_building: bool,
+            t0: std::time::Instant,
+        ) -> ArmedHarness {
+            armed_delayed_at_ms(delay_s, extra_audio, cover, cover_building, t0, 0)
+        }
+
+        fn drain_sub(sub: &mut ferrocast_golive::hub::Subscription) -> Vec<Tag> {
+            let mut out = Vec::new();
+            while let Ok(f) = sub.rx.try_recv() {
+                match f {
+                    ferrocast_golive::hub::Frame::Video { ts, data, .. } => {
+                        out.push(Tag::Video { ms: ts, body: data.to_vec() });
+                    }
+                    ferrocast_golive::hub::Frame::Audio { ts, data } => {
+                        out.push(Tag::Audio { ms: ts, body: data.to_vec() });
+                    }
+                    ferrocast_golive::hub::Frame::Metadata(_) | ferrocast_golive::hub::Frame::End => {}
+                }
+            }
+            out
+        }
+
+        fn marker_of(t: &Tag) -> Option<u8> {
+            if is_header(t) {
+                return None;
+            }
+            match t {
+                Tag::Video { body, .. } => body.get(5).copied(),
+                Tag::Audio { body, .. } => {
+                    if body.first() == Some(&0xAF) {
+                        body.get(2).copied()
+                    } else {
+                        body.get(7).copied()
+                    }
+                }
+            }
+        }
+
+        fn assert_monotonic_by_track(tags: &[Tag]) {
+            let all: Vec<u32> = tags.iter().map(oops::tag_ms).collect();
+            assert!(
+                all.windows(2).all(|w| oops::ts_at_or_before(w[0], w[1])),
+                "combined stream must not go back: {all:?}"
+            );
+            let mut per_track: std::collections::BTreeMap<(bool, u8), Vec<u32>> = std::collections::BTreeMap::new();
+            for t in tags {
+                let key = match t {
+                    Tag::Video { body, .. } => {
+                        let tr = ferrocast_golive::flv::video_extra_track(body).map_or(0, |(tr, _)| tr);
+                        (true, tr)
+                    }
+                    Tag::Audio { body, .. } => {
+                        let tr = ferrocast_golive::flv::audio_extra_track(body).map_or(0, |(tr, _)| tr);
+                        (false, tr)
+                    }
+                };
+                per_track.entry(key).or_default().push(oops::tag_ms(t));
+            }
+            for (track, ts) in per_track {
+                assert!(
+                    ts.windows(2).all(|w| oops::ts_at_or_before(w[0], w[1])),
+                    "track {track:?} went backwards: {ts:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn oops_never_sends_anything_held_at_press() {
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(1);
+            let (mut delayed, armed, hub, counts, _drain, mut sub) = armed_delayed(5, 1, Some(cov), false, t0);
+
+            // Pre-cut live window: 0s..=2s (marker 1), released by t0 + 7.5s.
+            for s in 0u32..=2 {
+                let at = t0 + Duration::from_secs(u64::from(s));
+                let ms = s * 1000;
+                delayed.send_at(vid_frame(ms, true, 1, s as u8), at);
+                delayed.send_at(aud_frame(ms + 10, 0, 1, s as u8), at + Duration::from_millis(10));
+                delayed.send_at(aud_frame(ms + 10, 1, 1, s as u8), at + Duration::from_millis(10));
+                delayed.send_at(vid_frame(ms + 33, false, 1, s as u8), at + Duration::from_millis(33));
+            }
+            // Held at press: 3s..=7s (marker 2), all inside 5s delay at t0 + 7.5s.
+            for s in 3u32..=7 {
+                let at = t0 + Duration::from_secs(u64::from(s));
+                let ms = s * 1000;
+                delayed.send_at(vid_frame(ms, s % 2 == 1, 2, s as u8), at);
+                delayed.send_at(aud_frame(ms + 10, 0, 2, s as u8), at + Duration::from_millis(10));
+                delayed.send_at(aud_frame(ms + 10, 1, 2, s as u8), at + Duration::from_millis(10));
+                delayed.send_at(vid_frame(ms + 33, false, 2, s as u8), at + Duration::from_millis(33));
+            }
+            assert!(hub.live().borrow().on);
+            assert!(counts.delay_bytes.load(Ordering::Relaxed) > 40);
+            let pre_idr = hub.encoded_idr_count();
+
+            // Press Oops at t0 + 7.5s: everything held (marker 2) is dropped immediately.
+            let cut = {
+                let mut cancel = Vec::new();
+                armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0 + Duration::from_millis(7500), &mut cancel)
+                    .unwrap_or_else(|e| panic!("cut failed: {e:?}"))
+            };
+            assert_eq!(cut.cut_ms, 4500);
+            assert!(cut.back_ms > 0);
+            assert_eq!(
+                counts.delay_bytes.load(Ordering::Relaxed),
+                0,
+                "held_bytes shrinks to 0 after headers already left"
+            );
+
+            // Post-cut before next keyframe (marker 3): cover starts emitting (bumping hub IDR via cover),
+            // while rejected pre-keyframe input does not increment encoded_idr_count.
+            let before_non_key = hub.encoded_idr_count();
+            delayed.send_at(vid_frame(8000, false, 3, 1), t0 + Duration::from_millis(8000));
+            assert!(hub.encoded_idr_count() >= before_non_key);
+            let after_cover_kf = hub.encoded_idr_count();
+            delayed.send_at(vid_frame(8050, false, 3, 2), t0 + Duration::from_millis(8050));
+            delayed.send_at(aud_frame(8060, 0, 3, 1), t0 + Duration::from_millis(8060));
+            delayed.send_at(aud_frame(8060, 1, 3, 1), t0 + Duration::from_millis(8060));
+            assert_eq!(hub.encoded_idr_count(), after_cover_kf, "dropped inter frames must not count as IDRs");
+
+            // Post-cut keyframe K_next arrives at t0 + 8.45s (ms = 8500, marker 4), plus stale & fresh audio.
+            delayed.send_at(aud_frame(8400, 0, 4, 0), t0 + Duration::from_millis(8400));
+            let before_k_next = hub.encoded_idr_count();
+            delayed.send_at(vid_frame(8500, true, 4, 1), t0 + Duration::from_millis(8450));
+            assert_eq!(
+                hub.encoded_idr_count(),
+                before_k_next + 1,
+                "real encoded K_next notifies note_encoded_idr while held"
+            );
+            delayed.send_at(aud_frame(8490, 0, 4, 2), t0 + Duration::from_millis(8460));
+            delayed.send_at(aud_frame(8500, 1, 4, 3), t0 + Duration::from_millis(8470));
+            delayed.send_at(vid_frame(8533, false, 4, 4), t0 + Duration::from_millis(8533));
+            delayed.send_at(aud_frame(8540, 0, 4, 5), t0 + Duration::from_millis(8540));
+            delayed.send_at(aud_frame(8540, 1, 4, 6), t0 + Duration::from_millis(8540));
+            let _ = pre_idr;
+
+            // Step clock through cover + recovery past t0 + 14s.
+            for step in 86..=150u64 {
+                delayed.send_at(
+                    vid_frame((step * 100) as u32, false, 5, step as u8),
+                    t0 + Duration::from_millis(step * 100),
+                );
+            }
+
+            let sent = drain_sub(&mut sub);
+            assert!(
+                sent.iter().all(|t| !matches!(marker_of(t), Some(2 | 3))),
+                "nothing held at press may ever be sent"
+            );
+            let first_after_cover = sent
+                .iter()
+                .skip_while(|t| marker_of(t) != Some(0xCC))
+                .find(|t| !is_header(t) && marker_of(t) != Some(0xCC))
+                .unwrap_or_else(|| panic!("expected real tag after cover"));
+            assert!(is_keyframe(first_after_cover), "first real tag after cover must be keyframe");
+            assert_eq!(marker_of(first_after_cover), Some(4));
+            assert_eq!(oops::tag_ms(first_after_cover), 8500);
+            assert!(!sent.iter().any(|t| matches!(t, Tag::Audio { ms: 8490 | 8500, .. } if marker_of(t) == Some(4))));
+            assert!(sent.iter().any(|t| matches!(t, Tag::Audio { ms: 8540, .. } if marker_of(t) == Some(4))));
+            assert_monotonic_by_track(&sent);
+        }
+
+        /// As a real encoder does it: the picture arrives 90 ms after the sound of the same moment.
+        #[test]
+        fn oops_no_track_goes_back_when_sound_runs_ahead_of_the_picture() {
+            // Whatever went out last at the press: sound, or a picture older than that sound.
+            for press in 800..806 {
+                sound_ahead(press);
+            }
+        }
+
+        fn sound_ahead(press: u64) {
+            let t0 = std::time::Instant::now();
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) =
+                armed_delayed(5, 0, Some(marker_cover(0)), false, t0);
+            let mut sent = Vec::new();
+            for i in 0..2_000u64 {
+                let now_ms = i * 10;
+                let at = t0 + Duration::from_millis(now_ms);
+                if i == press {
+                    armed.lock().unwrap_or_else(|p| p.into_inner()).cut_at(at, &mut Vec::new()).unwrap();
+                }
+                if i % 2 == 0 {
+                    delayed.send_at(aud_frame(now_ms as u32, 0, 1, 0), at);
+                }
+                if i >= 9 && (i - 9) % 3 == 0 {
+                    delayed.send_at(vid_frame((now_ms - 90) as u32, (i - 9) % 200 == 0, 1, 0), at);
+                }
+                sent.extend(drain_sub(&mut sub));
+            }
+            for video in [true, false] {
+                let ms: Vec<u32> = sent
+                    .iter()
+                    .filter(|t| !is_header(t) && matches!(t, Tag::Video { .. }) == video)
+                    .map(oops::tag_ms)
+                    .collect();
+                assert!(ms.windows(2).all(|w| w[0] < w[1]), "press {press}: video={video} went back");
+                let gap = ms.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+                assert!(gap <= 200, "press {press}: video={video} has a hole of {gap} ms");
+            }
+            assert!(sent.iter().any(|t| marker_of(t) == Some(0xCC)));
+            assert_eq!(sent.last().and_then(marker_of), Some(1), "the stream is back");
+        }
+
+        /// Live, cover, live from real encoders, read back by ffmpeg as one stream.
+        #[test]
+        fn oops_real_encoders_make_one_clean_stream() {
+            use ferrocore::video::{Frame, H264Profile, VideoEncoder};
+            let Some(ffmpeg) = std::env::var_os("FERROCAST_TEST_FFMPEG") else {
+                eprintln!("SKIPPED: set FERROCAST_TEST_FFMPEG");
+                return;
+            };
+            let mut cases = vec![(VideoCodec::H264, true)];
+            if cfg!(target_os = "macos") {
+                cases.extend([(VideoCodec::H264, false), (VideoCodec::Hevc, false)]);
+            }
+            for (codec, software) in cases {
+                let (w, h) = (640usize, 360usize);
+                let video = VideoConfig {
+                    codec,
+                    input: PixelFormat::Nv12,
+                    width: 640,
+                    height: 360,
+                    fps_num: 30,
+                    fps_den: 1,
+                    bitrate_kbps: 2_000,
+                    rate: RateControl::Cbr,
+                    keyframe_secs: 2,
+                    software,
+                    profile: H264Profile::High,
+                    bframes: false,
+                    preset: None,
+                    tune: None,
+                };
+                let audio = AudioConfig { sample_rate: 48_000, channels: 2, bitrate_kbps: 160 };
+                let spec = oops::CoverSpec {
+                    video,
+                    audio,
+                    extra_audio_tracks: 0,
+                    video_tracks: Vec::new(),
+                    rgba: oops::dark_rgba(640, 360),
+                };
+                let cover = oops::make_cover(&spec, &Arc::new(AtomicBool::new(false))).unwrap();
+                let name = software.then(|| "libx264".to_string());
+                let mut enc = VideoEncoder::for_benchmark(video, name.as_deref(), Some(8), None).unwrap();
+                let mut snd = ferrocore::audio::AudioEncoder::new(audio).unwrap();
+                let t0 = std::time::Instant::now();
+                let (mut delayed, armed, _hub, _counts, _drain, mut sub) = armed_delayed(5, 0, None, false, t0);
+                armed.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover(cover);
+                let (mut sent, mut told) = (Vec::new(), (false, false));
+                let mut heard = 0usize;
+                // 24 s of a bright moving picture with a tone, Oops at 11.3 s.
+                for i in 0..720usize {
+                    let at = t0 + Duration::from_millis(i as u64 * 1000 / 30);
+                    if i == 339 {
+                        let cut = armed.lock().unwrap_or_else(|p| p.into_inner()).cut_at(at, &mut Vec::new()).unwrap();
+                        assert!(cut.cut_ms > 4_800, "{codec:?} sw={software}: {cut:?}");
+                    }
+                    while heard < (i + 1) * 1600 {
+                        let pcm: Vec<f32> =
+                            (0..1024usize).flat_map(|n| [(((heard + n) as f32) * 0.06).sin() * 0.3; 2]).collect();
+                        for p in snd.encode(&pcm).unwrap() {
+                            if !told.1 {
+                                told.1 = true;
+                                delayed.send_at(
+                                    Tag::Audio { ms: 0, body: ferrocore::flv::audio_header(&snd.header()) },
+                                    at,
+                                );
+                            }
+                            let ms = (p.pts_us / 1000) as u32;
+                            delayed.send_at(Tag::Audio { ms, body: ferrocore::flv::audio_tag(&p.data) }, at);
+                        }
+                        heard += 1024;
+                    }
+                    let y: Vec<u8> = (0..w * h).map(|p| 120 + ((p % w + i * 4) % 100) as u8).collect();
+                    let uv = vec![128u8; w * h / 2];
+                    let frame = Frame::Nv12 { y: &y, y_stride: w, uv: &uv, uv_stride: w };
+                    for p in enc.encode(frame, i as i64 * 1_000_000 / 30, i == 0).unwrap() {
+                        if !told.0 {
+                            told.0 = true;
+                            let head = ferrocore::flv::video_header(codec, &enc.header().unwrap());
+                            delayed.send_at(Tag::Video { ms: 0, body: head }, at);
+                        }
+                        let (ms, body) = ferrocore::flv::video_tag(codec, &p, 0);
+                        delayed.send_at(Tag::Video { ms, body }, at);
+                    }
+                    sent.extend(drain_sub(&mut sub));
+                }
+                let mut flv = ferrocore::flv::FlvFile::new(true, true);
+                for t in &sent {
+                    match t {
+                        Tag::Video { ms, body } => flv.tag(9, *ms, body),
+                        Tag::Audio { ms, body } => flv.tag(8, *ms, body),
+                    }
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("joined.flv");
+                std::fs::write(&file, &flv.bytes).unwrap();
+                // (HEVC inside FLV is only read by ffmpeg 6.1 and newer; the app's own copy is 6.0.)
+                let run = |args: &[&str]| {
+                    let out = std::process::Command::new(&ffmpeg)
+                        .args(["-hide_banner", "-nostdin", "-i"])
+                        .arg(&file)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+                };
+                let (ok, log) = run(&["-loglevel", "warning", "-xerror", "-f", "null", "-"]);
+                if codec == VideoCodec::Hevc && log.contains("Video codec (0) is not implemented") {
+                    eprintln!("SKIPPED HEVC: this ffmpeg can't read it in FLV");
+                    continue;
+                }
+                assert!(ok && !log.contains("rror") && !log.contains("on-monotonic"), "{codec:?} sw={software}: {log}");
+                // The cover shows (black) for the delay plus the wait for a keyframe, and nothing freezes.
+                let (_, log) = run(&["-vf", "blackdetect=d=1:pix_th=0.1", "-an", "-f", "null", "-"]);
+                let black: Vec<f64> = log
+                    .split("black_duration:")
+                    .skip(1)
+                    .filter_map(|s| s.split_whitespace().next()?.parse().ok())
+                    .collect();
+                assert_eq!(black.len(), 1, "{codec:?} sw={software}: {log}");
+                assert!((5.0..=7.2).contains(&black[0]), "{codec:?} sw={software}: black for {} s", black[0]);
+                let ms: Vec<u32> =
+                    sent.iter().filter(|t| !is_header(t) && matches!(t, Tag::Video { .. })).map(oops::tag_ms).collect();
+                let gap = ms.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+                assert!(gap <= 200, "{codec:?} sw={software}: a hole of {gap} ms");
+                eprintln!("{codec:?} software={software}: black {:.2} s, biggest hole {gap} ms", black[0]);
+            }
+        }
+
+        #[test]
+        fn oops_times_only_rise_and_survive_u32_wrap() {
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(1);
+            let base = u32::MAX - 2500;
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) =
+                armed_delayed_at_ms(5, 1, Some(cov), false, t0, base);
+            for step in 0u32..=4 {
+                let at = t0 + Duration::from_secs(u64::from(step));
+                let ms = base.wrapping_add(step * 1000);
+                delayed.send_at(vid_frame(ms, step % 2 == 0, 1, step as u8), at);
+                delayed.send_at(aud_frame(ms.wrapping_add(10), 0, 1, step as u8), at + Duration::from_millis(10));
+                delayed.send_at(aud_frame(ms.wrapping_add(10), 1, 1, step as u8), at + Duration::from_millis(10));
+            }
+            // At t0 + 6.5s, pre-cut sent up through base + 1000 (u32::MAX - 1500), held has base + 2000..4000.
+            delayed.send_at(vid_frame(base.wrapping_add(5000), false, 2, 0), t0 + Duration::from_millis(6500));
+            {
+                let mut cancel = Vec::new();
+                armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0 + Duration::from_millis(6600), &mut cancel)
+                    .unwrap_or_else(|e| panic!("cut failed: {e:?}"));
+            }
+            // Pace cover across u32::MAX rollover into positive timestamps; return on K_next at ms = 3500.
+            let k_ms = base.wrapping_add(6000);
+            assert!(k_ms < 5000, "K_next wraps past u32::MAX");
+            delayed.send_at(vid_frame(k_ms, true, 4, 0), t0 + Duration::from_millis(8500));
+            delayed.send_at(aud_frame(k_ms.wrapping_sub(5), 0, 4, 1), t0 + Duration::from_millis(8510));
+            delayed.send_at(aud_frame(k_ms, 1, 4, 2), t0 + Duration::from_millis(8510));
+            delayed.send_at(aud_frame(k_ms.wrapping_add(25), 0, 4, 3), t0 + Duration::from_millis(8525));
+            delayed.send_at(aud_frame(k_ms.wrapping_add(25), 1, 4, 4), t0 + Duration::from_millis(8525));
+            for step in 86..=150u64 {
+                let at = t0 + Duration::from_millis(step * 100);
+                let ms = k_ms.wrapping_add((step as u32 - 85) * 100);
+                delayed.send_at(vid_frame(ms, false, 4, step as u8), at);
+            }
+
+            let sent = drain_sub(&mut sub);
+            assert_monotonic_by_track(&sent);
+            assert!(sent.iter().any(|t| oops::tag_ms(t) > u32::MAX - 3000));
+            assert!(sent.iter().any(|t| !is_header(t) && oops::tag_ms(t) < 5000));
+            assert!(
+                !sent
+                    .iter()
+                    .any(|t| marker_of(t) == Some(4) && oops::tag_ms(t) == k_ms && matches!(t, Tag::Audio { .. }))
+            );
+        }
+
+        #[test]
+        fn oops_keeps_headers_across_cut_and_new_header_drops_cover() {
+            let t0 = std::time::Instant::now();
+            let mut cov = marker_cover(0);
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) =
+                armed_delayed(5, 0, Some(cov.clone()), false, t0);
+
+            delayed.send_at(vid_frame(0, true, 1, 0), t0);
+            // Send changed video header at t0 + 6s along with held frame.
+            delayed.send_at(vid_hdr(9), t0 + Duration::from_secs(6));
+            delayed.send_at(vid_frame(6000, true, 2, 1), t0 + Duration::from_secs(6));
+            {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                assert!(st.oops.readiness().is_err(), "new header must drop old cover");
+                cov.video_header = vec![0x17, 0x00, 0, 0, 0, 1, 2, 9];
+                st.oops.set_cover(cov);
+                assert!(st.oops.readiness().is_ok());
+                let mut cancel = Vec::new();
+                st.cut_at(t0 + Duration::from_millis(6200), &mut cancel).unwrap_or_else(|e| panic!("cut: {e:?}"));
+                assert!(st.held.iter().any(|(_, t)| matches!(t, Tag::Video { body, .. } if body.ends_with(&[9]))));
+            }
+            // During cover before K_next is due, header remains held in queue.
+            delayed.send_at(vid_frame(7000, true, 3, 2), t0 + Duration::from_secs(7));
+            assert!(armed.lock().unwrap_or_else(|p| p.into_inner()).held.len() == 2);
+            delayed.send_at(vid_frame(13000, false, 3, 3), t0 + Duration::from_secs(13));
+            let sent = drain_sub(&mut sub);
+            let hdr_pos = sent.iter().position(|t| matches!(t, Tag::Video { body, .. } if body.ends_with(&[9])));
+            let k3_pos = sent.iter().position(|t| marker_of(t) == Some(3));
+            assert!(
+                hdr_pos.is_some() && k3_pos.is_some() && hdr_pos < k3_pos,
+                "retained header goes right before K_next"
+            );
+        }
+
+        #[test]
+        fn oops_second_press_during_cover_stays_smooth_and_drops_between_presses() {
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(0);
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) = armed_delayed(5, 0, Some(cov), false, t0);
+
+            delayed.send_at(vid_frame(0, true, 1, 0), t0);
+            delayed.send_at(vid_frame(6000, false, 1, 1), t0 + Duration::from_secs(6));
+            {
+                let mut cancel = Vec::new();
+                armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0 + Duration::from_millis(6100), &mut cancel)
+                    .unwrap_or_else(|e| panic!("cut1: {e:?}"));
+            }
+            // First post-cut keyframe K_1 arrives, then second press hits before K_1's delay elapses.
+            delayed.send_at(vid_frame(6500, true, 2, 1), t0 + Duration::from_millis(6500));
+            delayed.send_at(vid_frame(6533, false, 2, 2), t0 + Duration::from_millis(6533));
+            {
+                let mut cancel = Vec::new();
+                let c2 = armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0 + Duration::from_millis(7000), &mut cancel)
+                    .unwrap_or_else(|e| panic!("cut2: {e:?}"));
+                assert_eq!(c2.cut_ms, 500);
+            }
+            delayed.send_at(vid_frame(8000, true, 3, 1), t0 + Duration::from_millis(8000));
+            for s in 9..=15u64 {
+                delayed.send_at(vid_frame((s * 1000) as u32, false, 3, s as u8), t0 + Duration::from_secs(s));
+            }
+            let sent = drain_sub(&mut sub);
+            assert!(!sent.iter().any(|t| marker_of(t) == Some(2)), "between-press frames must never be sent");
+            assert_eq!(
+                sent.iter().filter(|t| matches!(t, Tag::Video { body, .. } if body[1] == 0x00)).count(),
+                1,
+                "cover must not emit duplicate sequence headers on second press"
+            );
+            assert_monotonic_by_track(&sent);
+        }
+
+        #[test]
+        fn oops_handles_empty_queue_live_and_before_start() {
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(0);
+            let (mut delayed, armed, hub, _counts, _drain, mut sub) = armed_delayed(5, 0, Some(cov), false, t0);
+
+            // Empty queue before anything went live.
+            {
+                let mut cancel = Vec::new();
+                let cut = armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0, &mut cancel)
+                    .unwrap_or_else(|e| panic!("pre-live cut: {e:?}"));
+                assert_eq!(cut, OopsCut { cut_ms: 0, back_ms: 0 });
+                assert!(!hub.live().borrow().on);
+            }
+            // Go live, then let queue empty again.
+            delayed.send_at(vid_frame(0, true, 1, 0), t0 + Duration::from_secs(1));
+            delayed.send_at(vid_frame(6500, true, 1, 1), t0 + Duration::from_secs(7));
+            assert!(hub.live().borrow().on);
+            // Force held to drain by advancing past t0 + 12s with only a later frame, leaving an empty window via cut?
+            // Even cleaner: drain frame at t0 + 7s with no further frame held right after t0 + 13s.
+            {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                let mut out = Vec::new();
+                st.drain_due_at(t0 + Duration::from_secs(13), &mut out);
+                assert!(st.held.is_empty());
+                let mut cancel = Vec::new();
+                let cut = st
+                    .cut_at(t0 + Duration::from_secs(13), &mut cancel)
+                    .unwrap_or_else(|e| panic!("empty live cut: {e:?}"));
+                assert_eq!(cut.cut_ms, 0);
+                assert_eq!(cut.back_ms, 7000);
+            }
+            delayed.send_at(vid_frame(14000, true, 4, 0), t0 + Duration::from_secs(14));
+            delayed.send_at(vid_frame(20000, false, 4, 1), t0 + Duration::from_secs(20));
+            let sent = drain_sub(&mut sub);
+            assert!(sent.iter().any(|t| marker_of(t) == Some(0xCC)));
+            assert!(sent.iter().any(|t| marker_of(t) == Some(4)));
+        }
+
+        #[test]
+        fn oops_before_stream_goes_live_drops_held_without_cover() {
+            let t0 = std::time::Instant::now();
+            let (mut delayed, armed, hub, counts, _drain, mut sub) = armed_delayed(5, 0, None, true, t0);
+
+            delayed.send_at(vid_hdr(1), t0);
+            delayed.send_at(vid_frame(0, true, 1, 0), t0);
+            delayed.send_at(aud_frame(20, 0, 1, 1), t0 + Duration::from_millis(20));
+            assert!(!hub.live().borrow().on);
+
+            // No cover yet: the button isn't shown as ready, though a press before live still works.
+            let mut list = vec![OopsEntry::Armed(Arc::downgrade(&armed))];
+            let st_pre = oops_state_on(&mut list, t0 + Duration::from_secs(2));
+            assert!(st_pre.armed && !st_pre.ready && st_pre.why_not_ready.is_some());
+
+            // Cut at t0 + 2s before anything left delay -> no cover needed.
+            let cut = {
+                let mut cancel = Vec::new();
+                oops_on(&mut list, t0 + Duration::from_secs(2), &mut cancel)
+                    .unwrap_or_else(|e| panic!("pre-start cut: {e:?}"))
+            };
+            assert_eq!(cut, OopsCut { cut_ms: 2000, back_ms: 0 });
+            assert_eq!(counts.delay_bytes.load(Ordering::Relaxed), 8, "header survives cut");
+
+            // Even after t0 + 6s elapses, header must wait for next keyframe so Hub stays offline.
+            delayed.send_at(vid_frame(6000, false, 2, 0), t0 + Duration::from_secs(6));
+            assert!(!hub.live().borrow().on);
+
+            delayed.send_at(vid_frame(7000, true, 3, 0), t0 + Duration::from_secs(7));
+            delayed.send_at(vid_frame(13000, false, 3, 1), t0 + Duration::from_secs(13));
+            assert!(hub.live().borrow().on);
+            let sent = drain_sub(&mut sub);
+            assert!(!sent.iter().any(|t| matches!(marker_of(t), Some(1 | 2 | 0xCC))));
+            assert_eq!(marker_of(&sent[0]), None, "header first");
+            assert_eq!(marker_of(&sent[1]), Some(3), "K_next first real tag");
+        }
+
+        #[test]
+        fn oops_press_while_draining_and_end_during_cover() {
+            let _guard = GLOBAL_OOPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(0);
+
+            // Part A: stream ends during cover with empty held -> no dangling drain thread.
+            {
+                let (mut delayed, armed, _hub, _counts, gate, _sub) = armed_delayed(5, 0, Some(cov.clone()), false, t0);
+                delayed.send_at(vid_frame(0, true, 1, 0), t0);
+                delayed.send_at(vid_frame(6000, true, 1, 1), t0 + Duration::from_secs(6));
+                let mut cancel = Vec::new();
+                armed.lock().unwrap_or_else(|p| p.into_inner()).cut_at(t0 + Duration::from_secs(6), &mut cancel).ok();
+                drop(delayed);
+                assert!(!gate.is_running(), "empty queue on end during cover must not spawn drain");
+            }
+
+            // Part B: deterministic drain step during cover when K_next is in held.
+            {
+                let (mut delayed, armed, _hub, _counts, _gate, _sub) =
+                    armed_delayed(5, 0, Some(cov.clone()), false, t0);
+                delayed.send_at(vid_frame(0, true, 1, 0), t0);
+                delayed.send_at(vid_frame(6000, true, 1, 1), t0 + Duration::from_secs(6));
+                {
+                    let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut cancel = Vec::new();
+                    st.cut_at(t0 + Duration::from_millis(6100), &mut cancel).unwrap_or_else(|e| panic!("{e:?}"));
+                }
+                delayed.send_at(vid_frame(6500, true, 2, 0), t0 + Duration::from_millis(6500));
+                delayed.send_at(vid_frame(6533, false, 2, 1), t0 + Duration::from_millis(6533));
+                let mut drained = Vec::new();
+                {
+                    let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                    st.draining = true;
+                    while let Some(wake) = st.next_drain_wakeup() {
+                        let (out, _) = st.drain_step(wake);
+                        drained.extend(out);
+                    }
+                }
+                assert!(drained.iter().any(|t| marker_of(t) == Some(0xCC)));
+                assert!(drained.iter().any(|t| marker_of(t) == Some(2)));
+                assert_monotonic_by_track(&drained);
+            }
+
+            // Part C: oops() during live drain cancels drain gate cleanly.
+            {
+                let (mut delayed, armed, _hub, _counts, gate, _sub) = armed_delayed(30, 0, Some(cov), false, t0);
+                // Its own list: other tests' outputs come and go in the shared one.
+                let mut list = vec![OopsEntry::Armed(Arc::downgrade(&armed))];
+                delayed.send_at(vid_frame(0, true, 1, 0), std::time::Instant::now());
+                drop(delayed);
+                assert!(gate.is_running());
+                let mut gates = Vec::new();
+                let res = oops_on(&mut list, std::time::Instant::now(), &mut gates)
+                    .unwrap_or_else(|e| panic!("drain cut: {e:?}"));
+                gates.iter().for_each(|g| g.cancel());
+                assert_eq!(res.back_ms, 0);
+                gate.wait_done();
+                assert!(!gate.is_running());
+                assert_eq!(oops_on(&mut list, std::time::Instant::now(), &mut Vec::new()), Err(OopsRefused::NotLive));
+            }
+        }
+
+        #[test]
+        fn oops_keep_under_cap_sets_need_key_and_keeps_cover_until_next_keyframe() {
+            let t0 = std::time::Instant::now();
+            let cov = marker_cover(0);
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) = armed_delayed(5, 0, Some(cov), false, t0);
+            delayed.set_cap(200);
+
+            delayed.send_at(vid_frame(0, true, 1, 0), t0);
+            delayed.send_at(vid_frame(6000, true, 1, 1), t0 + Duration::from_secs(6));
+            {
+                let mut cancel = Vec::new();
+                armed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cut_at(t0 + Duration::from_secs(6), &mut cancel)
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+            }
+            // Send K_1 then an oversized P-frame exceeding 200 bytes so keep_under_cap drops [K_1, P_1] and sets need_key.
+            delayed.send_at(vid_frame(6500, true, 2, 0), t0 + Duration::from_millis(6500));
+            let big_p = Tag::Video {
+                ms: 6533,
+                body: {
+                    let mut b = vec![0x27, 1, 0, 0, 0, 2, 1];
+                    b.resize(260, 0xAB);
+                    b
+                },
+            };
+            delayed.send_at(big_p, t0 + Duration::from_millis(6533));
+            // Subsequent P-frame (marker 2) must be rejected by need_key instead of sneaking into held.
+            delayed.send_at(vid_frame(6600, false, 2, 2), t0 + Duration::from_millis(6600));
+            // Advance past K_1's would-be return time: cover must keep running cleanly.
+            delayed.send_at(vid_frame(12000, true, 3, 0), t0 + Duration::from_secs(12));
+            for s in 13..=18u64 {
+                delayed.send_at(vid_frame((s * 1000) as u32, false, 3, s as u8), t0 + Duration::from_secs(s));
+            }
+            let sent = drain_sub(&mut sub);
+            assert!(!sent.iter().any(|t| marker_of(t) == Some(2)));
+            let first_real = sent
+                .iter()
+                .skip_while(|t| marker_of(t) != Some(0xCC))
+                .find(|t| !is_header(t) && marker_of(t) != Some(0xCC))
+                .unwrap_or_else(|| panic!("expected keyframe after cover"));
+            assert!(is_keyframe(first_real));
+            assert_eq!(marker_of(first_real), Some(3));
+        }
+
+        #[test]
+        fn oops_off_keeps_output_and_bframes_identical_while_oops_on_disables_bframes() {
+            let hub_a = Hub::new();
+            let hub_b = Hub::new();
+            let mut sub_a = hub_a.subscribe();
+            let mut sub_b = hub_b.subscribe();
+            let (ba, bb) = (Arc::new(Begin::default()), Arc::new(Begin::default()));
+            ba.set(|h| h.start());
+            bb.set(|h| h.start());
+            let mut da =
+                Delayed::new(hub_a, Arc::new(Counts::default()), Duration::ZERO, Arc::new(DrainGate::default()), ba);
+            let mut db =
+                Delayed::new(hub_b, Arc::new(Counts::default()), Duration::ZERO, Arc::new(DrainGate::default()), bb);
+            let tags = vec![vid_hdr(1), aud_hdr(0), vid_frame(0, true, 1, 0), aud_frame(20, 0, 1, 1)];
+            for t in &tags {
+                da.send(t.clone());
+                db.send(t.clone());
+            }
+            assert_eq!(drain_sub(&mut sub_a), drain_sub(&mut sub_b));
+
+            // Config checks via OwnStream::drawn (if engine available).
+            let doc = serde_json::json!({ "sources": [], "current_scene": "Main", "scenes": { "Main": [] } });
+            if let Ok(shared) = Shared::open_at(crate::Canvas { width: 320, height: 180, fps: 30 }, &doc) {
+                let mut enc = EncodeSettings::with_encoder("com.apple.videotoolbox.videoencoder.ave.avc");
+                enc.bframes = true;
+                let too_short = Drawing {
+                    send_to: None,
+                    hub: Some(Hub::new()),
+                    fps: Some(30),
+                    record: None,
+                    encode: &enc,
+                    tracks: &[1],
+                    delay_s: 4,
+                    oops: true,
+                    vertical: false,
+                    replay: None,
+                    solo: None,
+                    video_tracks: &[],
+                };
+                assert!(OwnStream::drawn(shared.clone(), &doc, too_short).is_err());
+
+                if cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg") {
+                    let off = Drawing {
+                        send_to: None,
+                        hub: Some(Hub::new()),
+                        fps: Some(30),
+                        record: None,
+                        encode: &enc,
+                        tracks: &[1],
+                        delay_s: 5,
+                        oops: false,
+                        vertical: false,
+                        replay: None,
+                        solo: None,
+                        video_tracks: &[],
+                    };
+                    if let Ok(s_off) = OwnStream::drawn(shared.clone(), &doc, off) {
+                        assert!(
+                            s_off.drawn.as_ref().is_some_and(|d| d
+                                .video
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .bframes)
+                        );
+                        // Reshape with bframes=false keeps Stored Drawn.video in sync for shared recordings.
+                        let no_bf = EncodeSettings { bframes: false, ..enc.clone() };
+                        if s_off.reshape(&no_bf, 30).is_ok() {
+                            assert!(
+                                s_off.drawn.as_ref().is_some_and(|d| !d
+                                    .video
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .bframes)
+                            );
+                        }
+                        drop(s_off);
+                    }
+                    let on = Drawing {
+                        send_to: None,
+                        hub: Some(Hub::new()),
+                        fps: Some(30),
+                        record: None,
+                        encode: &enc,
+                        tracks: &[1],
+                        delay_s: 5,
+                        oops: true,
+                        vertical: false,
+                        replay: None,
+                        solo: None,
+                        video_tracks: &[],
+                    };
+                    if let Ok(s_on) = OwnStream::drawn(shared, &doc, on) {
+                        assert!(
+                            s_on.drawn.as_ref().is_some_and(|d| !d
+                                .video
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .bframes)
+                        );
+                        drop(s_on);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn second_bitrate_change_while_a_cover_is_made_makes_another() {
+            let t0 = std::time::Instant::now();
+            let (_delayed, armed, _hub, _counts, _gate, _sub) = armed_delayed(5, 0, Some(marker_cover(0)), false, t0);
+            // Straight to the state, so no real cover is made in the background.
+            let send = |t: Tag| armed.lock().unwrap_or_else(|p| p.into_inner()).send_at(t, t0);
+            let header = |n: u8| Tag::Video { ms: 0, body: vec![0x17, 0x00, 0, 0, 0, 1, 2, n] };
+            let cover = |n: u8| {
+                let mut c = marker_cover(0);
+                c.video_header = vec![0x17, 0x00, 0, 0, 0, 1, 2, n];
+                c
+            };
+            let kbps = |kbps: u32| {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(c) = st.cover_cfg.as_mut() {
+                    c.video.bitrate_kbps = kbps;
+                }
+            };
+            armed.lock().unwrap_or_else(|p| p.into_inner()).cover_cfg = Some(CoverCfg {
+                video: VideoConfig {
+                    codec: VideoCodec::H264,
+                    input: ferrocore::video::PixelFormat::Nv12,
+                    width: 320,
+                    height: 180,
+                    fps_num: 30,
+                    fps_den: 1,
+                    bitrate_kbps: 4000,
+                    rate: ferrocore::video::RateControl::Cbr,
+                    keyframe_secs: 2,
+                    software: true,
+                    profile: ferrocore::video::H264Profile::High,
+                    bframes: false,
+                    preset: None,
+                    tune: None,
+                },
+                audio: AudioConfig { sample_rate: 48_000, channels: 2, bitrate_kbps: 160 },
+                extra_audio_tracks: 0,
+                video_tracks: Vec::new(),
+            });
+            kbps(3000);
+            assert!(send(header(7)).rebuild.is_some(), "the first change asks for a new cover");
+            kbps(2000);
+            assert!(send(header(8)).rebuild.is_none(), "one is being made already");
+
+            let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+            let gen_before = st.cover_gen;
+            let (cfg, epoch, _) = st.cover_made(cover(7), 3000).expect("made for the bitrate before: make another");
+            assert_eq!((cfg.video.bitrate_kbps, epoch), (2000, gen_before.wrapping_add(1)));
+            assert!(st.cover_made(cover(8), 2000).is_none());
+            assert!(st.oops.fits_stream());
+            // Doesn't fit though nothing changed since: another would come out the same.
+            assert!(st.cover_made(cover(9), 2000).is_none());
+        }
+
+        #[test]
+        fn global_oops_reaches_multiple_outputs_and_reports_refused_states() {
+            let _guard = GLOBAL_OOPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let t0 = std::time::Instant::now();
+            // Isolated output list cannot race parallel OwnStream tests in the same test binary.
+            let mut list = Vec::new();
+            let mut cancel = Vec::new();
+            assert_eq!(oops_on(&mut list, t0, &mut cancel), Err(OopsRefused::NotLive));
+            assert!(!oops_state_on(&mut list, t0).armed);
+
+            let unarmed = Arc::new(());
+            list.push(OopsEntry::Unarmed(Arc::downgrade(&unarmed)));
+            assert_eq!(oops_on(&mut list, t0, &mut cancel), Err(OopsRefused::NotArmed));
+            drop(unarmed);
+            assert_eq!(oops_on(&mut list, t0, &mut cancel), Err(OopsRefused::NotLive));
+
+            let cov = marker_cover(0);
+            let (mut d1, a1, _h1, c1, _g1, _s1) = armed_delayed(5, 0, Some(cov.clone()), false, t0);
+            let (mut d2, a2, _h2, c2, _g2, _s2) = armed_delayed(5, 0, Some(cov.clone()), false, t0);
+            list.push(OopsEntry::Armed(Arc::downgrade(&a1)));
+            list.push(OopsEntry::Armed(Arc::downgrade(&a2)));
+
+            d1.send_at(vid_frame(0, true, 1, 0), t0);
+            d2.send_at(vid_frame(0, true, 1, 0), t0);
+            d1.send_at(vid_frame(6000, true, 1, 1), t0 + Duration::from_secs(6));
+            d2.send_at(vid_frame(6000, true, 1, 1), t0 + Duration::from_secs(6));
+
+            // If output 2 has a cover build error, press refuses cleanly without cutting output 1.
+            a2.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover_error("cover failed".into());
+            let st_err = oops_state_on(&mut list, t0 + Duration::from_secs(6));
+            assert!(st_err.armed && !st_err.ready && st_err.why_not_ready.is_some());
+            assert_eq!(oops_on(&mut list, t0 + Duration::from_secs(6), &mut cancel), Err(OopsRefused::NotArmed));
+            assert!(c1.delay_bytes.load(Ordering::Relaxed) > 0);
+
+            // Clear error on output 2 -> both ready, single oops() cuts both simultaneously.
+            a2.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover(cov);
+            d1.send_at(vid_frame(7000, true, 2, 0), t0 + Duration::from_secs(7));
+            d2.send_at(vid_frame(7500, true, 2, 0), t0 + Duration::from_millis(7500));
+            let st_ok = oops_state_on(&mut list, t0 + Duration::from_secs(8));
+            assert!(st_ok.armed && st_ok.ready && st_ok.why_not_ready.is_none());
+
+            let cut = oops_on(&mut list, t0 + Duration::from_secs(8), &mut cancel)
+                .unwrap_or_else(|e| panic!("cut both: {e:?}"));
+            assert!(cut.cut_ms >= 1000 && cut.back_ms > 0);
+            assert_eq!(c1.delay_bytes.load(Ordering::Relaxed), 0, "output 1 cut");
+            assert_eq!(c2.delay_bytes.load(Ordering::Relaxed), 0, "output 2 cut");
+            let st_after = oops_state_on(&mut list, t0 + Duration::from_secs(8));
+            assert!(st_after.back_ms > 0);
+
+            // Also smoke-test the public crate::oops_state() / crate::oops() wrapper via OOPS_OUTPUTS.
+            register_armed(&a1);
+            register_armed(&a2);
+            let st_pub = crate::oops_state();
+            assert!(st_pub.armed && st_pub.ready);
+            let cut_pub = crate::oops().unwrap_or_else(|e| panic!("public oops(): {e:?}"));
+            assert_eq!(cut_pub.cut_ms, 0);
+
+            drop(d1);
+            drop(d2);
+            assert_eq!(oops_on(&mut list, t0 + Duration::from_secs(8), &mut cancel), Err(OopsRefused::NotLive));
+
+            // Unarmed delayed stream retains registration until its draining tail finishes or cancels.
+            let tok = Arc::new(());
+            let mut unarmed_list = vec![OopsEntry::Unarmed(Arc::downgrade(&tok))];
+            let u_hub = Hub::new();
+            let u_begin = Arc::new(Begin::default());
+            u_begin.set(|h| h.start());
+            let u_gate = Arc::new(DrainGate::default());
+            let mut u_delay =
+                Delayed::new(u_hub, Arc::new(Counts::default()), Duration::from_secs(30), u_gate.clone(), u_begin);
+            u_delay.live_token = Some(tok);
+            u_delay.send(vid_frame(0, true, 1, 0));
+            drop(u_delay);
+            assert!(u_gate.is_running());
+            assert_eq!(
+                oops_on(&mut unarmed_list, std::time::Instant::now(), &mut cancel),
+                Err(OopsRefused::NotArmed),
+                "unarmed tail must remain registered while draining"
+            );
+            u_gate.cancel();
+            u_gate.wait_done();
+            for _ in 0..100 {
+                if oops_on(&mut unarmed_list, std::time::Instant::now(), &mut cancel) == Err(OopsRefused::NotLive) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(oops_on(&mut unarmed_list, std::time::Instant::now(), &mut cancel), Err(OopsRefused::NotLive));
+        }
     }
 }

@@ -35,7 +35,7 @@ Reviewed by Neon and the advisor on 28 Dec 2026; their points are worked in.
   Before the first tag went out: the held ones go, no cover. While the tail drains: the rest is cut.
 - **O8 What it can't do.** Older than the delay is already out. The recording and the replay on
   the PC keep it (in the (i)). OBS mode: button hidden.
-- **O9 Reach.** `POST /studio/stream/oops` -> `{ cut_ms, back_ms }`; 409 `not_armed`, 409
+- **O9 Reach.** `POST /studio/engine/oops` -> `{ cut_ms, back_ms }`; 409 `not_armed`, 409
   `not_live`. Hotkey, Stream Deck and chat automations through the existing action list (chat only
   for moderators, at most once in 10 s). Phones may press it (it only takes away).
 - **O10 The button.** In the live bar, only while armed. After the press it is a ring that runs
