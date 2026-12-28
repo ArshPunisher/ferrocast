@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::ass::FontKey;
-use super::doc::{Back, Canvas, Ease, Key, MediaKind, Ms, Overlay, PaneFrom, Rect, ReelDoc, TransitionKind, Zoom};
+use super::doc::{
+    AudioItem, Back, Canvas, Ease, Key, MAX_REEL, MediaKind, Ms, Overlay, PaneFrom, Rect, ReelDoc, TransitionKind, Zoom,
+};
 use crate::EngineError;
 use crate::clips::{filter_text, input_args};
 
@@ -933,22 +935,7 @@ pub fn build_graph(
             }
             let eff_dur_ms = item.dur.min(total_ms - item.at);
             let eff_dur_s = eff_dur_ms as f64 / 1000.0;
-
-            let idx = input_groups.len();
-            let ss = secs(item.start);
-            let mut pre: Vec<&str> = Vec::new();
-            if item.repeat {
-                pre.extend(["-stream_loop", "-1"]);
-            }
-            if item.start > 0 {
-                pre.extend(["-ss", &ss]);
-            }
-            input_groups.push(strict_input_args(&am.path, am.format, &pre));
-
-            let mut chain = format!(
-                "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-                 atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS"
-            );
+            let mut chain = build_audio_source(ai, item, am, eff_dur_ms, eff_dur_s, &mut input_groups, &mut stmts);
             if (item.volume - 100.0).abs() > 0.01 {
                 let _ = write!(chain, ",volume={:.4}", item.volume / 100.0);
             }
@@ -962,7 +949,8 @@ pub fn build_graph(
                 let _ = write!(chain, ",afade=t=out:st={st:.4}:d={d:.4}");
             }
             if item.at > 0 {
-                let _ = write!(chain, ",adelay=delays={}:all=1", item.at);
+                // `adelay` emits NOPTS on leading silence frames; `first_pts=0` restores monotonic PTS before `atrim`.
+                let _ = write!(chain, ",adelay=delays={}:all=1,aresample=48000:first_pts=0", item.at);
             }
             let apad = format!("[au{ai}]");
             let _ = write!(chain, ",apad,atrim=0:{total_s:.6},asetpts=PTS-STARTPTS{apad}");
@@ -1028,6 +1016,96 @@ pub fn build_graph(
         out_fps,
         total_ms,
     })
+}
+
+/// Builds input group(s) and normalized 48 kHz stereo filter chain up to duration trimming
+/// for an audio item, keeping `start` (`in`) as the loop anchor and advancing by `loop_offset`.
+fn build_audio_source(
+    ai: usize,
+    item: &AudioItem,
+    am: &ResolvedMedia,
+    eff_dur_ms: Ms,
+    eff_dur_s: f64,
+    input_groups: &mut Vec<Vec<OsString>>,
+    stmts: &mut Vec<String>,
+) -> String {
+    let push_seek = |start_ms: Ms, stream_loop: bool, groups: &mut Vec<Vec<OsString>>| -> usize {
+        let idx = groups.len();
+        let ss = secs(start_ms);
+        let mut pre: Vec<&str> = Vec::new();
+        if stream_loop {
+            pre.extend(["-stream_loop", "-1"]);
+        }
+        if start_ms > 0 {
+            pre.extend(["-ss", &ss]);
+        }
+        groups.push(strict_input_args(&am.path, am.format, &pre));
+        idx
+    };
+
+    if !item.repeat {
+        let idx = push_seek(item.start, false, input_groups);
+        return format!(
+            "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS"
+        );
+    }
+
+    if am.duration_ms == 0 {
+        let start_ms = item.start.saturating_add_signed(item.loop_offset);
+        let idx = push_seek(start_ms, true, input_groups);
+        return format!(
+            "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS"
+        );
+    }
+
+    let span_ms = am.duration_ms.saturating_sub(item.start).max(1);
+    let phase_ms = item.loop_offset.rem_euclid(i64::try_from(span_ms).unwrap_or(i64::MAX)).unsigned_abs();
+    let phase_end_ms = phase_ms.saturating_add(eff_dur_ms);
+
+    // Long tracks (> MAX_REEL) avoid buffering the full loop in aloop.
+    if span_ms > MAX_REEL && eff_dur_ms <= span_ms {
+        if phase_end_ms <= span_ms {
+            let idx = push_seek(item.start.saturating_add(phase_ms), false, input_groups);
+            return format!(
+                "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS"
+            );
+        }
+        let first_ms = span_ms - phase_ms;
+        let rem_ms = eff_dur_ms - first_ms;
+        let idx0 = push_seek(item.start.saturating_add(phase_ms), false, input_groups);
+        let idx1 = push_seek(item.start, false, input_groups);
+        let first_s = first_ms as f64 / 1000.0;
+        let rem_s = rem_ms as f64 / 1000.0;
+        stmts.push(format!(
+            "[{idx0}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=0:{first_s:.6},asetpts=PTS-STARTPTS[au{ai}_h0]"
+        ));
+        stmts.push(format!(
+            "[{idx1}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=0:{rem_s:.6},asetpts=PTS-STARTPTS[au{ai}_h1]"
+        ));
+        return format!("[au{ai}_h0][au{ai}_h1]concat=n=2:v=0:a=1");
+    }
+
+    // Bounded loops: seek once to `item.start` so all split pieces share sample-exact alignment.
+    let idx = push_seek(item.start, false, input_groups);
+    let phase_s = phase_ms as f64 / 1000.0;
+    let phase_end_s = phase_end_ms as f64 / 1000.0;
+    if phase_end_ms.saturating_add(100) <= span_ms {
+        format!(
+            "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             asetpts=PTS-STARTPTS,atrim={phase_s:.6}:{phase_end_s:.6},asetpts=PTS-STARTPTS"
+        )
+    } else {
+        let loop_samples = span_ms.saturating_mul(48).saturating_add(48_000);
+        format!(
+            "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             asetpts=PTS-STARTPTS,aloop=loop=-1:size={loop_samples},atrim={phase_s:.6}:{phase_end_s:.6},asetpts=PTS-STARTPTS"
+        )
+    }
 }
 
 /// Assembles full FFmpeg CLI arguments for exporting an MP4 to `part`.

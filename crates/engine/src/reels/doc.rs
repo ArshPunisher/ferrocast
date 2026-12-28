@@ -343,6 +343,10 @@ pub struct Captions {
     pub words: Vec<Word>,
 }
 
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioItem {
@@ -358,6 +362,10 @@ pub struct AudioItem {
     pub fade_out: Ms,
     #[serde(rename = "loop")]
     pub repeat: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Where in the loop a looping sound begins, in ms from `start`; below 0 when its start was
+    /// pulled earlier.
+    pub loop_offset: i64,
     pub duck: bool,
 }
 
@@ -640,6 +648,7 @@ impl ReelDoc {
             span(a.at, a.dur)?;
             check(a.lane <= MAX_LANE, "Too many lanes.")?;
             check(a.start <= MAX_SOURCE, "A sound starts past the end of its file.")?;
+            check(a.loop_offset.unsigned_abs() <= MAX_SOURCE, "A sound starts past the end of its file.")?;
             within(a.volume, 0.0, 200.0, "Volume")?;
             check(a.fade_in.saturating_add(a.fade_out) <= a.dur, "The fades are longer than the sound.")?;
         }

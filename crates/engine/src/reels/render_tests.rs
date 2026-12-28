@@ -458,6 +458,7 @@ fn graph_mixed_cuts_transitions_ducking_and_silent_pieces() {
         fade_in: 200,
         fade_out: 200,
         repeat: true,
+        loop_offset: 0,
         duck: true,
     });
 
@@ -959,6 +960,7 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 fade_in: 150,
                 fade_out: 200,
                 repeat: true,
+                loop_offset: 0,
                 duck: true,
             },
             AudioItem {
@@ -972,6 +974,7 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 fade_in: 0,
                 fade_out: 100,
                 repeat: false,
+                loop_offset: 0,
                 duck: false,
             },
         ],
@@ -1351,6 +1354,7 @@ fn graph_refuses_what_cannot_be_drawn() {
         fade_in: 0,
         fade_out: 0,
         repeat: true,
+        loop_offset: 0,
         duck: false,
     });
     assert_eq!(graph_of(&doc, &inputs), Err("past_the_end".into()));
@@ -1531,4 +1535,411 @@ async fn real_render_a_loudness_fixed_export_is_48_khz() {
     let said = ok(std::process::Command::new(&ffmpeg).args(["-hide_banner", "-i"]).arg(&out).output(), "probe");
     let said = String::from_utf8_lossy(&said.stderr);
     assert!(said.contains("48000 Hz"), "{said}");
+}
+
+fn read_pcm_f32(p: &Path) -> Vec<f32> {
+    let bytes = ok(std::fs::read(p), "read pcm");
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+fn pcm_correlation(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let (x, y) = (a[i] as f64, b[i] as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    (ab / (aa * bb).sqrt().max(1e-12)) as f32
+}
+
+#[tokio::test]
+async fn real_render_looped_audio_continues_from_source_start() {
+    let Some(ffmpeg) = test_ffmpeg() else { return };
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let d = tmp.path();
+
+    // Silent 2s video so exported audio comes purely from our looped track.
+    let main_mp4 = d.join("main.mp4");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x101010:s=160x160:r=30:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            main_mp4.to_str().unwrap(),
+        ],
+    );
+
+    // Non-periodic 1s chirp WAV so every timestamp has a distinct instantaneous frequency/phase.
+    let bgm_wav = d.join("bgm.wav");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*(200+800*t)*t):s=48000:c=stereo:d=1",
+            bgm_wav.to_str().unwrap(),
+        ],
+    );
+
+    // Reference unlooped pass of [250ms..1000ms] (750ms) to compare against loop #2.
+    let ref_pcm = d.join("ref.f32");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            "0.25",
+            "-i",
+            bgm_wav.to_str().unwrap(),
+            "-t",
+            "0.75",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            ref_pcm.to_str().unwrap(),
+        ],
+    );
+
+    let mut doc = full_bleed();
+    doc.loudness = false;
+    doc.main[0].start = 0;
+    doc.main[0].end = 1500;
+    doc.media.insert("bgm".into(), MediaRef { kind: MediaKind::Import, name: "bgm.wav".into() });
+    doc.audio.push(AudioItem {
+        id: "a1".into(),
+        media: "bgm".into(),
+        lane: 0,
+        at: 0,
+        start: 250,
+        dur: 1500,
+        volume: 100.0,
+        fade_in: 0,
+        fade_out: 0,
+        repeat: true,
+        loop_offset: 0,
+        duck: false,
+    });
+
+    let mut inputs = ResolvedInputs::default();
+    inputs.media.insert(
+        "m".into(),
+        ResolvedMedia {
+            path: main_mp4.clone(),
+            format: InputFormat::Video,
+            duration_ms: 2000,
+            width: 160,
+            height: 160,
+            has_audio: false,
+            start_s: 0.0,
+        },
+    );
+    inputs.media.insert(
+        "bgm".into(),
+        ResolvedMedia {
+            path: bgm_wav.clone(),
+            format: InputFormat::Wav,
+            duration_ms: 1000,
+            width: 0,
+            height: 0,
+            has_audio: true,
+            start_s: 0.0,
+        },
+    );
+
+    let out_mp4 = d.join("looped.mp4");
+    let options = ExportOptions { force_software: true, ..ExportOptions::default() };
+    let done = run_export_job(ffmpeg.clone(), doc, inputs, options, out_mp4.clone()).await;
+    assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+
+    let exported_pcm = d.join("exported.f32");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            out_mp4.to_str().unwrap(),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            exported_pcm.to_str().unwrap(),
+        ],
+    );
+
+    let r = read_pcm_f32(&ref_pcm);
+    let e = read_pcm_f32(&exported_pcm);
+    // Loop 1 is [0..750ms] (36000 samples); Loop 2 is [750ms..1500ms] (36000..72000).
+    // Both loops must match `[250ms..1000ms]`, not rewind to `0ms` on loop 2.
+    let loop1 = pcm_correlation(&e[2000..34000], &r[2000..34000]);
+    let loop2 = pcm_correlation(&e[38000..70000], &r[2000..34000]);
+    assert!(loop1 > 0.98, "loop 1 correlation too low: {loop1}");
+    assert!(loop2 > 0.98, "loop 2 rewound to 0 instead of start=250ms: corr={loop2}");
+}
+
+/// Exported audio of a split (and 2nd-split + trimmed) looped sound must match the unsplit render.
+#[tokio::test]
+async fn real_render_split_looped_audio_matches_unsplit() {
+    let Some(ffmpeg) = test_ffmpeg() else { return };
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let d = tmp.path();
+
+    let main_mp4 = d.join("main.mp4");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x101010:s=160x160:r=30:d=3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            main_mp4.to_str().unwrap(),
+        ],
+    );
+
+    // 1000ms non-periodic chirp WAV; start=250 -> loop region is [250..1000] (750ms span).
+    let bgm_wav = d.join("bgm.wav");
+    run_ok(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*(200+800*t)*t):s=48000:c=stereo:d=1",
+            bgm_wav.to_str().unwrap(),
+        ],
+    );
+
+    let mut inputs = ResolvedInputs::default();
+    inputs.media.insert(
+        "m".into(),
+        ResolvedMedia {
+            path: main_mp4,
+            format: InputFormat::Video,
+            duration_ms: 3000,
+            width: 160,
+            height: 160,
+            has_audio: false,
+            start_s: 0.0,
+        },
+    );
+    inputs.media.insert(
+        "bgm".into(),
+        ResolvedMedia {
+            path: bgm_wav,
+            format: InputFormat::Wav,
+            duration_ms: 1000,
+            width: 0,
+            height: 0,
+            has_audio: true,
+            start_s: 0.0,
+        },
+    );
+
+    let mut unsplit = full_bleed();
+    unsplit.loudness = false;
+    unsplit.main[0].start = 0;
+    unsplit.main[0].end = 2400;
+    unsplit.media.insert("bgm".into(), MediaRef { kind: MediaKind::Import, name: "bgm.wav".into() });
+    unsplit.audio.push(AudioItem {
+        id: "a1".into(),
+        media: "bgm".into(),
+        lane: 0,
+        at: 0,
+        start: 250,
+        dur: 2400,
+        volume: 100.0,
+        fade_in: 0,
+        fade_out: 0,
+        repeat: true,
+        loop_offset: 0,
+        duck: false,
+    });
+
+    // Split at 500ms, split again at 1200ms (wraps 750ms boundary cleanly), start-trim 3rd piece by +200ms (1400..2400).
+    let mut split_doc = unsplit.clone();
+    split_doc.audio = vec![
+        AudioItem { dur: 500, ..unsplit.audio[0].clone() },
+        AudioItem { id: "a2".into(), at: 500, dur: 700, loop_offset: 500, ..unsplit.audio[0].clone() },
+        // 1400 ms into a 750 ms loop is 100 ms before it.
+        AudioItem { id: "a3".into(), at: 1400, dur: 1000, loop_offset: -100, ..unsplit.audio[0].clone() },
+    ];
+    ok(split_doc.validate(), "a start pulled earlier");
+
+    let options = ExportOptions { force_software: true, ..ExportOptions::default() };
+    let unsplit_mp4 = d.join("unsplit.mp4");
+    let split_mp4 = d.join("split.mp4");
+    let j1 = run_export_job(ffmpeg.clone(), unsplit, inputs.clone(), options, unsplit_mp4.clone()).await;
+    assert_eq!(j1.state, JobState::Done, "{:?}", j1.error);
+    let j2 = run_export_job(ffmpeg.clone(), split_doc, inputs, options, split_mp4.clone()).await;
+    assert_eq!(j2.state, JobState::Done, "{:?}", j2.error);
+
+    let decode = |mp4: &Path, name: &str| -> Vec<f32> {
+        let p = d.join(name);
+        run_ok(
+            &ffmpeg,
+            &[
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                mp4.to_str().unwrap(),
+                "-f",
+                "f32le",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                p.to_str().unwrap(),
+            ],
+        );
+        read_pcm_f32(&p)
+    };
+    let u = decode(&unsplit_mp4, "u.f32");
+    let s = decode(&split_mp4, "s.f32");
+    // Compare [500..1200ms] (2nd piece) and [1400..2400ms] (start-trimmed 3rd piece across 2nd loop wrap).
+    let seg2 = pcm_correlation(&u[25_000..56_000], &s[25_000..56_000]);
+    let seg3 = pcm_correlation(&u[69_000..113_000], &s[69_000..113_000]);
+    assert!(seg2 > 0.98, "split 2nd half restarted instead of continuing: corr={seg2}");
+    assert!(seg3 > 0.98, "2nd split + trimmed 3rd part did not stay aligned: corr={seg3}");
+}
+
+#[test]
+fn graph_looped_audio_uses_source_start_and_loop_offset() {
+    let mut doc = full_bleed();
+    doc.main[0].start = 0;
+    doc.main[0].end = 4000;
+    doc.media.insert("short".into(), MediaRef { kind: MediaKind::Pack, name: "s.wav".into() });
+    doc.media.insert("long".into(), MediaRef { kind: MediaKind::Import, name: "l.wav".into() });
+    doc.audio = vec![
+        AudioItem {
+            id: "a1".into(),
+            media: "short".into(),
+            lane: 0,
+            at: 1000,
+            start: 500,
+            dur: 3000,
+            volume: 100.0,
+            fade_in: 0,
+            fade_out: 0,
+            repeat: true,
+            loop_offset: 1200,
+            duck: false,
+        },
+        AudioItem {
+            id: "a2".into(),
+            media: "long".into(),
+            lane: 1,
+            at: 0,
+            start: 1000,
+            dur: 2000,
+            volume: 100.0,
+            fade_in: 0,
+            fade_out: 0,
+            repeat: true,
+            loop_offset: 249_000, // 1000ms before end of 251_000ms file (span 250_000ms) -> wraps 1000ms + 1000ms
+            duck: false,
+        },
+    ];
+
+    let mut inputs = ResolvedInputs::default();
+    inputs.media.insert(
+        "m".into(),
+        ResolvedMedia {
+            path: PathBuf::from("/clips/m.mp4"),
+            format: InputFormat::Video,
+            duration_ms: 5000,
+            width: 360,
+            height: 640,
+            has_audio: false,
+            start_s: 0.0,
+        },
+    );
+    inputs.media.insert(
+        "short".into(),
+        ResolvedMedia {
+            path: PathBuf::from("/packs/s.wav"),
+            format: InputFormat::Wav,
+            duration_ms: 2000, // span = 1500ms; phase = 1200ms; end = 4200ms -> wraps via aloop
+            width: 0,
+            height: 0,
+            has_audio: true,
+            start_s: 0.0,
+        },
+    );
+    inputs.media.insert(
+        "long".into(),
+        ResolvedMedia {
+            path: PathBuf::from("/imports/l.wav"),
+            format: InputFormat::Wav,
+            duration_ms: 251_000, // span = 250_000ms > MAX_REEL -> wraps once via concat
+            width: 0,
+            height: 0,
+            has_audio: true,
+            start_s: 0.0,
+        },
+    );
+
+    let built = ok(build_graph(&doc, &inputs, &GraphAssets::default(), GraphOptions::default()), "loop graph");
+    // A start pulled 300 ms earlier is the same place in a 1500 ms loop as 1200 ms into it.
+    let mut earlier = doc.clone();
+    earlier.audio[0].loop_offset = -300;
+    let same = ok(build_graph(&earlier, &inputs, &GraphAssets::default(), GraphOptions::default()), "loop graph");
+    assert_eq!(same.filter_complex, built.filter_complex);
+    assert!(
+        built.filter_complex.contains("aloop=loop=-1:size=120000,atrim=1.200000:4.200000"),
+        "{}",
+        built.filter_complex
+    );
+    assert!(
+        built.filter_complex.contains("adelay=delays=1000:all=1,aresample=48000:first_pts=0"),
+        "{}",
+        built.filter_complex
+    );
+    assert!(built.filter_complex.contains("[au1_h0][au1_h1]concat=n=2:v=0:a=1"), "{}", built.filter_complex);
+    assert!(!built.filter_complex.contains("2147483647"), "{}", built.filter_complex);
+    // Short item seeks to its loop anchor `start=500ms` (0.500), long item seeks tail (250.000) and head (1.000).
+    let flat: Vec<String> = built.input_groups.iter().flatten().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(flat.windows(2).any(|w| w == ["-ss", "0.500"]), "{flat:?}");
+    assert!(flat.windows(2).any(|w| w == ["-ss", "250.000"]), "{flat:?}");
+    assert!(flat.windows(2).any(|w| w == ["-ss", "1.000"]), "{flat:?}");
 }
