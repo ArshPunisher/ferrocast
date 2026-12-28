@@ -2,7 +2,7 @@ use super::*;
 use crate::clips::jobs::hidden;
 
 fn w(at: Ms, text: &str) -> Word {
-    Word { at, end: at + 200, text: text.into(), key: false }
+    Word { at, end: at + 200, text: text.into(), key: false, line: None }
 }
 
 #[test]

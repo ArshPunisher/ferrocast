@@ -134,6 +134,36 @@ pub enum TransitionKind {
     CircleOpen,
     CircleClose,
     ZoomIn,
+    Dissolve,
+    Pixelize,
+    Radial,
+    CircleCrop,
+    RectCrop,
+    SmoothLeft,
+    SmoothRight,
+    SmoothUp,
+    SmoothDown,
+    VertOpen,
+    VertClose,
+    HorzOpen,
+    HorzClose,
+    DiagTl,
+    DiagTr,
+    DiagBl,
+    DiagBr,
+    SliceLeft,
+    SliceRight,
+    SliceUp,
+    SliceDown,
+    FadeGrays,
+    WipeTl,
+    WipeTr,
+    WipeBl,
+    WipeBr,
+    SqueezeH,
+    SqueezeV,
+    FadeFast,
+    FadeSlow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +294,13 @@ pub enum TextAnim {
     Drop,
     SlideLeft,
     SlideRight,
+    Zoom,
+    Bounce,
+    Blur,
+    Typewriter,
+    Spin,
+    Flip,
+    Wipe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +359,17 @@ pub struct Word {
     pub text: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub key: bool,
+    /// Where the owner broke or joined caption lines by hand; `None` leaves it to `max_words` and pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineMark>,
+}
+
+/// `New` starts a caption line; `Same` stays on the line of the word before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineMark {
+    New,
+    Same,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,7 +922,7 @@ mod tests {
     #[test]
     fn times_have_an_end_and_a_webcam_inside_the_picture_is_a_camera() {
         let mut d = full();
-        let word = Word { at: u64::MAX - 5, end: u64::MAX, text: "a".into(), key: false };
+        let word = Word { at: u64::MAX - 5, end: u64::MAX, text: "a".into(), key: false, line: None };
         d.captions.as_mut().unwrap().words = vec![word];
         assert!(d.validate().is_err());
         let mut d = full();

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::doc::{
-    Align, CaptionMode, Captions, FontKind, FontRef, Ms, Plate, ReelDoc, TextAnim, TextItem, TextStyle, Word,
+    Align, CaptionMode, Captions, FontKind, FontRef, LineMark, Ms, Plate, ReelDoc, TextAnim, TextItem, TextStyle, Word,
 };
 
 /// Maximum pause (ms) between consecutive words in the same caption line.
@@ -170,21 +170,29 @@ pub fn format_time(ms: Ms) -> String {
     format!("{h}:{m:02}:{s:02}.{c:02}")
 }
 
-/// Groups caption words into display lines by `max_words` and pauses strictly over 700 ms.
+/// The most words one caption line holds, whatever its words ask for.
+const MAX_LINE_WORDS: usize = 8;
+
+/// Groups caption words into display lines by `max_words`, pauses strictly over 700 ms and each
+/// word's own line mark. The editor groups the same way (`groupCaptionLines` in `core/time.ts`).
 pub fn group_caption_words(words: &[Word], max_words: u8) -> Vec<Vec<&Word>> {
     let cap = usize::from(max_words.clamp(1, 8));
     let mut lines: Vec<Vec<&Word>> = Vec::new();
     let mut cur: Vec<&Word> = Vec::new();
     let mut prev_end: Option<Ms> = None;
+    let mut starts_line = false;
 
     for w in words {
+        starts_line |= w.line == Some(LineMark::New);
         if w.text.trim().is_empty() || w.end <= w.at {
             continue;
         }
         let pause_break = prev_end.is_some_and(|pe| w.at.saturating_sub(pe) > CAPTION_PAUSE_BREAK_MS);
-        if !cur.is_empty() && (cur.len() >= cap || pause_break) {
+        let breaks = starts_line || (w.line != Some(LineMark::Same) && (cur.len() >= cap || pause_break));
+        if !cur.is_empty() && (breaks || cur.len() >= MAX_LINE_WORDS) {
             lines.push(std::mem::take(&mut cur));
         }
+        starts_line = false;
         cur.push(w);
         prev_end = Some(w.end);
     }
@@ -325,11 +333,378 @@ fn anim_offset(anim: TextAnim, cw: u32, ch: u32, is_enter: bool) -> (f64, f64) {
     }
 }
 
+const SPIN_DEG: f64 = 180.0;
+const FLIP_DEG: f64 = 90.0;
+
+fn blur_radius_px(item: &TextItem) -> f64 {
+    (item.style.size * item.place.scale * 0.16).clamp(4.0, 24.0)
+}
+
+fn anim_fade_in_ms(anim: TextAnim, enter_dur: Ms) -> Ms {
+    match anim {
+        TextAnim::None | TextAnim::Typewriter | TextAnim::Wipe => 0,
+        TextAnim::Pop | TextAnim::Zoom | TextAnim::Bounce | TextAnim::Spin | TextAnim::Flip => (enter_dur / 3).min(80),
+        TextAnim::Fade
+        | TextAnim::Rise
+        | TextAnim::Drop
+        | TextAnim::SlideLeft
+        | TextAnim::SlideRight
+        | TextAnim::Blur => enter_dur,
+    }
+}
+
+fn anim_fade_out_ms(anim: TextAnim, exit_dur: Ms) -> Ms {
+    match anim {
+        TextAnim::None | TextAnim::Typewriter | TextAnim::Wipe => 0,
+        TextAnim::Pop | TextAnim::Zoom | TextAnim::Bounce | TextAnim::Spin | TextAnim::Flip => (exit_dur / 2).min(100),
+        TextAnim::Fade
+        | TextAnim::Rise
+        | TextAnim::Drop
+        | TextAnim::SlideLeft
+        | TextAnim::SlideRight
+        | TextAnim::Blur => exit_dur,
+    }
+}
+
+fn is_indic_virama(c: char) -> bool {
+    matches!(c as u32, 0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D)
+}
+
+fn is_indic_consonant(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0915..=0x0939
+            | 0x0958..=0x095F
+            | 0x0978..=0x097F
+            | 0x0995..=0x09B9
+            | 0x09DC..=0x09DF
+            | 0x0A15..=0x0A39
+            | 0x0A59..=0x0A5E
+            | 0x0A95..=0x0AB9
+            | 0x0B15..=0x0B39
+            | 0x0B95..=0x0BB9
+            | 0x0C15..=0x0C39
+            | 0x0C95..=0x0CB9
+            | 0x0D15..=0x0D39
+    )
+}
+
+fn is_grapheme_extend(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC
+            | 0x09BE..=0x09CD
+            | 0x09D7
+            | 0x09E2..=0x09E3
+            | 0x09FE
+            | 0x0A01..=0x0A03
+            | 0x0A3C
+            | 0x0A3E..=0x0A4D
+            | 0x0A51
+            | 0x0A70..=0x0A71
+            | 0x0A75
+            | 0x0A81..=0x0A83
+            | 0x0ABC
+            | 0x0ABE..=0x0ACD
+            | 0x0AE2..=0x0AE3
+            | 0x0AFA..=0x0AFF
+            | 0x0B01..=0x0B03
+            | 0x0B3C
+            | 0x0B3E..=0x0B57
+            | 0x0B62..=0x0B63
+            | 0x0B82..=0x0B83
+            | 0x0BBE..=0x0BCD
+            | 0x0BD7
+            | 0x0C00..=0x0C04
+            | 0x0C3C
+            | 0x0C3E..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83
+            | 0x0CBC
+            | 0x0CBE..=0x0CD6
+            | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D3C
+            | 0x0D3E..=0x0D4D
+            | 0x0D57
+            | 0x0D62..=0x0D63
+            | 0x0D81..=0x0D83
+            | 0x0DCA..=0x0DDF
+            | 0x0DF2..=0x0DF3
+            | 0x0E31
+            | 0x0E33..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB3..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x1160..=0x11FF
+            | 0x17B6..=0x17D3
+            | 0x200C..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Splits `s` into extended grapheme clusters (including Indic virama conjuncts and ZWJ/combining marks).
+pub fn split_graphemes(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut prev: Option<char> = None;
+    let mut ri_run = 0usize;
+
+    for (idx, ch) in s.char_indices() {
+        let Some(p) = prev else {
+            prev = Some(ch);
+            ri_run = usize::from(is_regional_indicator(ch));
+            continue;
+        };
+        let join = (p == '\r' && ch == '\n')
+            || (p == '\u{200D}' && !ch.is_control())
+            || is_grapheme_extend(ch)
+            || (is_indic_virama(p) && is_indic_consonant(ch))
+            || (is_regional_indicator(ch) && ri_run % 2 == 1);
+        if !join {
+            out.push(&s[start..idx]);
+            start = idx;
+        }
+        if is_regional_indicator(ch) {
+            ri_run += 1;
+        } else {
+            ri_run = 0;
+        }
+        prev = Some(ch);
+    }
+    if !s.is_empty() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn split_lines_norm(raw: &str) -> Vec<String> {
+    raw.replace("\r\n", "\n").replace('\r', "\n").split('\n').map(str::to_owned).collect()
+}
+
+/// The left and right edge a wipe runs between: what the turned text can cover at most.
+fn wipe_x_bounds(item: &TextItem, lines: &[String], cw: u32) -> (i32, i32) {
+    let (style, place) = (&item.style, &item.place);
+    let max_chars = lines.iter().map(|l| split_graphemes(l).len()).max().unwrap_or(1).max(1) as f64;
+    let size = style.size * place.scale;
+    let pad = style.plate.as_ref().map_or(0.0, |p| p.pad);
+    let margin = style.outline * 2.0 + style.shadow + pad * 2.0 + size * 0.4 + 12.0;
+    let width = max_chars * (size * 0.82 + style.spacing.max(0.0) * place.scale) + margin;
+    let height = lines.len().max(1) as f64 * size + margin;
+    let (left, right) = match item.align {
+        Align::Left => (-margin * 0.5, width - margin * 0.5),
+        Align::Right => (margin * 0.5 - width, margin * 0.5),
+        Align::Center => (-width * 0.5, width * 0.5),
+    };
+    let (sin, cos) = place.rotation.to_radians().sin_cos();
+    let (a, b, up) = (left * cos, right * cos, (height * 0.5 * sin).abs());
+    let x0 = (place.x + a.min(b) - up).clamp(0.0, f64::from(cw));
+    let x1 = (place.x + a.max(b) + up).clamp(x0, f64::from(cw));
+    (x0.round() as i32, x1.round() as i32)
+}
+
+fn append_scale_tags(
+    out: &mut String,
+    base_scale: f64,
+    enter: Option<(TextAnim, Ms)>,
+    exit: Option<(TextAnim, Ms, Ms)>,
+) {
+    let init = match enter {
+        Some((TextAnim::Pop, _)) => base_scale * 0.60,
+        Some((TextAnim::Zoom, _)) => base_scale * 0.20,
+        Some((TextAnim::Bounce, _)) => base_scale * 0.35,
+        _ => base_scale,
+    };
+    let _ = write!(out, r"\fscx{init:.2}\fscy{init:.2}");
+    if let Some((anim, dur)) = enter
+        && dur > 0
+    {
+        match anim {
+            TextAnim::Pop => {
+                let peak = base_scale * 1.08;
+                let t_peak = (dur * 7 / 10).max(1);
+                let _ = write!(
+                    out,
+                    r"\t(0,{t_peak},\fscx{peak:.2}\fscy{peak:.2})\t({t_peak},{dur},\fscx{base_scale:.2}\fscy{base_scale:.2})"
+                );
+            }
+            TextAnim::Bounce => {
+                let peak = base_scale * 1.22;
+                let t_peak = (dur * 13 / 20).max(1);
+                let _ = write!(
+                    out,
+                    r"\t(0,{t_peak},\fscx{peak:.2}\fscy{peak:.2})\t({t_peak},{dur},\fscx{base_scale:.2}\fscy{base_scale:.2})"
+                );
+            }
+            TextAnim::Zoom => {
+                let _ = write!(out, r"\t(0,{dur},\fscx{base_scale:.2}\fscy{base_scale:.2})");
+            }
+            _ => {}
+        }
+    }
+    if let Some((anim, t0, dur)) = exit
+        && dur > t0
+    {
+        match anim {
+            TextAnim::Pop => {
+                let s_end = base_scale * 0.60;
+                let _ = write!(out, r"\t({t0},{dur},\fscx{s_end:.2}\fscy{s_end:.2})");
+            }
+            TextAnim::Zoom => {
+                let s_end = base_scale * 0.20;
+                let _ = write!(out, r"\t({t0},{dur},\fscx{s_end:.2}\fscy{s_end:.2})");
+            }
+            TextAnim::Bounce => {
+                let out_dur = dur - t0;
+                let t_peak = t0 + (out_dur * 3 / 10).max(1);
+                let peak = base_scale * 1.14;
+                let s_end = base_scale * 0.35;
+                let _ = write!(
+                    out,
+                    r"\t({t0},{t_peak},\fscx{peak:.2}\fscy{peak:.2})\t({t_peak},{dur},\fscx{s_end:.2}\fscy{s_end:.2})"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_rot_flip_blur_tags(
+    out: &mut String,
+    base_rot: f64,
+    blur_px: f64,
+    enter: Option<(TextAnim, Ms)>,
+    exit: Option<(TextAnim, Ms, Ms)>,
+) {
+    let enter_spin = matches!(enter, Some((TextAnim::Spin, d)) if d > 0);
+    let exit_spin = matches!(exit, Some((TextAnim::Spin, t0, d)) if d > t0);
+    if enter_spin || exit_spin || base_rot.abs() > 1e-4 {
+        let spin_in = SPIN_DEG.clamp(0.0, 360.0);
+        let init_rot = if enter_spin { base_rot + spin_in } else { base_rot };
+        let _ = write!(out, r"\frz{init_rot:.2}");
+        if let Some((TextAnim::Spin, d)) = enter
+            && d > 0
+        {
+            let _ = write!(out, r"\t(0,{d},\frz{base_rot:.2})");
+        }
+        if let Some((TextAnim::Spin, t0, d)) = exit
+            && d > t0
+        {
+            let end_rot = base_rot - spin_in;
+            let _ = write!(out, r"\t({t0},{d},\frz{end_rot:.2})");
+        }
+    }
+
+    let flip_deg = FLIP_DEG.clamp(0.0, 90.0);
+    if let Some((TextAnim::Flip, d)) = enter
+        && d > 0
+    {
+        let _ = write!(out, r"\fry{flip_deg:.2}\t(0,{d},\fry0.00)");
+    }
+    if let Some((TextAnim::Flip, t0, d)) = exit
+        && d > t0
+    {
+        let end_fry = -flip_deg;
+        let _ = write!(out, r"\t({t0},{d},\fry{end_fry:.2})");
+    }
+
+    if let Some((TextAnim::Blur, d)) = enter
+        && d > 0
+    {
+        let _ = write!(out, r"\blur{blur_px:.2}\t(0,{d},\blur0.00)");
+    }
+    if let Some((TextAnim::Blur, t0, d)) = exit
+        && d > t0
+    {
+        let _ = write!(out, r"\t({t0},{d},\blur{blur_px:.2})");
+    }
+}
+
+fn build_typewriter_body(
+    lines: &[String],
+    enter_tw: Option<Ms>,
+    exit_tw: Option<(Ms, Ms)>,
+    plate_alpha: Option<u8>,
+) -> String {
+    let split_lines: Vec<Vec<&str>> = lines.iter().map(|l| split_graphemes(l)).collect();
+    let total_n: usize = split_lines.iter().map(Vec::len).sum();
+    if total_n == 0 || (enter_tw.is_none() && exit_tw.is_none()) {
+        return lines.iter().map(|l| escape_text(l)).collect::<Vec<_>>().join(r"\N");
+    }
+
+    let mut out = String::new();
+    let mut g_idx = 0usize;
+    for (li, grs) in split_lines.iter().enumerate() {
+        if li > 0 {
+            out.push_str(r"\N");
+        }
+        for &g in grs {
+            let rev = enter_tw.map(|in_dur| ((g_idx + 1) as u64 * in_dur / (total_n + 1) as u64) as Ms);
+            let hide = exit_tw.map(|(t0, exit_dur)| {
+                let rev_idx = total_n - g_idx;
+                t0 + (rev_idx as u64 * exit_dur / (total_n + 1) as u64) as Ms
+            });
+            let mut tags = String::new();
+            if let Some(pa) = plate_alpha {
+                if enter_tw.is_some() {
+                    tags.push_str(r"\3a&HFF&\4a&HFF&");
+                }
+                if let Some(rev) = rev {
+                    let _ = write!(tags, r"\t({rev},{rev},\3a&H{pa:02X}&\4a&H{pa:02X}&)");
+                }
+                if let Some(hide) = hide {
+                    let _ = write!(tags, r"\t({hide},{hide},\3a&HFF&\4a&HFF&)");
+                }
+            } else {
+                if enter_tw.is_some() {
+                    tags.push_str(r"\alpha&HFF&");
+                }
+                if let Some(rev) = rev {
+                    let _ = write!(tags, r"\t({rev},{rev},\alpha&H00&)");
+                }
+                if let Some(hide) = hide {
+                    let _ = write!(tags, r"\t({hide},{hide},\alpha&HFF&)");
+                }
+            }
+            let _ = write!(out, "{{{tags}}}{}", escape_text(g));
+            g_idx += 1;
+        }
+    }
+    out
+}
+
 fn emit_title_events(out: &mut String, idx: usize, item: &TextItem, cw: u32, ch: u32) {
     if item.dur == 0 {
         return;
     }
     let raw = if item.style.upper { item.text.to_uppercase() } else { item.text.clone() };
+    let lines = split_lines_norm(&raw);
     let escaped = escape_text(&raw);
     let start = item.at;
     let end = item.at.saturating_add(item.dur);
@@ -339,65 +714,132 @@ fn emit_title_events(out: &mut String, idx: usize, item: &TextItem, cw: u32, ch:
 
     let base_scale = item.place.scale * 100.0;
     // ASS `\frz` is counter-clockwise; negate so positive rotation turns clockwise like CSS/Canvas.
-    let rot = -item.place.rotation;
-    let rot_tag = if rot.abs() > 1e-4 { format!(r"\frz{rot:.2}") } else { String::new() };
+    let base_rot = -item.place.rotation;
+    let blur_px = blur_radius_px(item);
     let an_tag = format!(r"\an{}\q2", align_num(item.align));
 
     let enter_moves = enter_dur > 0 && is_move_anim(item.enter);
     let exit_moves = exit_dur > 0 && is_move_anim(item.exit);
+    let enter_wipe = enter_dur > 0 && item.enter == TextAnim::Wipe;
+    let exit_wipe = exit_dur > 0 && item.exit == TextAnim::Wipe;
 
     let layer_text = u32::from(item.lane) * 2 + 1;
     let layer_plate = u32::from(item.lane) * 2;
+    let plate_alpha = item.style.plate.as_ref().map(|p| opacity_to_ass_alpha(p.opacity));
+    let has_plate = plate_alpha.is_some();
 
-    if enter_moves && exit_moves {
-        // ASS allows only one `\move` per event; split cleanly at the resting midpoint.
+    // Split into enter-half and exit-half events whenever two `\move` tags or an exit `\clip` wipe
+    // would otherwise fight a single-event tag timeline.
+    if (enter_moves && exit_moves) || exit_wipe {
         let rest = dur.saturating_sub(enter_dur).saturating_sub(exit_dur);
         let split = enter_dur + rest / 2;
         let mid = start.saturating_add(split);
+        let (wx0, wx1) = wipe_x_bounds(item, &lines, cw);
 
-        let (ex, ey) = anim_offset(item.enter, cw, ch, true);
-        let pos_in = format!(
-            r"\move({:.1},{:.1},{:.1},{:.1},0,{enter_dur})",
-            item.place.x + ex,
-            item.place.y + ey,
-            item.place.x,
-            item.place.y
+        let pos_in = if enter_moves {
+            let (ex, ey) = anim_offset(item.enter, cw, ch, true);
+            format!(
+                r"\move({:.1},{:.1},{:.1},{:.1},0,{enter_dur})",
+                item.place.x + ex,
+                item.place.y + ey,
+                item.place.x,
+                item.place.y
+            )
+        } else {
+            format!(r"\pos({:.1},{:.1})", item.place.x, item.place.y)
+        };
+        let mut tags_in = format!("{an_tag}{pos_in}");
+        append_scale_tags(&mut tags_in, base_scale, (enter_dur > 0).then_some((item.enter, enter_dur)), None);
+        append_rot_flip_blur_tags(
+            &mut tags_in,
+            base_rot,
+            blur_px,
+            (enter_dur > 0).then_some((item.enter, enter_dur)),
+            None,
         );
-        let fade_in = format!(r"\fad({enter_dur},0)");
-        let scale_in = format!(r"\fscx{base_scale:.2}\fscy{base_scale:.2}");
+        if enter_wipe {
+            let _ = write!(tags_in, r"\clip({wx0},0,{wx0},{ch})\t(0,{enter_dur},\clip({wx0},0,{wx1},{ch}))");
+            if enter_dur < split {
+                let _ = write!(tags_in, r"\t({enter_dur},{enter_dur},\clip(0,0,{cw},{ch}))");
+            }
+        }
+        let fad_in = if enter_dur > 0 { anim_fade_in_ms(item.enter, enter_dur) } else { 0 };
+        if fad_in > 0 {
+            let _ = write!(tags_in, r"\fad({fad_in},0)");
+        }
+        let enter_tw = (enter_dur > 0 && item.enter == TextAnim::Typewriter).then_some(enter_dur);
+        let text_in =
+            if enter_tw.is_some() { build_typewriter_body(&lines, enter_tw, None, None) } else { escaped.clone() };
+        let plate_in = if enter_tw.is_some() {
+            plate_alpha.map(|pa| build_typewriter_body(&lines, enter_tw, None, Some(pa)))
+        } else {
+            None
+        };
         emit_title_pair(
             out,
             idx,
-            item.style.plate.is_some(),
+            has_plate,
             layer_plate,
             layer_text,
             start,
             mid,
-            &format!("{{{an_tag}{pos_in}{scale_in}{rot_tag}{fade_in}}}"),
-            &escaped,
+            &format!("{{{tags_in}}}"),
+            &text_in,
+            plate_in.as_deref(),
         );
 
-        let (ox, oy) = anim_offset(item.exit, cw, ch, false);
         let part2_dur = end.saturating_sub(mid);
-        let move_t1 = part2_dur.saturating_sub(exit_dur);
-        let pos_out = format!(
-            r"\move({:.1},{:.1},{:.1},{:.1},{move_t1},{part2_dur})",
-            item.place.x,
-            item.place.y,
-            item.place.x + ox,
-            item.place.y + oy
+        let exit_t0 = part2_dur.saturating_sub(exit_dur);
+        let pos_out = if exit_moves {
+            let (ox, oy) = anim_offset(item.exit, cw, ch, false);
+            format!(
+                r"\move({:.1},{:.1},{:.1},{:.1},{exit_t0},{part2_dur})",
+                item.place.x,
+                item.place.y,
+                item.place.x + ox,
+                item.place.y + oy
+            )
+        } else {
+            format!(r"\pos({:.1},{:.1})", item.place.x, item.place.y)
+        };
+        let mut tags_out = format!("{an_tag}{pos_out}");
+        append_scale_tags(&mut tags_out, base_scale, None, (exit_dur > 0).then_some((item.exit, exit_t0, part2_dur)));
+        append_rot_flip_blur_tags(
+            &mut tags_out,
+            base_rot,
+            blur_px,
+            None,
+            (exit_dur > 0).then_some((item.exit, exit_t0, part2_dur)),
         );
-        let fade_out = format!(r"\fad(0,{exit_dur})");
+        if exit_wipe {
+            // `wx0..wx1` is a guess at the letters' width, so it may only cut once the exit begins.
+            let _ = write!(
+                tags_out,
+                r"\clip(0,0,{cw},{ch})\t({exit_t0},{exit_t0},\clip({wx0},0,{wx1},{ch}))\t({exit_t0},{part2_dur},\clip({wx1},0,{wx1},{ch}))"
+            );
+        }
+        let fad_out = if exit_dur > 0 { anim_fade_out_ms(item.exit, exit_dur) } else { 0 };
+        if fad_out > 0 {
+            let _ = write!(tags_out, r"\fad(0,{fad_out})");
+        }
+        let exit_tw = (exit_dur > 0 && item.exit == TextAnim::Typewriter).then_some((exit_t0, exit_dur));
+        let text_out = if exit_tw.is_some() { build_typewriter_body(&lines, None, exit_tw, None) } else { escaped };
+        let plate_out = if exit_tw.is_some() {
+            plate_alpha.map(|pa| build_typewriter_body(&lines, None, exit_tw, Some(pa)))
+        } else {
+            None
+        };
         emit_title_pair(
             out,
             idx,
-            item.style.plate.is_some(),
+            has_plate,
             layer_plate,
             layer_text,
             mid,
             end,
-            &format!("{{{an_tag}{pos_out}{scale_in}{rot_tag}{fade_out}}}"),
-            &escaped,
+            &format!("{{{tags_out}}}"),
+            &text_out,
+            plate_out.as_deref(),
         );
         return;
     }
@@ -425,45 +867,57 @@ fn emit_title_events(out: &mut String, idx: usize, item: &TextItem, cw: u32, ch:
         format!(r"\pos({:.1},{:.1})", item.place.x, item.place.y)
     };
 
-    let mut scale_tag = if item.enter == TextAnim::Pop && enter_dur > 0 {
-        let s0 = base_scale * 0.60;
-        let peak = base_scale * 1.08;
-        let t_peak = (enter_dur * 7 / 10).max(1);
-        format!(
-            r"\fscx{s0:.2}\fscy{s0:.2}\t(0,{t_peak},\fscx{peak:.2}\fscy{peak:.2})\t({t_peak},{enter_dur},\fscx{base_scale:.2}\fscy{base_scale:.2})"
-        )
-    } else {
-        format!(r"\fscx{base_scale:.2}\fscy{base_scale:.2}")
-    };
-
-    if item.exit == TextAnim::Pop && exit_dur > 0 {
-        let t0 = dur.saturating_sub(exit_dur);
-        let s_end = base_scale * 0.60;
-        let _ = write!(scale_tag, r"\t({t0},{dur},\fscx{s_end:.2}\fscy{s_end:.2})");
+    let exit_t0 = dur.saturating_sub(exit_dur);
+    let mut tags = format!("{an_tag}{pos_tag}");
+    append_scale_tags(
+        &mut tags,
+        base_scale,
+        (enter_dur > 0).then_some((item.enter, enter_dur)),
+        (exit_dur > 0).then_some((item.exit, exit_t0, dur)),
+    );
+    append_rot_flip_blur_tags(
+        &mut tags,
+        base_rot,
+        blur_px,
+        (enter_dur > 0).then_some((item.enter, enter_dur)),
+        (exit_dur > 0).then_some((item.exit, exit_t0, dur)),
+    );
+    if enter_wipe {
+        let (wx0, wx1) = wipe_x_bounds(item, &lines, cw);
+        let _ = write!(tags, r"\clip({wx0},0,{wx0},{ch})\t(0,{enter_dur},\clip({wx0},0,{wx1},{ch}))");
+        if enter_dur < dur {
+            let _ = write!(tags, r"\t({enter_dur},{enter_dur},\clip(0,0,{cw},{ch}))");
+        }
     }
 
-    let fad_in = match item.enter {
-        TextAnim::None => 0,
-        TextAnim::Pop => (enter_dur / 3).min(80),
-        _ => enter_dur,
+    let fad_in = if enter_dur > 0 { anim_fade_in_ms(item.enter, enter_dur) } else { 0 };
+    let fad_out = if exit_dur > 0 { anim_fade_out_ms(item.exit, exit_dur) } else { 0 };
+    if fad_in > 0 || fad_out > 0 {
+        let _ = write!(tags, r"\fad({fad_in},{fad_out})");
+    }
+
+    let enter_tw = (enter_dur > 0 && item.enter == TextAnim::Typewriter).then_some(enter_dur);
+    let exit_tw = (exit_dur > 0 && item.exit == TextAnim::Typewriter).then_some((exit_t0, exit_dur));
+    let (body, plate_body) = if enter_tw.is_some() || exit_tw.is_some() {
+        (
+            build_typewriter_body(&lines, enter_tw, exit_tw, None),
+            plate_alpha.map(|pa| build_typewriter_body(&lines, enter_tw, exit_tw, Some(pa))),
+        )
+    } else {
+        (escaped, None)
     };
-    let fad_out = match item.exit {
-        TextAnim::None => 0,
-        TextAnim::Pop => (exit_dur / 2).min(100),
-        _ => exit_dur,
-    };
-    let fad_tag = if fad_in > 0 || fad_out > 0 { format!(r"\fad({fad_in},{fad_out})") } else { String::new() };
 
     emit_title_pair(
         out,
         idx,
-        item.style.plate.is_some(),
+        has_plate,
         layer_plate,
         layer_text,
         start,
         end,
-        &format!("{{{an_tag}{pos_tag}{scale_tag}{rot_tag}{fad_tag}}}"),
-        &escaped,
+        &format!("{{{tags}}}"),
+        &body,
+        plate_body.as_deref(),
     );
 }
 
@@ -477,14 +931,16 @@ fn emit_title_pair(
     start: Ms,
     end: Ms,
     tags: &str,
-    escaped_text: &str,
+    text_body: &str,
+    plate_body: Option<&str>,
 ) {
     if has_plate {
         let inner = tags.trim_start_matches('{').trim_end_matches('}');
-        let plate_line = format!(r"{{\1a&HFF&{inner}}}{escaped_text}");
+        let body = plate_body.unwrap_or(text_body);
+        let plate_line = format!(r"{{\1a&HFF&{inner}}}{body}");
         write_dialogue(out, layer_plate, start, end, &format!("TP{idx}"), &plate_line);
     }
-    write_dialogue(out, layer_text, start, end, &format!("T{idx}"), &format!("{tags}{escaped_text}"));
+    write_dialogue(out, layer_text, start, end, &format!("T{idx}"), &format!("{tags}{text_body}"));
 }
 
 fn prepare_caption_word(w: &Word, upper: bool) -> String {

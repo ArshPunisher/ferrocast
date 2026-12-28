@@ -436,7 +436,7 @@ async fn only_what_is_drawn_is_needed_and_it_is_the_right_kind() {
     let captions = doc.captions.as_mut().unwrap();
     captions.style.font = FontRef { kind: FontKind::Import, name: added.clone() };
     captions.on = true;
-    captions.words = vec![crate::reels::doc::Word { at: 0, end: 500, text: "hi".into(), key: false }];
+    captions.words = vec![crate::reels::doc::Word { at: 0, end: 500, text: "hi".into(), key: false, line: None }];
     assert_eq!(code(e.resolve_reel(&ffmpeg, &doc).await.unwrap_err()), "bad_font");
 
     doc.captions = None;

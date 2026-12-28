@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::ass::{ResolvedFonts, escape_text, group_caption_words, render_ass, sanitize_style_field};
+use super::ass::{ResolvedFonts, escape_text, group_caption_words, render_ass, sanitize_style_field, split_graphemes};
 use super::doc::{
     Align, AudioItem, Back, Cam, Canvas, CaptionMode, Captions, Colour, Ease, FontKind, FontRef, Key, Layout,
-    LayoutKind, MediaKind, MediaRef, Overlay, Pane, PaneFrom, Place, Plate, Rect, ReelDoc, Segment, Sprite, TextAnim,
-    TextItem, TextStyle, Track, Transition, TransitionKind, Word, Zoom,
+    LayoutKind, LineMark, MediaKind, MediaRef, Overlay, Pane, PaneFrom, Place, Plate, Rect, ReelDoc, Segment, Sprite,
+    TextAnim, TextItem, TextStyle, Track, Transition, TransitionKind, Word, Zoom,
 };
 use super::export::{ExportOptions, font_key, render_frame, render_reel};
 use super::graph::{
@@ -123,9 +123,9 @@ fn ass_escaping_blocks_overrides_and_events_while_preserving_visual_text() {
         y: 500.0,
         max_words: 4,
         words: vec![
-            Word { at: 0, end: 500, text: "{shot}".into(), key: false },
-            Word { at: 500, end: 900, text: "a\\Nb\nc".into(), key: false },
-            Word { at: 900, end: 1200, text: "yes,no".into(), key: false },
+            Word { at: 0, end: 500, text: "{shot}".into(), key: false, line: None },
+            Word { at: 500, end: 900, text: "a\\Nb\nc".into(), key: false, line: None },
+            Word { at: 900, end: 1200, text: "yes,no".into(), key: false, line: None },
         ],
     });
 
@@ -141,17 +141,78 @@ fn ass_escaping_blocks_overrides_and_events_while_preserving_visual_text() {
 }
 
 #[test]
+fn marks_of_indian_letters_stay_with_their_letter() {
+    assert_eq!(split_graphemes("ਚੰਨ"), ["ਚੰ", "ਨ"]);
+    assert_eq!(split_graphemes("ਪੱਕਾ"), ["ਪੱ", "ਕਾ"]);
+    assert_eq!(split_graphemes("🏴󠁧󠁢󠁳󠁣󠁴󠁿a"), ["🏴󠁧󠁢󠁳󠁣󠁴󠁿", "a"]);
+}
+
+#[test]
+fn a_wipe_covers_all_lines_of_a_turned_title() {
+    let mut d = full_doc();
+    let t = &mut d.texts[0];
+    (t.enter, t.enter_dur, t.exit, t.exit_dur) = (TextAnim::Wipe, 200, TextAnim::None, 0);
+    t.text = "I\nI\nI\nI\nI".into();
+    (t.place.x, t.place.scale, t.place.rotation, t.style.size) = (540.0, 1.0, 90.0, 100.0);
+    let ass = render_ass(&d, &ResolvedFonts::new());
+    let clip = ass.lines().find_map(|l| l.split(r"\t(0,200,\clip(").nth(1)).expect("a wipe");
+    let edges: Vec<f64> = clip.split([',', ')']).take(3).filter_map(|n| n.parse().ok()).collect();
+    // Five lines of 100 lie side by side once the title is turned.
+    assert!(edges[0] <= 290.0 && edges[2] >= 790.0, "{edges:?}");
+}
+
+#[test]
+fn a_title_that_wipes_out_is_whole_until_it_leaves() {
+    let mut d = full_doc();
+    let t = &mut d.texts[0];
+    (t.enter, t.enter_dur, t.exit, t.exit_dur, t.dur) = (TextAnim::Fade, 200, TextAnim::Wipe, 200, 2000);
+    t.text = "GG".into();
+    let ass = render_ass(&d, &ResolvedFonts::new());
+    let last = ass.lines().rfind(|l| l.contains(r"\clip(")).expect("a wipe");
+    // The width of the letters is only a guess here, so nothing may be cut before the exit begins.
+    assert!(last.contains(r"\clip(0,0,1080,1920)\t("), "{last}");
+}
+
+#[test]
+fn caption_lines_follow_the_marks_made_by_hand() {
+    let word = |i: u64, line| Word { at: i * 400, end: i * 400 + 300, text: format!("w{i}"), key: false, line };
+    let sizes = |words: &[Word], max| group_caption_words(words, max).iter().map(Vec::len).collect::<Vec<_>>();
+    let (new, same) = (Some(LineMark::New), Some(LineMark::Same));
+
+    // A mark starts a line early, and the lines after it count from there.
+    let words: Vec<Word> = (0..6).map(|i| word(i, if i == 1 { new } else { None })).collect();
+    assert_eq!(sizes(&words, 3), [1, 3, 2]);
+    // `same` stays past max_words and past a pause.
+    let mut words: Vec<Word> = (0..4).map(|i| word(i, if i > 0 { same } else { None })).collect();
+    words[3].at += 5000;
+    words[3].end += 5000;
+    assert_eq!(sizes(&words, 2), [4]);
+    // Eight words is the most one line holds.
+    let words: Vec<Word> = (0..10).map(|i| word(i, if i > 0 { same } else { None })).collect();
+    assert_eq!(sizes(&words, 3), [8, 2]);
+    // A word that is never drawn hands its line start to the next one.
+    let mut words: Vec<Word> = (0..4).map(|i| word(i, if i == 1 { new } else { None })).collect();
+    words[1].text = " ".into();
+    assert_eq!(sizes(&words, 8), [1, 2]);
+
+    let json = serde_json::json!({ "at": 0, "end": 300, "text": "a", "line": "new" });
+    let read: Word = serde_json::from_value(json.clone()).expect("a line mark");
+    assert_eq!(read.line, new);
+    assert_eq!(serde_json::to_value(&read).expect("json"), json);
+}
+
+#[test]
 fn ass_caption_grouping_modes_and_playres() {
     let words = vec![
-        Word { at: 0, end: 300, text: "one".into(), key: false },
-        Word { at: 500, end: 800, text: "two".into(), key: false },
+        Word { at: 0, end: 300, text: "one".into(), key: false, line: None },
+        Word { at: 500, end: 800, text: "two".into(), key: false, line: None },
         // 700 ms pause stays in same line
-        Word { at: 1500, end: 1800, text: "three".into(), key: false },
+        Word { at: 1500, end: 1800, text: "three".into(), key: false, line: None },
         // 701 ms pause forces a new line even below max_words
-        Word { at: 2501, end: 2900, text: "four".into(), key: false },
-        Word { at: 2900, end: 3200, text: "five".into(), key: false },
-        Word { at: 3200, end: 3500, text: "six".into(), key: false },
-        Word { at: 3500, end: 3800, text: "seven".into(), key: false },
+        Word { at: 2501, end: 2900, text: "four".into(), key: false, line: None },
+        Word { at: 2900, end: 3200, text: "five".into(), key: false, line: None },
+        Word { at: 3200, end: 3500, text: "six".into(), key: false, line: None },
+        Word { at: 3500, end: 3800, text: "seven".into(), key: false, line: None },
     ];
     let groups = group_caption_words(&words, 3);
     assert_eq!(groups.len(), 3);
@@ -953,8 +1014,8 @@ async fn real_render_all_features_reel_and_frame_parity() {
             y: 480.0,
             max_words: 3,
             words: vec![
-                Word { at: 200, end: 800, text: "insane".into(), key: true },
-                Word { at: 800, end: 1400, text: "{shot}".into(), key: false },
+                Word { at: 200, end: 800, text: "insane".into(), key: true, line: None },
+                Word { at: 800, end: 1400, text: "{shot}".into(), key: false, line: None },
             ],
         }),
         audio: vec![
@@ -1508,7 +1569,7 @@ async fn real_render_a_very_large_document() {
 #[test]
 fn captions_keep_their_times_and_the_space_stays_plain() {
     let mut doc = minimal_doc();
-    let word = |at, end, text: &str| Word { at, end, text: text.into(), key: false };
+    let word = |at, end, text: &str| Word { at, end, text: text.into(), key: false, line: None };
     doc.captions = Some(Captions {
         on: true,
         style: base_style(FontRef { kind: FontKind::Builtin, name: "Mukta".into() }),
@@ -2099,4 +2160,273 @@ async fn real_render_hidden_tracks_are_not_drawn() {
     let f = frame(&ffmpeg, d, &doc.shown(), &inputs, 300).await;
     let [r, g, _] = pixel_at(&f, 360, 180, 320);
     assert!(r > 180 && g < 60, "the video shows where the sticker was: {r} {g}");
+}
+
+#[test]
+fn d34_transitions_map_to_expected_xfade_names() {
+    let cases = [
+        ("dissolve", TransitionKind::Dissolve, "dissolve"),
+        ("pixelize", TransitionKind::Pixelize, "pixelize"),
+        ("radial", TransitionKind::Radial, "radial"),
+        ("circle_crop", TransitionKind::CircleCrop, "circlecrop"),
+        ("rect_crop", TransitionKind::RectCrop, "rectcrop"),
+        ("smooth_left", TransitionKind::SmoothLeft, "smoothleft"),
+        ("smooth_right", TransitionKind::SmoothRight, "smoothright"),
+        ("smooth_up", TransitionKind::SmoothUp, "smoothup"),
+        ("smooth_down", TransitionKind::SmoothDown, "smoothdown"),
+        ("vert_open", TransitionKind::VertOpen, "vertopen"),
+        ("vert_close", TransitionKind::VertClose, "vertclose"),
+        ("horz_open", TransitionKind::HorzOpen, "horzopen"),
+        ("horz_close", TransitionKind::HorzClose, "horzclose"),
+        ("diag_tl", TransitionKind::DiagTl, "diagtl"),
+        ("diag_tr", TransitionKind::DiagTr, "diagtr"),
+        ("diag_bl", TransitionKind::DiagBl, "diagbl"),
+        ("diag_br", TransitionKind::DiagBr, "diagbr"),
+        ("slice_left", TransitionKind::SliceLeft, "hlslice"),
+        ("slice_right", TransitionKind::SliceRight, "hrslice"),
+        ("slice_up", TransitionKind::SliceUp, "vuslice"),
+        ("slice_down", TransitionKind::SliceDown, "vdslice"),
+        ("fade_grays", TransitionKind::FadeGrays, "fadegrays"),
+        ("wipe_tl", TransitionKind::WipeTl, "wipetl"),
+        ("wipe_tr", TransitionKind::WipeTr, "wipetr"),
+        ("wipe_bl", TransitionKind::WipeBl, "wipebl"),
+        ("wipe_br", TransitionKind::WipeBr, "wipebr"),
+        ("squeeze_h", TransitionKind::SqueezeH, "squeezeh"),
+        ("squeeze_v", TransitionKind::SqueezeV, "squeezev"),
+        ("fade_fast", TransitionKind::FadeFast, "fadefast"),
+        ("fade_slow", TransitionKind::FadeSlow, "fadeslow"),
+    ];
+    for (json_name, kind, ff_name) in cases {
+        let parsed: TransitionKind = serde_json::from_str(&format!("\"{json_name}\"")).unwrap();
+        assert_eq!(parsed, kind);
+        let mut d = minimal_doc();
+        let mut s2 = d.main[0].clone();
+        s2.id = "s2".into();
+        s2.transition = Some(Transition { kind, dur: 400 });
+        d.main.push(s2);
+        let g = ok(graph_of(&d, &plain_inputs()), json_name);
+        assert!(g.contains(&format!("xfade=transition={ff_name}:")), "{json_name}: {g}");
+    }
+}
+
+#[test]
+fn d35_split_graphemes_handles_hindi_short_and_emoji() {
+    use super::ass::split_graphemes;
+    assert_eq!(split_graphemes(""), Vec::<&str>::new());
+    assert_eq!(split_graphemes("!"), vec!["!"]);
+    assert_eq!(split_graphemes("HELLO"), vec!["H", "E", "L", "L", "O"]);
+    assert_eq!(split_graphemes("नमस्ते"), vec!["न", "म", "स्ते"]);
+    assert_eq!(split_graphemes("प्रणाम"), vec!["प्र", "णा", "म"]);
+    assert_eq!(split_graphemes("बिल्कुल"), vec!["बि", "ल्कु", "ल"]);
+    assert_eq!(split_graphemes("कैसे हो?"), vec!["कै", "से", " ", "हो", "?"]);
+    assert_eq!(split_graphemes("क्षेत्र"), vec!["क्षे", "त्र"]);
+    assert_eq!(split_graphemes("क"), vec!["क"]);
+}
+
+#[test]
+fn d35_ass_override_tags_for_all_new_text_anims() {
+    let mut d = minimal_doc();
+    let style_anton = base_style(FontRef { kind: FontKind::Builtin, name: "Anton".into() });
+    let mut tiny_style = style_anton.clone();
+    tiny_style.size = 10.0;
+    let mut huge_style = style_anton.clone();
+    huge_style.size = 400.0;
+    huge_style.plate = Some(Plate { colour: "#000000".into(), opacity: 80.0, pad: 10.0 });
+
+    let mk = |id: &str, text: &str, enter: TextAnim, exit: TextAnim, st: TextStyle, rot: f64| TextItem {
+        id: id.into(),
+        lane: 0,
+        at: 0,
+        dur: 2000,
+        text: text.into(),
+        style: st,
+        place: Place { x: 180.0, y: 320.0, scale: 1.0, rotation: rot },
+        align: Align::Center,
+        enter,
+        enter_dur: 400,
+        exit,
+        exit_dur: 400,
+    };
+
+    d.texts = vec![
+        mk("z", "ZOOM", TextAnim::Zoom, TextAnim::Zoom, style_anton.clone(), 0.0),
+        mk("b", "BOUNCE", TextAnim::Bounce, TextAnim::Bounce, style_anton.clone(), 0.0),
+        mk("bl_min", "MIN", TextAnim::Blur, TextAnim::Blur, tiny_style, 0.0),
+        mk("bl_max", "MAX", TextAnim::Blur, TextAnim::Blur, huge_style.clone(), 0.0),
+        mk("tw_hi", "नमस्ते", TextAnim::Typewriter, TextAnim::Typewriter, style_anton.clone(), 0.0),
+        mk("tw_short", "A", TextAnim::Typewriter, TextAnim::Typewriter, huge_style.clone(), 0.0),
+        mk("sp", "SPIN", TextAnim::Spin, TextAnim::Spin, style_anton.clone(), 10.0),
+        mk("fl", "FLIP", TextAnim::Flip, TextAnim::Flip, style_anton.clone(), 0.0),
+        mk("wp", "WIPE", TextAnim::Wipe, TextAnim::Wipe, style_anton, 0.0),
+    ];
+
+    let ass = render_ass(&d, &ResolvedFonts::new());
+    // Zoom: 20% -> 100% -> 20%
+    assert!(ass.contains(r"\fscx20.00\fscy20.00\t(0,400,\fscx100.00\fscy100.00)"), "{ass}");
+    assert!(ass.contains(r"\t(1600,2000,\fscx20.00\fscy20.00)"), "{ass}");
+    // Bounce: 35% -> 122% overshoot -> 100%, exit 114% -> 35%
+    assert!(
+        ass.contains(r"\fscx35.00\fscy35.00\t(0,260,\fscx122.00\fscy122.00)\t(260,400,\fscx100.00\fscy100.00)"),
+        "{ass}"
+    );
+    assert!(ass.contains(r"\t(1600,1720,\fscx114.00\fscy114.00)\t(1720,2000,\fscx35.00\fscy35.00)"), "{ass}");
+    // Blur clamped cleanly in [4.0, 24.0]
+    assert!(ass.contains(r"\blur4.00\t(0,400,\blur0.00)\t(1600,2000,\blur4.00)"), "{ass}");
+    assert!(ass.contains(r"\blur24.00\t(0,400,\blur0.00)\t(1600,2000,\blur24.00)"), "{ass}");
+    // Hindi typewriter preserves 3 whole grapheme clusters (न, म, स्ते) and single char never breaks
+    assert!(ass.contains(r"{\alpha&HFF&\t(100,100,\alpha&H00&)\t(1900,1900,\alpha&HFF&)}न"), "{ass}");
+    assert!(ass.contains(r"{\alpha&HFF&\t(300,300,\alpha&H00&)\t(1700,1700,\alpha&HFF&)}स्ते"), "{ass}");
+    assert!(ass.contains(r"{\3a&HFF&\4a&HFF&\t(200,200,\3a&H33&\4a&H33&)\t(1800,1800,\3a&HFF&\4a&HFF&)}A"), "{ass}");
+    // Spin uses negated CSS clockwise convention: base -10, enter starts +170, exit ends -190
+    assert!(ass.contains(r"\frz170.00\t(0,400,\frz-10.00)\t(1600,2000,\frz-190.00)"), "{ass}");
+    // Flip uses \fry90 -> 0 -> -90
+    assert!(ass.contains(r"\fry90.00\t(0,400,\fry0.00)\t(1600,2000,\fry-90.00)"), "{ass}");
+    // Dual wipe splits cleanly into enter clip and exit clip
+    assert!(
+        ass.contains(r"\clip(") && ass.contains(r"\t(0,400,\clip(") && ass.contains(r"\t(600,1000,\clip("),
+        "{ass}"
+    );
+}
+
+#[tokio::test]
+async fn real_render_d35_text_animations_render_frames_as_expected() {
+    let Some(ffmpeg) = test_ffmpeg() else { return };
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let d = tmp.path();
+    let mut inputs = red(&ffmpeg, d, "2");
+    inputs.media.get_mut("m").unwrap().duration_ms = 2_000;
+
+    let fonts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/reels");
+    let anton = FontRef { kind: FontKind::Builtin, name: "Anton".into() };
+    let mukta = FontRef { kind: FontKind::Builtin, name: "Mukta".into() };
+    inputs.fonts.insert(
+        font_key(&anton),
+        ResolvedFont { family: "Anton Regular".into(), path: Some(fonts_root.join("Anton.ttf")) },
+    );
+    inputs.fonts.insert(
+        font_key(&mukta),
+        ResolvedFont { family: "Mukta ExtraBold".into(), path: Some(fonts_root.join("Mukta.ttf")) },
+    );
+
+    let scan_band = |rgb: &[u8], y0: u32, y1: u32, thresh: u8| -> (u32, u32, usize, u8) {
+        let (mut min_x, mut max_x, mut cnt, mut peak) = (360u32, 0u32, 0usize, 0u8);
+        for y in y0..y1 {
+            for x in 0..360u32 {
+                let p = pixel_at(rgb, 360, x, y);
+                let lum = p[0].min(p[1]).min(p[2]);
+                peak = peak.max(lum);
+                if lum > thresh {
+                    cnt += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        (min_x, max_x, cnt, peak)
+    };
+    let count_bright = |rgb: &[u8], y0: u32, y1: u32| -> (u32, u32, usize) {
+        let (min_x, max_x, cnt, _) = scan_band(rgb, y0, y1, 180);
+        (min_x, max_x, cnt)
+    };
+
+    // 1. Typewriter on Hindi "प्रणाम" (3 graphemes: प्र, णा, म): grows horizontally across steps without shifting start x.
+    let mut base = full_bleed();
+    base.main[0].end = 2_000;
+    base.main[0].layout.back = Back::Color { color: "#000000".into() };
+    base.tracks = vec![Track { hidden: true, ..track("video") }];
+    let blk_inputs = inputs;
+
+    let mut tw_doc = base.clone();
+    tw_doc.texts.push(TextItem {
+        id: "tw".into(),
+        lane: 0,
+        at: 0,
+        dur: 2_000,
+        text: "प्रणाम".into(),
+        style: TextStyle {
+            font: mukta,
+            size: 64.0,
+            colour: "#ffffff".into(),
+            outline: 0.0,
+            outline_colour: "#000000".into(),
+            shadow: 0.0,
+            shadow_colour: "#000000".into(),
+            plate: None,
+            spacing: 0.0,
+            upper: false,
+        },
+        place: Place { x: 180.0, y: 320.0, scale: 1.0, rotation: 0.0 },
+        align: Align::Center,
+        enter: TextAnim::Typewriter,
+        enter_dur: 800,
+        exit: TextAnim::Typewriter,
+        exit_dur: 800,
+    });
+    let f0 = frame(&ffmpeg, d, &tw_doc, &blk_inputs, 50).await;
+    let f1 = frame(&ffmpeg, d, &tw_doc, &blk_inputs, 250).await;
+    let f_rest = frame(&ffmpeg, d, &tw_doc, &blk_inputs, 900).await;
+    let f_out = frame(&ffmpeg, d, &tw_doc, &blk_inputs, 1900).await;
+    let (l0, _, c0) = count_bright(&f0, 240, 400);
+    let (l1, r1, c1) = count_bright(&f1, 240, 400);
+    let (lr, rr, cr) = count_bright(&f_rest, 240, 400);
+    let (_, _, cout) = count_bright(&f_out, 240, 400);
+    assert_eq!(c0, 0, "before first Hindi grapheme reveals: l0={l0}");
+    assert!(c1 > 50 && cr > c1 && rr > r1, "typewriter grew: c1={c1} r1={r1}, cr={cr} rr={rr}");
+    assert!((l1 as i32 - lr as i32).abs() <= 2, "left edge stays fixed while typing: l1={l1} lr={lr}");
+    assert_eq!(cout, 0, "after last Hindi grapheme erases");
+
+    // 2. Bounce vs Blur vs Flip vs Spin vs Wipe vs Zoom smoke render at 250ms & 1000ms on black background.
+    let mut anim_doc = base;
+    for (idx, anim) in
+        [TextAnim::Zoom, TextAnim::Bounce, TextAnim::Blur, TextAnim::Spin, TextAnim::Flip, TextAnim::Wipe]
+            .into_iter()
+            .enumerate()
+    {
+        anim_doc.texts.push(TextItem {
+            id: format!("a{idx}"),
+            lane: idx as u8,
+            at: 0,
+            dur: 2_000,
+            text: "WIN".into(),
+            style: TextStyle {
+                font: anton.clone(),
+                size: 56.0,
+                colour: "#ffffff".into(),
+                outline: 0.0,
+                outline_colour: "#000000".into(),
+                shadow: 0.0,
+                shadow_colour: "#000000".into(),
+                plate: None,
+                spacing: 0.0,
+                upper: false,
+            },
+            place: Place { x: 180.0, y: 80.0 + (idx as f64) * 90.0, scale: 1.0, rotation: 0.0 },
+            align: Align::Center,
+            enter: anim,
+            enter_dur: 600,
+            exit: anim,
+            exit_dur: 600,
+        });
+    }
+    let f_mid_in = frame(&ffmpeg, d, &anim_doc, &blk_inputs, 390).await;
+    let f_mid_rest = frame(&ffmpeg, d, &anim_doc, &blk_inputs, 1_000).await;
+    let f_end = frame(&ffmpeg, d, &anim_doc, &blk_inputs, 1_960).await;
+    for idx in 0..6u32 {
+        let y0 = 35 + idx * 90;
+        let y1 = y0 + 90;
+        let (_, _, c_in, peak_in) = scan_band(&f_mid_in, y0, y1, if idx == 2 { 40 } else { 180 });
+        let (_, _, c_rest, peak_rest) = scan_band(&f_mid_rest, y0, y1, 180);
+        let (_, _, c_end, _) = scan_band(&f_end, y0, y1, 180);
+        assert!(c_in > 30, "anim #{idx} visible mid-enter: c_in={c_in}");
+        assert!(c_rest > 100, "anim #{idx} visible at rest: c_rest={c_rest}");
+        // Bounce (#1) overshoots larger than rest at 390ms (13/20 * 600ms = 390ms peak).
+        if idx == 1 {
+            assert!(c_in > c_rest, "bounce overshoots larger at peak: {c_in} > {c_rest}");
+        }
+        // Blur (#2) combines blur + fade at 390ms so its peak luminance is softer than at rest.
+        if idx == 2 {
+            assert!(peak_in < peak_rest, "blur softer mid-enter than at rest: {peak_in} < {peak_rest}");
+        }
+        assert!(c_end < c_rest / 2, "anim #{idx} faded/shrunk near exit: {c_end} vs {c_rest}");
+    }
 }

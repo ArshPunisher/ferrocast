@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(s.save(&id, doc(), 3).unwrap().summary.exported, None, "the file is of an older version");
 
         assert!(s.words(&id).unwrap().is_empty());
-        let w = vec![Word { at: 0, end: 300, text: "क्या".into(), key: false }];
+        let w = vec![Word { at: 0, end: 300, text: "क्या".into(), key: false, line: None }];
         s.set_words(&id, &w).unwrap();
         assert_eq!(s.words(&id).unwrap(), w);
         assert_eq!(s.list().len(), 2, "the words are not a reel");

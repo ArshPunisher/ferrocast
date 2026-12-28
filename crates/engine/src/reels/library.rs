@@ -157,6 +157,7 @@ fn on_timeline(said: &[Said], at: Ms, len: Ms, speed: f64) -> Vec<Word> {
                 end,
                 text: text.trim().into(),
                 key: false,
+                line: None,
             })
         })
         .collect()
