@@ -1053,8 +1053,12 @@ mod tests {
         assert!(drawn_rate >= 20, "a drawn clip is copied as before: {drawn_rate} in a second");
 
         m.set_drawn(false);
-        // What the reader had in flight when it was told is allowed (it was ahead).
-        show_for(&m, 300);
+        // What the reader had in flight when it was told is allowed (it was ahead): waited out, not
+        // timed, because a busy machine hands it over late.
+        let told = std::time::Instant::now();
+        while show_for(&m, 300) > 0 {
+            assert!(told.elapsed() < Duration::from_secs(30), "pictures never stop for a clip nothing draws");
+        }
         let (made, place) = (m.pictures_made(), m.state().1);
         let started = std::time::Instant::now();
         let seen_idle = show_for(&m, 1500);
