@@ -5,7 +5,7 @@ use super::ass::{ResolvedFonts, escape_text, group_caption_words, render_ass, sa
 use super::doc::{
     Align, AudioItem, Back, Cam, Canvas, CaptionMode, Captions, Colour, Ease, FontKind, FontRef, Key, Layout,
     LayoutKind, MediaKind, MediaRef, Overlay, Pane, PaneFrom, Place, Plate, Rect, ReelDoc, Segment, Sprite, TextAnim,
-    TextItem, TextStyle, Transition, TransitionKind, Word, Zoom,
+    TextItem, TextStyle, Track, Transition, TransitionKind, Word, Zoom,
 };
 use super::export::{ExportOptions, font_key, render_frame, render_reel};
 use super::graph::{
@@ -59,6 +59,7 @@ fn minimal_doc() -> ReelDoc {
             end: 2000,
             speed: 1.0,
             volume: 100.0,
+            detached: false,
             layout: Layout {
                 kind: LayoutKind::Full,
                 back: Back::Color { color: "#000000".into() },
@@ -78,6 +79,8 @@ fn minimal_doc() -> ReelDoc {
         captions: None,
         audio: vec![],
         loudness: false,
+        tracks: vec![],
+        markers: vec![],
     }
 }
 
@@ -460,6 +463,9 @@ fn graph_mixed_cuts_transitions_ducking_and_silent_pieces() {
         repeat: true,
         loop_offset: 0,
         duck: true,
+        speed: 1.0,
+        voice: false,
+        link: None,
     });
 
     let mut inputs = ResolvedInputs::default();
@@ -803,6 +809,7 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 end: 3000,
                 speed: 1.0,
                 volume: 100.0,
+                detached: false,
                 layout: Layout {
                     kind: LayoutKind::Split,
                     back: Back::Color { color: "#102030".into() },
@@ -851,6 +858,7 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 end: 2000,
                 speed: 2.0,
                 volume: 100.0,
+                detached: false,
                 layout: Layout {
                     kind: LayoutKind::Full,
                     back: Back::Blur,
@@ -875,6 +883,7 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 end: 4000,
                 speed: 4.0,
                 volume: 80.0,
+                detached: false,
                 layout: Layout {
                     kind: LayoutKind::Full,
                     back: Back::Color { color: "#000000".into() },
@@ -962,6 +971,9 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 repeat: true,
                 loop_offset: 0,
                 duck: true,
+                speed: 1.0,
+                voice: false,
+                link: None,
             },
             AudioItem {
                 id: "a2".into(),
@@ -976,9 +988,14 @@ async fn real_render_all_features_reel_and_frame_parity() {
                 repeat: false,
                 loop_offset: 0,
                 duck: false,
+                speed: 1.0,
+                voice: false,
+                link: None,
             },
         ],
         loudness: true,
+        tracks: vec![],
+        markers: vec![],
     };
 
     let mut resolved = ResolvedInputs::default();
@@ -1356,6 +1373,9 @@ fn graph_refuses_what_cannot_be_drawn() {
         repeat: true,
         loop_offset: 0,
         duck: false,
+        speed: 1.0,
+        voice: false,
+        link: None,
     });
     assert_eq!(graph_of(&doc, &inputs), Err("past_the_end".into()));
 
@@ -1641,6 +1661,9 @@ async fn real_render_looped_audio_continues_from_source_start() {
         repeat: true,
         loop_offset: 0,
         duck: false,
+        speed: 1.0,
+        voice: false,
+        link: None,
     });
 
     let mut inputs = ResolvedInputs::default();
@@ -1792,6 +1815,9 @@ async fn real_render_split_looped_audio_matches_unsplit() {
         repeat: true,
         loop_offset: 0,
         duck: false,
+        speed: 1.0,
+        voice: false,
+        link: None,
     });
 
     // Split at 500ms, split again at 1200ms (wraps 750ms boundary cleanly), start-trim 3rd piece by +200ms (1400..2400).
@@ -1864,6 +1890,9 @@ fn graph_looped_audio_uses_source_start_and_loop_offset() {
             repeat: true,
             loop_offset: 1200,
             duck: false,
+            speed: 1.0,
+            voice: false,
+            link: None,
         },
         AudioItem {
             id: "a2".into(),
@@ -1878,6 +1907,9 @@ fn graph_looped_audio_uses_source_start_and_loop_offset() {
             repeat: true,
             loop_offset: 249_000, // 1000ms before end of 251_000ms file (span 250_000ms) -> wraps 1000ms + 1000ms
             duck: false,
+            speed: 1.0,
+            voice: false,
+            link: None,
         },
     ];
 
@@ -1942,4 +1974,129 @@ fn graph_looped_audio_uses_source_start_and_loop_offset() {
     assert!(flat.windows(2).any(|w| w == ["-ss", "0.500"]), "{flat:?}");
     assert!(flat.windows(2).any(|w| w == ["-ss", "250.000"]), "{flat:?}");
     assert!(flat.windows(2).any(|w| w == ["-ss", "1.000"]), "{flat:?}");
+}
+
+fn voice(at: u64, start: u64, dur: u64, speed: f64) -> AudioItem {
+    AudioItem {
+        id: "v".into(),
+        media: "m".into(),
+        lane: 0,
+        at,
+        start,
+        dur,
+        volume: 100.0,
+        fade_in: 0,
+        fade_out: 0,
+        repeat: false,
+        loop_offset: 0,
+        duck: false,
+        speed,
+        voice: true,
+        link: Some("s1".into()),
+    }
+}
+
+fn track(id: &str) -> Track {
+    Track { id: id.into(), name: None, mute: false, hidden: false, locked: false, volume: None }
+}
+
+#[test]
+fn graph_a_voice_is_speech_and_a_muted_one_is_not() {
+    let mut doc = with_media(full_bleed());
+    doc.main[0].detached = true;
+    doc.audio = vec![
+        voice(0, 0, 1_000, 1.0),
+        AudioItem { id: "au".into(), media: "a".into(), lane: 2, duck: true, voice: false, ..voice(0, 0, 1_000, 1.0) },
+    ];
+    let g = ok(graph_of(&doc, &plain_inputs()), "graph");
+    assert!(g.contains("[main_a]") || g.contains("[sa0][au0]amix=inputs=2"), "{g}");
+    assert!(g.contains("[a_speech]asplit=2[a_sp_mix][a_sp_sc]"), "music goes quiet under the voice: {g}");
+
+    // Muted: neither heard nor a reason for the music to go quiet.
+    doc.tracks = vec![Track { mute: true, ..track("sound") }];
+    let g = ok(graph_of(&doc, &plain_inputs()), "graph");
+    assert!(!g.contains("[a_speech]") && !g.contains("[au0]"), "{g}");
+    assert!(g.contains("[sa0]asplit=2[a_sp_mix][a_sp_sc]"), "{g}");
+
+    // The track's volume comes on top of the item's own.
+    doc.tracks = vec![Track { volume: Some(50.0), ..track("audio:2") }];
+    doc.audio[1].volume = 50.0;
+    assert!(ok(graph_of(&doc, &plain_inputs()), "graph").contains("volume=0.2500"));
+}
+
+/// How loud a stretch is, and how many times a second it swings (the pitch of a plain tone).
+fn tone(pcm: &[f32], from_s: f64, to_s: f64) -> (f64, f64) {
+    let part = &pcm[(from_s * 48_000.0) as usize..((to_s * 48_000.0) as usize).min(pcm.len())];
+    let rms = (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).sqrt();
+    let ups = part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    (rms, ups as f64 / (to_s - from_s))
+}
+
+#[tokio::test]
+async fn real_render_a_voice_plays_at_its_own_time_and_speed() {
+    let Some(ffmpeg) = test_ffmpeg() else { return };
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let d = tmp.path();
+    // Two seconds of red with a 440 Hz tone.
+    let mut inputs = red(&ffmpeg, d, "2");
+    inputs.media.get_mut("m").unwrap().duration_ms = 2_000;
+    let mut doc = full_bleed();
+    doc.main[0].end = 2_000;
+    doc.main[0].detached = true;
+    // Half a second in, 1.2 s of the sound in 0.6 s.
+    doc.audio = vec![voice(500, 200, 600, 2.0)];
+    let options = ExportOptions { force_software: true, ..ExportOptions::default() };
+
+    let mut heard = Vec::new();
+    for (name, tracks) in [
+        ("on", vec![]),
+        ("half", vec![Track { volume: Some(50.0), ..track("sound") }]),
+        ("off", vec![Track { mute: true, ..track("sound") }]),
+    ] {
+        let doc = ReelDoc { tracks, ..doc.clone() };
+        let out = d.join(format!("{name}.mp4"));
+        let done = run_export_job(ffmpeg.clone(), doc, inputs.clone(), options, out.clone()).await;
+        assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+        let pcm = d.join(format!("{name}.f32"));
+        let args = ["-v", "error", "-y", "-i", out.to_str().unwrap(), "-f", "f32le", "-ac", "1", "-ar", "48000"];
+        run_ok(&ffmpeg, &[&args[..], &[pcm.to_str().unwrap()]].concat());
+        heard.push(read_pcm_f32(&pcm));
+    }
+    let on = &heard[0];
+    assert!((on.len() as f64 / 48_000.0 - 2.0).abs() < 0.1, "as long as the picture: {}", on.len());
+    assert!(tone(on, 0.0, 0.45).0 < 0.002, "silent before it: {:?}", tone(on, 0.0, 0.45));
+    assert!(tone(on, 1.2, 1.9).0 < 0.002, "silent after it: {:?}", tone(on, 1.2, 1.9));
+    let (loud, pitch) = tone(on, 0.6, 1.0);
+    assert!(loud > 0.02, "heard: {loud}");
+    assert!((pitch - 440.0).abs() < 15.0, "the same pitch at twice the speed: {pitch}");
+    let half = tone(&heard[1], 0.6, 1.0).0 / loud;
+    assert!((half - 0.5).abs() < 0.05, "half as loud: {half}");
+    assert!(tone(&heard[2], 0.6, 1.0).0 < 0.002, "muted");
+}
+
+#[tokio::test]
+async fn real_render_hidden_tracks_are_not_drawn() {
+    let Some(ffmpeg) = test_ffmpeg() else { return };
+    let tmp = ok(tempfile::tempdir(), "tempdir");
+    let d = tmp.path();
+    let mut inputs = red(&ffmpeg, d, "1");
+    let png = d.join("s.png");
+    run_ok(
+        &ffmpeg,
+        &["-v", "error", "-y", "-f", "lavfi", "-i", "color=lime:s=64x64", "-frames:v", "1", png.to_str().unwrap()],
+    );
+    inputs.media.insert("s".into(), resolved(png, InputFormat::Png, 0, 64, 64, false));
+    let mut doc = with_media(full_bleed());
+    doc.overlays.push(sticker());
+
+    doc.tracks = vec![Track { hidden: true, ..track("video") }];
+    let f = frame(&ffmpeg, d, &doc, &inputs, 300).await;
+    let ([r, g, b], [_, green, _]) = (pixel_at(&f, 360, 20, 20), pixel_at(&f, 360, 180, 320));
+    assert!(r < 12 && g < 12 && b < 12, "black where the video was: {r} {g} {b}");
+    assert!(green > 180, "the sticker still shows: {green}");
+
+    doc.tracks = vec![Track { hidden: true, ..track("overlay:0") }];
+    let f = frame(&ffmpeg, d, &doc.shown(), &inputs, 300).await;
+    let [r, g, _] = pixel_at(&f, 360, 180, 320);
+    assert!(r > 180 && g < 60, "the video shows where the sticker was: {r} {g}");
 }

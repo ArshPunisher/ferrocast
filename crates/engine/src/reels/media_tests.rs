@@ -638,3 +638,22 @@ async fn a_finished_reel_is_listed_as_an_edit() {
     assert_eq!(e.rename_clip(&made[0], "Best bit").await.unwrap().kind, ClipKind::Edit);
     assert_eq!(kinds().await["Best bit.mp4"], ClipKind::Edit);
 }
+
+#[test]
+fn a_small_copy_covers_the_sound_that_was_taken_out() {
+    let mut doc: ReelDoc =
+        serde_json::from_str(include_str!("../../../../docs/plan/reels-fixtures/tracks.json")).unwrap();
+    let main = doc.main[0].media.clone();
+    let voice = doc.audio.iter_mut().find(|a| a.voice).unwrap();
+    // Pulled 20 s earlier than any part, 2 s of it at twice the speed.
+    (voice.start, voice.dur, voice.speed) = (40_000, 2_000, 2.0);
+    assert_eq!(used_parts(&doc)[&main].0, 40_000);
+    let voice = doc.audio.iter_mut().find(|a| a.voice).unwrap();
+    voice.start = 90_000;
+    assert_eq!(used_parts(&doc)[&main].1, 94_000);
+
+    let voice = doc.audio.iter_mut().find(|a| a.voice).unwrap();
+    voice.media = "own".into();
+    doc.media.insert("own".into(), MediaRef { kind: MediaKind::Import, name: "voice.m4a".into() });
+    assert!(!used_parts(&doc).contains_key("own"), "no picture, no copy");
+}

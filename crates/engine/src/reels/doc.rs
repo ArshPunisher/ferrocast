@@ -20,6 +20,8 @@ const MAX_ITEMS: usize = 300;
 const MAX_WORDS: usize = 2_000;
 const MAX_KEYS: usize = 100;
 const MAX_LANE: u8 = 20;
+const MAX_TRACKS: usize = 80;
+const MAX_MARKERS: usize = 100;
 /// The furthest into a source file anything may point.
 const MAX_SOURCE: Ms = 48 * 3_600_000;
 
@@ -189,6 +191,9 @@ pub struct Segment {
     pub end: Ms,
     pub speed: f64,
     pub volume: f64,
+    /// Its sound was taken out into a `voice` item (D24): the part itself is silent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
     pub layout: Layout,
     pub zooms: Vec<Zoom>,
     pub colour: Option<Colour>,
@@ -347,6 +352,21 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+// serde calls these with a reference.
+#[expect(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref)]
+fn is_normal(v: &f64) -> bool {
+    (*v - 1.0).abs() < f64::EPSILON
+}
+
+fn normal() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioItem {
@@ -367,6 +387,88 @@ pub struct AudioItem {
     /// pulled earlier.
     pub loop_offset: i64,
     pub duck: bool,
+    /// `dur * speed` of the source is used, pitch kept (D27). Not with `loop`.
+    #[serde(default = "normal", skip_serializing_if = "is_normal")]
+    pub speed: f64,
+    /// The stream's own sound (D28): on the track `sound`, and music goes quiet under it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voice: bool,
+    /// The part it belongs to (D25). Only the editor uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl AudioItem {
+    /// Where the part of the source it plays ends.
+    pub fn source_end(&self) -> Ms {
+        self.start.saturating_add((self.dur as f64 * self.speed).round() as Ms)
+    }
+
+    pub fn track(&self) -> String {
+        if self.voice { SOUND.into() } else { format!("audio:{}", self.lane) }
+    }
+}
+
+/// The track of the stream's sound.
+const SOUND: &str = "sound";
+
+/// What is set for a whole track (D29).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mute: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Only stops editing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+}
+
+impl Track {
+    fn validate(&self) -> Result<(), String> {
+        let (kind, lane) = self.id.split_once(':').map_or((self.id.as_str(), None), |(k, l)| (k, Some(l)));
+        // Written one way only, so a track can't be listed twice.
+        let numbered = lane.is_some_and(|l| l.parse::<u8>().is_ok_and(|n| n <= MAX_LANE && n.to_string() == l));
+        let known = match kind {
+            "video" | SOUND | "captions" => lane.is_none(),
+            "overlay" | "text" | "audio" => numbered,
+            _ => false,
+        };
+        check(known, "This reel has a track that can't be used.")?;
+        if let Some(n) = &self.name {
+            text(n, 40, "Track name")?;
+        }
+        if let Some(v) = self.volume {
+            within(v, 0.0, 200.0, "Volume")?;
+        }
+        let sound = matches!(kind, SOUND | "audio");
+        check(sound || (!self.mute && self.volume.is_none()), "A picture track has no sound to change.")?;
+        check(!sound || !self.hidden, "A sound track has no picture to hide.")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerColour {
+    Orange,
+    Grey,
+    Navy,
+}
+
+/// A note on the timeline (D31), never drawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    pub id: String,
+    pub at: Ms,
+    pub colour: MarkerColour,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +494,10 @@ pub struct ReelDoc {
     pub captions: Option<Captions>,
     pub audio: Vec<AudioItem>,
     pub loudness: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
 }
 
 fn check(ok: bool, what: &str) -> Result<(), String> {
@@ -488,6 +594,49 @@ impl ReelDoc {
                 .iter()
                 .filter_map(|s| s.colour.as_ref()?.look.as_ref())
                 .any(|l| l.kind == MediaKind::Import && l.name == id)
+    }
+
+    fn track(&self, id: &str) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    fn hidden(&self, id: &str) -> bool {
+        self.track(id).is_some_and(|t| t.hidden)
+    }
+
+    /// How loud a sound track is, 1 as it is and 0 when muted.
+    fn gain(&self, id: &str) -> f64 {
+        self.track(id).map_or(1.0, |t| if t.mute { 0.0 } else { t.volume.unwrap_or(100.0) / 100.0 })
+    }
+
+    /// How loud a part's own sound is: 0 when it was taken out or its track is muted.
+    pub fn part_gain(&self, s: &Segment) -> f64 {
+        if s.detached { 0.0 } else { s.volume / 100.0 * self.gain(SOUND) }
+    }
+
+    pub fn item_gain(&self, a: &AudioItem) -> f64 {
+        a.volume / 100.0 * self.gain(&a.track())
+    }
+
+    /// The main line is hidden: black, with everything above it still drawn.
+    pub fn video_hidden(&self) -> bool {
+        self.hidden("video")
+    }
+
+    /// The reel without what its tracks hide or mute, so a file only they use isn't asked for.
+    pub fn shown(mut self) -> Self {
+        let off: std::collections::HashSet<String> =
+            self.tracks.iter().filter(|t| t.hidden || t.mute).map(|t| t.id.clone()).collect();
+        if off.is_empty() {
+            return self;
+        }
+        self.overlays.retain(|o| !off.contains(&format!("overlay:{}", o.lane)));
+        self.texts.retain(|t| !off.contains(&format!("text:{}", t.lane)));
+        self.audio.retain(|a| !off.contains(&a.track()));
+        if off.contains("captions") {
+            self.captions = None;
+        }
+        self
     }
 
     /// Where each segment starts, and the reel's length.
@@ -651,6 +800,25 @@ impl ReelDoc {
             check(a.loop_offset.unsigned_abs() <= MAX_SOURCE, "A sound starts past the end of its file.")?;
             within(a.volume, 0.0, 200.0, "Volume")?;
             check(a.fade_in.saturating_add(a.fade_out) <= a.dur, "The fades are longer than the sound.")?;
+            within(a.speed, 0.25, 4.0, "Speed")?;
+            check(a.repeat || a.source_end() <= MAX_SOURCE, "A sound starts past the end of its file.")?;
+            check(!a.repeat || is_normal(&a.speed), "A looping sound plays at its normal speed.")?;
+            check(!a.voice || !(a.duck || a.repeat), "The stream's sound can't loop or go quiet under itself.")?;
+            if let Some(l) = &a.link {
+                id(l)?;
+            }
+        }
+        check(self.tracks.len() <= MAX_TRACKS, "This reel has too many tracks.")?;
+        let mut listed = std::collections::HashSet::new();
+        for t in &self.tracks {
+            t.validate()?;
+            check(listed.insert(&t.id), "A track is listed twice.")?;
+        }
+        check(self.markers.len() <= MAX_MARKERS, "Markers: at most 100.")?;
+        for m in &self.markers {
+            unique(&m.id)?;
+            check(m.at <= MAX_REEL, "A marker is outside the reel.")?;
+            text(&m.label, 60, "Marker")?;
         }
         Ok(())
     }
@@ -738,5 +906,98 @@ mod tests {
         let mut d = full();
         d.main[0].cam = None;
         assert_eq!(d.validate().unwrap_err(), "This part has no camera recording.");
+    }
+
+    fn tracks() -> ReelDoc {
+        serde_json::from_str(include_str!("../../../../docs/plan/reels-fixtures/tracks.json")).unwrap()
+    }
+
+    #[test]
+    fn tracks_and_a_sound_of_its_own_read_and_come_back_the_same() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/plan/reels-fixtures/tracks.json")).unwrap();
+        let d = tracks();
+        d.validate().unwrap();
+        let back = serde_json::to_value(&d).unwrap();
+        assert_eq!(back["markers"], raw["markers"]);
+        // 80 and 80.0 are the same number.
+        assert_eq!(serde_json::from_value::<Vec<Track>>(raw["tracks"].clone()).unwrap(), d.tracks);
+        assert_eq!(serde_json::from_value::<ReelDoc>(back).unwrap(), d);
+        assert!(d.part_gain(&d.main[0]).abs() < 1e-9, "taken out");
+        // 80 % of the part on a track at 80 %.
+        assert!((d.part_gain(&d.main[1]) - 0.64).abs() < 1e-9);
+        let voice = d.audio.iter().find(|a| a.voice).unwrap();
+        assert!((d.item_gain(voice) - 0.96).abs() < 1e-9);
+        // A reel saved before has none of the new names in it.
+        let old = serde_json::to_string(&full()).unwrap();
+        for name in ["detached", "tracks", "markers", "voice", "link"] {
+            assert!(!old.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+
+    #[test]
+    fn hidden_and_muted_tracks_are_left_out() {
+        let d = tracks();
+        let s = d.clone().shown();
+        assert_eq!(s.overlays.len(), d.overlays.iter().filter(|o| o.lane != d.overlays[0].lane).count());
+        assert!(s.audio.iter().all(|a| a.voice) && !s.audio.is_empty());
+        assert!(s.captions.is_some(), "a locked track still shows");
+        let mut d = full();
+        d.tracks =
+            vec![Track { id: "captions".into(), name: None, mute: false, hidden: true, locked: false, volume: None }];
+        assert!(d.shown().captions.is_none());
+    }
+
+    #[test]
+    fn a_track_or_a_voice_that_makes_no_sense_is_refused() {
+        let track =
+            |id: &str| Track { id: id.into(), name: None, mute: false, hidden: false, locked: true, volume: None };
+        for id in ["", "audio", "audio:", "audio:01", "audio:+1", "audio:200", "video:0", "sound:1", "other:1"] {
+            let mut d = full();
+            d.tracks = vec![track(id)];
+            assert!(d.validate().is_err(), "{id}");
+        }
+        for t in [
+            Track { hidden: true, ..track("sound") },
+            Track { mute: true, ..track("video") },
+            Track { volume: Some(50.0), ..track("overlay:0") },
+            Track { volume: Some(201.0), ..track("audio:0") },
+            Track { volume: Some(f64::NAN), ..track("audio:0") },
+            Track { name: Some("x".repeat(41)), ..track("audio:0") },
+        ] {
+            let mut d = full();
+            d.tracks = vec![t.clone()];
+            assert!(d.validate().is_err(), "{t:?}");
+        }
+        let mut d = full();
+        d.tracks = vec![track("audio:0"), track("audio:0")];
+        assert_eq!(d.validate().unwrap_err(), "A track is listed twice.");
+
+        let broken: [fn(&mut AudioItem); 6] = [
+            |a| a.speed = 5.0,
+            |a| a.speed = f64::NAN,
+            |a| (a.speed, a.repeat) = (2.0, true),
+            |a| (a.voice, a.duck) = (true, true),
+            |a| (a.voice, a.repeat) = (true, true),
+            |a| a.link = Some("../x".into()),
+        ];
+        for (i, breaks) in broken.into_iter().enumerate() {
+            let mut d = full();
+            breaks(&mut d.audio[0]);
+            assert!(d.validate().is_err(), "{i}");
+        }
+        // A loop goes round inside its file, however late it starts.
+        let mut d = full();
+        (d.audio[0].start, d.audio[0].dur, d.audio[0].repeat) = (MAX_SOURCE - 1_000, 2_000, true);
+        d.validate().unwrap();
+        d.audio[0].repeat = false;
+        assert!(d.validate().is_err());
+
+        let marker = |id: &str| Marker { id: id.into(), at: 0, colour: MarkerColour::Navy, label: String::new() };
+        let mut d = full();
+        d.markers = vec![marker("m"), marker("m")];
+        assert_eq!(d.validate().unwrap_err(), "Two items share an id.");
+        d.markers = vec![Marker { at: u64::MAX, ..marker("m") }];
+        assert!(d.validate().is_err());
     }
 }

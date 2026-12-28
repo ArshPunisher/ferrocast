@@ -152,6 +152,7 @@ pub fn reel(clip: &str, m: &Moment, src: (u32, u32), fps: f64, area: Option<Rect
         end: m.end,
         speed: 1.0,
         volume: 100.0,
+        detached: false,
         layout,
         zooms: Vec::new(),
         colour: None,
@@ -170,6 +171,8 @@ pub fn reel(clip: &str, m: &Moment, src: (u32, u32), fps: f64, area: Option<Rect
         captions: Some(captions),
         audio: Vec::new(),
         loudness: true,
+        tracks: vec![],
+        markers: vec![],
     };
     NewReel { doc, why, score: m.score, source: Some(Source { clip: clip.into(), at: m.start }) }
 }

@@ -28,7 +28,7 @@ owner). This file is the contract: an agent that needs something else asks, it d
 
 | D18 | Pack files end in `.ferroreel`. `.ferropack` is the app's own backup file. | Two different things must not share a name. |
 | D19 | `/reels/**` is denied to phones in both places: `remote_scope::OWNER_DENIED` in the engine and the same list on the relay. | The list exists twice. |
-| D20 | The look of the screens is `ferrocast/design/reels/` (`review.html`, `editor.html`). | One target for every coder. |
+| D20 | The look of the screens is `ferrocast/design/reels/review.html`, and for the editor design A in `ferrocast/design/editor-round-dec29/` (owner, 28 Dec). | One target for every coder. |
 | D21 | A segment has `cam_area` (0 to 1 of the main picture): the webcam inside the recording. Layouts take the camera pane from it when there is no camera file. | Most streamers record one file with the webcam in a corner. |
 | D22 | The list of packs, with each file's size and SHA-256, is built into the app (`crates/engine/assets/reels/packs.json`); no signed catalog online. | The app's own signature covers it, no key to hold, and a file swapped on the way is refused. A new pack comes with an app update. |
 | D23 | The user's own sounds in OGG or FLAC are kept as M4A; WebM and MKV can't be added. | Every system's web view plays what is kept. |
@@ -48,6 +48,24 @@ Both read `docs/plan/reels-fixtures/*.json` in their tests, so they can't drift.
 - `overlays`: images and animated stickers (PNG, WebP; moving ones are sprite sheets, D14). `texts`: titles. `captions`: words with
   times and one style. `audio`: sounds, music, voice-over.
 - Everything on top has `at` and `dur`, and a `lane` for the timeline.
+
+## Additions of 28 Dec (the owner picked design A, `ferrocast/design/editor-round-dec29/`)
+
+New fields are optional and left out at their default, so every saved reel loads and draws as before.
+Neon reviewed this; what was taken and what wasn't is in `notes/work-2026-12-28/`.
+
+| # | Decision |
+|---|---|
+| D24 | **The stream's sound has its own track.** A segment's sound is part of the segment until something is done to it alone; the editor draws it as a clip on the track "Stream sound". Then it is **taken out**: the segment gets `detached: true` (its own `volume` stays as it is but is not heard) and `audio` gets an item with `voice: true`, `link: <segment id>` and the segment's `media`, `in`, length, `speed` and `volume`. Both halves of a split keep `detached`. Deleting the item leaves the video silent. |
+| D25 | **The link stays** when one side is moved or trimmed alone, as in DaVinci. A linked item follows its segment by the same number of ms when the segment moves (reorder, ripple, trim of an earlier part). In sync means `item.at - start of segment == (item.in - segment.in) / speed`; otherwise both show how far they are apart, and "Put back in sync" fixes it. "Unlink" removes `link`; "Link" puts it back. A `link` to a segment that is gone counts as no link. |
+| D26 | **The chain button** is an editor setting. On: moving, trimming, splitting or deleting one does both. Off: only the one touched. Alt/Option turns it round for one drag. A drag is one undo step, made when it ends; Esc or a drag of nothing changes nothing. |
+| D27 | `AudioItem.speed` (0.25 to 4, default 1, not with `loop`): `dur` is time on the reel, `dur * speed` of the source is used and must be inside the source. Pitch is kept (`atempo_chain`; the preview plays it with a media element). |
+| D28 | **`voice` items are the stream's voice.** They are mixed with the segments' sound before ducking, so music marked `duck` goes quiet under them. They can't have `duck` or `loop`. A voice item that is muted, or whose track is muted, doesn't duck anything. |
+| D29 | `ReelDoc.tracks?: Track[]`, `Track { id, name?, mute?, hidden?, locked?, volume? }`, at most one per id, at most 80. `id`: `video`, `sound`, `captions`, `overlay:<lane>`, `text:<lane>`, `audio:<lane>`. Sound tracks have `mute` and `volume` (0 to 200 percent, on top of the item's own), picture tracks have `hidden` (not drawn; `video` becomes black). `sound` covers the segments' sound and every `voice` item whatever its lane. `locked` only stops editing: a linked edit needs both sides unlocked. `name` up to 40 characters. |
+| D30 | **Solo is for listening only**: never saved, never exported. |
+| D31 | `ReelDoc.markers?: Marker[]`, `Marker { id, at, colour, label }`, at most 100, `colour` `orange`, `grey` or `navy`, label up to 60 characters. They stay where they are when clips move, and are never drawn. |
+| D32 | A transition beside a detached segment: the video crossfades, the segments' sound track crossfades with silence, and taking the sound out gives the item a fade as long as the transition on that side. |
+| D33 | The small copy of a recording (D16) covers the segments **and** the `voice` items, with 15 s spare on each side; when an edit needs more, it is made again. The preview never decodes a whole recording. |
 
 ### What the numbers mean (the preview and the export both follow this)
 
@@ -126,6 +144,8 @@ ends in a pause, at most 10 per recording. A clip says why it was picked (`why`)
 | S2 engine library, find, routes | `crates/engine/src/reels/{mod,find,store,media}.rs`, `crates/server/src/routes/reels.rs` | routes, PC-only tests, API.md |
 | S3 editor | `apps/dashboard/src/components/reels/editor/**` | every tool works by mouse, touch and keyboard |
 | S4 review, resources, styles screens | `apps/dashboard/src/components/reels/{review,resources}/**`, `screens/Reels.tsx` | Keep/Skip and install flows |
+| S8 timeline (28 Dec) | `editor/timeline/**`, `core/**`, `player/**` | D24 to D33 in the preview, DaVinci's controls |
+| S9 panels (28 Dec) | `editor/index.tsx`, `editor.css`, `inspector.tsx`, `panels/**`, `top-bar.tsx`, `tool-rail.tsx`, `stage*.tsx` | design A, full height panels |
 | S5 packs | `ferrocast-store/reels/**`, `crates/engine/src/reels/packs.rs` | hash and licence checked, offline |
 | S6 smart titles | `crates/relay/src/smart/`, `smart_titles` in the engine | quota, 402, privacy text |
 | S7 policy text | `apps/site/src/pages/{terms,privacy}.astro` | matches what is stored and sent |

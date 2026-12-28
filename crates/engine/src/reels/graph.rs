@@ -466,7 +466,8 @@ pub fn build_graph(
         if need_main_v && (main_m.width == 0 || main_m.height == 0) {
             return Err(bad_media_kind(&seg.media, "a video picture"));
         }
-        let need_main_a = !options.video_only && main_m.has_audio;
+        let gain = doc.part_gain(seg);
+        let need_main_a = !options.video_only && main_m.has_audio && gain > 0.0;
         check_video(main_m, Some(seg.start))?;
 
         let main_idx = if need_main_v || need_main_a {
@@ -702,8 +703,8 @@ pub fn build_graph(
                     let _ = write!(chain, ",{tempo}");
                 }
                 let _ = write!(chain, ",apad,atrim=0:{seg_dur_s:.6},asetpts=PTS-STARTPTS");
-                if (seg.volume - 100.0).abs() > 0.01 {
-                    let _ = write!(chain, ",volume={:.4}", seg.volume / 100.0);
+                if (gain - 1.0).abs() > 0.0001 {
+                    let _ = write!(chain, ",volume={gain:.4}");
                 }
                 let _ = write!(chain, "[sa{si}]");
                 stmts.push(chain);
@@ -765,6 +766,11 @@ pub fn build_graph(
         stmts.push(format!("{inputs_str}concat=n={}:v=1:a=1[main_v][main_a]", run_v.len()));
         ("[main_v]".to_string(), Some("[main_a]".to_string()))
     };
+
+    if doc.video_hidden() {
+        stmts.push(format!("{v_cur}drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[v_black]"));
+        v_cur = "[v_black]".to_string();
+    }
 
     let (_, total_ms) = doc.layout_main();
     let total_s = total_ms as f64 / 1000.0;
@@ -920,9 +926,12 @@ pub fn build_graph(
     let audio_pad = if let Some(speech_pad) = main_a_pad {
         let mut unducked: Vec<String> = Vec::new();
         let mut ducked: Vec<String> = Vec::new();
+        // The stream's sound that was taken out of its parts: speech, like theirs (D28).
+        let mut voices: Vec<String> = Vec::new();
 
         for (ai, item) in doc.audio.iter().enumerate() {
-            if item.dur == 0 || item.at >= total_ms {
+            let gain = doc.item_gain(item);
+            if item.dur == 0 || item.at >= total_ms || gain <= 0.0 {
                 continue;
             }
             let am = inputs.media.get(&item.media).ok_or_else(|| missing_input(&item.media))?;
@@ -936,8 +945,8 @@ pub fn build_graph(
             let eff_dur_ms = item.dur.min(total_ms - item.at);
             let eff_dur_s = eff_dur_ms as f64 / 1000.0;
             let mut chain = build_audio_source(ai, item, am, eff_dur_ms, eff_dur_s, &mut input_groups, &mut stmts);
-            if (item.volume - 100.0).abs() > 0.01 {
-                let _ = write!(chain, ",volume={:.4}", item.volume / 100.0);
+            if (gain - 1.0).abs() > 0.0001 {
+                let _ = write!(chain, ",volume={gain:.4}");
             }
             if item.fade_in > 0 {
                 let d = item.fade_in.min(eff_dur_ms) as f64 / 1000.0;
@@ -956,12 +965,25 @@ pub fn build_graph(
             let _ = write!(chain, ",apad,atrim=0:{total_s:.6},asetpts=PTS-STARTPTS{apad}");
             stmts.push(chain);
 
-            if item.duck {
+            if item.voice {
+                voices.push(apad);
+            } else if item.duck {
                 ducked.push(apad);
             } else {
                 unducked.push(apad);
             }
         }
+
+        let speech_pad = if voices.is_empty() {
+            speech_pad
+        } else {
+            stmts.push(format!(
+                "{speech_pad}{}amix=inputs={}:duration=first:normalize=0[a_speech]",
+                voices.join(""),
+                1 + voices.len()
+            ));
+            "[a_speech]".to_string()
+        };
 
         let mixed = if ducked.is_empty() && unducked.is_empty() {
             speech_pad
@@ -1045,10 +1067,21 @@ fn build_audio_source(
 
     if !item.repeat {
         let idx = push_seek(item.start, false, input_groups);
-        return format!(
+        // A recording's sound can start late or have holes: kept in time, as in the parts.
+        let in_time = if am.format == InputFormat::Video { "aresample=async=1:first_pts=0," } else { "" };
+        let used_s = eff_dur_s * item.speed;
+        let mut chain = format!(
             "[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-             atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS"
+             {in_time}atrim=0:{used_s:.6},asetpts=PTS-STARTPTS"
         );
+        let tempo = atempo_chain(item.speed);
+        for t in &tempo {
+            let _ = write!(chain, ",{t}");
+        }
+        if !tempo.is_empty() {
+            let _ = write!(chain, ",apad,atrim=0:{eff_dur_s:.6},asetpts=PTS-STARTPTS");
+        }
+        return chain;
     }
 
     if am.duration_ms == 0 {

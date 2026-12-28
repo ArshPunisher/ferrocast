@@ -219,7 +219,7 @@ fn stamp(path: &Path) -> String {
     format!("{} {} {ms}", path.file_name().unwrap_or_default().to_string_lossy(), meta.map_or(0, |m| m.len()))
 }
 
-/// The stretch of each file the reel's main line uses: one span, from its first use to its last
+/// The stretch of each file the reel's main line and the stream's sound use: one span, from its first use to its last
 /// (the player plays one small copy of a file).
 fn used_parts(doc: &ReelDoc) -> BTreeMap<String, (Ms, Ms)> {
     let mut parts: BTreeMap<String, (Ms, Ms)> = BTreeMap::new();
@@ -233,6 +233,11 @@ fn used_parts(doc: &ReelDoc) -> BTreeMap<String, (Ms, Ms)> {
             let shift = |t: Ms| (t as i64).saturating_sub(c.offset).max(0) as Ms;
             add(&c.media, shift(s.start), shift(s.end));
         }
+    }
+    // A plain sound file has no picture to make a small copy of.
+    let video = |m: &MediaRef| InputFormat::from_path(Path::new(&m.name)) == Some(InputFormat::Video);
+    for a in doc.audio.iter().filter(|a| a.voice && doc.media.get(&a.media).is_some_and(video)) {
+        add(&a.media, a.start, a.source_end());
     }
     parts
 }
@@ -558,6 +563,7 @@ impl Engine {
         // Pictures are asked for in bursts: one ffmpeg at a time leaves the PC to the stream.
         static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let _turn = ONE.acquire().await.map_err(|e| EngineError::Internal(e.to_string()))?;
+        doc = doc.shown();
         let ffmpeg = self.clips_ffmpeg()?;
         if let Err(e) = self.can_draw(&ffmpeg, &doc).await {
             if !without_text {
@@ -606,13 +612,14 @@ impl Engine {
             Some(n) => new_stem(n)?,
             None => export_name(&reel.summary.title),
         };
+        let doc = reel.doc.shown();
         // What can't work is said now, not from the queue.
-        self.can_draw(&ffmpeg, &reel.doc).await?;
-        self.resolve_reel(&ffmpeg, &reel.doc).await?;
+        self.can_draw(&ffmpeg, &doc).await?;
+        self.resolve_reel(&ffmpeg, &doc).await?;
         let options = ExportOptions { height: req.height, fps: req.fps, force_software: false };
         let id = id.to_string();
         Ok(self.start_clip_job(JobKind::Export, format!("Export {name}"), move |ctx| async move {
-            let inputs = ctx.engine.resolve_reel(&ffmpeg, &reel.doc).await?;
+            let inputs = ctx.engine.resolve_reel(&ffmpeg, &doc).await?;
             let stem = tokio::task::spawn_blocking({
                 let root = root.clone();
                 move || free_stem(&root, &name, "mp4")
@@ -621,7 +628,7 @@ impl Engine {
             .map_err(|e| EngineError::Internal(e.to_string()))?;
             let clip = format!("{stem}.mp4");
             let out = root.join(&clip);
-            render_reel(&ctx, &ffmpeg, &reel.doc, &inputs, options, &part_path(&out), &out).await?;
+            render_reel(&ctx, &ffmpeg, &doc, &inputs, options, &part_path(&out), &out).await?;
             let (done, folder) = (clip.clone(), root.clone());
             if let Err(e) = ctx.engine.on_reels(move |s| s.note_export(&done, &folder)).await {
                 tracing::warn!(error = %e, "a finished reel wasn't noted: it will list as a recording");
