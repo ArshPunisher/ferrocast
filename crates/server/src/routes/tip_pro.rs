@@ -5,7 +5,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,6 +115,43 @@ pub async fn save_goal(State(app): State<AppState>, Body(b): Body<Value>) -> Api
 /// `DELETE /tips/goal`
 pub async fn delete_goal(State(app): State<AppState>) -> ApiResult<StatusCode> {
     app.engine.delete_tip_goal().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn require_pc_only(remote: Option<&Extension<crate::remote::RemotePrincipal>>) -> ApiResult<()> {
+    if let Some(Extension(p)) = remote {
+        return Err(crate::remote::not_allowed(p.role));
+    }
+    Ok(())
+}
+
+/// `GET /tips/creator` (PC only, Pro).
+pub async fn creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+) -> ApiResult<Json<Value>> {
+    require_pc_only(remote.as_ref())?;
+    Ok(Json(app.engine.tip_creator().await?))
+}
+
+/// `PUT /tips/creator {live, next, work, links}` (PC only, Pro).
+pub async fn save_creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+    Body(b): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    require_pc_only(remote.as_ref())?;
+    object(&b, "Send { live, next, work, links }.")?;
+    Ok(Json(app.engine.save_tip_creator(b).await?))
+}
+
+/// `DELETE /tips/creator` (PC only, Pro).
+pub async fn delete_creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+) -> ApiResult<StatusCode> {
+    require_pc_only(remote.as_ref())?;
+    app.engine.delete_tip_creator().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -628,5 +665,75 @@ mod tests {
         let (s, _) = w.call(M::GET, "/tips/requests", None).await;
         assert_eq!(s, 200);
         assert_eq!(w.call(M::GET, "/tips/menu", None).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn creator_page_routes_roundtrip_and_block_phones_mods_and_producers() {
+        let w = world(true).await;
+
+        // Free install -> 402 pro_required (first call registers install with relay).
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await.0, 402);
+
+        // Grant Pro to this engine's install.
+        w.make_pro();
+
+        // Initial GET -> all off.
+        let (s, init) = w.call(M::GET, "/tips/creator", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(init["live"], false);
+
+        // Malformed body rejected locally before calling relay; domain errors pass through as 400 invalid.
+        assert_eq!(w.call(M::PUT, "/tips/creator", Some(json!([]))).await.0, 400);
+        let (s, bad) = w
+            .call(
+                M::PUT,
+                "/tips/creator",
+                Some(json!({ "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://evil.example/a" }] } })),
+            )
+            .await;
+        assert_eq!((s, bad["error"]["code"].as_str()), (400, Some("invalid")), "{bad}");
+
+        // Valid PUT -> persisted in relay DB & readable on GET.
+        let payload = json!({
+            "live": true,
+            "next": { "on": true, "at": "2026-12-30T20:00:00+05:30", "title": "Rank push" },
+            "work": { "on": true, "text": "Sponsor contact open", "contact": "deals@creator.example" },
+            "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://twitch.tv/nova" }] }
+        });
+        let (s, saved) = w.call(M::PUT, "/tips/creator", Some(payload.clone())).await;
+        assert_eq!(s, 200, "{saved}");
+        assert_eq!(saved, payload);
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await, (200, payload));
+
+        // Paired phones (owner, mod, producer) are all refused 403 not_allowed_for_role.
+        use ferrocast_engine::{RemoteHandler, RemoteRequest};
+        let state = crate::AppState {
+            engine: w._keep.0.clone(),
+            sessions: std::sync::Arc::new(crate::auth::Sessions::new()),
+            guard: crate::auth::Guard { port: 47999, lan: false, dev_origins: vec![] },
+            api_limiter: crate::rate_limit::ApiKeyRateLimiter::default(),
+        };
+        let handler = crate::remote::Handler::new(crate::router(state), w._keep.0.clone(), 47999);
+        for role in ["owner", "mod", "producer"] {
+            for (method, body) in [("GET", vec![]), ("PUT", b"{}".to_vec()), ("DELETE", vec![])] {
+                let res = handler
+                    .handle(RemoteRequest {
+                        method: method.into(),
+                        path: "/api/v1/tips/creator".into(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body,
+                        device_id: "dev_1".into(),
+                        role: role.into(),
+                    })
+                    .await;
+                assert_eq!(res.status, 403, "{role} {method}");
+                let v: Value = serde_json::from_slice(&res.body).unwrap();
+                assert_eq!(v["error"]["code"], "not_allowed_for_role", "{role} {method}: {v}");
+            }
+        }
+
+        // DELETE returns 204 and resets to all off.
+        assert_eq!(w.call(M::DELETE, "/tips/creator", None).await.0, 204);
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await.1["live"], false);
     }
 }

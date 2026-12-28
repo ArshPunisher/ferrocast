@@ -32,6 +32,7 @@ mod reels;
 pub(crate) mod remote_scope;
 mod schedule;
 mod smart;
+mod sponsors;
 mod store;
 mod studio;
 mod tip_pro;
@@ -155,6 +156,7 @@ pub(crate) fn api() -> Router<AppState> {
         .route("/tips/goal", get(tip_pro::goal).put(tip_pro::save_goal).delete(tip_pro::delete_goal))
         // Pro: Paid Menu items (relay) merged with local PC sound choices, plus local requests list.
         .route("/tips/menu", get(tip_pro::menu).put(tip_pro::save_menu))
+        .route("/tips/creator", get(tip_pro::creator).put(tip_pro::save_creator).delete(tip_pro::delete_creator))
         .route("/tips/requests", get(tip_pro::requests))
         .route("/tips/requests/{provider}/{payment_id}/done", post(tip_pro::mark_request_done))
         .route("/tips/requests/{provider}/{payment_id}/open", post(tip_pro::mark_request_open))
@@ -269,6 +271,8 @@ pub(crate) fn api() -> Router<AppState> {
         .merge(automations::routes())
         // Community Theme Store (R37, routes/store.rs; PC only)
         .merge(store::routes())
+        // Sponsor Desk (CREATOR-PAGE Part 1, routes/sponsors.rs; PC only)
+        .merge(sponsors::routes())
 }
 
 /// Upload routes get a body limit just above the largest allowed file.
@@ -303,6 +307,7 @@ pub(crate) fn uploads() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(tip_pro::MAX_IMAGE_BODY)),
         )
         .merge(reels::uploads())
+        .merge(sponsors::uploads())
         .merge(Router::new().route("/import", post(media::import)).layer(axum::extract::DefaultBodyLimit::max(
             usize::try_from(ferrocast_store::pack::MAX_PACK).unwrap_or(usize::MAX).saturating_add(64 * 1024),
         )))

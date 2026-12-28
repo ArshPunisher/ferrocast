@@ -1853,6 +1853,30 @@ const ACCOUNTS_AND_PRO: &[RouteDoc] = &[
         None,
         Some("TipRequest"),
     ),
+    doc(
+        "GET",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Creator Page settings on the tip page (PC only, Pro).",
+        None,
+        Some("CreatorPage"),
+    ),
+    doc(
+        "PUT",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Save Creator Page settings on the tip page (PC only, Pro).",
+        Some("CreatorPage"),
+        Some("CreatorPage"),
+    ),
+    doc(
+        "DELETE",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Turn off all Creator Page parts on the tip page (PC only, Pro).",
+        None,
+        None,
+    ),
     doc("GET", "/discord", "Accounts & Pro", "Discord go-live webhook configuration (PC only).", None, None),
     doc("PUT", "/discord", "Accounts & Pro", "Save Discord webhook URL and template (PC only).", None, None),
     doc("POST", "/discord/test", "Accounts & Pro", "Send a test Discord webhook notification (PC only).", None, None),
@@ -2265,6 +2289,89 @@ const PRODUCER_ROUTES: &[RouteDoc] = &[
     ),
 ];
 
+const SPONSOR_ROUTES: &[RouteDoc] = &[
+    doc(
+        "GET",
+        "/sponsors",
+        "Sponsor Desk",
+        "List saved sponsors along with current showing, timer wait reason (`alert`, `oops`, `brb`, `offline`), and next scheduled turn (PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "POST",
+        "/sponsors",
+        "Sponsor Desk",
+        "Create a sponsor entry (up to 20 saved sponsors; PC only).",
+        Some("SponsorInput"),
+        Some("Sponsor"),
+    ),
+    doc(
+        "PUT",
+        "/sponsors/{id}",
+        "Sponsor Desk",
+        "Update a sponsor's name, fixed disclosure label, language, corner position, size, interval, duration or enabled switch (PC only).",
+        Some("SponsorInput"),
+        Some("Sponsor"),
+    ),
+    doc(
+        "DELETE",
+        "/sponsors/{id}",
+        "Sponsor Desk",
+        "Remove a sponsor and its uploaded picture while retaining historical stream reports (204; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/sponsors/{id}/image",
+        "Sponsor Desk",
+        "Upload raw PNG, JPEG, or WebP picture bytes for a sponsor (up to 10 MB; PC only).",
+        None,
+        Some("Sponsor"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/{id}/image",
+        "Sponsor Desk",
+        "Fetch the sponsor's stored picture bytes (`Content-Type` matches image format; `nosniff`, sandbox CSP; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "POST",
+        "/sponsors/{id}/show",
+        "Sponsor Desk",
+        "Show the sponsor layer immediately on Ferrocast Studio's program output (409 `not_ready` without picture or running own Studio; PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "POST",
+        "/sponsors/hide",
+        "Sponsor Desk",
+        "Hide the active sponsor layer immediately (PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/reports",
+        "Sponsor Desk",
+        "List per-stream sponsor summary rows newest first (`shown`, `planned`, per-platform counted `seconds`; PC only).",
+        None,
+        Some("SponsorReportList"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/reports/{session_id}/{sponsor_id}",
+        "Sponsor Desk",
+        "Download the self-contained single-file HTML sponsor report with embedded program screenshots (PC only).",
+        None,
+        None,
+    ),
+];
+
 /// Every HTTP REST route registered on `/api/v1`.
 pub fn all_rest_routes() -> impl Iterator<Item = &'static RouteDoc> {
     CORE_AND_KEYS
@@ -2283,6 +2390,7 @@ pub fn all_rest_routes() -> impl Iterator<Item = &'static RouteDoc> {
         .chain(PLUGINS_AND_DIAGNOSTICS)
         .chain(STORE_ROUTES)
         .chain(PRODUCER_ROUTES)
+        .chain(SPONSOR_ROUTES)
 }
 
 static OPENAPI: LazyLock<Value> = LazyLock::new(build_openapi);
@@ -2400,12 +2508,18 @@ fn multipart_form(method: &str, rel_path: &str) -> Option<Value> {
 fn file_response(method: &str, rel_path: &str) -> Option<Value> {
     // A Store picture or sound is shown, not downloaded: no Content-Disposition, the type is the
     // item's own, and a locked-down CSP and `nosniff` come with it.
-    if (method, rel_path) == ("GET", "/store/assets/{item_id}/{name}") {
-        let types = ["image/png", "image/jpeg", "image/webp", "image/gif", "audio/mpeg", "audio/ogg", "audio/wav"];
+    if (method, rel_path) == ("GET", "/store/assets/{item_id}/{name}")
+        || (method, rel_path) == ("GET", "/sponsors/{id}/image")
+    {
+        let types: &[&str] = if rel_path.starts_with("/sponsors/") {
+            &["image/png", "image/jpeg", "image/webp"]
+        } else {
+            &["image/png", "image/jpeg", "image/webp", "image/gif", "audio/mpeg", "audio/ogg", "audio/wav"]
+        };
         let content: Map<String, Value> =
             types.iter().map(|t| ((*t).to_string(), json!({ "schema": BINARY() }))).collect();
         return Some(json!({
-            "description": "The asset's bytes (the type is the one the catalog lists).",
+            "description": "The asset's bytes (the type is the one saved or listed).",
             "headers": {
                 "Content-Security-Policy": { "description": "`default-src 'none'; sandbox`.", "schema": { "type": "string" } },
                 "X-Content-Type-Options": { "description": "`nosniff`.", "schema": { "type": "string" } }
@@ -2459,6 +2573,10 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
         }
+        ("GET", "/sponsors/reports/{session_id}/{sponsor_id}") => (
+            &["text/html"],
+            "Self-contained single-file HTML sponsor report with embedded program screenshots (UTF-8 attachment download).",
+        ),
         _ => return None,
     };
     let content: Map<String, Value> = types.iter().map(|t| ((*t).to_string(), json!({ "schema": BINARY() }))).collect();
@@ -2675,6 +2793,19 @@ fn build_openapi() -> Value {
                     }
                 }),
             );
+        } else if (r.method, r.rel_path) == ("PUT", "/sponsors/{id}/image") {
+            let mut img_content = Map::new();
+            for mime in ["image/png", "image/jpeg", "image/webp", "application/octet-stream"] {
+                img_content.insert(mime.into(), json!({ "schema": BINARY() }));
+            }
+            op.insert(
+                "requestBody".into(),
+                json!({
+                    "required": true,
+                    "description": "Raw PNG, JPEG, or WebP bytes (up to 10 MB).",
+                    "content": img_content
+                }),
+            );
         } else if matches!(r.method, "POST" | "PUT") {
             op.insert(
                 "requestBody".into(),
@@ -2696,6 +2827,7 @@ fn build_openapi() -> Value {
 
         let ok_status = match r.method {
             "POST" if r.rel_path == "/api-keys" => "201",
+            "POST" if r.rel_path == "/sponsors" => "201",
             "POST" if r.rel_path == "/store/install" => "201",
             "POST" if r.rel_path == "/schedule" => "201",
             "POST" if r.rel_path == "/alert-rules/{id}/clone-platform" => "201",
@@ -2873,6 +3005,31 @@ fn build_openapi() -> Value {
                 json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
             );
         }
+        let creator_page: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("GET", "/tips/creator") => &[
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("PUT", "/tips/creator") => &[
+                ("400", "A Creator Page field, time, contact, or link host isn't valid."),
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("DELETE", "/tips/creator") => &[
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            _ => &[],
+        };
+        for (code, desc) in creator_page {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
         let producer_errs: &[(&str, &str)] = match (r.method, r.rel_path) {
             ("POST", "/producer/scene") => &[
                 ("400", "Missing or invalid scene id."),
@@ -2913,6 +3070,46 @@ fn build_openapi() -> Value {
             _ => &[],
         };
         for (code, desc) in producer_errs {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
+        let sponsor_errs: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("POST", "/sponsors") => &[
+                (
+                    "400",
+                    "`invalid_input`: Sponsor name, label, language, position, size, `every_min`, or `show_s` is invalid.",
+                ),
+                ("409", "`limit_reached`: Maximum of 20 sponsors saved."),
+            ],
+            ("PUT", "/sponsors/{id}") => &[
+                ("400", "`invalid_input`: Sponsor field validation failed."),
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+            ],
+            ("DELETE", "/sponsors/{id}") => &[("404", "`sponsor_not_found`: No sponsor with that id.")],
+            ("PUT", "/sponsors/{id}/image") => &[
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+                ("413", "`too_large`: Image exceeds the 10 MB limit."),
+                ("415", "`unsupported_type`: Only PNG, JPEG, or WebP images are supported."),
+                ("422", "`image_unreadable`: Image file is empty or corrupt."),
+            ],
+            ("GET", "/sponsors/{id}/image") => {
+                &[("404", "`sponsor_not_found` or `image_not_found`: Sponsor or picture missing.")]
+            }
+            ("POST", "/sponsors/{id}/show") => &[
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+                (
+                    "409",
+                    "`not_ready`: Own Studio isn't running (e.g. OBS mode), image is missing, or Oops/BRB is active.",
+                ),
+            ],
+            ("GET", "/sponsors/reports/{session_id}/{sponsor_id}") => {
+                &[("404", "`report_not_found`: No sponsor report matches that session and sponsor.")]
+            }
+            _ => &[],
+        };
+        for (code, desc) in sponsor_errs {
             responses.insert(
                 (*code).into(),
                 json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
@@ -4130,7 +4327,9 @@ fn schemas() -> Value {
         map.extend(links_and_labels_schemas());
         map.extend(poll_schemas());
         map.extend(paid_menu_schemas());
+        map.extend(creator_page_schemas());
         map.extend(producer_schemas());
+        map.extend(sponsor_schemas());
     }
     doc
 }
@@ -4226,6 +4425,77 @@ fn paid_menu_schemas() -> Map<String, Value> {
                 "requests": { "type": "array", "items": { "$ref": "#/components/schemas/TipRequest" } },
                 "next_cursor": { "type": ["string", "null"] },
                 "open_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m
+}
+
+fn creator_page_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "CreatorPage".into(),
+        json!({
+            "type": "object",
+            "required": ["live", "next", "work", "links"],
+            "properties": {
+                "live": { "type": "boolean" },
+                "next": { "$ref": "#/components/schemas/CreatorPageNext" },
+                "work": { "$ref": "#/components/schemas/CreatorPageWork" },
+                "links": { "$ref": "#/components/schemas/CreatorPageLinks" }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageNext".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "at", "title"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "at": { "type": ["string", "null"], "format": "date-time" },
+                "title": { "type": "string", "maxLength": 80 }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageWork".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "text", "contact"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "text": { "type": "string", "maxLength": 600 },
+                "contact": { "type": ["string", "null"], "description": "Email address or https:// link." }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageLinks".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "items"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "items": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": { "$ref": "#/components/schemas/CreatorPageLink" }
+                }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageLink".into(),
+        json!({
+            "type": "object",
+            "required": ["platform", "url"],
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["twitch", "youtube", "kick", "instagram", "x", "tiktok", "discord", "facebook"]
+                },
+                "url": { "type": "string", "format": "uri" }
             }
         }),
     );
@@ -5019,6 +5289,7 @@ fn build_asyncapi() -> Value {
                     "producer_chat": live_message("producer_chat", "One filtered public chat line (`{ platform, name, colour, text }`).", "producer role only", json!({ "$ref": "#/components/schemas/ProducerChatLine" })),
                     "producer_seat": live_message("producer_seat", "Updated Producer Seat status for the streamer's dashboard.", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerSeatView" })),
                     "producer_cue": live_message("producer_cue", "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerCueFrame" })),
+                    "sponsors": live_message("sponsors", "Current Sponsor Desk state (`sponsors`, `showing`, `waiting`, `due`), emitted when anything changes.", "PC session only (never sent to API keys, mods or producers)", json!({ "$ref": "#/components/schemas/SponsorsStateView" })),
                     "snapshot": live_message("snapshot", "Overlay reconnect full state snapshot.", "overlay channel only", json!({ "type": "object" }))
                 }
             },
@@ -5092,6 +5363,10 @@ fn build_asyncapi() -> Value {
         "ProducerSeatLink",
         "ProducerSeatPerson",
         "ProducerPrivate",
+        "Sponsor",
+        "SponsorShowingView",
+        "SponsorDueView",
+        "SponsorsStateView",
     ] {
         if let Some(def) = all.get(name) {
             shared.insert(name.to_string(), def.clone());
@@ -5099,6 +5374,112 @@ fn build_asyncapi() -> Value {
     }
     doc["components"] = json!({ "schemas": shared });
     doc
+}
+
+fn sponsor_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    let label_enum = json!(["ad", "sponsored", "paid_partnership"]);
+    let lang_enum = json!(["en", "de", "fr", "es", "pt", "it", "hi"]);
+    let pos_enum = json!(["top_left", "top_right", "bottom_left", "bottom_right"]);
+    let size_enum = json!(["small", "medium", "large"]);
+    m.insert(
+        "Sponsor".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name", "label", "language", "position", "size", "every_min", "show_s", "enabled", "has_image", "image_version"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+                "label": { "type": "string", "enum": label_enum },
+                "language": { "type": "string", "enum": lang_enum },
+                "position": { "type": "string", "enum": pos_enum },
+                "size": { "type": "string", "enum": size_enum },
+                "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
+                "show_s": { "type": "integer", "minimum": 5, "maximum": 120 },
+                "enabled": { "type": "boolean" },
+                "has_image": { "type": "boolean" },
+                "image_version": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorInput".into(),
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+                "label": { "type": "string", "enum": label_enum, "default": "ad" },
+                "language": { "type": ["string", "null"], "enum": ["en", "de", "fr", "es", "pt", "it", "hi", null] },
+                "position": { "type": "string", "enum": pos_enum, "default": "bottom_right" },
+                "size": { "type": "string", "enum": size_enum, "default": "medium" },
+                "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
+                "show_s": { "type": "integer", "minimum": 5, "maximum": 120, "default": 15 },
+                "enabled": { "type": "boolean", "default": true }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorShowingView".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "since", "until"],
+            "properties": {
+                "id": { "type": "string" },
+                "since": { "type": "integer", "format": "int64" },
+                "until": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorDueView".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "at"],
+            "properties": {
+                "id": { "type": "string" },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorsStateView".into(),
+        json!({
+            "type": "object",
+            "required": ["sponsors", "showing", "waiting", "due"],
+            "properties": {
+                "sponsors": { "type": "array", "items": { "$ref": "#/components/schemas/Sponsor" } },
+                "showing": { "oneOf": [{ "$ref": "#/components/schemas/SponsorShowingView" }, { "type": "null" }] },
+                "waiting": { "type": ["string", "null"], "enum": ["alert", "oops", "brb", "offline", null] },
+                "due": { "oneOf": [{ "$ref": "#/components/schemas/SponsorDueView" }, { "type": "null" }] }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorReportSummary".into(),
+        json!({
+            "type": "object",
+            "required": ["session_id", "sponsor_id", "sponsor", "started_at", "ended_at", "shown", "planned", "seconds"],
+            "properties": {
+                "session_id": { "type": "string" },
+                "sponsor_id": { "type": "string" },
+                "sponsor": { "type": "string" },
+                "started_at": { "type": "integer", "format": "int64" },
+                "ended_at": { "type": ["integer", "null"], "format": "int64" },
+                "shown": { "type": "integer", "minimum": 0 },
+                "planned": { "type": "integer", "minimum": 0 },
+                "seconds": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorReportList".into(),
+        json!({
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SponsorReportSummary" }
+        }),
+    );
+    m
 }
 
 fn golive_live_frame_schema() -> Value {
