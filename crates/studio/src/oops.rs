@@ -129,6 +129,11 @@ pub(crate) fn is_header(t: &Tag) -> bool {
     }
 }
 
+/// Extract audio track index (`0` for main AAC/Opus, `1+` for Enhanced FLV extra tracks).
+pub(crate) fn audio_track(body: &[u8]) -> u8 {
+    go_flv::audio_extra_track(body).map_or(0, |(tr, _)| tr)
+}
+
 #[cfg(test)]
 /// True for a main-track coded keyframe (not a header, not an extra track).
 pub(crate) fn is_main_keyframe(t: &Tag) -> bool {
@@ -141,6 +146,113 @@ pub(crate) fn is_main_keyframe(t: &Tag) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AudioCoverOrigin {
+    /// Start position of cover frame 0 in `1 / sample_rate` ms from `Covering::base_ms`.
+    offset_ticks: u128,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AudioClock {
+    /// Recent coded timestamps on one live audio track to pin its 1024-sample phase.
+    recent: Vec<u32>,
+}
+
+impl AudioClock {
+    fn observe(&mut self, ms: u32) {
+        if let Some(&prev) = self.recent.last() {
+            let dt = ms.wrapping_sub(prev);
+            if dt == 0 || ts_before(ms, prev) || dt > 10_000 {
+                self.recent.clear();
+            }
+        }
+        self.recent.push(ms);
+        if self.recent.len() > 16 {
+            self.recent.remove(0);
+        }
+    }
+
+    /// Infer `(last_ms, lo_rem, hi_rem)` in `0..rate` (`1/rate` ms) at the most recent frame.
+    fn phase_at_last(&self, rate: u32) -> Option<(u32, u32, u32)> {
+        let rate_i = i128::from(rate.max(1));
+        let mut prev = *self.recent.first()?;
+        let mut lo: i128 = 0;
+        let mut hi: i128 = rate_i - 1;
+        let step_num = i128::from(AAC_FRAME as u64) * 1_000;
+        for &ms in self.recent.iter().skip(1) {
+            let dt = i128::from(ms.wrapping_sub(prev));
+            if dt <= 0 || dt > 10_000 {
+                lo = 0;
+                hi = rate_i - 1;
+                prev = ms;
+                continue;
+            }
+            let approx_k = (dt * rate_i + step_num / 2) / step_num;
+            let mut matched = None;
+            for k in [approx_k.max(1), (approx_k - 1).max(1), approx_k + 1] {
+                let tot = k * step_num;
+                let div = tot / rate_i;
+                let r = tot % rate_i;
+                let carry = dt - div;
+                if carry == 0 || carry == 1 {
+                    let min_prev = (carry * rate_i - r).max(0);
+                    let max_prev = ((carry + 1) * rate_i - 1 - r).min(rate_i - 1);
+                    let n_lo = (lo.max(min_prev) + r - carry * rate_i).max(0);
+                    let n_hi = (hi.min(max_prev) + r - carry * rate_i).min(rate_i - 1);
+                    if n_lo <= n_hi {
+                        matched = Some((n_lo, n_hi));
+                        break;
+                    }
+                }
+            }
+            match matched {
+                Some((n_lo, n_hi)) => {
+                    lo = n_lo;
+                    hi = n_hi;
+                }
+                None => {
+                    lo = 0;
+                    hi = rate_i - 1;
+                }
+            }
+            prev = ms;
+        }
+        Some((prev, u32::try_from(lo).unwrap_or(0), u32::try_from(hi).unwrap_or(0)))
+    }
+
+    /// Lower-bound timestamp of the next 1024-sample frame after `last_ms`.
+    fn min_next_ms(&self, rate: u32) -> Option<u32> {
+        let (last_ms, lo, _) = self.phase_at_last(rate)?;
+        let rate_u = u64::from(rate.max(1));
+        let num = u64::from(lo) + (AAC_FRAME as u64) * 1_000;
+        Some(last_ms.wrapping_add((num / rate_u) as u32))
+    }
+
+    /// First 1024-sample grid slot at or after `min_ms` relative to `base_ms` (`ts_at_or_before(base_ms, min_ms)`).
+    fn origin_at_or_after(&self, base_ms: u32, min_ms: u32, rate: u32) -> AudioCoverOrigin {
+        let Some((last_ms, lo, hi)) = self.phase_at_last(rate) else {
+            let offset_ms = if ts_at_or_before(base_ms, min_ms) { min_ms.wrapping_sub(base_ms) } else { 0 };
+            return AudioCoverOrigin { offset_ticks: u128::from(offset_ms) * u128::from(rate.max(1)) };
+        };
+        let rate_u = u64::from(rate.max(1));
+        let mid_rem = (u64::from(lo) + u64::from(hi)) / 2;
+        let step_num = (AAC_FRAME as u64) * 1_000;
+        let mut m: u64 = 1;
+        while m <= 10_000 {
+            let num = mid_rem + m * step_num;
+            let ms = last_ms.wrapping_add((num / rate_u) as u32);
+            if ts_at_or_before(min_ms, ms) {
+                let rem = u128::from(num % rate_u);
+                let delta_ms = u128::from(ms.wrapping_sub(base_ms));
+                return AudioCoverOrigin { offset_ticks: delta_ms * u128::from(rate_u) + rem };
+            }
+            m += 1;
+        }
+        let delta_ms = u128::from(min_ms.wrapping_sub(base_ms));
+        AudioCoverOrigin { offset_ticks: delta_ms * u128::from(rate_u) }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Covering {
     cover: Cover,
@@ -148,6 +260,7 @@ struct Covering {
     base_ms: u32,
     video_index: usize,
     extra_video_index: Vec<usize>,
+    audio_origins: Vec<AudioCoverOrigin>,
     audio_index: Vec<u64>,
     sent_headers: bool,
     est_back_at: Instant,
@@ -168,7 +281,10 @@ pub(crate) struct Oops {
     stream_video_header: Option<Vec<u8>>,
     stream_audio_headers: Vec<(u8, Vec<u8>)>,
     stream_extra_video_headers: Vec<(u8, Vec<u8>)>,
-    cover: Option<Cover>,
+    /// Retained covers (newest first) so an on-air cover stays usable during live quality reshapes.
+    covers: Vec<Cover>,
+    /// A cover could be made for this stream, so a changed header is worth another.
+    can_make_covers: bool,
     cover_error: Option<String>,
     cover_building: bool,
     expecting_video_header: bool,
@@ -180,6 +296,9 @@ pub(crate) struct Oops {
     return_key_ms: Option<u32>,
     audio_drop_floor: Option<u32>,
     audio_cleared: [u64; 4],
+    audio_clocks: Vec<(u8, AudioClock)>,
+    has_coded_audio: bool,
+    non_cover_wake: Option<Instant>,
     covering: Option<Covering>,
 }
 
@@ -196,7 +315,8 @@ impl Oops {
             stream_video_header: None,
             stream_audio_headers: Vec::new(),
             stream_extra_video_headers: Vec::new(),
-            cover: None,
+            covers: Vec::new(),
+            can_make_covers: false,
             cover_error: None,
             cover_building,
             expecting_video_header: cover_building,
@@ -206,6 +326,9 @@ impl Oops {
             return_key_ms: None,
             audio_drop_floor: None,
             audio_cleared: [0; 4],
+            audio_clocks: Vec::new(),
+            has_coded_audio: false,
+            non_cover_wake: None,
             covering: None,
         }
     }
@@ -214,7 +337,10 @@ impl Oops {
         self.cover_building = false;
         self.cover_error = None;
         self.mismatch_logged = false;
-        self.cover = Some(cover);
+        self.covers.retain(|c| c != &cover);
+        self.covers.insert(0, cover);
+        self.can_make_covers = true;
+        self.prune_covers();
         self.log_mismatch();
     }
 
@@ -232,7 +358,8 @@ impl Oops {
 
     pub(crate) fn set_cover_error(&mut self, reason: String) {
         self.cover_building = false;
-        self.cover = None;
+        self.covers.clear();
+        self.can_make_covers = false;
         self.cover_error = Some(reason);
     }
 
@@ -251,6 +378,108 @@ impl Oops {
 
     pub(crate) fn is_covering(&self) -> bool {
         self.covering.is_some()
+    }
+
+    pub(crate) fn has_live_sent(&self) -> bool {
+        self.live_sent
+    }
+
+    pub(crate) fn has_coded_audio(&self) -> bool {
+        self.has_coded_audio
+    }
+
+    /// Audio tracks the stream has announced.
+    pub(crate) fn audio_track_count(&self) -> usize {
+        self.stream_audio_headers.len()
+    }
+
+    /// Pictures the stream has announced: the main one and its other qualities.
+    pub(crate) fn video_track_count(&self) -> usize {
+        1 + self.stream_extra_video_headers.len()
+    }
+
+    pub(crate) fn set_non_cover_wake(&mut self, wake: Option<Instant>) {
+        self.non_cover_wake = wake;
+    }
+
+    pub(crate) fn non_cover_wake(&self) -> Option<Instant> {
+        self.non_cover_wake
+    }
+
+    /// True if no coded audio has ever entered this stream yet, or if every live audio track is
+    /// already known (via sent cadence or the earliest un-popped frame in `held`) to sit past `v_ms`.
+    pub(crate) fn audio_caught_up_or_held(&self, v_ms: u32, held_audio: &[(u8, u32)]) -> bool {
+        if !self.has_coded_audio {
+            return true;
+        }
+        if self.audio_clocks.is_empty() {
+            return !held_audio.is_empty() && held_audio.iter().all(|(_, ms)| ts_before(v_ms, *ms));
+        }
+        self.audio_clocks.iter().all(|(track, clock)| {
+            let rate = self.track_sample_rate(*track);
+            clock.min_next_ms(rate).is_some_and(|next| ts_before(v_ms, next))
+                || held_audio.iter().find(|(t, _)| t == track).is_some_and(|(_, ms)| ts_before(v_ms, *ms))
+        })
+    }
+
+    fn track_sample_rate(&self, track: u8) -> u32 {
+        for c in &self.covers {
+            if let Some(ca) = c.audio.iter().find(|a| a.track == track) {
+                return ca.sample_rate.max(1);
+            }
+        }
+        if let Some(c) = &self.covering
+            && let Some(ca) = c.cover.audio.iter().find(|a| a.track == track)
+        {
+            return ca.sample_rate.max(1);
+        }
+        self.stream_audio_headers
+            .iter()
+            .chain(self.sent_audio_headers.iter())
+            .find(|(t, _)| *t == track)
+            .and_then(|(_, h)| aac_header_sample_rate(h))
+            .unwrap_or(48_000)
+    }
+
+    fn note_audio_clock(&mut self, track: u8, ms: u32) {
+        if let Some((_, clock)) = self.audio_clocks.iter_mut().find(|(t, _)| *t == track) {
+            clock.observe(ms);
+        } else {
+            let mut clock = AudioClock::default();
+            clock.observe(ms);
+            self.audio_clocks.push((track, clock));
+        }
+    }
+
+    fn sent_headers_populated(&self) -> bool {
+        self.sent_video_header.is_some()
+            || !self.sent_extra_video_headers.is_empty()
+            || !self.sent_audio_headers.is_empty()
+    }
+
+    fn keep_cover_with_headers(c: &Cover, stream: HeaderSet<'_>, sent: Option<HeaderSet<'_>>) -> bool {
+        cover_mismatch_vs(c, stream).is_none() || sent.is_some_and(|s| cover_mismatch_vs(c, s).is_none())
+    }
+
+    /// Every quality still on its way to viewers needs its own cover, so they are kept until there
+    /// are too many: then the oldest that fits neither the encoder's stream nor the one on air goes.
+    fn prune_covers(&mut self) {
+        const MOST: usize = 4;
+        let stream = HeaderSet {
+            video: &self.stream_video_header,
+            extra_video: &self.stream_extra_video_headers,
+            audio: &self.stream_audio_headers,
+        };
+        let sent = (self.live_sent && self.sent_headers_populated()).then_some(HeaderSet {
+            video: &self.sent_video_header,
+            extra_video: &self.sent_extra_video_headers,
+            audio: &self.sent_audio_headers,
+        });
+        while self.covers.len() > MOST {
+            // The newest is first: its header may not have come yet.
+            let spare = self.covers.iter().skip(1).rposition(|c| !Self::keep_cover_with_headers(c, stream, sent));
+            self.covers.remove(spare.map_or(self.covers.len() - 1, |i| i + 1));
+        }
     }
 
     pub(crate) fn is_building(&self) -> bool {
@@ -278,146 +507,148 @@ impl Oops {
     }
 
     /// Observe an incoming codec header tag from the live encoder.
-    /// Returns `true` when the stream changed its header and the cover no longer fits. A cover that
-    /// doesn't fit the first header, or the same one again, stays: another with the same settings
-    /// would come out the same.
+    /// Returns `true` when the stream changed its header and no retained cover fits the new header.
+    /// A cover that doesn't fit the first header, or the same one again, stays: another with the
+    /// same settings would come out the same. While live, covers matching what viewers still see on
+    /// air stay available until the new header actually drains to air.
     pub(crate) fn on_header(&mut self, t: &Tag) -> bool {
-        match t {
+        let changed = match t {
             Tag::Video { body, .. } => {
                 if let Some((track, true)) = go_flv::video_extra_track(body) {
-                    let changed = upsert_header(&mut self.stream_extra_video_headers, track, body);
-                    if !changed {
-                        self.log_mismatch();
-                    } else if self
-                        .cover
-                        .as_ref()
-                        .and_then(|c| c.extra_video.iter().find(|v| v.track == track))
-                        .is_some_and(|v| v.header.as_slice() != body.as_slice())
-                    {
-                        self.cover = None;
-                        self.mismatch_logged = false;
-                        return true;
-                    }
-                    return false;
-                }
-                if go_flv::video_is_header(body) {
+                    upsert_header(&mut self.stream_extra_video_headers, track, body)
+                } else if go_flv::video_is_header(body) {
                     self.expecting_video_header = false;
                     let before = self.stream_video_header.replace(body.clone());
-                    if before.is_none_or(|b| b.as_slice() == body.as_slice()) {
-                        self.log_mismatch();
-                    } else if self.cover.as_ref().is_some_and(|c| c.video_header.as_slice() != body.as_slice()) {
-                        self.cover = None;
-                        self.mismatch_logged = false;
-                        return true;
-                    }
+                    before.is_some_and(|b| b.as_slice() != body.as_slice())
+                } else {
+                    return false;
                 }
-                false
             }
             Tag::Audio { body, .. } => {
                 if let Some((track, true)) = go_flv::audio_extra_track(body) {
-                    let changed = upsert_header(&mut self.stream_audio_headers, track, body);
-                    if !changed {
-                        self.log_mismatch();
-                    } else if self
-                        .cover
-                        .as_ref()
-                        .and_then(|c| c.audio.iter().find(|a| a.track == track))
-                        .is_some_and(|a| a.header.as_slice() != body.as_slice())
-                    {
-                        self.cover = None;
-                        self.mismatch_logged = false;
-                        return true;
-                    }
+                    upsert_header(&mut self.stream_audio_headers, track, body)
+                } else if go_flv::audio_is_header(body) {
+                    upsert_header(&mut self.stream_audio_headers, 0, body)
+                } else {
                     return false;
                 }
-                if go_flv::audio_is_header(body) {
-                    let changed = upsert_header(&mut self.stream_audio_headers, 0, body);
-                    if !changed {
-                        self.log_mismatch();
-                    } else if self
-                        .cover
-                        .as_ref()
-                        .and_then(|c| c.audio.iter().find(|a| a.track == 0))
-                        .is_some_and(|a| a.header.as_slice() != body.as_slice())
-                    {
-                        self.cover = None;
-                        self.mismatch_logged = false;
-                        return true;
-                    }
-                }
-                false
             }
+        };
+        if !changed {
+            self.log_mismatch();
+            return false;
         }
+        let has_matching = !self.covers.is_empty() && self.cover_header_mismatch().is_none();
+        if has_matching {
+            return false;
+        }
+        if self.can_make_covers {
+            self.mismatch_logged = false;
+        }
+        self.can_make_covers
     }
 
     fn cover_header_mismatch(&self) -> Option<&'static str> {
-        let cover = self.cover.as_ref()?;
-        if let Some(vh) = &self.stream_video_header
-            && vh.as_slice() != cover.video_header.as_slice()
-        {
-            return Some("The cover's codec header doesn't match the stream.");
+        if self.covers.is_empty() {
+            return None;
         }
-        for (track, h) in &self.stream_extra_video_headers {
-            match cover.extra_video.iter().find(|v| v.track == *track) {
-                Some(cv) if cv.header.as_slice() == h.as_slice() => {}
-                Some(_) => return Some("The cover's quality track header doesn't match the stream."),
-                None => return Some("The cover doesn't match the stream's quality tracks."),
+        let stream = HeaderSet {
+            video: &self.stream_video_header,
+            extra_video: &self.stream_extra_video_headers,
+            audio: &self.stream_audio_headers,
+        };
+        let mut first_err = None;
+        for cover in &self.covers {
+            match cover_mismatch_vs(cover, stream) {
+                None => return None,
+                Some(err) if first_err.is_none() => first_err = Some(err),
+                _ => {}
             }
         }
-        for (track, h) in &self.stream_audio_headers {
-            match cover.audio.iter().find(|a| a.track == *track) {
-                Some(ca) if ca.header.as_slice() == h.as_slice() => {}
-                Some(_) => return Some("The cover's audio header doesn't match the stream."),
-                None => return Some("The cover doesn't match the stream's audio tracks."),
-            }
-        }
-        None
+        first_err
     }
 
-    fn check_cover_match(&self) -> Result<(), String> {
+    fn check_cover_vs(
+        cover: &Cover,
+        video_hdr: Option<&Vec<u8>>,
+        extra_video_hdrs: &[(u8, Vec<u8>)],
+        audio_hdrs: &[(u8, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        let Some(vh) = video_hdr else {
+            return Err("Waiting for the stream's first frame.");
+        };
+        if vh.as_slice() != cover.video_header.as_slice() {
+            return Err("The cover's codec header doesn't match the stream.");
+        }
+        for ev in &cover.extra_video {
+            match extra_video_hdrs.iter().find(|(t, _)| *t == ev.track) {
+                Some((_, h)) if h.as_slice() == ev.header.as_slice() => {}
+                Some(_) => return Err("The cover's quality track header doesn't match the stream."),
+                None => return Err("Waiting for the stream's quality track headers."),
+            }
+        }
+        for ca in &cover.audio {
+            match audio_hdrs.iter().find(|(t, _)| *t == ca.track) {
+                Some((_, h)) if h.as_slice() == ca.header.as_slice() => {}
+                Some(_) => return Err("The cover's audio header doesn't match the stream."),
+                None => return Err("Waiting for the stream's audio headers."),
+            }
+        }
+        for (track, h) in audio_hdrs {
+            match cover.audio.iter().find(|a| a.track == *track) {
+                Some(ca) if ca.header.as_slice() == h.as_slice() => {}
+                _ => return Err("The cover doesn't match the stream's audio tracks."),
+            }
+        }
+        for (track, h) in extra_video_hdrs {
+            match cover.extra_video.iter().find(|v| v.track == *track) {
+                Some(cv) if cv.header.as_slice() == h.as_slice() => {}
+                _ => return Err("The cover doesn't match the stream's quality tracks."),
+            }
+        }
+        Ok(())
+    }
+
+    fn active_cover(&self) -> Result<&Cover, String> {
         if let Some(err) = &self.cover_error {
             return Err(err.clone());
         }
-        let Some(cover) = &self.cover else {
+        if self.covers.is_empty() {
             return if self.cover_building {
                 Err("Preparing the Oops cover.".into())
             } else {
                 Err("Oops cover isn't ready.".into())
             };
+        }
+        // What viewers have of each track; one not sent yet starts with the encoder's own header.
+        let on_air = |sent: &[(u8, Vec<u8>)], stream: &[(u8, Vec<u8>)]| {
+            let mut all = stream.to_vec();
+            if self.live_sent {
+                sent.iter().for_each(|(track, h)| {
+                    upsert_header(&mut all, *track, h);
+                });
+            }
+            all
         };
-        let Some(vh) = &self.stream_video_header else {
-            return Err("Waiting for the stream's first frame.".into());
-        };
-        if vh.as_slice() != cover.video_header.as_slice() {
-            return Err("The cover's codec header doesn't match the stream.".into());
-        }
-        for ev in &cover.extra_video {
-            match self.stream_extra_video_headers.iter().find(|(t, _)| *t == ev.track) {
-                Some((_, h)) if h.as_slice() == ev.header.as_slice() => {}
-                Some(_) => return Err("The cover's quality track header doesn't match the stream.".into()),
-                None => return Err("Waiting for the stream's quality track headers.".into()),
+        let vh = self.sent_video_header.as_ref().filter(|_| self.live_sent).or(self.stream_video_header.as_ref());
+        let ev = on_air(&self.sent_extra_video_headers, &self.stream_extra_video_headers);
+        let au = on_air(&self.sent_audio_headers, &self.stream_audio_headers);
+        let mut first_err = None;
+        for cover in &self.covers {
+            match Self::check_cover_vs(cover, vh, &ev, &au) {
+                Ok(()) => return Ok(cover),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                _ => {}
             }
         }
-        for ca in &cover.audio {
-            match self.stream_audio_headers.iter().find(|(t, _)| *t == ca.track) {
-                Some((_, h)) if h.as_slice() == ca.header.as_slice() => {}
-                Some(_) => return Err("The cover's audio header doesn't match the stream.".into()),
-                None => return Err("Waiting for the stream's audio headers.".into()),
-            }
+        if self.cover_building && self.live_sent {
+            return Err("Preparing the Oops cover.".into());
         }
-        for (track, h) in &self.stream_audio_headers {
-            match cover.audio.iter().find(|a| a.track == *track) {
-                Some(ca) if ca.header.as_slice() == h.as_slice() => {}
-                _ => return Err("The cover doesn't match the stream's audio tracks.".into()),
-            }
-        }
-        for (track, h) in &self.stream_extra_video_headers {
-            match cover.extra_video.iter().find(|v| v.track == *track) {
-                Some(cv) if cv.header.as_slice() == h.as_slice() => {}
-                _ => return Err("The cover doesn't match the stream's quality tracks.".into()),
-            }
-        }
-        Ok(())
+        Err(first_err.unwrap_or("Oops cover isn't ready.").into())
+    }
+
+    fn check_cover_match(&self) -> Result<(), String> {
+        self.active_cover().map(|_| ())
     }
 
     pub(crate) fn readiness(&self) -> Result<(), String> {
@@ -449,21 +680,34 @@ impl Oops {
             .map_or(0, |at| u32::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u32::MAX));
         self.mark_all_need_key();
         if !self.live_sent {
+            self.non_cover_wake = None;
             return Ok(OopsCut { cut_ms, back_ms: 0 });
         }
         if let Some(c) = &mut self.covering {
             c.est_back_at = now + self.delay + self.gop;
         } else {
-            let cover = self.cover.clone().ok_or(OopsRefused::NotArmed)?;
+            let cover = self.active_cover().map_err(|_| OopsRefused::NotArmed)?.clone();
             let base_ms = self.newest_sent_ms.unwrap_or(0).wrapping_add(1);
             let extra_len = cover.extra_video.len();
             let audio_len = cover.audio.len();
+            let audio_origins = cover
+                .audio
+                .iter()
+                .map(|ca| {
+                    if let Some((_, clock)) = self.audio_clocks.iter().find(|(t, _)| *t == ca.track) {
+                        clock.origin_at_or_after(base_ms, base_ms, ca.sample_rate.max(1))
+                    } else {
+                        AudioCoverOrigin { offset_ticks: 0 }
+                    }
+                })
+                .collect();
             self.covering = Some(Covering {
                 cover,
                 start_at: now,
                 base_ms,
                 video_index: 0,
                 extra_video_index: vec![0; extra_len],
+                audio_origins,
                 audio_index: vec![0; audio_len],
                 sent_headers: false,
                 est_back_at: now + self.delay + self.gop,
@@ -500,60 +744,134 @@ impl Oops {
     pub(crate) fn pace_cover(&mut self, now: Instant, stop_before_ms: Option<u32>, out: &mut Vec<Tag>) {
         let stop_before_ms = self.cover_limit(stop_before_ms);
         let Some(c) = &mut self.covering else { return };
-        if !c.sent_headers && stop_before_ms.is_none_or(|k| ts_before(c.base_ms, k)) {
-            c.sent_headers = true;
-            if self.sent_video_header.as_deref() != Some(c.cover.video_header.as_slice()) {
-                self.sent_video_header = Some(c.cover.video_header.clone());
-                out.push(Tag::Video { ms: c.base_ms, body: c.cover.video_header.clone() });
-            }
-            for ev in &c.cover.extra_video {
-                let same = self
-                    .sent_extra_video_headers
-                    .iter()
-                    .find(|(t, _)| *t == ev.track)
-                    .is_some_and(|(_, h)| h.as_slice() == ev.header.as_slice());
-                if !same {
-                    upsert_header(&mut self.sent_extra_video_headers, ev.track, &ev.header);
-                    out.push(Tag::Video { ms: c.base_ms, body: ev.header.clone() });
-                }
-            }
-            for ca in &c.cover.audio {
-                let same = self
-                    .sent_audio_headers
-                    .iter()
-                    .find(|(t, _)| *t == ca.track)
-                    .is_some_and(|(_, h)| h.as_slice() == ca.header.as_slice());
-                if !same {
-                    upsert_header(&mut self.sent_audio_headers, ca.track, &ca.header);
-                    out.push(Tag::Audio { ms: c.base_ms, body: ca.header.clone() });
-                }
-            }
-        }
+        Self::emit_cover_headers_if_needed(
+            c,
+            stop_before_ms,
+            &mut self.sent_video_header,
+            &mut self.sent_extra_video_headers,
+            &mut self.sent_audio_headers,
+            out,
+        );
+        let mut clock_updates = Vec::new();
         while let Some(cand) = next_cover_candidate(c, stop_before_ms) {
             if cand.due > now {
                 break;
             }
-            let tag = match cand.kind {
-                CandidateKind::MainVideo => {
-                    let idx = c.video_index % c.cover.frames.len();
-                    c.video_index += 1;
-                    Tag::Video { ms: cand.ms, body: c.cover.frames[idx].body.clone() }
-                }
-                CandidateKind::ExtraVideo(ti) => {
-                    let tr = &c.cover.extra_video[ti];
-                    let idx = c.extra_video_index[ti] % tr.frames.len();
-                    c.extra_video_index[ti] += 1;
-                    Tag::Video { ms: cand.ms, body: tr.frames[idx].body.clone() }
-                }
-                CandidateKind::Audio(ai) => {
-                    c.audio_index[ai] += 1;
-                    Tag::Audio { ms: cand.ms, body: c.cover.audio[ai].frame.clone() }
-                }
-            };
-            note_sent(&mut self.newest_sent_ms, cand.ms);
-            self.live_sent = true;
-            out.push(tag);
+            if let Some(track) = Self::push_cover_candidate(c, cand, &mut self.newest_sent_ms, &mut self.live_sent, out)
+            {
+                clock_updates.push((track, cand.ms));
+            }
         }
+        for (track, ms) in clock_updates {
+            if self.audio_clocks.iter().any(|(t, _)| *t == track) {
+                self.note_audio_clock(track, ms);
+            }
+        }
+    }
+
+    /// Close any sub-frame gap right before returning from cover to the live stream at `return_key_ms`.
+    /// Cover video stops strictly `< return_key_ms`; cover audio can emit up to `<= return_key_ms`
+    /// while staying clear of the first post-floor live audio timestamp `next_live_audio_ms` in `held`.
+    pub(crate) fn catchup_cover_before_return(
+        &mut self,
+        return_key_ms: u32,
+        next_live_audio_ms: &[(u8, u32)],
+        out: &mut Vec<Tag>,
+    ) {
+        let Some(c) = &mut self.covering else { return };
+        Self::emit_cover_headers_if_needed(
+            c,
+            Some(return_key_ms),
+            &mut self.sent_video_header,
+            &mut self.sent_extra_video_headers,
+            &mut self.sent_audio_headers,
+            out,
+        );
+        let mut clock_updates = Vec::new();
+        for _ in 0..4096 {
+            let Some(cand) = next_cover_candidate_for_return(c, return_key_ms, next_live_audio_ms) else {
+                break;
+            };
+            if let Some(track) = Self::push_cover_candidate(c, cand, &mut self.newest_sent_ms, &mut self.live_sent, out)
+            {
+                clock_updates.push((track, cand.ms));
+            }
+        }
+        for (track, ms) in clock_updates {
+            if self.audio_clocks.iter().any(|(t, _)| *t == track) {
+                self.note_audio_clock(track, ms);
+            }
+        }
+    }
+
+    fn emit_cover_headers_if_needed(
+        c: &mut Covering,
+        stop_before_ms: Option<u32>,
+        sent_video_header: &mut Option<Vec<u8>>,
+        sent_extra_video_headers: &mut Vec<(u8, Vec<u8>)>,
+        sent_audio_headers: &mut Vec<(u8, Vec<u8>)>,
+        out: &mut Vec<Tag>,
+    ) {
+        if c.sent_headers || !stop_before_ms.is_none_or(|k| ts_before(c.base_ms, k)) {
+            return;
+        }
+        c.sent_headers = true;
+        if sent_video_header.as_deref() != Some(c.cover.video_header.as_slice()) {
+            *sent_video_header = Some(c.cover.video_header.clone());
+            out.push(Tag::Video { ms: c.base_ms, body: c.cover.video_header.clone() });
+        }
+        for ev in &c.cover.extra_video {
+            let same = sent_extra_video_headers
+                .iter()
+                .find(|(t, _)| *t == ev.track)
+                .is_some_and(|(_, h)| h.as_slice() == ev.header.as_slice());
+            if !same {
+                upsert_header(sent_extra_video_headers, ev.track, &ev.header);
+                out.push(Tag::Video { ms: c.base_ms, body: ev.header.clone() });
+            }
+        }
+        for ca in &c.cover.audio {
+            let same = sent_audio_headers
+                .iter()
+                .find(|(t, _)| *t == ca.track)
+                .is_some_and(|(_, h)| h.as_slice() == ca.header.as_slice());
+            if !same {
+                upsert_header(sent_audio_headers, ca.track, &ca.header);
+                out.push(Tag::Audio { ms: c.base_ms, body: ca.header.clone() });
+            }
+        }
+    }
+
+    fn push_cover_candidate(
+        c: &mut Covering,
+        cand: Candidate,
+        newest_sent_ms: &mut Option<u32>,
+        live_sent: &mut bool,
+        out: &mut Vec<Tag>,
+    ) -> Option<u8> {
+        let mut audio_track = None;
+        let tag = match cand.kind {
+            CandidateKind::MainVideo => {
+                let idx = c.video_index % c.cover.frames.len();
+                c.video_index += 1;
+                Tag::Video { ms: cand.ms, body: c.cover.frames[idx].body.clone() }
+            }
+            CandidateKind::ExtraVideo(ti) => {
+                let tr = &c.cover.extra_video[ti];
+                let idx = c.extra_video_index[ti] % tr.frames.len();
+                c.extra_video_index[ti] += 1;
+                Tag::Video { ms: cand.ms, body: tr.frames[idx].body.clone() }
+            }
+            CandidateKind::Audio(ai) => {
+                c.audio_index[ai] += 1;
+                audio_track = Some(c.cover.audio[ai].track);
+                Tag::Audio { ms: cand.ms, body: c.cover.audio[ai].frame.clone() }
+            }
+        };
+        note_sent(newest_sent_ms, cand.ms);
+        *live_sent = true;
+        out.push(tag);
+        audio_track
     }
 
     /// Stop the active cover when returning to the live stream at `return_key_ms`.
@@ -561,6 +879,11 @@ impl Oops {
         self.covering = None;
         self.audio_drop_floor = Some(return_key_ms);
         self.audio_cleared = [0; 4];
+    }
+
+    /// The time of the last sound sent on a track, the stream's or the cover's.
+    fn last_audio_ms(&self, track: u8) -> Option<u32> {
+        self.audio_clocks.iter().find(|(t, _)| *t == track).and_then(|(_, c)| c.recent.last().copied())
     }
 
     /// Decide whether an incoming tag from the encoder should be kept in `held`.
@@ -599,13 +922,25 @@ impl Oops {
                 }
                 true
             }
-            Tag::Audio { .. } => !self.is_track_need_key(0),
+            Tag::Audio { .. } => {
+                self.has_coded_audio = true;
+                !self.is_track_need_key(0)
+            }
         }
     }
 
     /// Filter an outgoing tag popped from `held` before sending it to the hub.
     /// Updates `sent_*_header`, `newest_sent_ms`, `live_sent`, and drops stale post-cover audio.
-    pub(crate) fn filter_outgoing(&mut self, t: Tag) -> Option<Tag> {
+    pub(crate) fn filter_outgoing(&mut self, mut t: Tag) -> Option<Tag> {
+        let is_hdr = is_header(&t);
+        if is_hdr && let Some(newest) = self.newest_sent_ms {
+            match &mut t {
+                Tag::Video { ms, .. } | Tag::Audio { ms, .. } if ts_before(*ms, newest) => {
+                    *ms = newest;
+                }
+                _ => {}
+            }
+        }
         match &t {
             Tag::Video { ms, body } => {
                 if let Some((track, header)) = go_flv::video_extra_track(body) {
@@ -616,6 +951,11 @@ impl Oops {
                 } else if go_flv::video_is_header(body) {
                     self.sent_video_header = Some(body.clone());
                     return Some(t);
+                }
+                if !self.live_sent && self.audio_drop_floor.is_none() {
+                    // The stream starts with this picture: sound from before it would step back in time.
+                    self.audio_drop_floor = Some(ms.wrapping_sub(1));
+                    self.audio_cleared = [0; 4];
                 }
                 note_sent(&mut self.newest_sent_ms, *ms);
                 self.live_sent = true;
@@ -630,15 +970,23 @@ impl Oops {
                     upsert_header(&mut self.sent_audio_headers, 0, body);
                     return Some(t);
                 }
-                let track = go_flv::audio_extra_track(body).map_or(0, |(tr, _)| tr);
+                let track = audio_track(body);
                 if let Some(floor) = self.audio_drop_floor
                     && !self.is_audio_cleared(track)
                 {
-                    if ts_at_or_before(*ms, floor) {
+                    // The cover's place in the sound is worked out, so it can stop one frame short: the
+                    // stream's own frame at the return picture then fills the slot.
+                    let fills_the_slot = *ms == floor
+                        && self.last_audio_ms(track).is_some_and(|last| {
+                            ts_before(last, floor)
+                                && floor.wrapping_sub(last) >= min_audio_frame_gap_ms(self.track_sample_rate(track))
+                        });
+                    if ts_at_or_before(*ms, floor) && !fills_the_slot {
                         return None;
                     }
                     self.mark_audio_cleared(track);
                 }
+                self.note_audio_clock(track, *ms);
                 note_sent(&mut self.newest_sent_ms, *ms);
                 self.live_sent = true;
                 Some(t)
@@ -662,16 +1010,21 @@ struct Candidate {
     kind: CandidateKind,
 }
 
-fn next_cover_candidate(c: &Covering, stop_before_ms: Option<u32>) -> Option<Candidate> {
+fn min_audio_frame_gap_ms(sample_rate: u32) -> u32 {
+    ((u32::try_from(AAC_FRAME).unwrap_or(1024) * 700) / sample_rate.max(1)).max(10)
+}
+
+fn pick_cover_candidate<F>(c: &Covering, mut allow: F) -> Option<Candidate>
+where
+    F: FnMut(&Candidate) -> bool,
+{
     let mut best: Option<Candidate> = None;
-    let consider = |best: &mut Option<Candidate>, cand: Candidate| {
-        if let Some(limit) = stop_before_ms
-            && !ts_before(cand.ms, limit)
-        {
+    let mut consider = |cand: Candidate| {
+        if !allow(&cand) {
             return;
         }
         if best.is_none_or(|b| cand.offset_ns < b.offset_ns) {
-            *best = Some(cand);
+            best = Some(cand);
         }
     };
     if !c.cover.frames.is_empty() && c.cover.group_dur_us > 0 {
@@ -683,7 +1036,7 @@ fn next_cover_candidate(c: &Covering, stop_before_ms: Option<u32>) -> Option<Can
         let offset_ns = offset_us * 1_000;
         let ms = c.base_ms.wrapping_add((offset_us / 1_000) as u32);
         let due = c.start_at + Duration::from_micros(u64::try_from(offset_us).unwrap_or(u64::MAX));
-        consider(&mut best, Candidate { offset_ns, due, ms, kind: CandidateKind::MainVideo });
+        consider(Candidate { offset_ns, due, ms, kind: CandidateKind::MainVideo });
     }
     for (ti, tr) in c.cover.extra_video.iter().enumerate() {
         if tr.frames.is_empty() || tr.group_dur_us == 0 {
@@ -697,18 +1050,92 @@ fn next_cover_candidate(c: &Covering, stop_before_ms: Option<u32>) -> Option<Can
         let offset_ns = offset_us * 1_000;
         let ms = c.base_ms.wrapping_add((offset_us / 1_000) as u32);
         let due = c.start_at + Duration::from_micros(u64::try_from(offset_us).unwrap_or(u64::MAX));
-        consider(&mut best, Candidate { offset_ns, due, ms, kind: CandidateKind::ExtraVideo(ti) });
+        consider(Candidate { offset_ns, due, ms, kind: CandidateKind::ExtraVideo(ti) });
     }
     for (ai, tr) in c.cover.audio.iter().enumerate() {
         let rate = u128::from(tr.sample_rate.max(1));
+        let origin = c.audio_origins.get(ai).copied().unwrap_or(AudioCoverOrigin { offset_ticks: 0 });
         let n = u128::from(c.audio_index[ai]);
-        let offset_ns = n * u128::from(AAC_FRAME as u64) * 1_000_000_000 / rate;
-        let offset_ms = (n * u128::from(AAC_FRAME as u64) * 1_000 / rate) as u32;
+        let total_ticks = origin.offset_ticks + n * u128::from(AAC_FRAME as u64) * 1_000;
+        let offset_ms = (total_ticks / rate) as u32;
+        let offset_ns = (total_ticks * 1_000_000) / rate;
         let ms = c.base_ms.wrapping_add(offset_ms);
         let due = c.start_at + Duration::from_nanos(u64::try_from(offset_ns).unwrap_or(u64::MAX));
-        consider(&mut best, Candidate { offset_ns, due, ms, kind: CandidateKind::Audio(ai) });
+        consider(Candidate { offset_ns, due, ms, kind: CandidateKind::Audio(ai) });
     }
     best
+}
+
+fn next_cover_candidate(c: &Covering, stop_before_ms: Option<u32>) -> Option<Candidate> {
+    pick_cover_candidate(c, |cand| stop_before_ms.is_none_or(|limit| ts_before(cand.ms, limit)))
+}
+
+fn next_cover_candidate_for_return(
+    c: &Covering,
+    return_key_ms: u32,
+    next_live_audio_ms: &[(u8, u32)],
+) -> Option<Candidate> {
+    pick_cover_candidate(c, |cand| match cand.kind {
+        CandidateKind::MainVideo | CandidateKind::ExtraVideo(_) => ts_before(cand.ms, return_key_ms),
+        CandidateKind::Audio(ai) => {
+            if !ts_at_or_before(cand.ms, return_key_ms) {
+                return false;
+            }
+            let tr = &c.cover.audio[ai];
+            let Some((_, next_live)) = next_live_audio_ms.iter().find(|(t, _)| *t == tr.track) else {
+                return true;
+            };
+            ts_before(cand.ms, *next_live) && next_live.wrapping_sub(cand.ms) >= min_audio_frame_gap_ms(tr.sample_rate)
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct HeaderSet<'a> {
+    video: &'a Option<Vec<u8>>,
+    extra_video: &'a [(u8, Vec<u8>)],
+    audio: &'a [(u8, Vec<u8>)],
+}
+
+fn cover_mismatch_vs(cover: &Cover, headers: HeaderSet<'_>) -> Option<&'static str> {
+    if let Some(vh) = headers.video
+        && vh.as_slice() != cover.video_header.as_slice()
+    {
+        return Some("The cover's codec header doesn't match the stream.");
+    }
+    for (track, h) in headers.extra_video {
+        match cover.extra_video.iter().find(|v| v.track == *track) {
+            Some(cv) if cv.header.as_slice() == h.as_slice() => {}
+            Some(_) => return Some("The cover's quality track header doesn't match the stream."),
+            None => return Some("The cover doesn't match the stream's quality tracks."),
+        }
+    }
+    for (track, h) in headers.audio {
+        match cover.audio.iter().find(|a| a.track == *track) {
+            Some(ca) if ca.header.as_slice() == h.as_slice() => {}
+            Some(_) => return Some("The cover's audio header doesn't match the stream."),
+            None => return Some("The cover doesn't match the stream's audio tracks."),
+        }
+    }
+    None
+}
+
+fn aac_header_sample_rate(body: &[u8]) -> Option<u32> {
+    const RATES: [u32; 13] =
+        [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    let asc = if let Some((_, true)) = go_flv::audio_extra_track(body) {
+        if body.len() >= 9 && &body[2..6] == b"mp4a" {
+            &body[7..]
+        } else {
+            return None;
+        }
+    } else if body.len() >= 4 && body[0] == 0xAF && body[1] == 0x00 {
+        &body[2..]
+    } else {
+        return None;
+    };
+    let idx = usize::from(((asc[0] & 0x07) << 1) | ((asc[1] >> 7) & 0x01));
+    RATES.get(idx).copied()
 }
 
 fn note_sent(newest: &mut Option<u32>, ms: u32) {
@@ -1279,29 +1706,29 @@ mod tests {
         feed_matching_headers(&mut o, &cover);
         o.set_cover(cover);
 
-        // Last pre-cut tag sits near u32::MAX; cover base_ms = u32::MAX - 9, return key at ms = 50.
+        // Last pre-cut tag sits near u32::MAX; cover base_ms = u32::MAX - 9, return key at ms = 60: the cover's last sound is at 53.
         assert!(o.filter_outgoing(Tag::Audio { ms: u32::MAX - 10, body: vec![0xAF, 1, 1] }).is_some());
         o.cut(t0, Some(t0)).unwrap_or_else(|e| panic!("cut: {e:?}"));
         let mut emitted = Vec::new();
-        o.pace_cover(t0 + Duration::from_millis(80), Some(50), &mut emitted);
-        o.finish_cover(50);
+        o.pace_cover(t0 + Duration::from_millis(80), Some(60), &mut emitted);
+        o.finish_cover(60);
 
-        // Track 0 drops up through floor=50 (including wrapped u32::MAX - 2 and exact 50), passes 51+.
+        // Track 0 drops up through floor=60 (including wrapped u32::MAX - 2 and exact 60), passes 61+.
         assert!(o.filter_outgoing(Tag::Audio { ms: u32::MAX - 2, body: vec![0xAF, 1, 2] }).is_none());
-        assert!(o.filter_outgoing(Tag::Audio { ms: 50, body: vec![0xAF, 1, 3] }).is_none());
-        assert!(o.filter_outgoing(Tag::Audio { ms: 51, body: vec![0xAF, 1, 4] }).is_some());
+        assert!(o.filter_outgoing(Tag::Audio { ms: 60, body: vec![0xAF, 1, 3] }).is_none());
+        assert!(o.filter_outgoing(Tag::Audio { ms: 61, body: vec![0xAF, 1, 4] }).is_some());
         // After track 0 clears, a later tag still passes.
-        assert!(o.filter_outgoing(Tag::Audio { ms: 70, body: vec![0xAF, 1, 5] }).is_some());
+        assert!(o.filter_outgoing(Tag::Audio { ms: 80, body: vec![0xAF, 1, 5] }).is_some());
 
-        // Track 1 clears independently: 49 and 50 are still dropped even though track 0 cleared!
+        // Track 1 clears independently: 59 and 60 are still dropped even though track 0 cleared!
         assert!(
-            o.filter_outgoing(Tag::Audio { ms: 49, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 1] }).is_none()
+            o.filter_outgoing(Tag::Audio { ms: 59, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 1] }).is_none()
         );
         assert!(
-            o.filter_outgoing(Tag::Audio { ms: 50, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 2] }).is_none()
+            o.filter_outgoing(Tag::Audio { ms: 60, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 2] }).is_none()
         );
         assert!(
-            o.filter_outgoing(Tag::Audio { ms: 51, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 3] }).is_some()
+            o.filter_outgoing(Tag::Audio { ms: 61, body: vec![0x95, 0x01, b'm', b'p', b'4', b'a', 1, 3] }).is_some()
         );
     }
 
@@ -1423,5 +1850,205 @@ mod tests {
         assert!(o.cut(t0 + Duration::from_secs(1), None).is_ok());
         o.finish_cover(9000);
         assert!(!o.can_cut(), "but not a new one after it");
+    }
+
+    #[test]
+    fn audio_clock_joins_exact_1024_sample_grid_at_48k_and_44100() {
+        for (rate, step_range) in [(48_000u32, 21u32..=22), (44_100u32, 23u32..=24)] {
+            for k_offset in [0i32, -7, 7] {
+                let mut cover = test_cover_with(0, 0);
+                cover.audio[0].sample_rate = rate;
+                let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+                feed_matching_headers(&mut o, &cover);
+                o.set_cover(cover.clone());
+                let _ = o.filter_outgoing(Tag::Video { ms: 0, body: cover.video_header.clone() });
+                let _ = o.filter_outgoing(Tag::Audio { ms: 0, body: cover.audio[0].header.clone() });
+
+                // Simulate non-zero phase offset (+17ms) and emit live frames up to frame 40 (~853-928ms).
+                let frame_ms = |n: u64| 17u32 + ((n * 1024 * 1000) / u64::from(rate)) as u32;
+                let mut emitted = Vec::new();
+                for n in 0..=40u64 {
+                    let ms = frame_ms(n);
+                    if let Some(t) = o.filter_outgoing(Tag::Video { ms, body: cover.frames[0].body.clone() }) {
+                        emitted.push(t);
+                    }
+                    if let Some(t) = o.filter_outgoing(Tag::Audio { ms, body: vec![0xAF, 0x01, 0x11] }) {
+                        emitted.push(t);
+                    }
+                }
+                let t0 = Instant::now();
+                o.cut(t0, Some(t0)).unwrap_or_else(|e| panic!("cut: {e:?}"));
+
+                // Pick a return keyframe ~3s ahead, testing before, on, and after the live audio grid.
+                let k_frame = 180u64;
+                let k_ms = (frame_ms(k_frame) as i32 + k_offset) as u32;
+                o.pace_cover(t0 + Duration::from_millis(2950), Some(k_ms), &mut emitted);
+                let first_kept = (k_frame..).map(frame_ms).find(|&m| ts_before(k_ms, m)).unwrap_or(0);
+                o.catchup_cover_before_return(k_ms, &[(0, first_kept)], &mut emitted);
+                o.finish_cover(k_ms);
+
+                emitted.push(Tag::Video { ms: k_ms, body: cover.frames[0].body.clone() });
+                for n in (k_frame - 2)..=(k_frame + 10) {
+                    if let Some(t) = o.filter_outgoing(Tag::Audio { ms: frame_ms(n), body: vec![0xAF, 0x01, 0x22] }) {
+                        emitted.push(t);
+                    }
+                }
+
+                let audio_ts: Vec<u32> = emitted
+                    .iter()
+                    .filter(|t| !is_header(t))
+                    .filter_map(|t| match t {
+                        Tag::Audio { ms, .. } => Some(*ms),
+                        Tag::Video { .. } => None,
+                    })
+                    .collect();
+                for w in audio_ts.windows(2) {
+                    let dt = w[1].wrapping_sub(w[0]);
+                    assert!(
+                        step_range.contains(&dt),
+                        "rate={rate} offset={k_offset}: bad step {}->{}: dt={dt}ms",
+                        w[0],
+                        w[1]
+                    );
+                }
+                let all_ts: Vec<u32> = emitted.iter().map(tag_ms).collect();
+                assert!(all_ts.windows(2).all(|w| ts_at_or_before(w[0], w[1])), "rate={rate}: timestamp went back");
+            }
+        }
+    }
+
+    #[test]
+    fn two_quality_changes_within_the_delay_keep_every_cover_still_to_come() {
+        let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+        let covers = [0u8, 1, 2, 3].map(|n| {
+            let mut c = test_cover_with(0, 0);
+            c.video_header.push(n);
+            c
+        });
+        let header = |n: usize| Tag::Video { ms: 0, body: covers[n].video_header.clone() };
+        feed_matching_headers(&mut o, &covers[0]);
+        o.set_cover(covers[0].clone());
+        let _ = o.filter_outgoing(header(0));
+        let _ = o.filter_outgoing(Tag::Audio { ms: 0, body: covers[0].audio[0].header.clone() });
+        let _ = o.filter_outgoing(main_tag(100, true));
+        // All changed again before the first change is on air; one cover is ready before its header.
+        for (n, cover) in covers.iter().enumerate().skip(1) {
+            o.set_cover(cover.clone());
+            let _ = o.filter_outgoing(header(0));
+            o.on_header(&header(n));
+        }
+        for n in 0..covers.len() {
+            let _ = o.filter_outgoing(header(n));
+            assert!(o.can_cut(), "change {n} on air: {:?}", o.readiness());
+        }
+    }
+
+    #[test]
+    fn going_live_keeps_oops_ready_until_every_track_has_been_sent() {
+        let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+        let cover = test_cover_with(1, 1);
+        feed_matching_headers(&mut o, &cover);
+        o.set_cover(cover.clone());
+        assert!(o.can_cut());
+        let _ = o.filter_outgoing(Tag::Video { ms: 0, body: cover.video_header.clone() });
+        let _ = o.filter_outgoing(main_tag(100, true));
+        assert!(o.can_cut(), "only the main picture is out so far: {:?}", o.readiness());
+    }
+
+    #[test]
+    fn a_changed_header_asks_for_a_cover_even_after_the_last_one_was_dropped() {
+        let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+        let cover = test_cover_with(0, 0);
+        let header = |n: u8| Tag::Video { ms: 0, body: [cover.video_header.clone(), vec![n]].concat() };
+        o.set_cover(cover.clone());
+        // The first header doesn't match: another cover with the same settings wouldn't either.
+        assert!(!o.on_header(&header(1)));
+        assert!(o.filter_outgoing(header(1)).is_some());
+        assert!(!o.on_header(&header(1)), "the same header again");
+        assert!(o.on_header(&header(2)), "a changed one is worth a new cover");
+    }
+
+    #[test]
+    fn sound_from_before_the_first_picture_is_not_sent_after_it() {
+        let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+        let audio = |ms| Tag::Audio { ms, body: vec![0xAF, 0x01, 0x11] };
+        assert!(o.filter_outgoing(main_tag(100, true)).is_some());
+        assert!(o.filter_outgoing(audio(58)).is_none());
+        assert!(o.filter_outgoing(audio(79)).is_none());
+        assert!(o.filter_outgoing(audio(100)).is_some());
+        assert!(o.filter_outgoing(audio(121)).is_some());
+    }
+
+    #[test]
+    fn a_return_that_falls_on_a_sound_frame_loses_none_at_44100() {
+        let frame_ms = |n: u32| (u64::from(n) * 1_024_000 / 44_100) as u32;
+        for k_ms in 11_380..=11_430 {
+            let mut cover = test_cover_with(0, 0);
+            cover.audio[0].sample_rate = 44_100;
+            let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+            feed_matching_headers(&mut o, &cover);
+            o.set_cover(cover.clone());
+            let mut times = Vec::new();
+            let mut take = |tags: Vec<Tag>| {
+                times.extend(tags.iter().filter(|t| matches!(t, Tag::Audio { .. }) && !is_header(t)).map(tag_ms));
+            };
+            let sound = |n| Tag::Audio { ms: frame_ms(n), body: vec![0xAF, 0x01, 0x11] };
+            let _ = o.filter_outgoing(main_tag(0, true));
+            (0..=40).for_each(|n| take(o.filter_outgoing(sound(n)).into_iter().collect()));
+            let _ = o.filter_outgoing(main_tag(950, false));
+            let t0 = Instant::now();
+            o.cut(t0, Some(t0)).unwrap_or_else(|e| panic!("cut: {e:?}"));
+            let next = (0..).map(frame_ms).find(|&m| m > k_ms).unwrap_or(0);
+            let mut out = Vec::new();
+            o.pace_cover(t0 + Duration::from_secs(20), Some(k_ms), &mut out);
+            o.catchup_cover_before_return(k_ms, &[(0, next)], &mut out);
+            o.finish_cover(k_ms);
+            take(out);
+            (480..500).for_each(|n| take(o.filter_outgoing(sound(n)).into_iter().collect()));
+            for w in times.windows(2) {
+                assert!((22..=25).contains(&(w[1] - w[0])), "back at {k_ms}: {} -> {}", w[0], w[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn live_reshape_keeps_on_air_cover_until_new_header_reaches_air() {
+        let mut o = Oops::new(Duration::from_secs(5), Duration::from_secs(2), false);
+        let c1 = test_cover_with(0, 0);
+        let mut c2 = c1.clone();
+        c2.video_header.push(0x99);
+
+        feed_matching_headers(&mut o, &c1);
+        o.set_cover(c1.clone());
+        assert!(o.filter_outgoing(Tag::Video { ms: 0, body: c1.video_header.clone() }).is_some());
+        assert!(o.filter_outgoing(Tag::Audio { ms: 0, body: c1.audio[0].header.clone() }).is_some());
+        assert!(o.filter_outgoing(main_tag(100, true)).is_some());
+        assert!(o.readiness().is_ok());
+
+        // Fast build finishes C2 before H2 reaches Delayed: C1 remains usable for H1 on air.
+        o.begin_cover_build(Duration::from_secs(2));
+        assert!(o.readiness().is_ok());
+        o.set_cover(c2.clone());
+        assert!(o.readiness().is_ok());
+        assert!(o.fits_stream());
+        assert!(!o.on_header(&Tag::Video { ms: 200, body: c2.video_header.clone() }));
+        assert!(o.readiness().is_ok());
+
+        // Second reshape: H3 enters Delayed BEFORE C3 finishes -> H2 cover keeps working while H2 is on air!
+        assert!(o.filter_outgoing(Tag::Video { ms: 200, body: c2.video_header.clone() }).is_some());
+        let mut c3 = c2.clone();
+        c3.video_header.push(0x77);
+        o.begin_cover_build(Duration::from_secs(2));
+        assert!(o.on_header(&Tag::Video { ms: 300, body: c3.video_header.clone() }));
+        assert!(o.readiness().is_ok(), "H2 on air still has C2");
+        assert!(!o.fits_stream());
+
+        // O4 safety: if H3 drains onto air BEFORE C3 arrives, Oops refuses until C3 lands.
+        assert!(o.filter_outgoing(Tag::Video { ms: 300, body: c3.video_header.clone() }).is_some());
+        assert!(o.readiness().is_err());
+        assert!(!o.can_cut());
+        o.set_cover(c3);
+        assert!(o.readiness().is_ok());
+        assert!(o.can_cut());
     }
 }

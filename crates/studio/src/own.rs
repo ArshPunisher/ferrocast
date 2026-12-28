@@ -1380,11 +1380,11 @@ impl ArmedDelayed {
 
     fn send_at(&mut self, t: Tag, now: std::time::Instant) -> SendStep {
         let mut out = Vec::new();
+        self.drain_due_at(now, &mut out);
         let mut rebuild = None;
         if is_header(&t) && self.oops.on_header(&t) && !self.oops.is_building() {
             rebuild = self.start_cover();
         }
-        self.drain_due_at(now, &mut out);
         if !self.oops.accept_incoming(&t) {
             self.counts.delay_bytes.store(self.held_bytes as u64, Ordering::Relaxed);
             return SendStep { out, note_idr: false, rebuild };
@@ -1398,6 +1398,184 @@ impl ArmedDelayed {
         SendStep { out, note_idr, rebuild }
     }
 
+    fn tag_kind_and_track(tag: &Tag) -> (bool, u8) {
+        match tag {
+            Tag::Video { body, .. } => (true, ferrocast_golive::flv::video_extra_track(body).map_or(0, |(t, _)| t)),
+            Tag::Audio { body, .. } => (false, oops::audio_track(body)),
+        }
+    }
+
+    fn next_live_audio_after(&self, after_ms: u32) -> Vec<(u8, u32)> {
+        let mut out: Vec<(u8, u32)> = Vec::new();
+        for (_, tag) in &self.held {
+            if let Tag::Audio { ms, body } = tag
+                && !is_header(tag)
+                && oops::ts_before(after_ms, *ms)
+            {
+                let tr = oops::audio_track(body);
+                if let Some((_, best)) = out.iter_mut().find(|(t, _)| *t == tr) {
+                    if oops::ts_before(*ms, *best) {
+                        *best = *ms;
+                    }
+                } else {
+                    out.push((tr, *ms));
+                }
+            }
+        }
+        out
+    }
+
+    /// The next video tag, the next audio tag, and the next audio time of each track.
+    #[allow(clippy::type_complexity)]
+    fn first_video_and_audio(
+        &self,
+    ) -> (Option<(usize, std::time::Instant, u32)>, Option<(usize, std::time::Instant, u32)>, Vec<(u8, u32)>) {
+        const LOOK_AHEAD: Duration = Duration::from_secs(1);
+        let mut first_video: Option<(usize, std::time::Instant, u32)> = None;
+        let mut seen_video: Vec<u8> = Vec::new();
+        let mut first_audio: Option<(usize, std::time::Instant, u32)> = None;
+        let mut held_audio: Vec<(u8, u32)> = Vec::new();
+        // The queue can hold minutes of tags and this runs for each one: it stops as soon as every
+        // track has been seen, and never looks far past the oldest tag for one that went quiet.
+        let audio_tracks = if self.oops.has_coded_audio() { self.oops.audio_track_count().max(1) } else { 0 };
+        let video_tracks = self.oops.video_track_count();
+        let mut oldest = None;
+        for (i, (at, tag)) in self.held.iter().enumerate() {
+            if is_header(tag) {
+                continue;
+            }
+            let looked = at.saturating_duration_since(*oldest.get_or_insert(*at));
+            if (seen_video.len() >= video_tracks && held_audio.len() >= audio_tracks) || looked > LOOK_AHEAD {
+                break;
+            }
+            match tag {
+                Tag::Video { .. } => {
+                    let (_, track) = Self::tag_kind_and_track(tag);
+                    if !seen_video.contains(&track) {
+                        seen_video.push(track);
+                        let ms = oops::tag_ms(tag);
+                        if first_video.is_none_or(|(_, _, prev_ms)| oops::ts_before(ms, prev_ms)) {
+                            first_video = Some((i, *at, ms));
+                        }
+                    }
+                }
+                Tag::Audio { body, .. } => {
+                    let tr = oops::audio_track(body);
+                    if !held_audio.iter().any(|(t, _)| *t == tr) {
+                        let ms = oops::tag_ms(tag);
+                        held_audio.push((tr, ms));
+                        if first_audio.is_none_or(|(_, _, prev_ms)| oops::ts_before(ms, prev_ms)) {
+                            first_audio = Some((i, *at, ms));
+                        }
+                    }
+                }
+            }
+        }
+        (first_video, first_audio, held_audio)
+    }
+
+    /// Returns `Ok(idx)` when `held[idx]` should pop next, or `Err(Some(wake))` / `Err(None)` to wait.
+    fn next_non_cover_step(&self, now: std::time::Instant) -> Result<usize, Option<std::time::Instant>> {
+        const MAX_AUDIO_SYNC_HOLD: Duration = Duration::from_millis(350);
+        let (first_video, first_audio, held_audio) = self.first_video_and_audio();
+        if first_video.is_none() && first_audio.is_none() {
+            return Err(None);
+        }
+        if !self.oops.has_live_sent() {
+            if let Some((vi, v_at, _)) = first_video {
+                let v_due = v_at + self.delay;
+                let sync_limit = v_due + MAX_AUDIO_SYNC_HOLD;
+                if !self.oops.has_coded_audio() {
+                    return if now >= v_due { Ok(vi) } else { Err(Some(v_due)) };
+                }
+                let ready_at =
+                    first_audio.map_or(sync_limit, |(_, a_at, _)| v_due.max(a_at + self.delay).min(sync_limit));
+                return if now >= ready_at { Ok(vi) } else { Err(Some(ready_at)) };
+            }
+            if let Some((ai, a_at, _)) = first_audio {
+                let fallback = a_at + self.delay + MAX_AUDIO_SYNC_HOLD;
+                return if now >= fallback { Ok(ai) } else { Err(Some(fallback)) };
+            }
+            return Err(None);
+        }
+        match (first_video, first_audio) {
+            (Some((vi, v_at, v_ms)), Some((ai, a_at, a_ms))) => {
+                if oops::ts_at_or_before(a_ms, v_ms) {
+                    let a_due = a_at + self.delay;
+                    let v_limit = v_at + self.delay + MAX_AUDIO_SYNC_HOLD;
+                    if now >= a_due {
+                        Ok(ai)
+                    } else if now >= v_limit {
+                        Ok(vi)
+                    } else {
+                        Err(Some(a_due.min(v_limit)))
+                    }
+                } else {
+                    let v_due = v_at + self.delay;
+                    let v_limit = v_due + MAX_AUDIO_SYNC_HOLD;
+                    if self.oops.audio_caught_up_or_held(v_ms, &held_audio) {
+                        if now >= v_due { Ok(vi) } else { Err(Some(v_due)) }
+                    } else if now >= v_limit {
+                        Ok(vi)
+                    } else if now < v_due {
+                        Err(Some(v_due))
+                    } else {
+                        Err(Some(v_limit))
+                    }
+                }
+            }
+            (Some((vi, v_at, v_ms)), None) => {
+                let v_due = v_at + self.delay;
+                let v_limit = v_due + MAX_AUDIO_SYNC_HOLD;
+                if self.oops.audio_caught_up_or_held(v_ms, &held_audio) {
+                    if now >= v_due { Ok(vi) } else { Err(Some(v_due)) }
+                } else if now >= v_limit {
+                    Ok(vi)
+                } else if now < v_due {
+                    Err(Some(v_due))
+                } else {
+                    Err(Some(v_limit))
+                }
+            }
+            (None, Some((ai, a_at, _))) => {
+                let a_due = a_at + self.delay;
+                if now >= a_due { Ok(ai) } else { Err(Some(a_due)) }
+            }
+            (None, None) => Err(None),
+        }
+    }
+
+    fn pop_with_matching_headers(&mut self, target_idx: usize, out: &mut Vec<Tag>) {
+        let Some((_, target_tag)) = self.held.get(target_idx) else { return };
+        let target_kt = Self::tag_kind_and_track(target_tag);
+        let any_audio = self.oops.has_coded_audio();
+        let mut i = 0;
+        let mut target = target_idx;
+        while i < target {
+            let matches_hdr = self.held.get(i).is_some_and(|(_, tag)| {
+                is_header(tag)
+                    && (Self::tag_kind_and_track(tag) == target_kt || (!any_audio && matches!(tag, Tag::Audio { .. })))
+            });
+            if matches_hdr {
+                if let Some((_, hdr)) = self.held.remove(i) {
+                    self.held_bytes = self.held_bytes.saturating_sub(tag_len(&hdr));
+                    if let Some(clean) = self.oops.filter_outgoing(hdr) {
+                        out.push(clean);
+                    }
+                }
+                target -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some((_, popped)) = self.held.remove(target) {
+            self.held_bytes = self.held_bytes.saturating_sub(tag_len(&popped));
+            if let Some(clean) = self.oops.filter_outgoing(popped) {
+                out.push(clean);
+            }
+        }
+    }
+
     fn drain_due_at(&mut self, now: std::time::Instant, out: &mut Vec<Tag>) {
         loop {
             let first_non_header =
@@ -1407,64 +1585,43 @@ impl ArmedDelayed {
                     Some((first_at, k_ms)) if now.saturating_duration_since(first_at) >= self.delay => {
                         let return_at = first_at + self.delay;
                         self.oops.pace_cover(return_at.min(now), Some(k_ms), out);
+                        let next_live_audio = self.next_live_audio_after(k_ms);
+                        self.oops.catchup_cover_before_return(k_ms, &next_live_audio, out);
                         self.oops.finish_cover(k_ms);
                     }
                     Some((_, k_ms)) => {
                         self.oops.pace_cover(now, Some(k_ms), out);
+                        self.oops.set_non_cover_wake(None);
                         break;
                     }
                     None => {
                         self.oops.pace_cover(now, None, out);
+                        self.oops.set_non_cover_wake(None);
                         break;
                     }
                 }
             }
-            let Some((first_at, _)) = first_non_header else {
-                break;
-            };
-            if now.saturating_duration_since(first_at) < self.delay {
-                break;
-            }
-            while let Some((at, tag)) = self.held.front() {
-                if is_header(tag) {
-                    let next_coded_due = self
-                        .held
-                        .iter()
-                        .find(|(_, x)| !is_header(x))
-                        .is_some_and(|(na, _)| now.saturating_duration_since(*na) >= self.delay);
-                    if !next_coded_due {
-                        break;
-                    }
-                } else if now.saturating_duration_since(*at) < self.delay {
+            match self.next_non_cover_step(now) {
+                Ok(idx) => self.pop_with_matching_headers(idx, out),
+                Err(wake) => {
+                    self.oops.set_non_cover_wake(wake);
                     break;
                 }
-                if let Some((_, popped)) = self.held.pop_front() {
-                    self.held_bytes -= tag_len(&popped);
-                    if let Some(send_tag) = self.oops.filter_outgoing(popped) {
-                        out.push(send_tag);
-                    }
-                }
-            }
-            if self
-                .held
-                .iter()
-                .find(|(_, tag)| !is_header(tag))
-                .is_none_or(|(at, _)| now.saturating_duration_since(*at) < self.delay)
-            {
-                break;
             }
         }
     }
 
     fn next_drain_wakeup(&self) -> Option<std::time::Instant> {
-        let (first_at, k_ms) = self.held.iter().find(|(_, t)| !is_header(t)).map(|(at, t)| (*at, oops::tag_ms(t)))?;
-        let held_due = first_at + self.delay;
-        if self.oops.is_covering()
-            && let Some(cover_due) = self.oops.next_cover_due(Some(k_ms))
-        {
-            return Some(cover_due.min(held_due));
+        if self.oops.is_covering() {
+            let (first_at, k_ms) =
+                self.held.iter().find(|(_, t)| !is_header(t)).map(|(at, t)| (*at, oops::tag_ms(t)))?;
+            let held_due = first_at + self.delay;
+            if let Some(cover_due) = self.oops.next_cover_due(Some(k_ms)) {
+                return Some(cover_due.min(held_due));
+            }
+            return Some(held_due);
         }
-        Some(held_due)
+        self.oops.non_cover_wake()
     }
 
     fn drain_step(&mut self, now: std::time::Instant) -> (Vec<Tag>, u64) {
@@ -4138,11 +4295,14 @@ mod tests {
             assert_monotonic_by_track(&sent);
             assert!(sent.iter().any(|t| oops::tag_ms(t) > u32::MAX - 3000));
             assert!(sent.iter().any(|t| !is_header(t) && oops::tag_ms(t) < 5000));
-            assert!(
-                !sent
-                    .iter()
-                    .any(|t| marker_of(t) == Some(4) && oops::tag_ms(t) == k_ms && matches!(t, Tag::Audio { .. }))
-            );
+            // Sound from before the return picture stays out; sound right at it only fills a free slot.
+            let sound: Vec<&Tag> = sent
+                .iter()
+                .filter(|t| !is_header(t) && matches!(t, Tag::Audio { body, .. } if oops::audio_track(body) == 1))
+                .collect();
+            assert!(!sent.iter().any(|t| marker_of(t) == Some(4) && oops::ts_before(oops::tag_ms(t), k_ms)));
+            let at = sound.iter().position(|t| marker_of(t) == Some(4)).unwrap_or_else(|| panic!("no sound after"));
+            assert!(oops::tag_ms(sound[at]).wrapping_sub(oops::tag_ms(sound[at - 1])) >= 14);
         }
 
         #[test]
@@ -4158,7 +4318,11 @@ mod tests {
             delayed.send_at(vid_frame(6000, true, 2, 1), t0 + Duration::from_secs(6));
             {
                 let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
-                assert!(st.oops.readiness().is_err(), "new header must drop old cover");
+                assert!(
+                    st.oops.readiness().is_ok(),
+                    "while old header is still on air, Oops stays ready with the old cover"
+                );
+                assert!(!st.oops.fits_stream(), "new buffered header must request a rebuild");
                 cov.video_header = vec![0x17, 0x00, 0, 0, 0, 1, 2, 9];
                 st.oops.set_cover(cov);
                 assert!(st.oops.readiness().is_ok());
@@ -4361,6 +4525,26 @@ mod tests {
                 assert!(!gate.is_running());
                 assert_eq!(oops_on(&mut list, std::time::Instant::now(), &mut Vec::new()), Err(OopsRefused::NotLive));
             }
+        }
+
+        #[test]
+        fn oops_sends_the_qualities_in_time_order_when_one_encoder_is_slower() {
+            let t0 = std::time::Instant::now();
+            let (mut delayed, _armed, _hub, _counts, _gate, mut sub) =
+                armed_delayed(5, 0, Some(marker_cover(0)), false, t0);
+            let small = |ms: u32| Tag::Video { ms, body: vec![0x96, 0x03, b'a', b'v', b'c', b'1', 1, 0] };
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            delayed.send_at(vid_frame(0, true, 1, 0), at(0));
+            // The small picture's encoder hands its frames over two frames before the main one's.
+            for i in 1..200u32 {
+                let ms = i * 33;
+                delayed.send_at(small(ms + 66), at(u64::from(ms)));
+                delayed.send_at(vid_frame(ms, false, 1, 0), at(u64::from(ms)));
+                delayed.send_at(aud_frame(ms, 0, 1, 0), at(u64::from(ms)));
+            }
+            let sent: Vec<u32> = drain_sub(&mut sub).iter().filter(|t| !is_header(t)).map(oops::tag_ms).collect();
+            assert!(sent.len() > 50, "{}", sent.len());
+            assert!(sent.windows(2).all(|w| w[0] <= w[1]), "{sent:?}");
         }
 
         #[test]
@@ -4718,6 +4902,601 @@ mod tests {
             assert_eq!(super::super::watch_fps_divisor(50), 2);
             assert_eq!(super::super::watch_fps_divisor(30), 1);
             assert_eq!(super::super::watch_fps_divisor(24), 1);
+        }
+
+        #[derive(Debug, Clone)]
+        struct RtmpTag {
+            video: bool,
+            ts: u32,
+            data: Vec<u8>,
+        }
+
+        fn write_sine_wav(path: &std::path::Path, sample_rate: u32, secs: u32) {
+            let channels: u16 = 2;
+            let frames = sample_rate * secs;
+            let data_bytes = frames * u32::from(channels) * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&channels.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+            wav.extend_from_slice(&(channels * 2).to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for n in 0..frames {
+                let s = ((f64::from(n) * 2.0 * std::f64::consts::PI * 600.0 / f64::from(sample_rate)).sin() * 12000.0)
+                    as i16;
+                let bytes = s.to_le_bytes();
+                wav.extend_from_slice(&bytes);
+                wav.extend_from_slice(&bytes);
+            }
+            std::fs::write(path, wav).unwrap_or_else(|e| panic!("write wav: {e}"));
+        }
+
+        type FakeRtmpServer = (u16, Arc<Mutex<Vec<RtmpTag>>>, Arc<AtomicBool>, JoinHandle<()>);
+
+        fn spawn_fake_rtmp_server() -> FakeRtmpServer {
+            use rml_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+            use rml_rtmp::sessions::{ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind fake rtmp: {e}"));
+            let port = listener.local_addr().unwrap_or_else(|e| panic!("local_addr: {e}")).port();
+            let tags = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let tags_bg = tags.clone();
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut sock = loop {
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut hs = Handshake::new(PeerType::Server);
+                let mut buf = vec![0u8; 65536];
+                let rest = loop {
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match sock.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => match hs.process_bytes(&buf[..n]) {
+                            Ok(HandshakeProcessResult::InProgress { response_bytes }) => {
+                                if sock.write_all(&response_bytes).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(HandshakeProcessResult::Completed { response_bytes, remaining_bytes }) => {
+                                if sock.write_all(&response_bytes).is_err() {
+                                    return;
+                                }
+                                break remaining_bytes;
+                            }
+                            Err(_) => return,
+                        },
+                        Err(ref e)
+                            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(_) => return,
+                    }
+                };
+                let Ok((mut s, mut queue)) = ServerSession::new(ServerSessionConfig::new()) else {
+                    return;
+                };
+                if let Ok(more) = s.handle_input(&rest) {
+                    queue.extend(more);
+                }
+                loop {
+                    while !queue.is_empty() {
+                        for r in std::mem::take(&mut queue) {
+                            match r {
+                                ServerSessionResult::OutboundResponse(p) => {
+                                    if sock.write_all(&p.bytes).is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerSessionResult::RaisedEvent(ev) => match ev {
+                                    ServerSessionEvent::ConnectionRequested { request_id, .. }
+                                    | ServerSessionEvent::PublishStreamRequested { request_id, .. } => {
+                                        if let Ok(more) = s.accept_request(request_id) {
+                                            queue.extend(more);
+                                        }
+                                    }
+                                    ServerSessionEvent::VideoDataReceived { data, timestamp, .. } => {
+                                        tags_bg.lock().unwrap_or_else(|p| p.into_inner()).push(RtmpTag {
+                                            video: true,
+                                            ts: timestamp.value,
+                                            data: data.to_vec(),
+                                        });
+                                    }
+                                    ServerSessionEvent::AudioDataReceived { data, timestamp, .. } => {
+                                        tags_bg.lock().unwrap_or_else(|p| p.into_inner()).push(RtmpTag {
+                                            video: false,
+                                            ts: timestamp.value,
+                                            data: data.to_vec(),
+                                        });
+                                    }
+                                    _ => {}
+                                },
+                                ServerSessionResult::UnhandleableMessageReceived(_) => {}
+                            }
+                        }
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match sock.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            if let Ok(more) = s.handle_input(&buf[..n]) {
+                                queue.extend(more);
+                            }
+                        }
+                        Err(ref e)
+                            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            (port, tags, stop, handle)
+        }
+
+        #[test]
+        fn oops_fake_rtmp_server_measures_audio_joins_without_gap_or_overlap() {
+            let _guard = GLOBAL_OOPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+            let wav = dir.path().join("tone.wav");
+            write_sine_wav(&wav, 48_000, 20);
+
+            let stage = crate::stage::Stage::new(crate::Canvas { width: 320, height: 180, fps: 30 }, "Main")
+                .unwrap_or_else(|e| panic!("stage: {e}"));
+            if stage.engine().is_err() {
+                return;
+            }
+            if let Ok(shared) = stage.engine() {
+                let _ = shared.engine.set_monitoring(false, None);
+            }
+            stage
+                .add_source("Main", "color_source_v3", "Back", &serde_json::json!({ "color": 0xFF22_66CCu32 }), false)
+                .unwrap_or_else(|e| panic!("color: {e}"));
+            stage
+                .add_source(
+                    "Main",
+                    "ffmpeg_source",
+                    "Tone",
+                    &serde_json::json!({ "local_file": wav.display().to_string(), "looping": true }),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("tone: {e}"));
+
+            let (port, tags, stop, srv) = spawn_fake_rtmp_server();
+            let enc_id =
+                if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+            let settings = StreamSettings {
+                encode: EncodeSettings { video_kbps: 1200, ..EncodeSettings::with_encoder(enc_id) },
+                reconnect: None,
+                delay_s: 5,
+                oops: true,
+                vod_track: None,
+                own_encoder: true,
+                video_tracks: Vec::new(),
+            };
+            let stream = stage
+                .stream(&format!("rtmp://127.0.0.1:{port}/live"), "key", &settings)
+                .unwrap_or_else(|e| panic!("stream: {e}"));
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            let mut ready_and_live = false;
+            while std::time::Instant::now() < deadline {
+                let audio_count = tags
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|t| !t.video && !ferrocast_golive::flv::audio_is_header(&t.data))
+                    .count();
+                if crate::oops_state().ready && audio_count >= 80 {
+                    ready_and_live = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(ready_and_live, "stream did not become ready with live audio: {:?}", crate::oops_state());
+
+            let cut = crate::oops().unwrap_or_else(|e| panic!("oops failed: {e:?}"));
+            assert!(cut.cut_ms > 0 && cut.back_ms > 0, "unexpected cut: {cut:?}");
+
+            // Wait until cover starts and ends, then collect ~1.5s of post-cover audio.
+            let mut saw_cover = false;
+            let mut post_cover_at: Option<std::time::Instant> = None;
+            let deadline2 = std::time::Instant::now() + Duration::from_secs(16);
+            while std::time::Instant::now() < deadline2 {
+                if crate::oops_covering() {
+                    saw_cover = true;
+                } else if saw_cover && post_cover_at.is_none() {
+                    post_cover_at = Some(std::time::Instant::now());
+                }
+                if post_cover_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(1500)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(saw_cover && post_cover_at.is_some(), "cover never started and finished");
+
+            stream.abort_without_drain();
+            drop(stream);
+            drop(stage);
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            let captured = tags.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let coded_audio: Vec<(u32, &[u8])> = captured
+                .iter()
+                .filter(|t| !t.video && !ferrocast_golive::flv::audio_is_header(&t.data))
+                .map(|t| (t.ts, t.data.as_slice()))
+                .collect();
+            assert!(coded_audio.len() > 200, "too few coded audio packets: {}", coded_audio.len());
+
+            // Identify the cover silence run: the longest contiguous run of identical silent AAC frames.
+            let mut best_run = (0usize, 0usize);
+            let mut cur_start = 0usize;
+            for i in 1..coded_audio.len() {
+                if coded_audio[i].1 == coded_audio[cur_start].1 {
+                    let len = i + 1 - cur_start;
+                    if len > best_run.1 {
+                        best_run = (cur_start, len);
+                    }
+                } else {
+                    cur_start = i;
+                }
+            }
+            assert!(best_run.1 >= 50, "could not locate cover silence run: {best_run:?}");
+            let cover_start = best_run.0;
+            let cover_end = best_run.0 + best_run.1;
+
+            let join1_pre = coded_audio[cover_start - 1].0;
+            let join1_cov = coded_audio[cover_start].0;
+            let join2_cov = coded_audio[cover_end - 1].0;
+            let join2_post = coded_audio[cover_end].0;
+            let dt_join1 = join1_cov as i64 - join1_pre as i64;
+            let dt_join2 = join2_post as i64 - join2_cov as i64;
+            let dts: Vec<i64> = coded_audio.windows(2).map(|w| w[1].0 as i64 - w[0].0 as i64).collect();
+            let min_dt = *dts.iter().min().unwrap_or(&0);
+            let max_dt = *dts.iter().max().unwrap_or(&0);
+            eprintln!(
+                "MEASURED AUDIO JOINS: total_frames={}, cover_range={}..{}, join1={}->{} (dt={}ms), join2={}->{} (dt={}ms), min_dt={}ms, max_dt={}ms",
+                coded_audio.len(),
+                cover_start,
+                cover_end,
+                join1_pre,
+                join1_cov,
+                dt_join1,
+                join2_cov,
+                join2_post,
+                dt_join2,
+                min_dt,
+                max_dt,
+            );
+            for (idx, (ts, data)) in coded_audio
+                .iter()
+                .enumerate()
+                .take((cover_start + 3).min(coded_audio.len()))
+                .skip(cover_start.saturating_sub(3))
+            {
+                eprintln!("  join1[{idx}] ts={ts} len={}", data.len());
+            }
+            for (idx, (ts, data)) in coded_audio
+                .iter()
+                .enumerate()
+                .take((cover_end + 3).min(coded_audio.len()))
+                .skip(cover_end.saturating_sub(3))
+            {
+                eprintln!("  join2[{idx}] ts={ts} len={}", data.len());
+            }
+            let video_near = |lo: u32, hi: u32| -> Vec<(u32, usize, bool)> {
+                captured
+                    .iter()
+                    .filter(|t| t.video && t.ts >= lo && t.ts <= hi)
+                    .map(|t| (t.ts, t.data.len(), ferrocast_golive::flv::video_is_header(&t.data)))
+                    .collect()
+            };
+            eprintln!("  video around join1: {:?}", video_near(join1_pre.saturating_sub(150), join1_cov + 200));
+            eprintln!("  video around join2: {:?}", video_near(join2_cov.saturating_sub(150), join2_post + 200));
+
+            // Every 1024-sample AAC frame at 48 kHz is 21.333... ms -> consecutive FLV ms deltas must be 21 or 22 ms.
+            assert!(
+                dts.iter().all(|&d| (21..=22).contains(&d)),
+                "audio timestamp discontinuity/overlap: join1 dt={dt_join1}ms, join2 dt={dt_join2}ms, min={min_dt}ms, max={max_dt}ms"
+            );
+
+            // Picture and sound must stay in step at both joins (no ~150ms A/V skew).
+            let first_cov_vid = captured
+                .iter()
+                .find(|t| {
+                    t.video && !ferrocast_golive::flv::video_is_header(&t.data) && t.ts >= join1_cov.saturating_sub(35)
+                })
+                .map(|t| t.ts)
+                .unwrap_or_else(|| panic!("no picture at the cover's first sound"));
+            let first_post_vid = captured
+                .iter()
+                .find(|t| t.video && !ferrocast_golive::flv::video_is_header(&t.data) && t.ts >= join2_cov)
+                .map(|t| t.ts)
+                .unwrap_or_else(|| panic!("no picture where the stream comes back"));
+            assert!(
+                join1_cov.abs_diff(first_cov_vid) <= 35,
+                "join1 picture/sound drifted apart: audio={join1_cov}, video={first_cov_vid}"
+            );
+            assert!(
+                join2_post.abs_diff(first_post_vid) <= 35,
+                "join2 picture/sound drifted apart: audio={join2_post}, video={first_post_vid}"
+            );
+        }
+
+        #[test]
+        fn oops_stays_usable_during_and_after_quality_reshape_while_live() {
+            let _guard = GLOBAL_OOPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+            let wav = dir.path().join("tone.wav");
+            write_sine_wav(&wav, 48_000, 30);
+
+            let stage = crate::stage::Stage::new(crate::Canvas { width: 640, height: 360, fps: 30 }, "Main")
+                .unwrap_or_else(|e| panic!("stage: {e}"));
+            if stage.engine().is_err() {
+                return;
+            }
+            if let Ok(shared) = stage.engine() {
+                let _ = shared.engine.set_monitoring(false, None);
+            }
+            stage
+                .add_source("Main", "color_source_v3", "Back", &serde_json::json!({ "color": 0xFF22_66CCu32 }), false)
+                .unwrap_or_else(|e| panic!("color: {e}"));
+            stage
+                .add_source(
+                    "Main",
+                    "ffmpeg_source",
+                    "Tone",
+                    &serde_json::json!({ "local_file": wav.display().to_string(), "looping": true }),
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("tone: {e}"));
+
+            let (port, tags, stop, srv) = spawn_fake_rtmp_server();
+            let enc_id =
+                if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+            let settings = StreamSettings {
+                encode: EncodeSettings { video_kbps: 1800, ..EncodeSettings::with_encoder(enc_id) },
+                reconnect: None,
+                delay_s: 5,
+                oops: true,
+                vod_track: None,
+                own_encoder: true,
+                video_tracks: Vec::new(),
+            };
+            let stream = stage
+                .stream(&format!("rtmp://127.0.0.1:{port}/live"), "key", &settings)
+                .unwrap_or_else(|e| panic!("stream: {e}"));
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            let mut ready_and_live = false;
+            while std::time::Instant::now() < deadline {
+                let video_count = tags
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|t| t.video && !ferrocast_golive::flv::video_is_header(&t.data))
+                    .count();
+                if crate::oops_state().ready && video_count >= 15 {
+                    ready_and_live = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(ready_and_live, "stream did not become ready: {:?}", crate::oops_state());
+
+            // Change stream quality while live (scale 640x360 -> 320x180, bitrate 1800 -> 900).
+            let reshaped_enc = EncodeSettings { scale: Some((320, 180)), video_kbps: 900, ..settings.encode.clone() };
+            stream.reshape(&reshaped_enc, 30).unwrap_or_else(|e| panic!("reshape: {e}"));
+
+            // Observe oops_state across the immediate post-reshape window (both cover build & header change).
+            let mut saw_not_ready = None;
+            for _ in 0..40 {
+                let st = crate::oops_state();
+                if !st.ready {
+                    saw_not_ready = Some(st);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw_not_ready.is_none(), "Oops became unavailable after live quality change: {saw_not_ready:?}");
+            let cut = crate::oops().unwrap_or_else(|e| panic!("Oops refused right after quality change: {e:?}"));
+            assert!(cut.cut_ms > 0 && cut.back_ms > 0);
+
+            // Wait until the cover finishes and the reshaped 320x180 stream is on air.
+            let mut saw_cover = false;
+            let mut saw_reshaped_hdr = false;
+            let deadline2 = std::time::Instant::now() + Duration::from_secs(16);
+            while std::time::Instant::now() < deadline2 {
+                if crate::oops_covering() {
+                    saw_cover = true;
+                } else if saw_cover {
+                    let has_320 = tags.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|t| {
+                        t.video
+                            && ferrocast_golive::flv::video_is_header(&t.data)
+                            && ferrocast_golive::flv::avcc_sps_dimensions(&t.data) == Some((320, 180))
+                    });
+                    if has_320 && crate::oops_state().ready {
+                        saw_reshaped_hdr = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(saw_cover && saw_reshaped_hdr, "reshaped stream did not resume cleanly: {:?}", crate::oops_state());
+
+            // Pressing Oops again on the reshaped quality succeeds immediately.
+            let cut2 = crate::oops().unwrap_or_else(|e| panic!("second Oops after reshape failed: {e:?}"));
+            assert!(cut2.back_ms > 0);
+
+            stream.abort_without_drain();
+            drop(stream);
+            drop(stage);
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            let captured = tags.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let sps_sizes: Vec<(u32, u32)> = captured
+                .iter()
+                .filter(|t| t.video && ferrocast_golive::flv::video_is_header(&t.data))
+                .filter_map(|t| ferrocast_golive::flv::avcc_sps_dimensions(&t.data))
+                .collect();
+            assert_eq!(sps_sizes.first().copied(), Some((640, 360)));
+            assert!(sps_sizes.contains(&(320, 180)), "missing reshaped SPS: {sps_sizes:?}");
+            let coded_audio_ts: Vec<u32> = captured
+                .iter()
+                .filter(|t| !t.video && !ferrocast_golive::flv::audio_is_header(&t.data))
+                .map(|t| t.ts)
+                .collect();
+            assert!(
+                coded_audio_ts.windows(2).all(|w| (21..=22).contains(&(w[1] - w[0]))),
+                "audio gap/overlap across reshape+oops: {:?}",
+                coded_audio_ts.windows(2).map(|w| w[1] - w[0]).filter(|&d| !(21..=22).contains(&d)).collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn oops_delayed_aligns_lagging_audio_and_joins_without_hole() {
+            let t0 = std::time::Instant::now();
+            let mut cov = marker_cover(0);
+            cov.audio[0].header = vec![0xAF, 0x00, 0x11, 0x90];
+            cov.audio[0].sample_rate = 48_000;
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) =
+                armed_delayed(5, 0, Some(cov.clone()), false, t0);
+            {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                st.oops.on_header(&Tag::Audio { ms: 0, body: cov.audio[0].header.clone() });
+                let mut c = cov;
+                c.audio[0].header = vec![0xAF, 0x00, 0x11, 0x90];
+                st.oops.set_cover(c);
+            }
+            let vid =
+                |ms: u32, key: bool, m: u8| Tag::Video { ms, body: vec![if key { 0x17 } else { 0x27 }, 1, 0, 0, 0, m] };
+            let aud = |ms: u32, m: u8| Tag::Audio { ms, body: vec![0xAF, 0x01, m] };
+
+            // 30 fps video, and 48 kHz audio that comes 150 ms late, in the order they arrive.
+            let feed = |delayed: &mut Delayed, from: u32, to: u32, key_marker: u8, marker: u8| {
+                let video = (from..=to)
+                    .step_by(33)
+                    .map(|ms| (ms, vid(ms, ms == from, if ms == from { key_marker } else { marker })));
+                let audio = (0u64..)
+                    .map(|k| ((k * 1024 * 1000) / 48_000) as u32)
+                    .skip_while(|ms| ms + 150 < from)
+                    .take_while(|ms| ms + 150 <= to)
+                    .map(|ms| (ms + 150, aud(ms, marker)));
+                let mut all: Vec<(u32, Tag)> = video.chain(audio).collect();
+                all.sort_by_key(|(at, _)| *at);
+                for (at, tag) in all {
+                    delayed.send_at(tag, t0 + Duration::from_millis(u64::from(at)));
+                }
+            };
+            feed(&mut delayed, 0, 6_500, 1, 1);
+            // Cut at t0 + 6600ms (around 1600ms sent to air), hiding 1600..6600 (`m=99`).
+            let cut_at = t0 + Duration::from_millis(6_600);
+            delayed.send_at(vid(6600, false, 99), cut_at);
+            let cut = {
+                let mut cancel = Vec::new();
+                armed.lock().unwrap_or_else(|p| p.into_inner()).cut_at(cut_at, &mut cancel)
+            };
+            assert!(cut.is_ok(), "cut refused: {cut:?}");
+
+            // The next keyframe comes at 8000 ms; on until it is well past the return.
+            feed(&mut delayed, 8_000, 15_000, 2, 3);
+            let sent = drain_sub(&mut sub);
+            assert!(sent.iter().all(|t| marker_of(t) != Some(99)), "hidden tag must never leave Delayed");
+            let audio_ts: Vec<u32> = sent
+                .iter()
+                .filter(|t| !is_header(t))
+                .filter_map(|t| match t {
+                    Tag::Audio { ms, .. } => Some(*ms),
+                    Tag::Video { .. } => None,
+                })
+                .collect();
+            // The stream's own sound, then the cover's, then the stream's again: once each.
+            let mut parts: Vec<u8> = sent
+                .iter()
+                .filter(|t| !is_header(t))
+                .filter_map(|t| match t {
+                    Tag::Audio { body, .. } => Some(body[2]),
+                    Tag::Video { .. } => None,
+                })
+                .collect();
+            parts.dedup();
+            assert_eq!(parts, [1, 0xCC, 3]);
+            for w in audio_ts.windows(2) {
+                let dt = oops::tag_ms(&Tag::Audio { ms: w[1], body: Vec::new() })
+                    .wrapping_sub(oops::tag_ms(&Tag::Audio { ms: w[0], body: Vec::new() }));
+                assert!((21..=22).contains(&dt), "audio discontinuity: {} -> {} (dt={dt}ms)", w[0], w[1]);
+            }
+        }
+
+        #[test]
+        fn oops_reshape_cut_keeps_on_air_cover_and_excludes_hidden_frames() {
+            let t0 = std::time::Instant::now();
+            let cov1 = marker_cover(0);
+            let mut cov2 = cov1.clone();
+            cov2.video_header = vec![0x17, 0x00, 0, 0, 0, 1, 2, 9];
+            let (mut delayed, armed, _hub, _counts, _drain, mut sub) = armed_delayed(5, 0, Some(cov1), false, t0);
+
+            // Live stream goes on air with H1.
+            delayed.send_at(vid_frame(0, true, 1, 0), t0);
+            delayed.send_at(vid_frame(6000, true, 2, 1), t0 + Duration::from_secs(6));
+
+            // Reshape begins building cov2 while H2 + hidden frame (marker=99) enter held BEFORE cov2 finishes!
+            {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                st.oops.begin_cover_build(Duration::from_secs(2));
+            }
+            delayed.send_at(vid_hdr(9), t0 + Duration::from_millis(6100));
+            delayed.send_at(vid_frame(6100, true, 99, 1), t0 + Duration::from_millis(6100));
+
+            {
+                let mut st = armed.lock().unwrap_or_else(|p| p.into_inner());
+                assert!(st.oops.readiness().is_ok(), "old cover remains ready while H1 is on air");
+                let mut cancel = Vec::new();
+                st.cut_at(t0 + Duration::from_millis(6200), &mut cancel).unwrap_or_else(|e| panic!("cut: {e:?}"));
+            }
+
+            // Finish cov2 while covering, then send post-cut keyframe (marker=100) under H2 and advance 6s.
+            {
+                armed.lock().unwrap_or_else(|p| p.into_inner()).oops.set_cover(cov2);
+            }
+            delayed.send_at(vid_frame(7000, true, 100, 2), t0 + Duration::from_secs(7));
+            delayed.send_at(vid_frame(13000, false, 101, 3), t0 + Duration::from_secs(13));
+
+            let sent = drain_sub(&mut sub);
+            assert!(sent.iter().all(|t| marker_of(t) != Some(99)), "hidden post-reshape frame leaked");
+            assert!(sent.iter().any(|t| marker_of(t) == Some(100)), "post-cut reshaped keyframe missing");
+            let st = armed.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(st.oops.readiness().is_ok(), "new cover ready after H2 drained to air");
         }
     }
 }
