@@ -181,6 +181,13 @@ impl Engine {
         };
         self.set_relay_state("connected", None);
         let (mut tx, mut rx) = ws.split();
+        // Creator Page "Live now": sent on connect, then only when it changes.
+        let mut sent_live = None;
+        let mut live_rx = self.subscribe_live();
+        let mut live_open = true;
+        if let Some(frame) = self.creator_live_frame(&mut sent_live) {
+            tx.send(Message::text(frame)).await.map_err(|e| e.to_string())?;
+        }
         // Answers to guests' offers, made on their own tasks (the Studio takes a moment).
         let (replies_tx, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
         // `bot_seen` every 30 s while the cloud bot is on: the cloud stands by (cloud_bot.rs).
@@ -190,10 +197,24 @@ impl Engine {
             // The relay pings every 30 s; silence for 90 s means the link is dead.
             let next = tokio::select! {
                 _ = beat.tick() => {
+                    if let Some(frame) = self.creator_live_frame(&mut sent_live) {
+                        tx.send(Message::text(frame)).await.map_err(|e| e.to_string())?;
+                    }
                     if self.cloud_bot_on().await {
                         // The chat platforms this PC answers: the cloud covers the others.
                         let seen = self.cloud_bot_seen_frame().to_string();
                         tx.send(Message::text(seen)).await.map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+                res = async { if live_open { live_rx.recv().await } else { std::future::pending().await } } => {
+                    match res {
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => live_open = false,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(frame) = self.creator_live_frame(&mut sent_live) {
+                                tx.send(Message::text(frame)).await.map_err(|e| e.to_string())?;
+                            }
+                        }
                     }
                     continue;
                 }

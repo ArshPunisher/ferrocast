@@ -39,6 +39,8 @@ pub struct ProFeatures {
     pub tip_domain: bool,
     /// Paid menu items on the tip page.
     pub tip_menu: bool,
+    /// Creator Page parts (Live now, Next stream, Work with me, Links) on the tip page.
+    pub creator_page: bool,
     /// A friend runs the show from a browser (producer.rs).
     pub producer_seat: bool,
     /// Smart moderation, smart replies and the written recap (a model is set up).
@@ -692,6 +694,9 @@ mod tests {
         let s: ProStatus = serde_json::from_value(v).unwrap();
         assert!(s.pro && !s.sales_open && s.checked_at == 0);
         assert_eq!(s.features, ProFeatures::default(), "no features field: none");
+        assert!(!s.features.creator_page);
+        let with_creator: ProFeatures = serde_json::from_value(json!({ "creator_page": true })).unwrap();
+        assert!(with_creator.creator_page);
         assert!(s.quotas.is_empty());
     }
 

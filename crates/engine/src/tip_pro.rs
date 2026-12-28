@@ -64,6 +64,35 @@ impl Engine {
     pub async fn delete_tip_goal(&self) -> Result<(), EngineError> {
         self.pro_raw(Method::DELETE, "/v1/pro/tips/goal", None).await.map(|_| ())
     }
+
+    /// Creator Page settings (`{live, next, work, links}`).
+    pub async fn tip_creator(&self) -> Result<Value, EngineError> {
+        self.pro_call(Method::GET, "/v1/pro/tips/creator", None).await
+    }
+
+    /// Saves Creator Page settings on the relay.
+    pub async fn save_tip_creator(&self, body: Value) -> Result<Value, EngineError> {
+        let saved = self.pro_call(Method::PUT, "/v1/pro/tips/creator", Some(body)).await?;
+        // "Live now" travels over the relay link.
+        self.ensure_relay_link();
+        Ok(saved)
+    }
+
+    /// Turns off all Creator Page parts.
+    pub async fn delete_tip_creator(&self) -> Result<(), EngineError> {
+        self.pro_raw(Method::DELETE, "/v1/pro/tips/creator", None).await.map(|_| ())
+    }
+
+    /// Returns a `/v1/link` message when the PC's live state changes.
+    /// `sent` is what this connection last told the relay (`None`: nothing yet).
+    pub(crate) fn creator_live_frame(&self, sent: &mut Option<bool>) -> Option<String> {
+        let live = self.is_live();
+        if *sent == Some(live) {
+            return None;
+        }
+        *sent = Some(live);
+        Some(serde_json::json!({ "type": "live", "live": live }).to_string())
+    }
 }
 
 /// Pro's own tip address (API.md §9.2, "Your own address"): the relay adds it to Cloudflare
@@ -816,11 +845,14 @@ mod paid_menu_tests {
                 let item = json!({ "type": "item", "id": 1, "kind": "tip", "payload": payload_srv });
                 let _ = ws.send(Message::text(item.to_string())).await;
                 delivered_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(Ok(Message::Text(txt))) = ws.next().await
-                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
-                    && v["type"] == "ack"
-                {
-                    acked_srv.lock().unwrap().push(v["id"].as_i64().unwrap_or(0));
+                // The link also says whether the PC is live: only an ack counts here.
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                        && v["type"] == "ack"
+                    {
+                        acked_srv.lock().unwrap().push(v["id"].as_i64().unwrap_or(0));
+                        break;
+                    }
                 }
             }
         });
@@ -986,6 +1018,207 @@ mod paid_menu_tests {
 
         let e = start().await.unwrap();
         assert!(linked(&e), "a tip page needs the link from the start");
+        e.shutdown();
+    }
+
+    #[tokio::test]
+    async fn creator_live_frame_emits_only_on_live_state_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with(
+            dir.path(),
+            Arc::new(ferrocast_secrets::MemorySecrets::default()),
+            PlatformApps::default(),
+        )
+        .await
+        .unwrap();
+        let mut sent = None;
+        let first: Value = serde_json::from_str(&e.creator_live_frame(&mut sent).unwrap()).unwrap();
+        assert_eq!(first, json!({ "type": "live", "live": false }), "a new connection always says where it stands");
+        assert_eq!(e.creator_live_frame(&mut sent), None);
+
+        let mut live_rx = e.subscribe_live();
+        e.submit(ferrocast_core::event::Event::live(
+            ferrocast_core::event::Platform::Twitch,
+            None,
+            crate::now(),
+            ferrocast_core::event::EventKind::StreamOnline { title: Some("Live".into()) },
+        ))
+        .await
+        .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(f) = e.creator_live_frame(&mut sent) {
+                    return f;
+                }
+                let _ = live_rx.recv().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), json!({ "type": "live", "live": true }));
+        assert_eq!(sent, Some(true));
+        assert_eq!(e.creator_live_frame(&mut sent), None);
+
+        e.submit(ferrocast_core::event::Event::live(
+            ferrocast_core::event::Platform::Twitch,
+            None,
+            crate::now(),
+            ferrocast_core::event::EventKind::StreamOffline,
+        ))
+        .await
+        .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(f) = e.creator_live_frame(&mut sent) {
+                    return f;
+                }
+                let _ = live_rx.recv().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(), json!({ "type": "live", "live": false }));
+        assert_eq!(sent, Some(false));
+
+        e.shutdown();
+    }
+
+    #[tokio::test]
+    async fn creator_page_proxy_methods_and_ws_live_frame_reach_relay() {
+        use axum::extract::State as AxumState;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use futures_util::StreamExt;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Fake {
+            calls: Vec<(String, Option<Value>)>,
+            ws_frames: Vec<Value>,
+        }
+        let shared = Arc::new(Mutex::new(Fake::default()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        async fn installs() -> impl IntoResponse {
+            (axum::http::StatusCode::CREATED, axum::Json(json!({ "install_id": "i1", "secret": "s1" })))
+        }
+        async fn creator_h(
+            AxumState((f, _)): AxumState<(Arc<Mutex<Fake>>, Arc<tokio::sync::Notify>)>,
+            req: axum::extract::Request,
+        ) -> impl IntoResponse {
+            let method = req.method().as_str().to_string();
+            let bytes = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
+            let body = if bytes.is_empty() { None } else { serde_json::from_slice(&bytes).ok() };
+            f.lock().unwrap().calls.push((method.clone(), body.clone()));
+            match method.as_str() {
+                "GET" => (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({
+                        "live": false,
+                        "next": { "on": false, "at": null, "title": "" },
+                        "work": { "on": false, "text": "", "contact": null },
+                        "links": { "on": false, "items": [] }
+                    })),
+                )
+                    .into_response(),
+                "PUT" => {
+                    if body.as_ref().and_then(|v| v["next"]["title"].as_str()).is_some_and(|t| t == "bad") {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                json!({ "error": { "code": "invalid", "message": "Next stream title is invalid." } }),
+                            ),
+                        )
+                            .into_response()
+                    } else {
+                        (axum::http::StatusCode::OK, axum::Json(body.unwrap_or_else(|| json!({})))).into_response()
+                    }
+                }
+                "DELETE" => axum::http::StatusCode::NO_CONTENT.into_response(),
+                _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+        async fn link_h(
+            ws: WebSocketUpgrade,
+            AxumState((f, notify)): AxumState<(Arc<Mutex<Fake>>, Arc<tokio::sync::Notify>)>,
+        ) -> impl IntoResponse {
+            ws.on_upgrade(move |mut s: WebSocket| async move {
+                while let Some(Ok(WsMessage::Text(t))) = s.next().await {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                        f.lock().unwrap().ws_frames.push(v);
+                        notify.notify_waiters();
+                    }
+                }
+            })
+        }
+
+        let app = axum::Router::new()
+            .route("/v1/installs", post(installs))
+            .route("/v1/pro/tips/creator", get(creator_h).put(creator_h).delete(creator_h))
+            .route("/v1/link", get(link_h))
+            .with_state((shared.clone(), notify.clone()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let apps = PlatformApps { relay_url: Some(base), ..Default::default() };
+        let e =
+            Engine::start_with(dir.path(), Arc::new(ferrocast_secrets::MemorySecrets::default()), apps).await.unwrap();
+
+        let got = e.tip_creator().await.unwrap();
+        assert_eq!(got["live"], false);
+
+        let put = json!({
+            "live": true,
+            "next": { "on": true, "at": "2026-12-30T20:00:00+05:30", "title": "Finals" },
+            "work": { "on": true, "text": "Deals", "contact": "a@b.example" },
+            "links": { "on": true, "items": [] }
+        });
+        assert_eq!(e.save_tip_creator(put.clone()).await.unwrap(), put);
+
+        let err = e.save_tip_creator(json!({ "next": { "on": false, "at": null, "title": "bad" } })).await.unwrap_err();
+        assert!(matches!(err, crate::EngineError::Refused { status: 400, .. }));
+
+        e.delete_tip_creator().await.unwrap();
+
+        // Real `/v1/link` sends `live: true` then `live: false` when stream state changes.
+        e.ensure_relay_link();
+        e.submit(ferrocast_core::event::Event::live(
+            ferrocast_core::event::Platform::Twitch,
+            None,
+            crate::now(),
+            ferrocast_core::event::EventKind::StreamOnline { title: Some("Go".into()) },
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !shared.lock().unwrap().ws_frames.iter().any(|v| v["type"] == "live" && v["live"] == true) {
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // The connection's first frame also said "not live": only one sent after this counts.
+        shared.lock().unwrap().ws_frames.clear();
+        e.submit(ferrocast_core::event::Event::live(
+            ferrocast_core::event::Platform::Twitch,
+            None,
+            crate::now(),
+            ferrocast_core::event::EventKind::StreamOffline,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !shared.lock().unwrap().ws_frames.iter().any(|v| v["type"] == "live" && v["live"] == false) {
+                notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
         e.shutdown();
     }
 }
