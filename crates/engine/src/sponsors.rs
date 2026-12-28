@@ -2092,7 +2092,6 @@ mod tests {
         let shot_entered = Arc::new(tokio::sync::Notify::new());
         let shot_release = Arc::new(tokio::sync::Notify::new());
         *host.shot_gate.lock().unwrap() = Some((shot_entered.clone(), shot_release.clone()));
-        let host = host;
 
         engine.sponsor_show(&s1.id).await.unwrap();
         tokio::time::advance(Duration::from_millis(600)).await;

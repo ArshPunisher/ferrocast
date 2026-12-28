@@ -183,6 +183,7 @@ impl Camera {
             video_tracks: Vec::new(),
             // The camera shows the whole picture, whatever the stream and recording differ in.
             audience: ferrocore::engine::Audience::Everyone,
+            is_vertical: false,
         };
         let writers = Arc::new(Mutex::new(Writers {
             local: Writer::new(region),
