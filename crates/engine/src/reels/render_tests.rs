@@ -148,6 +148,19 @@ fn marks_of_indian_letters_stay_with_their_letter() {
 }
 
 #[test]
+fn nothing_is_stretched_over_the_whole_title_by_a_change_at_zero() {
+    let mut d = full_doc();
+    let t = &mut d.texts[0];
+    (t.enter, t.enter_dur, t.exit, t.exit_dur, t.dur) = (TextAnim::None, 0, TextAnim::Wipe, 400, 400);
+    assert!(!render_ass(&d, &ResolvedFonts::new()).contains(r"\t(0,0,"));
+    let t = &mut d.texts[0];
+    (t.enter, t.enter_dur, t.exit, t.exit_dur, t.dur) = (TextAnim::Typewriter, 20, TextAnim::None, 0, 2000);
+    t.text = "long ".repeat(12);
+    let ass = render_ass(&d, &ResolvedFonts::new());
+    assert!(!ass.contains(r"\t(0,0,") && ass.contains(r"{\alpha&H00&}L"), "{ass}");
+}
+
+#[test]
 fn a_wipe_covers_all_lines_of_a_turned_title() {
     let mut d = full_doc();
     let t = &mut d.texts[0];

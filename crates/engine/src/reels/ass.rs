@@ -671,26 +671,24 @@ fn build_typewriter_body(
                 t0 + (rev_idx as u64 * exit_dur / (total_n + 1) as u64) as Ms
             });
             let mut tags = String::new();
-            if let Some(pa) = plate_alpha {
-                if enter_tw.is_some() {
-                    tags.push_str(r"\3a&HFF&\4a&HFF&");
+            let (off, on) = match plate_alpha {
+                Some(pa) => (r"\3a&HFF&\4a&HFF&".to_owned(), format!(r"\3a&H{pa:02X}&\4a&H{pa:02X}&")),
+                None => (r"\alpha&HFF&".to_owned(), r"\alpha&H00&".to_owned()),
+            };
+            // `\t(0,0,…)` would mean the whole event to libass, so what happens at once is set at once.
+            match rev {
+                Some(0) => tags.push_str(&on),
+                Some(rev) => {
+                    let _ = write!(tags, r"{off}\t({rev},{rev},{on})");
                 }
-                if let Some(rev) = rev {
-                    let _ = write!(tags, r"\t({rev},{rev},\3a&H{pa:02X}&\4a&H{pa:02X}&)");
+                None => {}
+            }
+            match hide {
+                Some(0) => tags.push_str(&off),
+                Some(hide) => {
+                    let _ = write!(tags, r"\t({hide},{hide},{off})");
                 }
-                if let Some(hide) = hide {
-                    let _ = write!(tags, r"\t({hide},{hide},\3a&HFF&\4a&HFF&)");
-                }
-            } else {
-                if enter_tw.is_some() {
-                    tags.push_str(r"\alpha&HFF&");
-                }
-                if let Some(rev) = rev {
-                    let _ = write!(tags, r"\t({rev},{rev},\alpha&H00&)");
-                }
-                if let Some(hide) = hide {
-                    let _ = write!(tags, r"\t({hide},{hide},\alpha&HFF&)");
-                }
+                None => {}
             }
             let _ = write!(out, "{{{tags}}}{}", escape_text(g));
             g_idx += 1;
@@ -813,10 +811,13 @@ fn emit_title_events(out: &mut String, idx: usize, item: &TextItem, cw: u32, ch:
         );
         if exit_wipe {
             // `wx0..wx1` is a guess at the letters' width, so it may only cut once the exit begins.
-            let _ = write!(
-                tags_out,
-                r"\clip(0,0,{cw},{ch})\t({exit_t0},{exit_t0},\clip({wx0},0,{wx1},{ch}))\t({exit_t0},{part2_dur},\clip({wx1},0,{wx1},{ch}))"
-            );
+            // `\t(0,0,…)` would mean the whole event to libass, not its first moment.
+            if exit_t0 == 0 {
+                let _ = write!(tags_out, r"\clip({wx0},0,{wx1},{ch})");
+            } else {
+                let _ = write!(tags_out, r"\clip(0,0,{cw},{ch})\t({exit_t0},{exit_t0},\clip({wx0},0,{wx1},{ch}))");
+            }
+            let _ = write!(tags_out, r"\t({exit_t0},{part2_dur},\clip({wx1},0,{wx1},{ch}))");
         }
         let fad_out = if exit_dur > 0 { anim_fade_out_ms(item.exit, exit_dur) } else { 0 };
         if fad_out > 0 {
