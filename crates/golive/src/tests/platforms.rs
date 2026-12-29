@@ -974,7 +974,8 @@ async fn push_telemetry_counts_packets_errors_and_monotonic_reconnects_across_re
     let w = world().await;
     let l = free_listener().await;
     let dport = l.local_addr().unwrap().port();
-    // Server drops after 100 ms twice, then stays up. Since 100ms >= 60ms override, `attempt`
+    // Server drops after 600 ms twice, then stays up. Since that is far above the 60 ms override (a
+    // busy computer sees "live" late, so it counts less than the server does), `attempt`
     // resets to 0 on each drop (so Health shows attempt 1 twice), while `reconnects` climbs to 2.
     let drop_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tx, mut got) = mpsc::unbounded_channel();
@@ -984,7 +985,7 @@ async fn push_telemetry_counts_packets_errors_and_monotonic_reconnects_across_re
             let tx = tx.clone();
             let n = drop_count_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
-                let dur = if n < 2 { Duration::from_millis(100) } else { Duration::from_secs(30) };
+                let dur = if n < 2 { Duration::from_millis(600) } else { Duration::from_secs(30) };
                 let _ = serve_platform_inspected(&mut sock, "k", &tx, false, move |ev| match ev {
                     ServerSessionEvent::PublishStreamRequested { .. } => ServeAction::CloseAfter(dur),
                     _ => ServeAction::Continue,
