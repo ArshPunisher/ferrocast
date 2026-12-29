@@ -1562,6 +1562,7 @@ mod producer_seat_tests {
         // Mark `SecretDesk` & `SecretMic` private; `AutoScreen` started private by P5.
         engine.producer_set_private(vec!["SecretDesk".into()], vec!["SecretMic".into()]).await.unwrap();
 
+        let mut live_rx = engine.subscribe_live();
         // Feed a private tip AND a public chat line.
         engine
             .ingest_tip_notice(&json!({
@@ -1602,13 +1603,20 @@ mod producer_seat_tests {
             .await
             .unwrap();
 
+        // Both are kept in turn, a moment later: once the chat line is there, so is the tip.
+        for _ in 0..1_000 {
+            if !engine.producer_chat().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
         // Verify AutoScreen automatically started as private per P5.
         let seat = engine.producer_seat().await.unwrap();
         assert!(seat.private.scenes.contains(&"AutoScreen".to_string()), "{:?}", seat.private);
         assert!(seat.private.scenes.contains(&"SecretDesk".to_string()));
 
-        // Subscribe to live frames & call every P endpoint.
-        let mut live_rx = engine.subscribe_live();
+        // Call every P endpoint.
         studio.set_streaming(true);
         let (_, show) = ask(&h, "producer", "GET", "/api/v1/producer/show", "").await;
         let scene_names: Vec<&str> =
