@@ -22,7 +22,9 @@ pub use ferrocast_golive::probe::{
     Canvas, CappedInfo, CustomQuality, DestinationQuality, EncodeKey, FittedEncode, MainEncode, PlatformLimit,
     RuleCode, RuleNotice,
 };
-use ferrocast_golive::{Destination, Health, Hub, Ingest, PushState, StreamStats, Target, Verdict};
+use ferrocast_golive::{
+    Destination, ErrorCode, Health, Hub, Ingest, PushState, PushTelemetry, StreamStats, Target, Verdict,
+};
 use ferrocast_obs::control::{self as obs, StreamService};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -744,7 +746,7 @@ pub(crate) struct GoLive {
     /// The cutter for the vertical picture, while it runs (A2.4).
     cut: Mutex<Option<CutRun>>,
     /// The engine's data folder (where fetched ffmpeg lives).
-    data_dir: Mutex<Option<std::path::PathBuf>>,
+    pub(crate) data_dir: Mutex<Option<std::path::PathBuf>>,
     /// Stops the local server (for a new key) and its task, to wait for the port to free.
     ingest_task: Mutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
     /// Fetching ffmpeg: progress or why it failed (`None`: not fetching).
@@ -1257,10 +1259,19 @@ impl GoLive {
     }
 }
 
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_run_id() -> u64 {
+    NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 struct Running {
+    run_id: u64,
     stop: watch::Sender<bool>,
     health: watch::Receiver<Health>,
+    service: Service,
+    telemetry: watch::Receiver<PushTelemetry>,
     /// Encode group hub this destination is subscribed to.
     group_id: GroupId,
     /// Sending the lighter stream (it moves when that starts or stops).
@@ -1269,6 +1280,70 @@ struct Running {
     task: Option<tokio::task::JoinHandle<()>>,
     /// Sibling liveness flag passed into `push::run_with_siblings`.
     other_live: watch::Sender<bool>,
+}
+
+struct PendingRetire {
+    id: String,
+    run_id: u64,
+    service: Service,
+    telem: watch::Receiver<PushTelemetry>,
+    health: watch::Receiver<Health>,
+}
+
+/// Keeps removed forwarder telemetry receivers until `Closing::drain` finishes so exit totals are
+/// archived even when the caller awaiting drain is cancelled.
+struct PendingRetireGuard<'a> {
+    engine: &'a Engine,
+    items: Vec<PendingRetire>,
+}
+
+impl<'a> PendingRetireGuard<'a> {
+    fn new(engine: &'a Engine, capacity: usize) -> Self {
+        Self { engine, items: Vec::with_capacity(capacity) }
+    }
+
+    fn for_unparked(engine: &'a Engine, id: &str, r: &Running) -> Self {
+        Self {
+            engine,
+            items: vec![PendingRetire {
+                id: id.to_string(),
+                run_id: r.run_id,
+                service: r.service,
+                telem: r.telemetry.clone(),
+                health: r.health.clone(),
+            }],
+        }
+    }
+
+    fn push_and_park(&mut self, closing: &Arc<Closing>, id: String, r: Running) -> String {
+        let item = PendingRetire {
+            id: id.clone(),
+            run_id: r.run_id,
+            service: r.service,
+            telem: r.telemetry.clone(),
+            health: r.health.clone(),
+        };
+        closing.stop_and_park(&id, r);
+        self.items.push(item);
+        id
+    }
+
+    fn retire_first(&mut self) {
+        if !self.items.is_empty() {
+            let item = self.items.remove(0);
+            let t = item.telem.borrow().clone();
+            let h = item.health.borrow().clone();
+            self.engine.stream_report_golive_dest_retire(&item.id, item.run_id, item.service, &t, &h);
+        }
+    }
+}
+
+impl Drop for PendingRetireGuard<'_> {
+    fn drop(&mut self) {
+        while !self.items.is_empty() {
+            self.retire_first();
+        }
+    }
 }
 
 /// How long a stopped destination gets to close its connection before it is cut off.
@@ -1456,6 +1531,18 @@ fn dest_name(d: &DestinationConfig) -> String {
         Some(Platform::Youtube) if d.canvas == Canvas::Vertical => "YouTube Shorts live".into(),
         Some(p) => p.label().to_string(),
         None => d.name.clone().unwrap_or_else(|| "Custom server".into()),
+    }
+}
+
+fn sponsor_platform_key(d: &DestinationConfig) -> String {
+    match platform_of(d.kind) {
+        Some(p) => crate::platform_key(p).to_string(),
+        None => d
+            .brand
+            .as_deref()
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| PASTE_BRANDS.contains(&b.as_str()))
+            .unwrap_or_else(|| format!("custom:{}", d.id)),
     }
 }
 
@@ -1938,6 +2025,7 @@ impl Engine {
         };
         lock(&self.golive().failed).insert(id.to_string(), h);
         if let Some(r) = lock(&self.golive().running).remove(id) {
+            self.retire_running_dest(id, &r);
             r.stop.send_replace(true);
         }
     }
@@ -2018,10 +2106,23 @@ impl Engine {
         });
         let (stop, _) = watch::channel(false);
         let (other_live, _) = watch::channel(false);
+        let (_, telemetry) = watch::channel(PushTelemetry::default());
         let light = group_id == GROUP_LIGHT;
-        if let Some(old) = lock(&self.golive().running)
-            .insert(id.to_string(), Running { stop, health, group_id: group_id.into(), light, task: None, other_live })
-        {
+        if let Some(old) = lock(&self.golive().running).insert(
+            id.to_string(),
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: Service::Twitch,
+                telemetry,
+                group_id: group_id.into(),
+                light,
+                task: None,
+                other_live,
+            },
+        ) {
+            self.retire_running_dest(id, &old);
             old.stop.send_replace(true);
         }
         health_tx
@@ -2051,9 +2152,20 @@ impl Engine {
         health: watch::Receiver<Health>,
         other_live: watch::Sender<bool>,
     ) {
+        let (_, telemetry) = watch::channel(PushTelemetry::default());
         lock(&self.golive().running).insert(
             id.to_string(),
-            Running { stop, health, group_id: GROUP_MAIN.to_string(), light: false, task: None, other_live },
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: Service::Twitch,
+                telemetry,
+                group_id: GROUP_MAIN.to_string(),
+                light: false,
+                task: None,
+                other_live,
+            },
         );
     }
 
@@ -2105,6 +2217,47 @@ impl Engine {
         self.golive().health_end_pending.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    pub(crate) fn golive_dest_telemetry_snapshot(&self) -> Vec<(String, u64, Service, PushTelemetry, Health)> {
+        lock(&self.golive().running)
+            .iter()
+            .map(|(id, r)| (id.clone(), r.run_id, r.service, r.telemetry.borrow().clone(), r.health.borrow().clone()))
+            .collect()
+    }
+
+    pub(crate) fn golive_primary_hub_stats(&self) -> Option<StreamStats> {
+        let g = self.golive();
+        let main = g.main_hub();
+        if main.live().borrow().on {
+            return Some(main.stats());
+        }
+        g.hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|e| e.hub.live().borrow().on)
+            .map(|e| e.hub.stats())
+    }
+
+    fn retire_running_dest(&self, id: &str, r: &Running) {
+        let telem = r.telemetry.borrow().clone();
+        let health = r.health.borrow().clone();
+        self.stream_report_golive_dest_retire(id, r.run_id, r.service, &telem, &health);
+    }
+
+    async fn drain_and_retire(&self, closing: &Arc<Closing>, to_drain: Vec<(String, Running)>) {
+        // Stop and park every task before awaiting the first drain so cancelling mid-wait never drops
+        // later tasks; keep pending retirements in a Drop guard so cancellation still archives totals.
+        let mut guard = PendingRetireGuard::new(self, to_drain.len());
+        let mut ids = Vec::with_capacity(to_drain.len());
+        for (id, r) in to_drain {
+            ids.push(guard.push_and_park(closing, id, r));
+        }
+        for id in ids {
+            closing.drain(&id).await;
+            guard.retire_first();
+        }
+    }
+
     pub(crate) fn golive_stream_running(&self) -> bool {
         self.golive().any_stream_hub_live()
     }
@@ -2112,6 +2265,55 @@ impl Engine {
     /// The destinations sending right now (ids).
     pub fn golive_running(&self) -> std::collections::BTreeSet<String> {
         lock(&self.golive().running).keys().cloned().collect()
+    }
+
+    /// Running destination IDs that are still active (excludes `Failed`, `Paused`, and `Blocked`).
+    pub(crate) fn golive_viewer_active_ids(&self) -> std::collections::BTreeSet<String> {
+        let g = self.golive();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+        lock(&g.running)
+            .iter()
+            .filter(|(id, r)| {
+                !paused.contains(*id)
+                    && !blocked.contains(*id)
+                    && !matches!(r.health.borrow().state, PushState::Failed { .. })
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Ferrocast is on air on Twitch, YouTube or Kick with only a stream key: no connected account
+    /// says so. A connected platform is left out, its own word counts (a private test isn't live),
+    /// and so is a custom server, which can be anything.
+    pub(crate) fn golive_live_without_account(&self) -> bool {
+        let active = self.golive_viewer_active_ids();
+        let stream_on = self.golive_stream_running();
+        let on_air: Vec<Service> = lock(&self.golive().running)
+            .iter()
+            .filter(|(id, r)| {
+                active.contains(*id)
+                    && match r.health.borrow().state {
+                        PushState::Live => true,
+                        // A short drop in the middle of a stream isn't its end.
+                        PushState::Connecting | PushState::Reconnecting { .. } => {
+                            stream_on && r.telemetry.borrow().reached
+                        }
+                        _ => false,
+                    }
+            })
+            .map(|(_, r)| r.service)
+            .collect();
+        let st = self.state();
+        on_air.iter().any(|service| {
+            let account = match service {
+                Service::Twitch => "twitch",
+                Service::Youtube => "youtube",
+                Service::Kick => "kick",
+                Service::Custom => return false,
+            };
+            !st.connectors.get(account).is_some_and(|c| matches!(c.state.as_str(), "connected" | "reconnecting"))
+        })
     }
 
     pub(crate) fn note_studio_settings(&self, s: &crate::studio_host::StudioSettings) {
@@ -2176,7 +2378,13 @@ impl Engine {
     }
 
     pub(crate) fn set_studio_live(&self, on: bool) {
-        self.golive().studio_live.store(on, std::sync::atomic::Ordering::Release);
+        let was = self.golive().studio_live.swap(on, std::sync::atomic::Ordering::AcqRel);
+        if on && !was {
+            self.on_sponsor_studio_stream_started();
+        } else if !on && was {
+            self.on_sponsor_studio_stream_stopped();
+        }
+        self.wake_sponsors_if_active();
         // `golive::run` takes the change in at once and reconciles under `group_ops` alone, outside
         // the stream start's own locks (a platform's slow answer must not hold those).
         self.golive().hubs_changed.notify_one();
@@ -4390,22 +4598,24 @@ impl Engine {
         // Stop and drain the old RTMP session BEFORE opening the replacement connection so platforms
         // enforcing one publisher per stream key never reject the handover.
         let old = lock(&g.running).remove(id);
-        if let Some(old) = old
-            && let Err(SwitchWaitError::Cancelled) =
-                stop_and_drain_running_cancellable(&g.closing, id, old, &stream_cancel, &dest_cancel).await
-        {
-            locked.guard.uncommitted_group = None;
-            self.cleanup_failed_switch_group_locked(&locked.ops, &target_group_id, started_new_group).await;
-            if let Some(ref old_gid) = old_group_id
-                && old_gid != &target_group_id
-            {
-                self.stop_group_if_unused_locked(&locked.ops, old_gid, &self.golive_config()).await;
+        if let Some(old) = old {
+            let mut retire_guard = PendingRetireGuard::for_unparked(self, id, &old);
+            let res = stop_and_drain_running_cancellable(&g.closing, id, old, &stream_cancel, &dest_cancel).await;
+            retire_guard.retire_first();
+            if let Err(SwitchWaitError::Cancelled) = res {
+                locked.guard.uncommitted_group = None;
+                self.cleanup_failed_switch_group_locked(&locked.ops, &target_group_id, started_new_group).await;
+                if let Some(ref old_gid) = old_group_id
+                    && old_gid != &target_group_id
+                {
+                    self.stop_group_if_unused_locked(&locked.ops, old_gid, &self.golive_config()).await;
+                }
+                return Err(refused(
+                    "golive_switch_cancelled",
+                    "The stream or destination stopped before the quality switch completed.",
+                    "Start streaming again to apply the new quality.",
+                ));
             }
-            return Err(refused(
-                "golive_switch_cancelled",
-                "The stream or destination stopped before the quality switch completed.",
-                "Start streaming again to apply the new quality.",
-            ));
         }
         let still_valid = !stream_cancel.is_cancelled()
             && !dest_cancel.is_cancelled()
@@ -4490,27 +4700,34 @@ impl Engine {
         });
         let (stop, stop_rx) = watch::channel(false);
         let (other_live, other_rx) = watch::channel(false);
+        let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
+        let service = final_cfg.destinations.iter().find(|d| d.id == id).map_or(Service::Custom, |d| d.kind);
         // A paused or cut-short earlier session of this destination is closed before the new one opens.
         g.closing.drain(id).await;
-        let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
+        let handle = tokio::spawn(ferrocast_golive::push::run_with_telemetry(
             dest,
             target_hub,
             health_tx,
             stop_rx,
             Some(other_rx),
+            Some(telem_tx),
         ));
         locked.guard.uncommitted_group = None;
         if let Some(prev) = lock(&g.running).insert(
             id.to_string(),
             Running {
+                run_id: next_run_id(),
                 stop,
                 health,
+                service,
+                telemetry,
                 group_id: target_group_id.clone(),
                 light: target_light,
                 task: Some(handle),
                 other_live,
             },
         ) {
+            self.retire_running_dest(id, &prev);
             g.closing.stop_and_park(id, prev);
         }
         g.sync_other_live();
@@ -4523,6 +4740,7 @@ impl Engine {
         let _ = locked.guard.clear_switch();
         self.send_golive();
         self.wake_viewer_poller();
+        self.wake_sponsors_if_active();
         drop(locked);
         Ok(final_cfg)
     }
@@ -4629,7 +4847,7 @@ impl Engine {
         }
         let off = |why: String| (Vec::new(), Some(format!("Enhanced Broadcasting is off: {why}")));
         let Some(c) = platform_of(Service::Twitch).and_then(|p| self.connector(p)) else {
-            return off("connect Twitch in Settings, Accounts.".into());
+            return off("connect Twitch in Settings, Platforms.".into());
         };
         let key = match c.ingest().await {
             Ok(i) => i.key,
@@ -4841,6 +5059,148 @@ impl Engine {
                 Some((dest_name(d), r.health.borrow().state == PushState::Live))
             })
             .collect()
+    }
+
+    /// Platforms currently receiving Ferrocast Studio's main (wide) picture on air.
+    ///
+    /// Excludes vertical destinations/encode groups (where Sponsor Desk's overlay is not drawn),
+    /// external OBS/app streams while Studio happens to run, and backup destinations not on air.
+    /// Deduplicates by platform key so a platform with both main and vertical outputs counts once
+    /// by the main one.
+    pub(crate) fn golive_studio_main_sending_platforms(&self) -> std::collections::BTreeSet<String> {
+        let g = self.golive();
+        if !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            return std::collections::BTreeSet::new();
+        }
+        let cfg = self.golive_config();
+        let hub_vertical: std::collections::HashSet<GroupId> = g
+            .hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.canvas != Canvas::Main)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let encode_groups_active = g.encode_groups_active.load(std::sync::atomic::Ordering::Acquire);
+        let active_group_canvases: HashMap<GroupId, Canvas> =
+            lock(&g.active_groups).iter().map(|(id, spec)| (id.clone(), spec.key.canvas)).collect();
+        let uses_encode_groups = encode_groups_active || !active_group_canvases.is_empty();
+        let failing = lock(&g.backup).failing.clone();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+        let running_states: Vec<(String, GroupId, bool)> = lock(&g.running)
+            .iter()
+            .map(|(id, r)| (id.clone(), r.group_id.clone(), r.health.borrow().state == PushState::Live))
+            .collect();
+
+        let mut sending = std::collections::BTreeSet::new();
+        for (id, group_id, is_live) in &running_states {
+            if !*is_live || paused.contains(id) || blocked.contains(id) {
+                continue;
+            }
+            let Some(d) = cfg.destinations.iter().find(|d| &d.id == id) else {
+                continue;
+            };
+            if d.canvas != Canvas::Main {
+                continue;
+            }
+            if group_id == GROUP_VERTICAL
+                || group_id.starts_with("g_v_")
+                || hub_vertical.contains(group_id)
+                || active_group_canvases.get(group_id).is_some_and(|c| *c != Canvas::Main)
+            {
+                continue;
+            }
+            let is_direct = d.url.as_deref().and_then(direct_kind).is_some();
+            if uses_encode_groups && !is_direct && !active_group_canvases.contains_key(group_id) {
+                continue;
+            }
+            if !destination_sends(&cfg, &failing, d) {
+                continue;
+            }
+            sending.insert(sponsor_platform_key(d));
+        }
+        sending
+    }
+
+    /// True while Ferrocast Studio is live with at least one main-canvas output running or reconnecting.
+    pub(crate) fn golive_studio_main_session_live(&self) -> bool {
+        let g = self.golive();
+        if !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let cfg = self.golive_config();
+        let hub_vertical: std::collections::HashSet<GroupId> = g
+            .hubs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.canvas != Canvas::Main)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let active_group_canvases: HashMap<GroupId, Canvas> =
+            lock(&g.active_groups).iter().map(|(id, spec)| (id.clone(), spec.key.canvas)).collect();
+        let uses_encode_groups =
+            g.encode_groups_active.load(std::sync::atomic::Ordering::Acquire) || !active_group_canvases.is_empty();
+        let paused: std::collections::HashSet<String> = lock(&g.paused).keys().cloned().collect();
+        let blocked: std::collections::HashSet<String> = lock(&g.blocked).keys().cloned().collect();
+
+        // A backup that stands in for its primary sends even when it is switched off itself.
+        let failing = lock(&g.backup).failing.clone();
+        let is_main_dest = |id: &str, group_id: &GroupId| -> bool {
+            if paused.contains(id) || blocked.contains(id) {
+                return false;
+            }
+            let Some(d) = cfg.destinations.iter().find(|d| d.id == id && destination_sends(&cfg, &failing, d)) else {
+                return false;
+            };
+            if d.canvas != Canvas::Main
+                || group_id == GROUP_VERTICAL
+                || group_id.starts_with("g_v_")
+                || hub_vertical.contains(group_id)
+                || active_group_canvases.get(group_id).is_some_and(|c| *c != Canvas::Main)
+            {
+                return false;
+            }
+            let is_direct = d.url.as_deref().and_then(direct_kind).is_some();
+            if uses_encode_groups && !is_direct && !active_group_canvases.contains_key(group_id) {
+                return false;
+            }
+            true
+        };
+
+        let running_main = lock(&g.running).iter().any(|(id, r)| {
+            !matches!(r.health.borrow().state, PushState::Failed { .. }) && is_main_dest(id, &r.group_id)
+        });
+        if running_main {
+            return true;
+        }
+        g.active_switching_ids()
+            .iter()
+            .filter_map(|id| cfg.destinations.iter().find(|d| d.id == *id))
+            .any(|d| d.canvas == Canvas::Main && destination_sends(&cfg, &failing, d))
+    }
+
+    /// Collects custom destination display names (`"custom:<id>" -> streamer name`) for sponsor reports.
+    pub(crate) fn golive_sponsor_dest_names(&self) -> std::collections::BTreeMap<String, String> {
+        let g = self.golive();
+        let cfg = self.golive_config();
+        let mut names = std::collections::BTreeMap::new();
+        for (id, name) in lock(&g.dest_names).iter() {
+            if !name.trim().is_empty() {
+                names.insert(format!("custom:{id}"), name.clone());
+            }
+        }
+        for d in &cfg.destinations {
+            let key = sponsor_platform_key(d);
+            if key.starts_with("custom:") {
+                let label = dest_name(d);
+                if !label.trim().is_empty() {
+                    names.insert(key, label);
+                }
+            }
+        }
+        names
     }
 
     /// This computer's network connections, for RIST's `via=` (two at once).
@@ -5176,7 +5536,7 @@ impl Engine {
     async fn peek_target(&self, d: &DestinationConfig) -> Result<Target, String> {
         let url = match platform_of(d.kind) {
             Some(p) => {
-                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Accounts first."))?;
+                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Platforms first."))?;
                 // The keys set by hand for the vertical canvas are never the normal stream's.
                 c.set_vertical_keys(self.vertical_custom_keys());
                 let got = match d.canvas {
@@ -5358,7 +5718,7 @@ impl Engine {
     pub(crate) async fn resolve(&self, d: &DestinationConfig) -> Result<Destination, String> {
         let (url, key, backup) = match platform_of(d.kind) {
             Some(p) => {
-                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Accounts first."))?;
+                let c = self.connector(p).ok_or_else(|| format!("Connect {p} in Settings, Platforms first."))?;
                 let i = self.resolve_platform_ingest(p, d.canvas, c).await?;
                 let own_server = self.golive_config().advanced.per.get(&d.id).and_then(|a| a.server.clone());
                 // A server the person chose themselves has no backup.
@@ -5537,18 +5897,7 @@ impl Engine {
                 }
             }
         }
-        // All stopped (and kept) before the first is waited for, so a request that goes away
-        // mid-wait leaves none of them behind.
-        let ids: Vec<String> = to_drain
-            .into_iter()
-            .map(|(id, r)| {
-                g.closing.stop_and_park(&id, r);
-                id
-            })
-            .collect();
-        for id in ids {
-            g.closing.drain(&id).await;
-        }
+        self.drain_and_retire(&g.closing, to_drain).await;
 
         // Phase 2: Retire unreferenced stale encode groups and start newly desired groups.
         if studio_groups_mode && self.reconcile_studio_groups_locked(group_ops, &plan).await {
@@ -5600,16 +5949,7 @@ impl Engine {
                 to_drain_post.push((id, r));
             }
         }
-        let ids: Vec<String> = to_drain_post
-            .into_iter()
-            .map(|(id, r)| {
-                g.closing.stop_and_park(&id, r);
-                id
-            })
-            .collect();
-        for id in ids {
-            g.closing.drain(&id).await;
-        }
+        self.drain_and_retire(&g.closing, to_drain_post).await;
         let stream_active = g.studio_live.load(std::sync::atomic::Ordering::Acquire) || g.any_stream_hub_live();
         lock(&g.group_start_failed).retain(|id| {
             stream_active
@@ -5630,6 +5970,7 @@ impl Engine {
         // Apply stream caps (e.g. WebRTC no-B-frames) BEFORE launching new direct destinations so
         // an already-live Studio stream reshapes before WHIP subscribes to it.
         if !want.is_empty() {
+            self.stream_report_golive_open();
             self.sync_stream_cap_locked(group_ops).await;
         }
         let stream_cancel = self.current_golive_switch_cancel();
@@ -5689,9 +6030,13 @@ impl Engine {
         if close_record {
             self.health_stream_ended(now()).await;
         }
+        if !g.any_stream_hub_live() && !g.studio_live.load(std::sync::atomic::Ordering::Acquire) {
+            self.stream_report_close(crate::stream_report::CloseKind::GoliveNormal).await;
+        }
         self.send_golive();
         if running_changed {
             self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
     }
 
@@ -5851,6 +6196,7 @@ impl Engine {
     }
 
     async fn start_destination_locked(&self, group_ops: &tokio::sync::MutexGuard<'_, ()>, d: &DestinationConfig) {
+        self.stream_report_golive_open();
         if let Some(url) = d.url.as_deref().filter(|u| direct_kind(u).is_some()) {
             return self.start_direct_locked(group_ops, d, url.to_string()).await;
         }
@@ -5874,6 +6220,7 @@ impl Engine {
                 let on_light = group_id == GROUP_LIGHT || self.on_light(d);
                 let (stop, stop_rx) = watch::channel(false);
                 let (other_live, other_rx) = watch::channel(false);
+                let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
                 // A paused or cut-short earlier session of this destination is closed before the new one opens.
                 g.closing.drain(&d.id).await;
                 // The stream may have been stopped while the old one was closing.
@@ -5882,17 +6229,29 @@ impl Engine {
                 {
                     return;
                 }
-                let handle = tokio::spawn(ferrocast_golive::push::run_with_siblings(
+                let handle = tokio::spawn(ferrocast_golive::push::run_with_telemetry(
                     dest,
                     hub,
                     health_tx,
                     stop_rx,
                     Some(other_rx),
+                    Some(telem_tx),
                 ));
                 if let Some(old) = lock(&g.running).insert(
                     d.id.clone(),
-                    Running { stop, health, group_id, light: on_light, task: Some(handle), other_live },
+                    Running {
+                        run_id: next_run_id(),
+                        stop,
+                        health,
+                        service: d.kind,
+                        telemetry,
+                        group_id,
+                        light: on_light,
+                        task: Some(handle),
+                        other_live,
+                    },
                 ) {
+                    self.retire_running_dest(&d.id, &old);
                     g.closing.stop_and_park(&d.id, old);
                 }
                 g.sync_other_live();
@@ -5902,6 +6261,8 @@ impl Engine {
                     && self.current_golive_switch_cancel().is_cancelled())
                 {
                     tracing::info!(dest = %d.id, %reason, "Go live: a destination can't start");
+                    let (code, refused) = start_error_code(&reason);
+                    self.stream_report_golive_dest_blocked(&d.id, d.kind, code, refused);
                     lock(&g.blocked).insert(d.id.clone(), reason);
                 }
             }
@@ -5936,6 +6297,7 @@ impl Engine {
                     format!("Couldn't start: {why}")
                 };
                 tracing::info!(dest = %d.id, %reason, "Go live: a direct destination can't start");
+                self.stream_report_golive_dest_blocked(&d.id, d.kind, ErrorCode::ConnectFailed, false);
                 lock(&g.blocked).insert(d.id.clone(), reason);
                 return;
             }
@@ -5954,6 +6316,7 @@ impl Engine {
             since_ms: now_ms(),
         });
         let (stop, mut stop_rx) = watch::channel(false);
+        let (telem_tx, telemetry) = watch::channel(PushTelemetry::default());
         let id = d.id.clone();
         let engine = self.clone();
         tokio::spawn(async move {
@@ -5975,6 +6338,8 @@ impl Engine {
                 let bytes = st["bytes"].as_u64().unwrap_or(0);
                 let kbps = u32::try_from(bytes.saturating_sub(last_bytes) * 8 / 1000).unwrap_or(u32::MAX);
                 last_bytes = bytes;
+                let dropped_val = st["dropped"].as_u64().unwrap_or(0);
+                let refused = st["refused"].as_bool().unwrap_or(false);
                 let state = if st["failed"].as_bool().unwrap_or(false) {
                     PushState::Failed {
                         attempts: st["attempts"].as_u64().unwrap_or(0) as u32,
@@ -5982,7 +6347,7 @@ impl Engine {
                             .as_str()
                             .map_or_else(|| "Couldn't send to the server.".into(), String::from),
                         detail: st["detail"].as_str().map(String::from),
-                        refused: st["refused"].as_bool().unwrap_or(false),
+                        refused,
                     }
                 } else if st["reconnecting"].as_bool().unwrap_or(false) {
                     PushState::Reconnecting {
@@ -5997,27 +6362,47 @@ impl Engine {
                 } else {
                     PushState::Connecting
                 };
+                // The sender counts for itself: its first connection isn't a dropped one.
+                if let Ok(t) = serde_json::from_value::<PushTelemetry>(st["telemetry"].clone()) {
+                    telem_tx.send_replace(t);
+                }
                 health_tx.send_modify(|h| {
                     if std::mem::discriminant(&h.state) != std::mem::discriminant(&state) {
                         h.since_ms = now_ms();
                     }
                     h.state = state;
                     h.kbps = kbps;
-                    h.dropped = st["dropped"].as_u64().unwrap_or(0);
+                    h.dropped = dropped_val;
                     h.link = serde_json::from_value(st["link"].clone()).ok();
                 });
             }
             let _ = host.direct_stop(id.clone()).await;
-            let mut running = lock(&engine.golive().running);
-            if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe())) {
-                running.remove(&id);
+            {
+                let mut running = lock(&engine.golive().running);
+                if running.get(&id).is_some_and(|r| r.health.same_channel(&health_tx.subscribe()))
+                    && let Some(r) = running.remove(&id)
+                {
+                    engine.retire_running_dest(&id, &r);
+                }
             }
+            engine.wake_sponsors_if_active();
         });
         let (other_live, _) = watch::channel(false);
         if let Some(prev) = lock(&g.running).insert(
             d.id.clone(),
-            Running { stop, health, group_id: GROUP_MAIN.to_string(), light: false, task: None, other_live },
+            Running {
+                run_id: next_run_id(),
+                stop,
+                health,
+                service: d.kind,
+                telemetry,
+                group_id: GROUP_MAIN.to_string(),
+                light: false,
+                task: None,
+                other_live,
+            },
         ) {
+            self.retire_running_dest(&d.id, &prev);
             g.closing.stop_and_park(&d.id, prev);
         }
         g.sync_other_live();
@@ -6061,7 +6446,9 @@ impl Engine {
             lock(&g.failed).remove(id);
             lock(&g.failed_alerted).remove(id);
             if let Some(r) = failed_run {
+                let mut retire_guard = PendingRetireGuard::for_unparked(self, id, &r);
                 stop_and_drain_running(&g.closing, id, r).await;
+                retire_guard.retire_first();
             }
         }
         self.unpause_locked(&group_ops, id).await;
@@ -6206,12 +6593,17 @@ impl Engine {
             }
             out
         };
+        let any_newly_failed = !newly_failed.is_empty();
         for (name, reason, detail) in newly_failed {
             let mut alert = ferrocast_core::show::LiveAlert::raised(format!("destination:{name}"), "error", reason);
             if let Some(d) = detail {
                 alert = alert.detail(d);
             }
             self.studio_frame("live_alert", &alert);
+        }
+        if any_newly_failed {
+            self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
         if let Some(reason) = self.golive_main_failed()
             && let Ok(host) = self.studio_host()
@@ -6249,9 +6641,11 @@ impl Engine {
             return;
         }
         if let Some(r) = lock(&g.running).remove(&id) {
+            self.retire_running_dest(&id, &r);
             // Not waited for here (this is not async); whatever starts it again waits for it.
             g.closing.stop_and_park(&id, r);
             self.wake_viewer_poller();
+            self.wake_sponsors_if_active();
         }
         g.sync_other_live();
         let now_ms = u64::try_from(now().0).unwrap_or(0);
@@ -7265,14 +7659,32 @@ async fn http_upload_kbps() -> Result<u32, String> {
     Ok(send(size).await? as u32)
 }
 
+/// Why a destination couldn't start, as a stream report's fixed code (from this file's own
+/// messages, see `resolve` and `format_platform_error`), and whether that was a refusal.
+pub(crate) fn start_error_code(reason: &str) -> (ErrorCode, bool) {
+    let low = reason.to_ascii_lowercase();
+    let refused = low.contains(" refused to start the stream")
+        || low.contains(" in settings, platforms")
+        || low.contains(" is temporarily rate-limited");
+    if low.contains("stream key is missing") {
+        (ErrorCode::RefusedKey, true)
+    } else if refused {
+        (ErrorCode::RefusedOther, true)
+    } else if low.contains("in time") || low.contains("timeout") || low.contains("timed out") {
+        (ErrorCode::Timeout, false)
+    } else {
+        (ErrorCode::Other, false)
+    }
+}
+
 /// One-line error message when checking or preparing a platform destination.
 fn format_platform_error(p: Platform, err: ferrocast_connector::ConnectorError, write: bool) -> String {
     match err {
         ferrocast_connector::ConnectorError::MissingScope { .. } => {
-            format!("{p} needs one more permission: reconnect it in Settings, Accounts.")
+            format!("{p} needs one more permission: reconnect it in Settings, Platforms.")
         }
         ferrocast_connector::ConnectorError::SignInNeeded(_) => {
-            format!("{p} needs you to sign in again in Settings, Accounts.")
+            format!("{p} needs you to sign in again in Settings, Platforms.")
         }
         ferrocast_connector::ConnectorError::RateLimited { .. } => {
             format!("{p} is temporarily rate-limited; try again shortly.")
@@ -7355,6 +7767,7 @@ pub(crate) async fn run(engine: Engine) {
                 });
             } else if main_restarted {
                 tracing::info!("Go live: the stream ended and began again");
+                engine.stream_report_close(crate::stream_report::CloseKind::GoliveNormal).await;
                 engine.clear_golive_failures(Canvas::Main);
                 g.agg_main_live.send_modify(|l| {
                     l.stream = l.stream.saturating_add(1);
@@ -7385,6 +7798,7 @@ pub(crate) async fn run(engine: Engine) {
                 engine.reconcile_locked(&group_ops).await;
                 if ended {
                     engine.wake_viewer_poller();
+                    engine.wake_sponsors_if_active();
                 }
                 #[cfg(test)]
                 g.note_run_reconciled();
@@ -7395,6 +7809,7 @@ pub(crate) async fn run(engine: Engine) {
             engine.reconcile().await;
             if any_edge {
                 engine.wake_viewer_poller();
+                engine.wake_sponsors_if_active();
             }
             #[cfg(test)]
             g.note_run_reconciled();

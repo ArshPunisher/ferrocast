@@ -8,6 +8,7 @@
 //!                                      └─▶ push: Kick, custom servers
 //! ```
 
+pub mod aac_opus;
 pub mod bench;
 pub mod cut;
 pub mod cutter;
@@ -40,7 +41,9 @@ pub use probe::{
     BitrateCap, Canvas, CappedInfo, CustomQuality, DestinationQuality, EncodeKey, FittedEncode, MainEncode, Need,
     PlatformLimit, RuleCode, RuleNotice, Service, Verdict, direct_limit, fit, platform_limit,
 };
-pub use push::{Destination, Health, Link, PushError, PushState, SentStreamInfo};
+pub use push::{Destination, ErrorCode, Health, Link, PushError, PushState, PushTelemetry, SentStreamInfo};
+#[doc(hidden)]
+pub use str0m;
 pub use target::{IpFamily, Target, TargetError};
 
 #[cfg(test)]

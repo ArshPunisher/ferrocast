@@ -95,6 +95,9 @@ pub struct StudioStatus {
     /// Present when an unclean exit was detected or Safe Mode is active / awaiting confirmation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safe_mode: Option<crate::safe_mode::SafeModeStatus>,
+    /// Whether the active collection expects the Sponsor Desk layer on air (`None` = unknown).
+    #[serde(skip)]
+    pub sponsor_layer_active: Option<bool>,
 }
 
 /// What the Studio was doing when Ferrocast last closed without quitting.
@@ -410,6 +413,15 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     async fn focus(&self, _pictures: Vec<Vec<u8>>, _w: u32, _h: u32) -> Result<Vec<Option<f32>>, String> {
         Err(NOT_HERE.into())
     }
+    /// Faces in each picture (RGBA, `w`×`h`), 0 to 1 of it, biggest first.
+    async fn faces(
+        &self,
+        _pictures: Vec<Vec<u8>>,
+        _w: u32,
+        _h: u32,
+    ) -> Result<Vec<Vec<crate::reels::doc::Rect>>, String> {
+        Err(NOT_HERE.into())
+    }
     /// Tells the Studio the active shared-stream ceiling imposed by enabled main destinations
     /// (e.g. Twitch 6,000 kbps H.264 / 2 s keyframes) without altering saved user settings.
     async fn set_stream_cap(&self, _cap: Option<StreamCap>) -> Result<(), String> {
@@ -451,6 +463,34 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     }
     /// Ends the delayed tail at once (what is left of the delay is dropped).
     async fn discard_delay(&self) {}
+    /// Ends the delayed tail at once and returns the maximum discarded delay duration in ms.
+    async fn discard_delay_ms(&self) -> u64 {
+        self.discard_delay().await;
+        0
+    }
+    /// Synchronously clears the active sponsor layer immediately (used when Oops triggers).
+    fn clear_sponsor_layer_now(&self) {}
+    /// Oops: takes back what the stream delay still holds, on every stream at once → how much
+    /// went and how long until viewers are back, in milliseconds.
+    fn oops(&self) -> Result<OopsDone, OopsNo> {
+        Err(OopsNo::NotLive)
+    }
+    /// Oops as it stands on the running streams (None: none of them has it on).
+    fn oops_state(&self) -> Option<OopsNow> {
+        None
+    }
+    /// True while Oops is showing its cover over any live stream.
+    fn oops_covering(&self) -> bool {
+        false
+    }
+    /// Draws or hides the program-only Sponsor Desk card (`None` clears immediately).
+    async fn set_sponsor_layer(&self, _layer: Option<SponsorLayerSpec>) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// Captures one JPEG thumbnail of the current program frame (including the sponsor card).
+    async fn sponsor_screenshot_jpeg(&self) -> Result<Vec<u8>, String> {
+        Err(NOT_HERE.into())
+    }
     /// Also streams the vertical picture, while it's on, over RTMP to `key` → whether it
     /// started (false: there's no vertical picture).
     async fn vertical_stream_start(&self, _server: String, _key: String) -> Result<bool, String> {
@@ -559,6 +599,10 @@ pub trait StudioHost: Send + Sync + std::fmt::Debug {
     }
     /// Shows the log file in Finder or Explorer (OBS's Show Log Files).
     async fn show_log(&self) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// Shows a file in Finder or Explorer.
+    async fn show_file(&self, _file: std::path::PathBuf) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
     /// Opens a web page in a window of its own (a web panel whose site won't be shown inside
@@ -703,6 +747,16 @@ impl ShelfAct {
             }
         }
     }
+}
+
+/// Program-only Sponsor Desk picture passed to `StudioHost::set_sponsor_layer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsorLayerSpec {
+    pub image_bytes: Vec<u8>,
+    pub disclosure_label: String,
+    pub position: crate::sponsor_counter::SponsorPosition,
+    pub size: crate::sponsor_counter::SponsorSize,
+    pub place: Option<crate::sponsor_counter::SponsorPlace>,
 }
 
 /// A projector to open: what's on air, one scene or source, or every scene (a multiview).
@@ -878,6 +932,8 @@ pub struct Transcribe {
     pub model: std::path::PathBuf,
     pub language: String,
     pub translate: bool,
+    /// One [`Said`] per word (reels light each word up as it is said), not per sentence.
+    pub words: bool,
     /// Turns true when whoever asked has gone (a cancelled job): the transcription stops at its next
     /// step instead of running to the end of the recording on the CPU.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -969,12 +1025,44 @@ impl FilePick {
     }
 }
 
+/// What an Oops press did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OopsDone {
+    /// How much was taken back.
+    pub cut_ms: u32,
+    /// How long until viewers see the stream again.
+    pub back_ms: u32,
+}
+
+/// Why an Oops press did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OopsNo {
+    /// Off for this stream, or its cover isn't ready.
+    NotArmed,
+    NotLive,
+}
+
+/// Oops on the running streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OopsNow {
+    pub ready: bool,
+    /// How long until viewers see the stream again (0: they see it).
+    pub back_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why_not_ready: Option<String>,
+}
+
+/// The shortest stream delay Oops works with, in seconds.
+pub const OOPS_MIN_DELAY_S: u32 = 5;
+
 /// Shortcut actions with no name in them (OBS's hotkeys and Ferrocast's vertical canvas). Others:
 /// scene:, mute:, push_to_talk:, push_to_mute:, screenshot:, media_*: <name>; show:, hide:
 /// <scene>\n<source>; filter: <source>\n<filter>; quick: <1 to 10>.
-pub const HOTKEY_ACTIONS: [&str; 30] = [
+pub const HOTKEY_ACTIONS: [&str; 32] = [
     "go_live",
     "end_stream",
+    "oops",
+    "remove_producer",
     "record",
     "start_record",
     "stop_record",
@@ -1060,6 +1148,9 @@ pub struct StudioSettings {
     /// The most memory the delay holds, in megabytes: past it the oldest seconds are dropped
     /// (16 to 4096; 256).
     pub delay_max_mb: u32,
+    /// Oops: one press takes back what the delay still holds. Needs a delay of 5 s or more;
+    /// applies at the next stream start.
+    pub oops: bool,
     /// Twitch's VOD track: this audio track (2 to 6) also goes to Twitch for the VOD (leave
     /// music off it); 0: off.
     pub twitch_vod_track: u8,
@@ -1190,6 +1281,7 @@ impl Default for StudioSettings {
             reconnect_tries: 25,
             delay_s: 0,
             delay_max_mb: 256,
+            oops: false,
             twitch_vod_track: 0,
             sample_rate: 48000,
             audio_track_names: Vec::new(),
@@ -1378,6 +1470,9 @@ impl StudioSettings {
         }
         if self.delay_s > 1800 {
             return bad("delay_s: 0 to 1800.");
+        }
+        if self.oops && self.delay_s < OOPS_MIN_DELAY_S {
+            return bad("oops: needs a delay_s of 5 or more.");
         }
         if !(16..=4096).contains(&self.delay_max_mb) {
             return bad("delay_max_mb: 16 to 4096 megabytes.");
@@ -3059,6 +3154,11 @@ impl Engine {
                 serde_json::json!({ "draining": draining, "remaining_s": remaining_s.round(), "mb": (mb * 10.0).round() / 10.0 }),
             );
         }
+        if let Some(now) = self.studio_host().ok().and_then(|h| h.oops_state())
+            && let Some(o) = v.as_object_mut()
+        {
+            o.insert("oops".into(), serde_json::json!(now));
+        }
         if let Some(s) = v.get_mut("stream").and_then(Value::as_object_mut) {
             s.insert("upload_struggling".into(), Value::Bool(struggling));
             if let Some(reason) = self.golive_main_failed() {
@@ -3356,7 +3456,17 @@ impl Engine {
         }
         let starts_vertical = matches!(act, StudioAct::StartVertical { .. });
         let stops_vertical = matches!(act, StudioAct::StopVertical);
-        let out = self.studio_host()?.act(act).await.map_err(failed)?;
+        // A friend watching from their browser never sees a private scene (docs/plan/PRODUCER-SEAT.md).
+        let host = self.studio_host()?;
+        let blank = self.producer_before_act(&act).await;
+        let note = self.producer_act_note(&act).await;
+        let out = host.act(act).await.map_err(failed);
+        // Before the picture may come back: what is private now has to be known by then.
+        if let Some(note) = note {
+            self.producer_after_act(note, out.is_ok()).await;
+        }
+        drop(blank);
+        let out = out?;
         if starts_vertical {
             // Turned on while live: clear quarantined vertical destinations and recover vertical encode.
             self.recover_vertical_after_start().await;
@@ -3387,14 +3497,45 @@ impl Engine {
         self.studio_stream_locked(&group_ops, on).await
     }
 
+    /// Oops: takes back what viewers haven't seen yet.
+    pub fn studio_oops(&self) -> Result<OopsDone, EngineError> {
+        let host = self.studio_host()?;
+        let done = host.oops().map_err(|no| {
+            let (code, message, hint) = match no {
+                OopsNo::NotLive => ("not_live", "You aren't live.".to_string(), "Oops works while you stream."),
+                OopsNo::NotArmed => (
+                    "not_armed",
+                    host.oops_state()
+                        .and_then(|s| s.why_not_ready)
+                        .unwrap_or_else(|| "Oops is off for this stream.".to_string()),
+                    "Switch Oops on in the Studio settings before you go live.",
+                ),
+            };
+            EngineError::Refused { status: 409, code, message, hint: hint.into(), retry_after: None }
+        })?;
+        tracing::info!(cut_ms = done.cut_ms, back_ms = done.back_ms, "Oops: took back what the delay held");
+        self.on_sponsor_oops_cut(u64::from(done.cut_ms));
+        Ok(done)
+    }
+
     /// Stops the stream; with `discard_delay` the delay's tail (what the stream delay still holds)
     /// isn't sent either, at once. Without, it goes on being sent for the delay (`stats.delay`).
     pub async fn studio_stream_stop(&self, discard_delay: bool) -> Result<Value, EngineError> {
         let out = self.studio_stream(false).await?;
         if discard_delay {
-            self.studio_host()?.discard_delay().await;
+            self.discard_studio_delay().await;
         }
         Ok(out)
+    }
+
+    pub(crate) async fn discard_studio_delay(&self) {
+        let Ok(host) = self.studio_host() else {
+            return;
+        };
+        let cut_ms = host.discard_delay_ms().await;
+        if cut_ms > 0 {
+            self.on_sponsor_delay_discarded(cut_ms);
+        }
     }
 
     /// Runs `studio_stream` while the caller already holds `golive().group_ops` and `studio().output_lock`.
@@ -3442,6 +3583,9 @@ impl Engine {
         let running = host.stream_stats().await.ok().is_some_and(|v| !v.is_null() && v["error"].is_null());
         if !running {
             self.clear_golive_failures(crate::golive::Canvas::Main);
+            if host.delay_drain().is_some() {
+                self.discard_studio_delay().await;
+            }
         }
         let out = s.scale.map_or((s.width, s.height), |[w, h]| (w, h));
         let (tracks, eb_note) =
@@ -3460,6 +3604,9 @@ impl Engine {
                         self.stop_all_studio_encode_groups_locked(group_ops).await;
                         *crate::golive::lock_enhanced(self) = None;
                         self.set_studio_live(false);
+                        if self.golive_config().destinations.iter().any(|d| d.enabled) {
+                            self.stream_report_record_studio_failed_start().await;
+                        }
                     }
                     return Err(failed(e));
                 }
@@ -3483,6 +3630,9 @@ impl Engine {
                         if !running {
                             *crate::golive::lock_enhanced(self) = None;
                             self.set_studio_live(false);
+                            if self.golive_config().destinations.iter().any(|d| d.enabled) {
+                                self.stream_report_record_studio_failed_start().await;
+                            }
                         }
                         return Err(failed(e));
                     }
@@ -4413,6 +4563,8 @@ mod tests {
         stats: std::sync::Mutex<Option<Value>>,
         drain: std::sync::Mutex<Option<(f64, f64)>>,
         discarded: std::sync::atomic::AtomicBool,
+        /// What Oops answers (nothing: not live).
+        oops: std::sync::Mutex<Option<OopsNow>>,
         /// While set, `act` waits (the Studio's queue is busy with a long edit).
         busy: std::sync::atomic::AtomicBool,
         /// Whether `levels_now` answers (an engine is running).
@@ -4438,6 +4590,16 @@ mod tests {
         }
         async fn discard_delay(&self) {
             self.discarded.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn oops(&self) -> Result<OopsDone, OopsNo> {
+            match &*self.oops.lock().unwrap() {
+                None => Err(OopsNo::NotLive),
+                Some(s) if !s.ready => Err(OopsNo::NotArmed),
+                Some(_) => Ok(OopsDone { cut_ms: 19_400, back_ms: 21_000 }),
+            }
+        }
+        fn oops_state(&self) -> Option<OopsNow> {
+            self.oops.lock().unwrap().clone()
         }
         async fn take_notices(&self) -> Vec<(String, String, String)> {
             std::mem::take(&mut *self.said.lock().unwrap())
@@ -4810,8 +4972,8 @@ mod tests {
     }
 
     #[test]
-    fn the_performance_mode_keys_are_known_shortcut_actions() {
-        for a in ["performance_mode", "performance_mode_on", "performance_mode_off"] {
+    fn keys_added_after_obs_are_known_shortcut_actions() {
+        for a in ["oops", "remove_producer", "performance_mode", "performance_mode_on", "performance_mode_off"] {
             assert!(HOTKEY_ACTIONS.contains(&a), "{a}");
             let mut s = StudioSettings::default();
             s.hotkeys.insert(a.into(), "Alt+P".into());
@@ -4860,6 +5022,30 @@ mod tests {
         taken();
         e.studio_sync_vertical().await;
         assert!(!sent(&taken()));
+    }
+
+    #[tokio::test]
+    async fn oops_answers_in_plain_words_and_shows_in_the_stats_only_while_on() {
+        let (e, _d) = engine().await;
+        let fake = Arc::new(Fake::default());
+        e.set_studio_host(fake.clone());
+        *fake.stats.lock().unwrap() = Some(serde_json::json!({ "stream": { "active": true } }));
+        let refused = |r: Result<OopsDone, EngineError>| match r {
+            Err(EngineError::Refused { status, code, message, .. }) => (status, code, message),
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(refused(e.studio_oops()), (409, "not_live", "You aren't live.".into()));
+        assert!(e.studio_stats().await.unwrap().get("oops").is_none());
+
+        let why = "Preparing the Oops cover.".to_string();
+        *fake.oops.lock().unwrap() = Some(OopsNow { ready: false, back_ms: 0, why_not_ready: Some(why.clone()) });
+        assert_eq!(refused(e.studio_oops()), (409, "not_armed", why.clone()));
+        let v = e.studio_stats().await.unwrap();
+        assert_eq!(v["oops"], serde_json::json!({ "ready": false, "back_ms": 0, "why_not_ready": why }));
+
+        *fake.oops.lock().unwrap() = Some(OopsNow { ready: true, back_ms: 0, why_not_ready: None });
+        assert_eq!(e.studio_oops().unwrap(), OopsDone { cut_ms: 19_400, back_ms: 21_000 });
+        assert_eq!(e.studio_stats().await.unwrap()["oops"], serde_json::json!({ "ready": true, "back_ms": 0 }));
     }
 
     /// The stream delay in the stats: what it holds while live, then how long its tail has to go after
@@ -5762,6 +5948,7 @@ mod tests {
             ("reconnect", StudioSettings { reconnect_every_s: 0, ..d.clone() }),
             ("delay_s", StudioSettings { delay_s: 4000, ..d.clone() }),
             ("delay_max_mb", StudioSettings { delay_max_mb: 8, ..d.clone() }),
+            ("oops", StudioSettings { oops: true, delay_s: 4, ..d.clone() }),
             ("sample_rate", StudioSettings { sample_rate: 96_000, ..d.clone() }),
             ("audio_track_names", StudioSettings { audio_track_names: vec!["x".repeat(41)], ..d.clone() }),
         ] {

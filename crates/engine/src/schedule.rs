@@ -158,7 +158,7 @@ impl Engine {
         let mut out = PlatformBroadcast { platform: slug(p), id: None, url: None, note: None };
         let Some(c) = self.connector(p) else {
             out.note =
-                Some(format!("Connect {p} in Settings, Accounts to schedule it there. You'll still get a reminder."));
+                Some(format!("Connect {p} in Settings, Platforms to schedule it there. You'll still get a reminder."));
             return out;
         };
         match c.schedule_broadcast(info, start_ms).await {

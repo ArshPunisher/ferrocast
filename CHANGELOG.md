@@ -5,6 +5,33 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 5.0.0
+
+Turn your stream into reels, take a mistake back, and let a friend run the show.
+
+- **Reels**: Ferrocast finds the good moments of a recording and makes upright videos from them,
+  with your camera and game laid out for a phone. Save them to your PC, or upload to YouTube.
+- **A full video editor**: a timeline with separate picture and sound tracks, captions you can edit
+  word by word, titles, stickers, overlays, looks, 44 transitions, text animations and key frames.
+  Fonts, music, sounds and effects are free packs you install only if you want them.
+- **Oops button**: with a stream delay of 5 seconds or more, one press takes back the last seconds
+  before viewers see them. It works from the Studio, a shortcut, chat or your phone.
+- **Sponsors**: put a sponsor's card on your stream, drag it to any place and size, show it by hand
+  or on a timer, and get a report of how long it was on screen.
+- **A friend runs the show (Pro)**: send one link, and a friend switches scenes, sound and alerts
+  from their browser. You choose which scenes stay private, and one press removes them.
+- **Paid Menu (Pro)**: viewers pick a song, a sound or a request from your tip page. The money goes
+  straight to you and Ferrocast takes nothing.
+- **Creator Page (Pro)**: your tip page can also show that you are live, your next stream, your links
+  and how sponsors can reach you.
+- **Clips**: one window with the trim always in view, captions as a list you can edit, and a button
+  that opens the clip in the editor.
+- **Help us find problems**: after a stream Ferrocast asks once if it may send a small health report.
+  Nothing is sent unless you say yes, and saying no later deletes it.
+- **Fixes**: live captions no longer stop at random, tips arrive after a restart when you only use a
+  tip page, the last moments of a stream are sent before it ends, and pairing your phone now needs
+  only a free account, not Pro.
+
 ## 4.4.1
 
 A new tip page editor and smoother screens.

@@ -20,11 +20,30 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 /// held down go and put its items back, for when the keys can't report their release any more.
 pub(crate) const RELEASE_HOLDS: &str = "release_holds";
 
+/// The shortcuts for when something goes wrong on air.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Urgent {
+    Oops,
+    RemoveProducer,
+}
+
+impl Urgent {
+    fn of(action: &str) -> Option<Self> {
+        match action {
+            "oops" => Some(Self::Oops),
+            "remove_producer" => Some(Self::RemoveProducer),
+            _ => None,
+        }
+    }
+}
+
 /// The Studio's shortcuts registered now and what each does, and the queue their presses go
 /// through: one worker runs them in order, so a quick push-to-talk tap never ends unmuted.
 pub struct StudioKeys {
     keys: Mutex<HashMap<Shortcut, Vec<String>>>,
     queue: tokio::sync::mpsc::UnboundedSender<(u64, String, bool)>,
+    /// Presses that never wait behind the others.
+    urgent: tokio::sync::mpsc::UnboundedSender<Urgent>,
     /// Bumped on collection switch so queued pre-switch shortcut events are skipped by the worker.
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// What the settings last asked for (kept while the keys are let go for a shortcut field).
@@ -169,6 +188,29 @@ impl StudioKeys {
     pub fn new(engine: Engine) -> StudioKeys {
         let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let worker_epoch = epoch.clone();
+        // These can't wait behind a recording that takes seconds to close: a worker of their own.
+        let (urgent, mut pressed) = tokio::sync::mpsc::unbounded_channel::<Urgent>();
+        let urgent_engine = engine.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(what) = pressed.recv().await {
+                match what {
+                    Urgent::Oops => {
+                        if let Err(e) = urgent_engine.studio_oops() {
+                            tracing::warn!(error = %e, "the Oops shortcut didn't work");
+                        }
+                    }
+                    // Ends on this PC at once, then tells the relay: Oops doesn't wait for that.
+                    Urgent::RemoveProducer => {
+                        let engine = urgent_engine.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(e) = engine.producer_delete_seat().await {
+                                tracing::warn!(error = %e, "the Remove the producer shortcut didn't work");
+                            }
+                        });
+                    }
+                }
+            }
+        });
         let (queue, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, String, bool)>();
         tauri::async_runtime::spawn(async move {
             while let Some((msg_epoch, action, pressed)) = rx.recv().await {
@@ -183,6 +225,7 @@ impl StudioKeys {
         StudioKeys {
             keys: Mutex::new(HashMap::new()),
             queue,
+            urgent,
             epoch,
             wanted: Mutex::new(BTreeMap::new()),
             gate: Mutex::new(CaptureGate::default()),
@@ -195,6 +238,10 @@ impl StudioKeys {
     }
 
     fn enqueue(&self, action: &str, key: &str, pressed: bool) {
+        if let Some(what) = Urgent::of(action) {
+            let _ = self.urgent.send(what);
+            return;
+        }
         let mut down = self.down.lock().unwrap_or_else(|p| p.into_inner());
         if acts_on_release(action) {
             let go = if pressed { down.down(action, key) } else { down.up(action, key) };
@@ -393,6 +440,12 @@ async fn run_with_epoch(
         }
         "end_stream" => {
             engine.end_live().await?;
+        }
+        "oops" => {
+            engine.studio_oops()?;
+        }
+        "remove_producer" => {
+            engine.producer_delete_seat().await?;
         }
         "record" => {
             let on = engine.studio_stats().await?["record"]["active"].as_bool().unwrap_or(false);
@@ -1208,9 +1261,11 @@ mod tests {
     fn col12_pressed_keys_epoch_and_enqueue_serialize_under_down_lock() {
         let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (queue, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, String, bool)>();
+        let (urgent, mut urgent_rx) = tokio::sync::mpsc::unbounded_channel::<Urgent>();
         let sk = StudioKeys {
             keys: Mutex::new(HashMap::new()),
             queue,
+            urgent,
             epoch: epoch.clone(),
             wanted: Mutex::new(BTreeMap::new()),
             gate: Mutex::new(CaptureGate::default()),
@@ -1225,6 +1280,13 @@ mod tests {
         let (e2, a2, p2) = rx.try_recv().unwrap();
         assert_eq!((e1, a1.as_str(), p1), (0, "push_to_talk:Mic", true));
         assert_eq!((e2, a2.as_str(), p2), (0, "mute:Desk", true));
+
+        // Oops and removing the producer never wait behind the others.
+        sk.enqueue("oops", "F9", true);
+        sk.enqueue("remove_producer", "F10", true);
+        assert_eq!(urgent_rx.try_recv(), Ok(Urgent::Oops));
+        assert_eq!(urgent_rx.try_recv(), Ok(Urgent::RemoveProducer));
+        assert!(urgent_rx.try_recv().is_err());
         assert!(rx.try_recv().is_err());
 
         let released = sk.release_switch();

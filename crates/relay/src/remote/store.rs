@@ -59,6 +59,27 @@ pub(crate) struct Code {
     pub name: String,
 }
 
+/// Active unused producer pairing link metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProducerLink {
+    pub expires_at: i64,
+    pub name: String,
+}
+
+/// Active producer link and/or joined producer device for an install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProducerSeatRecord {
+    pub link: Option<ProducerLink>,
+    pub person: Option<Device>,
+}
+
+/// Result of creating (or replacing) a producer seat link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreateProducerResult {
+    Created { replaced: Vec<Device> },
+    SeatTaken,
+}
+
 const DEVICE_COLS: &str = "id, install_id, sub_id, role, name, token_hash, created_at, last_used_at, expires_at";
 
 fn device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
@@ -73,6 +94,14 @@ fn device(r: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
         last_used_at: r.get(7)?,
         expires_at: r.get(8)?,
     })
+}
+
+fn insert_device(c: &rusqlite::Connection, d: &Device) -> rusqlite::Result<()> {
+    c.execute(
+        &format!("INSERT INTO remote_devices({DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+        params![d.id, d.install_id, d.sub_id, d.role, d.name, d.token_hash, d.created_at, d.last_used_at, d.expires_at],
+    )?;
+    Ok(())
 }
 
 impl Db {
@@ -135,22 +164,139 @@ impl Db {
         Ok(row.and_then(|(code, exp)| (exp > now).then_some(code)))
     }
 
-    pub(crate) fn remote_add_device(&self, d: &Device) -> rusqlite::Result<()> {
-        self.c().execute(
-            &format!("INSERT INTO remote_devices({DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
-            params![
-                d.id,
-                d.install_id,
-                d.sub_id,
-                d.role,
-                d.name,
-                d.token_hash,
-                d.created_at,
-                d.last_used_at,
-                d.expires_at
-            ],
+    /// Takes a producer's code and adds the device it stands for, in one step: a seat removed or
+    /// replaced at that moment is either gone before (`false`) or takes this device with it.
+    pub(crate) fn remote_pair_producer(&self, code_hash: &str, d: &Device, now: i64) -> rusqlite::Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let taken = tx.execute(
+            "DELETE FROM remote_codes WHERE code_hash = ?1 AND install_id = ?2 AND role = 'producer' AND expires_at > ?3",
+            params![code_hash, d.install_id, now],
         )?;
-        Ok(())
+        if taken == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM remote_devices WHERE install_id = ?1 AND role = 'producer'", [&d.install_id])?;
+        insert_device(&tx, d)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// An unexpired code, left in place.
+    pub(crate) fn remote_code(&self, code_hash: &str, now: i64) -> rusqlite::Result<Option<Code>> {
+        self.c()
+            .query_row(
+                "SELECT install_id, sub_id, role, name FROM remote_codes WHERE code_hash = ?1 AND expires_at > ?2",
+                params![code_hash, now],
+                |r| Ok(Code { install_id: r.get(0)?, sub_id: r.get(1)?, role: r.get(2)?, name: r.get(3)? }),
+            )
+            .optional()
+    }
+
+    /// Whether `install` currently holds a non-expired `producer` device row.
+    pub(crate) fn has_active_producer(&self, install: &str, now: i64) -> rusqlite::Result<bool> {
+        let count: i64 = self.c().query_row(
+            "SELECT COUNT(*) FROM remote_devices WHERE install_id = ?1 AND role = 'producer' AND expires_at > ?2",
+            params![install, now],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Current producer link metadata and joined producer device, if active.
+    pub(crate) fn remote_producer_seat(&self, install: &str, now: i64) -> rusqlite::Result<ProducerSeatRecord> {
+        let c = self.c();
+        let link = c
+            .query_row(
+                "SELECT expires_at, name FROM remote_codes WHERE install_id = ?1 AND role = 'producer' AND expires_at > ?2 ORDER BY created_at DESC LIMIT 1",
+                params![install, now],
+                |r| Ok(ProducerLink { expires_at: r.get(0)?, name: r.get(1)? }),
+            )
+            .optional()?;
+        let person = c
+            .query_row(
+                &format!(
+                    "SELECT {DEVICE_COLS} FROM remote_devices WHERE install_id = ?1 AND role = 'producer' AND expires_at > ?2 ORDER BY created_at DESC LIMIT 1"
+                ),
+                params![install, now],
+                device,
+            )
+            .optional()?;
+        Ok(ProducerSeatRecord { link, person })
+    }
+
+    /// Creates the single-use producer pairing link inside a transaction; refuses with
+    /// [`CreateProducerResult::SeatTaken`] when an active seat or link exists unless `replace`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remote_create_producer_code(
+        &self,
+        code_hash: &str,
+        install: &str,
+        sub: &str,
+        name: &str,
+        now: i64,
+        expires_at: i64,
+        replace: bool,
+    ) -> rusqlite::Result<CreateProducerResult> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM remote_devices WHERE install_id = ?1 AND role = 'producer' AND expires_at <= ?2",
+            params![install, now],
+        )?;
+        tx.execute(
+            "DELETE FROM remote_codes WHERE install_id = ?1 AND role = 'producer' AND expires_at <= ?2",
+            params![install, now],
+        )?;
+        let active_devices: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM remote_devices WHERE install_id = ?1 AND role = 'producer'",
+            [install],
+            |r| r.get(0),
+        )?;
+        let active_codes: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM remote_codes WHERE install_id = ?1 AND role = 'producer'",
+            [install],
+            |r| r.get(0),
+        )?;
+        if (active_devices > 0 || active_codes > 0) && !replace {
+            return Ok(CreateProducerResult::SeatTaken);
+        }
+        let mut replaced = Vec::new();
+        if active_devices > 0 {
+            let mut q = tx.prepare(&format!(
+                "SELECT {DEVICE_COLS} FROM remote_devices WHERE install_id = ?1 AND role = 'producer'"
+            ))?;
+            replaced = q.query_map([install], device)?.collect::<rusqlite::Result<_>>()?;
+        }
+        tx.execute("DELETE FROM remote_devices WHERE install_id = ?1 AND role = 'producer'", [install])?;
+        tx.execute("DELETE FROM remote_codes WHERE install_id = ?1 AND role = 'producer'", [install])?;
+        tx.execute(
+            "INSERT INTO remote_codes(code_hash, install_id, sub_id, role, name, created_at, expires_at) VALUES (?1, ?2, ?3, 'producer', ?4, ?5, ?6)",
+            params![code_hash, install, sub, name, now, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(CreateProducerResult::Created { replaced })
+    }
+
+    /// Removes every producer code and producer device for `install`, returning the deleted
+    /// devices so their live sockets can close immediately.
+    pub(crate) fn remote_delete_producer_seat(&self, install: &str) -> rusqlite::Result<Vec<Device>> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let removed: Vec<Device> = {
+            let mut q = tx.prepare(&format!(
+                "SELECT {DEVICE_COLS} FROM remote_devices WHERE install_id = ?1 AND role = 'producer'"
+            ))?;
+            q.query_map([install], device)?.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute("DELETE FROM remote_codes WHERE install_id = ?1 AND role = 'producer'", [install])?;
+        tx.execute("DELETE FROM remote_devices WHERE install_id = ?1 AND role = 'producer'", [install])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub(crate) fn remote_add_device(&self, d: &Device) -> rusqlite::Result<()> {
+        insert_device(&self.c(), d)
     }
 
     /// Moves a device between a free account's key and Pro on the same PC.

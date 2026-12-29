@@ -25,6 +25,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         origin: super::from_json(3, format!("\"{origin}\""))?,
         kind: super::from_json(6, r.get(6)?)?,
         raw: None,
+        item_title: None,
     })
 }
 

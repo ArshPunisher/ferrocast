@@ -107,6 +107,8 @@ pub(crate) struct Remote {
     handler: std::sync::RwLock<Option<Arc<dyn RemoteHandler>>>,
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     wake: Notify,
+    wanted_gen: std::sync::atomic::AtomicU64,
+    wanted_lock: tokio::sync::Mutex<()>,
     view: std::sync::Mutex<TunnelView>,
 }
 
@@ -145,11 +147,11 @@ impl Engine {
         saved.wanted && self.remote_allowed().await
     }
 
-    /// Whether this PC may open the tunnel: Pro with the feature, or signed in to any
-    /// Ferrocast account (free accounts get the web dashboard, ACCOUNTS.md §7). The relay
-    /// checks again (402 otherwise).
+    /// Whether this PC may open the tunnel: Pro with the feature, signed in to any
+    /// Ferrocast account (free accounts get the web dashboard, ACCOUNTS.md §7), or keeping an
+    /// active producer seat alive until the current live stream ends (P11).
     pub(crate) async fn remote_allowed(&self) -> bool {
-        self.account_signed_in() || self.pro_has(|f| f.remote).await
+        self.account_signed_in() || self.pro_has(|f| f.remote).await || self.producer_seat_kept_while_live().await
     }
 
     /// Look again at whether the tunnel should be open (signed in or out, Pro changed).
@@ -158,6 +160,10 @@ impl Engine {
     }
 
     pub(crate) async fn set_remote_wanted(&self, wanted: bool) {
+        if wanted {
+            self.inner.remote.wanted_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _guard = self.inner.remote.wanted_lock.lock().await;
         let saved = Saved { wanted };
         if let Err(e) = self.db(move |s| repo::settings::set(s, SAVE_KEY, &saved)).await {
             tracing::warn!(error = %e, "couldn't save the remote tunnel setting");
@@ -165,6 +171,20 @@ impl Engine {
         if wanted {
             self.inner.remote.wake.notify_one();
         }
+    }
+
+    async fn set_remote_wanted_off_if(&self, gen_before: u64) -> bool {
+        let _guard = self.inner.remote.wanted_lock.lock().await;
+        if self.producer_has_seat()
+            || self.inner.remote.wanted_gen.load(std::sync::atomic::Ordering::SeqCst) != gen_before
+        {
+            return false;
+        }
+        let saved = Saved { wanted: false };
+        if let Err(e) = self.db(move |s| repo::settings::set(s, SAVE_KEY, &saved)).await {
+            tracing::warn!(error = %e, "couldn't save the remote tunnel setting");
+        }
+        true
     }
 
     async fn remote_loop(&self) {
@@ -178,7 +198,10 @@ impl Engine {
             self.set_tunnel("connecting", None);
             let mut up_since = None;
             match self.remote_session(&mut up_since).await {
-                Ok(()) => attempt = 0,
+                Ok(()) => {
+                    attempt = 0;
+                    continue;
+                }
                 Err(e) => {
                     attempt = next_attempt(attempt, up_since.map(|t: tokio::time::Instant| t.elapsed()));
                     tracing::debug!(error = %e, attempt, "remote tunnel lost");
@@ -255,13 +278,22 @@ impl Engine {
                     match v["t"].as_str() {
                         Some("hello" | "devices") => {
                             let none = v["devices"].as_i64() == Some(0) && v["codes"].as_i64() == Some(0);
-                            if none {
-                                // Nothing paired and no link waiting: close until a link is made.
-                                self.set_remote_wanted(false).await;
-                                break Ok(());
+                            if none && !self.producer_has_seat() {
+                                let gen_before =
+                                    self.inner.remote.wanted_gen.load(std::sync::atomic::Ordering::SeqCst);
+                                if self.set_remote_wanted_off_if(gen_before).await {
+                                    // Nothing paired and no link waiting: close until a link is made.
+                                    break Ok(());
+                                }
                             }
                         }
                         Some("req") => {
+                            if v["role"].as_str() == Some("producer")
+                                && let Some(did) = v["device_id"].as_str()
+                            {
+                                let dname = v["device_name"].as_str().unwrap_or("");
+                                self.producer_note_device(did, dname);
+                            }
                             // Never wait for a free place here: this loop also carries live
                             // frames and the relay's pings.
                             let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -278,7 +310,19 @@ impl Engine {
                         }
                         Some("live_open") => {
                             let (Some(sock), Some(role)) = (v["sock"].as_u64(), v["role"].as_str()) else { continue };
-                            live.open(sock, role == "owner");
+                            let Some(sock_role) = SocketRole::parse(role) else { continue };
+                            if sock_role == SocketRole::Producer
+                                && let Some(did) = v["device_id"].as_str()
+                            {
+                                if !self.producer_device_allowed(did) {
+                                    // Its seat was ended here; the relay closes it when it hears.
+                                    continue;
+                                }
+                                let dname = v["device_name"].as_str().unwrap_or("");
+                                self.producer_note_device(did, dname);
+                            }
+                            live.open(sock, sock_role);
+                            self.producer_set_live_count(live.producer_count());
                             if live.socks.len() == 1 {
                                 // Frames sent while no phone listened were never wanted; start fresh.
                                 frames = self.subscribe_live();
@@ -289,7 +333,11 @@ impl Engine {
                             tasks.spawn(async move {
                                 let Ok(_turn) = hellos.acquire_owned().await else { return };
                                 for f in engine.remote_hello(handler.as_ref(), &role, since).await {
-                                    let frame = json!({ "t": "live", "to": sock, "data": f.text.as_ref() });
+                                    let frame = if role == "producer" {
+                                        json!({ "t": "live", "to": sock, "role": "producer", "data": f.text.as_ref() })
+                                    } else {
+                                        json!({ "t": "live", "to": sock, "data": f.text.as_ref() })
+                                    };
                                     if out.send(frame.to_string()).await.is_err() {
                                         return;
                                     }
@@ -299,6 +347,7 @@ impl Engine {
                         Some("live_close") => {
                             if let Some(sock) = v["sock"].as_u64() {
                                 live.close(sock);
+                                self.producer_set_live_count(live.producer_count());
                             }
                         }
                         _ => {}
@@ -306,8 +355,32 @@ impl Engine {
                 }
                 frame = frames.recv(), if !live.socks.is_empty() => match frame {
                     Ok(f) => {
+                        let is_producer_frame = is_producer_only_frame(&f.text);
+                        let to_producer = live.any_producer() && !self.producer_seat_ending();
+                        if is_producer_frame {
+                            if to_producer {
+                                let msg = json!({ "t": "live", "role": "producer", "data": f.text.as_ref() });
+                                if out.try_send(msg.to_string()).is_err() {
+                                    break Err("the tunnel fell behind".to_string());
+                                }
+                            }
+                            continue;
+                        }
+                        if to_producer
+                            && let Some(chat_frame) = self.producer_chat_frame_from_event(&f.text)
+                        {
+                            let msg = json!({
+                                "t": "live",
+                                "role": "producer",
+                                "data": chat_frame.text.as_ref(),
+                            });
+                            if out.try_send(msg.to_string()).is_err() {
+                                break Err("the tunnel fell behind".to_string());
+                            }
+                        }
                         let for_mods = handler.live_allowed("mod", &f.text);
-                        if !for_mods && !live.any_owner() {
+                        let for_owners = handler.live_allowed("owner", &f.text);
+                        if !(for_mods && live.any_mod()) && !(for_owners && live.any_owner()) {
                             continue;
                         }
                         let msg = if for_mods {
@@ -324,6 +397,16 @@ impl Engine {
                         if out.try_send(json!({ "t": "live", "data": resync.text.as_ref() }).to_string()).is_err() {
                             break Err("the tunnel fell behind".to_string());
                         }
+                        if live.any_producer() && !self.producer_seat_ending() {
+                            // Reads the Studio: off this loop, as the first frames are.
+                            let (engine, out) = (self.clone(), out.clone());
+                            tasks.spawn(async move {
+                                let Ok(show) = engine.producer_show().await else { return };
+                                let p = LiveFrame::new("producer", &show);
+                                let msg = json!({ "t": "live", "role": "producer", "data": p.text.as_ref() });
+                                let _ = out.send(msg.to_string()).await;
+                            });
+                        }
                     }
                     Err(RecvError::Closed) => break Err("the engine is shutting down".to_string()),
                 },
@@ -334,6 +417,7 @@ impl Engine {
                 }
             }
         };
+        self.producer_set_live_count(0);
         // Requests and first frames still running belong to this connection only.
         tasks.abort_all();
         drop(tasks);
@@ -343,10 +427,19 @@ impl Engine {
     }
 
     /// A new phone socket's first frames, like the local live socket's: `hello`, `status`,
-    /// the queue (owners), and with `since` the events it missed (or `resync`).
+    /// the queue (owners), and with `since` the events it missed (or `resync`). Producers only
+    /// receive `hello` and an initial `producer` state frame.
     async fn remote_hello(&self, handler: &dyn RemoteHandler, role: &str, since: Option<u64>) -> Vec<LiveFrame> {
         let replay = since.filter(|s| *s > 0).map(|s| (s, self.events_since(s)));
         let seq = replay.as_ref().map_or_else(|| self.current_seq(), |(s, _)| *s);
+        if role == "producer" {
+            let mut out = vec![LiveFrame::new("hello", &json!({ "seq": seq }))];
+            if let Ok(show) = self.producer_show().await {
+                out.push(LiveFrame::new("producer", &show));
+            }
+            out.retain(|f| handler.live_allowed(role, &f.text));
+            return out;
+        }
         let mut out = vec![LiveFrame::new("hello", &json!({ "seq": seq })), LiveFrame::new("status", &self.status())];
         if role == "owner" {
             out.push(LiveFrame::new("queue", &self.queue().await));
@@ -419,21 +512,55 @@ fn next_attempt(attempt: u32, up_for: Option<Duration>) -> u32 {
     if up_for.is_some_and(|d| d >= STABLE_AFTER) { 1 } else { attempt.saturating_add(1) }
 }
 
-/// The phone sockets open on this tunnel (at most [`MAX_LIVE_SOCKS`]), and whether each is
-/// an owner's.
+fn is_producer_only_frame(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return false };
+    matches!(v.get("type").and_then(Value::as_str), Some("producer" | "producer_levels" | "producer_chat"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketRole {
+    Owner,
+    Mod,
+    Producer,
+}
+
+impl SocketRole {
+    fn parse(role: &str) -> Option<Self> {
+        match role {
+            "owner" => Some(Self::Owner),
+            "mod" => Some(Self::Mod),
+            "producer" => Some(Self::Producer),
+            _ => None,
+        }
+    }
+}
+
+/// The phone sockets open on this tunnel (at most [`MAX_LIVE_SOCKS`]), keyed by socket id.
 #[derive(Debug, Default)]
 struct LiveSockets {
-    socks: HashMap<u64, bool>,
+    socks: HashMap<u64, SocketRole>,
 }
 
 impl LiveSockets {
     fn any_owner(&self) -> bool {
-        self.socks.values().any(|o| *o)
+        self.socks.values().any(|r| *r == SocketRole::Owner)
+    }
+
+    fn any_mod(&self) -> bool {
+        self.socks.values().any(|r| *r == SocketRole::Mod)
+    }
+
+    fn any_producer(&self) -> bool {
+        self.socks.values().any(|r| *r == SocketRole::Producer)
+    }
+
+    fn producer_count(&self) -> usize {
+        self.socks.values().filter(|r| **r == SocketRole::Producer).count()
     }
 
     /// Adds a socket; past the cap the oldest (lowest id: the relay counts up) is forgotten.
-    fn open(&mut self, sock: u64, owner: bool) {
-        self.socks.insert(sock, owner);
+    fn open(&mut self, sock: u64, role: SocketRole) {
+        self.socks.insert(sock, role);
         while self.socks.len() > MAX_LIVE_SOCKS {
             let Some(oldest) = self.socks.keys().min().copied() else { break };
             self.socks.remove(&oldest);
@@ -578,7 +705,7 @@ mod tests {
     fn live_sockets_are_capped_oldest_first() {
         let mut l = LiveSockets::default();
         for s in 0..(MAX_LIVE_SOCKS as u64 + 5) {
-            l.open(s, s == 0);
+            l.open(s, if s == 0 { SocketRole::Owner } else { SocketRole::Mod });
         }
         assert_eq!(l.socks.len(), MAX_LIVE_SOCKS);
         assert!(!l.socks.contains_key(&0) && l.socks.contains_key(&(MAX_LIVE_SOCKS as u64 + 4)));

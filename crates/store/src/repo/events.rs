@@ -101,6 +101,7 @@ fn page(
                 origin: super::from_json(4, format!("\"{origin}\""))?,
                 kind: super::from_json(7, r.get(7)?)?,
                 raw: None,
+                item_title: None,
             };
             Ok((seq, event))
         })?;
@@ -138,6 +139,7 @@ pub fn get_visible_chat(store: &Store, id: &str) -> Result<Option<Event>> {
                 origin: super::from_json(4, format!("\"{origin}\""))?,
                 kind: super::from_json(7, r.get(7)?)?,
                 raw: None,
+                item_title: None,
             })
         })
         .optional()

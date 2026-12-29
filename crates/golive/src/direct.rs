@@ -12,7 +12,8 @@ use tokio::sync::{broadcast, watch};
 
 use crate::hub::{Frame, Hub, Live, Subscription};
 use crate::push::{
-    Ended, Health, Link, PushState, REFUSED_MAX_ATTEMPTS, Retry, STAYED_LIVE_MS, backoff, now_ms, set_state,
+    Ended, ErrorCode, Health, Link, PushState, PushTelemetry, REFUSED_MAX_ATTEMPTS, Retry, STAYED_LIVE_MS, backoff,
+    flush_telemetry, now_ms, push_telemetry, set_state,
 };
 use crate::ts::{PACKET, TsMuxer};
 
@@ -196,8 +197,31 @@ pub(crate) fn whip_address(url: &str) -> Result<reqwest::Url, DirectError> {
     }
 }
 
+impl DirectError {
+    fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Address(_) => ErrorCode::ConnectFailed,
+            Self::Unreachable(_) => ErrorCode::ConnectFailed,
+            Self::Slow(_) => ErrorCode::Timeout,
+            Self::Broken(_) => ErrorCode::ServerClosed,
+            Self::Refused(_) => ErrorCode::RefusedOther,
+        }
+    }
+}
+
 /// Sends the hub's streams to `d` until `stop` (as `push::run` does for RTMP).
-pub async fn run(d: Direct, hub: Arc<Hub>, health: watch::Sender<Health>, mut stop: watch::Receiver<bool>) {
+pub async fn run(d: Direct, hub: Arc<Hub>, health: watch::Sender<Health>, stop: watch::Receiver<bool>) {
+    run_with_telemetry(d, hub, health, stop, None).await;
+}
+
+/// Sends the hub's streams to `d` with optional cumulative [`PushTelemetry`] reporting until `stop`.
+pub async fn run_with_telemetry(
+    d: Direct,
+    hub: Arc<Hub>,
+    health: watch::Sender<Health>,
+    mut stop: watch::Receiver<bool>,
+    telemetry: Option<watch::Sender<PushTelemetry>>,
+) {
     let mut live = hub.live();
     health.send_replace(Health {
         state: PushState::Waiting,
@@ -223,19 +247,50 @@ pub async fn run(d: Direct, hub: Arc<Hub>, health: watch::Sender<Health>, mut st
             set_state(&health, PushState::Connecting);
             let outcome = tokio::select! {
                 _ = stop.wait_for(|s| *s) => Ok(Ended::Stopped),
-                r = session(&d, &hub, &health, stream) => r,
+                r = session(&d, &hub, &health, stream, telemetry.as_ref()) => r,
             };
             match outcome {
-                Ok(Ended::Stopped) => break 'streams,
-                Ok(Ended::StreamEnded) => break,
+                Ok(Ended::Stopped) => {
+                    let h = health.borrow();
+                    let was_live = h.state == PushState::Live;
+                    let dropped = h.dropped;
+                    push_telemetry(telemetry.as_ref(), |t| {
+                        t.reached |= was_live;
+                        t.dropped = t.dropped.max(dropped);
+                    });
+                    break 'streams;
+                }
+                Ok(Ended::StreamEnded) => {
+                    let h = health.borrow();
+                    let was_live = h.state == PushState::Live;
+                    let dropped = h.dropped;
+                    push_telemetry(telemetry.as_ref(), |t| {
+                        t.reached |= was_live;
+                        t.dropped = t.dropped.max(dropped);
+                    });
+                    break;
+                }
                 Err(err) => {
                     if !still_on(&live.borrow()) {
+                        let h = health.borrow();
+                        let was_live = h.state == PushState::Live;
+                        let dropped = h.dropped;
+                        push_telemetry(telemetry.as_ref(), |t| {
+                            t.reached |= was_live;
+                            t.dropped = t.dropped.max(dropped);
+                        });
                         break;
                     }
-                    let (was_live, live_for_ms) = {
+                    let code = err.error_code();
+                    let (was_live, live_for_ms, dropped) = {
                         let h = health.borrow();
-                        (h.state == PushState::Live, now_ms().saturating_sub(h.since_ms))
+                        (h.state == PushState::Live, now_ms().saturating_sub(h.since_ms), h.dropped)
                     };
+                    push_telemetry(telemetry.as_ref(), |t| {
+                        t.reached |= was_live;
+                        t.dropped = t.dropped.max(dropped);
+                        t.record_error(code);
+                    });
                     if was_live && live_for_ms >= STAYED_LIVE_MS {
                         attempt = 0;
                     }
@@ -275,6 +330,7 @@ pub async fn run(d: Direct, hub: Arc<Hub>, health: watch::Sender<Health>, mut st
                             _ = live.wait_for(|l| !still_on(l)) => break,
                         }
                     }
+                    push_telemetry(telemetry.as_ref(), |t| t.reconnects = t.reconnects.saturating_add(1));
                     let wait = backoff(attempt, &d.retry);
                     tracing::info!(dest = %d.id, attempt, error = %err, "direct destination failed, retrying");
                     set_state(
@@ -299,11 +355,17 @@ pub async fn run(d: Direct, hub: Arc<Hub>, health: watch::Sender<Health>, mut st
     set_state(&health, PushState::Stopped);
 }
 
-async fn session(d: &Direct, hub: &Hub, health: &watch::Sender<Health>, stream: u64) -> Result<Ended, DirectError> {
+async fn session(
+    d: &Direct,
+    hub: &Hub,
+    health: &watch::Sender<Health>,
+    stream: u64,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+) -> Result<Ended, DirectError> {
     match d.kind {
-        Kind::Srt => srt_session(d, hub, health, stream).await,
-        Kind::Rist => crate::rist::session(d, hub, health, stream).await,
-        Kind::Whip => crate::whip::session(d, hub, health, stream).await,
+        Kind::Srt => srt_session(d, hub, health, stream, telemetry).await,
+        Kind::Rist => crate::rist::session(d, hub, health, stream, telemetry).await,
+        Kind::Whip => crate::whip::session(d, hub, health, stream, telemetry).await,
     }
 }
 
@@ -319,6 +381,21 @@ pub(crate) async fn feed_ts(
     health: &watch::Sender<Health>,
     stream: u64,
     sink: &mut impl TsSink,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+) -> Result<Ended, DirectError> {
+    let mut unsent_frames = 0u64;
+    let res = feed_ts_inner(hub, health, stream, sink, telemetry, &mut unsent_frames).await;
+    flush_telemetry(telemetry, health, &mut unsent_frames);
+    res
+}
+
+async fn feed_ts_inner(
+    hub: &Hub,
+    health: &watch::Sender<Health>,
+    stream: u64,
+    sink: &mut impl TsSink,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+    unsent_frames: &mut u64,
 ) -> Result<Ended, DirectError> {
     let Subscription { live, headers, mut rx } = hub.subscribe();
     if !live.on || live.stream != stream {
@@ -332,29 +409,48 @@ pub(crate) async fn feed_ts(
         mux.audio(0, a);
     }
     set_state(health, PushState::Live);
+    push_telemetry(telemetry, |t| t.reached = true);
     let mut pending = Vec::with_capacity(TS_CHUNK * 4);
     let (mut window, mut sent) = (Instant::now(), 0u64);
+    let mut last_telem_flush = Instant::now();
+    let mut flushed_first = false;
     loop {
         let frame = match rx.recv().await {
             Ok(f) => f,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 health.send_modify(|h| h.dropped += n);
+                flush_telemetry(telemetry, health, unsent_frames);
+                last_telem_flush = Instant::now();
                 mux.resync();
                 continue;
             }
-            Err(broadcast::error::RecvError::Closed) => return Ok(Ended::StreamEnded),
+            Err(broadcast::error::RecvError::Closed) => break,
         };
-        match frame {
-            Frame::End => return Ok(Ended::StreamEnded),
-            Frame::Metadata(_) => {}
-            Frame::Video { ts, data, .. } => pending.extend(mux.video(ts, &data)),
-            Frame::Audio { ts, data } => pending.extend(mux.audio(ts, &data)),
-        }
+        let is_av = match frame {
+            Frame::End => break,
+            Frame::Metadata(_) => false,
+            Frame::Video { ts, data, .. } => {
+                pending.extend(mux.video(ts, &data));
+                true
+            }
+            Frame::Audio { ts, data } => {
+                pending.extend(mux.audio(ts, &data));
+                true
+            }
+        };
         while pending.len() >= TS_CHUNK {
             let chunk = Bytes::copy_from_slice(&pending[..TS_CHUNK]);
             pending.drain(..TS_CHUNK);
             sent += chunk.len() as u64;
             sink.send(chunk).await?;
+        }
+        if is_av {
+            *unsent_frames = unsent_frames.saturating_add(1);
+            if (*unsent_frames > 0 && !flushed_first) || last_telem_flush.elapsed() >= Duration::from_millis(200) {
+                flush_telemetry(telemetry, health, unsent_frames);
+                flushed_first = true;
+                last_telem_flush = Instant::now();
+            }
         }
         if window.elapsed() >= Duration::from_secs(1) {
             let kbps = (sent * 8 / 1000) as u32;
@@ -365,6 +461,18 @@ pub(crate) async fn feed_ts(
             (window, sent) = (Instant::now(), 0);
         }
     }
+    // Flush the trailing TS packets (< TS_CHUNK) so the last audio/video frames aren't cut off.
+    while !pending.is_empty() {
+        let take = pending.len().min(TS_CHUNK);
+        let chunk = Bytes::copy_from_slice(&pending[..take]);
+        pending.drain(..take);
+        sent += chunk.len() as u64;
+        sink.send(chunk).await?;
+    }
+    if sent > 0 {
+        health.send_modify(|h| h.sent += sent);
+    }
+    Ok(Ended::StreamEnded)
 }
 
 /// How an SRT connection is made, as libsrt's `mode=` says.
@@ -427,7 +535,13 @@ fn srt_bandwidth(a: &Address) -> Result<Option<LiveBandwidthMode>, DirectError> 
 /// or `streamid=`, names the stream; `passphrase=` (10 to 79 letters) encrypts it, `pbkeylen=`
 /// 16, 24 or 32; `latency=` in microseconds, as libsrt's addresses write it (120 ms when not
 /// said); `maxbw=`, `inputbw=` and `oheadbw=` cap the rate.
-async fn srt_session(d: &Direct, hub: &Hub, health: &watch::Sender<Health>, stream: u64) -> Result<Ended, DirectError> {
+async fn srt_session(
+    d: &Direct,
+    hub: &Hub,
+    health: &watch::Sender<Health>,
+    stream: u64,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+) -> Result<Ended, DirectError> {
     let a = Address::parse(&d.url)?;
     let name = a.name();
     let (mut sock, mut bond) = srt_connect(d, &a, None).await?;
@@ -446,7 +560,7 @@ async fn srt_session(d: &Direct, hub: &Hub, health: &watch::Sender<Health>, stre
     let stats = sock.statistics().clone();
     let mut sink = SrtSink { sock, name };
     let out = tokio::select! {
-        out = feed_ts(hub, health, stream, &mut sink) => out,
+        out = feed_ts(hub, health, stream, &mut sink, telemetry) => out,
         () = srt_link(stats, health) => Ok(Ended::StreamEnded),
     };
     let _ = sink.sock.close().await;
@@ -726,8 +840,50 @@ mod tests {
         };
         assert!(got.len() > 10 * PACKET && got.len() % PACKET == 0, "{} bytes", got.len());
         if let Some(p) = crate::ts::tests::probe(&got) {
-            assert!(p.starts_with("h264,") && p.contains("aac,"), "{p}");
+            assert!(p.starts_with("h264,") && p.contains("aac,") && !p.contains(" / "), "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn feed_ts_flushes_tail_when_stream_ends() {
+        struct VecSink(Vec<Bytes>);
+        impl TsSink for VecSink {
+            async fn send(&mut self, chunk: Bytes) -> Result<(), DirectError> {
+                self.0.push(chunk);
+                Ok(())
+            }
+        }
+        let hub = Hub::new();
+        hub.start();
+        hub.audio(0, Bytes::from_static(&[0xAF, 0x00, 0x11, 0x90]));
+        let (health, mut h) = watch::channel(Health {
+            state: PushState::Waiting,
+            kbps: 0,
+            dropped: 0,
+            sent: 0,
+            link: None,
+            via: None,
+            since_ms: 0,
+        });
+        let (telem_tx, telem_rx) = watch::channel(PushTelemetry::default());
+        let hub_for_task = hub.clone();
+        let task = tokio::spawn(async move {
+            let mut sink = VecSink(Vec::new());
+            let ended = feed_ts(&hub_for_task, &health, 1, &mut sink, Some(&telem_tx)).await;
+            (ended, sink.0, health)
+        });
+        let _ = h.wait_for(|h| h.state == PushState::Live).await;
+        assert!(telem_rx.borrow().reached, "direct live transition must immediately set telemetry.reached");
+        // Single audio frame produces 3 TS packets (< TS_CHUNK = 7 packets).
+        hub.audio(0, Bytes::from_static(&[0xAF, 0x01, 0x21, 0x00, 0x01]));
+        hub.end();
+        let (ended, chunks, health) = task.await.unwrap();
+        assert!(matches!(ended, Ok(Ended::StreamEnded)));
+        assert_eq!(telem_rx.borrow().sent, 1, "feed_ts must count sent frames, not TS bytes/chunks");
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        assert_eq!(total, 3 * PACKET, "PAT + PMT + audio packet must be flushed on stream end");
+        assert_eq!(total % PACKET, 0);
+        assert_eq!(health.borrow().sent, total as u64);
     }
 
     #[test]

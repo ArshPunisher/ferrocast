@@ -118,7 +118,11 @@ pub(crate) async fn connect(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let install = crate::authed(&st, &headers)?;
-    super::access_key(&st, &install).map_err(ApiError::db)?.ok_or_else(super::access_required)?;
+    let has_access = super::access_key(&st, &install).map_err(ApiError::db)?.is_some()
+        || st.db.has_active_producer(&install, now_ms()).map_err(ApiError::db)?;
+    if !has_access {
+        return Err(super::access_required());
+    }
     if !available(&st) {
         return Err(unavailable());
     }
@@ -191,7 +195,8 @@ fn is_current(st: &AppState, install: &str, id: u64) -> bool {
 
 fn still_pro(st: &AppState, install: &str) -> bool {
     match super::access_key(st, install) {
-        Ok(k) => k.is_some(),
+        Ok(Some(_)) => true,
+        Ok(None) => matches!(st.db.has_active_producer(install, now_ms()), Ok(true) | Err(_)),
         // A database hiccup isn't a reason to cut the streamer off.
         Err(_) => true,
     }
@@ -224,8 +229,14 @@ fn handle(st: &AppState, install: &str, tunnel: &Tunnel, text: &str) {
         Some("live") => {
             let Some(data) = v["data"].as_str() else { return };
             let to = v["to"].as_u64();
-            let owners_only = v["role"].as_str() == Some("owner");
-            proxy::fan_out(st, install, to, owners_only, data);
+            let target = if v["role"].as_str() == Some("producer") || v["producer"].as_bool() == Some(true) {
+                proxy::LiveTarget::ProducerOnly
+            } else if v["role"].as_str() == Some("owner") {
+                proxy::LiveTarget::OwnerOnly
+            } else {
+                proxy::LiveTarget::OwnerAndMod
+            };
+            proxy::fan_out(st, install, to, target, data);
         }
         _ => {}
     }

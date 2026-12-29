@@ -78,7 +78,7 @@ async fn a_platform_that_is_not_connected_says_why_when_the_stream_starts() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(why.as_deref(), Some("Connect Twitch in Settings, Accounts first."));
+    assert_eq!(why.as_deref(), Some("Connect Twitch in Settings, Platforms first."));
 }
 
 /// Upload protection pausing a destination: it stops, says why, isn't restarted by the next

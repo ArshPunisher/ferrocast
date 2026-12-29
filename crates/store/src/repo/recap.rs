@@ -61,6 +61,7 @@ pub fn support_since(store: &Store, since: i64) -> Result<Vec<Event>> {
                 origin: super::from_json(3, format!("\"{origin}\""))?,
                 kind: super::from_json(6, r.get(6)?)?,
                 raw: None,
+                item_title: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

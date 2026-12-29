@@ -6,25 +6,20 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use crate::aac_opus::Sound;
+use crate::direct::{Direct, DirectError};
+use crate::hub::{Frame, Hub, Subscription};
+use crate::push::{Ended, Health, Link, PushState, PushTelemetry, flush_telemetry, push_telemetry, set_state};
+use crate::ts::{VideoSetup, annex_b, video_setup};
 use str0m::change::SdpAnswer;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt, Rid, Rids, Simulcast, SimulcastLayer};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
-use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
-use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
-use symphonia_core::packet::Packet;
-use symphonia_core::units::{Duration as Dur, Timestamp};
+
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, watch};
 
-use crate::direct::{Direct, DirectError};
-use crate::hub::{Frame, Hub, Subscription};
-use crate::push::{Ended, Health, Link, PushState, set_state};
-use crate::ts::{VideoSetup, annex_b, video_setup};
-
-/// Opus frames: 20 ms at 48 kHz.
-const OPUS_FRAME: usize = 960;
 /// How long to wait for the endpoint, and for the connection after it answered.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
@@ -43,105 +38,12 @@ async fn local_ip(host: &str, port: u16) -> Option<IpAddr> {
     probe.local_addr().ok().map(|a| a.ip())
 }
 
-/// The stream's AAC decoded and made Opus, 20 ms at a time, timed in 48 kHz samples.
-struct Sound {
-    aac: symphonia_codec_aac::AacDecoder,
-    opus: opus::Encoder,
-    /// Decoded, interleaved stereo waiting for a whole Opus frame.
-    pcm: Vec<f32>,
-    /// Samples sent (the RTP clock), from the first frame's time.
-    samples: u64,
-    channels: usize,
-    /// The stream's sound rate (made 48 kHz on the way) and where the resampling is between
-    /// the last two input frames.
-    rate: u32,
-    pos: f64,
-    last: [f32; 2],
-}
-
-impl Sound {
-    /// From AAC's AudioSpecificConfig (any rate: made 48 kHz).
-    fn new(asc: &[u8], kbps: u32) -> Result<Self, DirectError> {
-        let bad = |why: String| DirectError::Refused(format!("WebRTC's sound couldn't be made: {why}."));
-        let mut p = AudioCodecParameters::new();
-        p.for_codec(CODEC_ID_AAC).with_extra_data(asc.to_vec().into_boxed_slice());
-        let aac = symphonia_codec_aac::AacDecoder::try_new(&p, &AudioDecoderOptions::default())
-            .map_err(|e| bad(e.to_string()))?;
-        let rate = aac.codec_params().sample_rate.unwrap_or(0);
-        if !(8_000..=96_000).contains(&rate) {
-            return Err(bad(format!("the stream's sound is {rate} Hz")));
-        }
-        let channels = aac.codec_params().channels.as_ref().map_or(2, |c| c.count()).clamp(1, 2);
-        let mut opus = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)
-            .map_err(|e| bad(e.to_string()))?;
-        let _ = opus.set_bitrate(opus::Bitrate::Bits((kbps.clamp(32, 256) * 1000) as i32));
-        Ok(Self {
-            aac,
-            opus,
-            pcm: Vec::with_capacity(OPUS_FRAME * 4),
-            samples: 0,
-            channels,
-            rate,
-            pos: 0.0,
-            last: [0.0; 2],
-        })
-    }
-
-    /// One AAC frame in → the Opus packets now whole, each with its RTP time.
-    fn push(&mut self, frame: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        let packet = Packet::new(0, Timestamp::new(0), Dur::new(1024), frame.to_vec());
-        let mut decoded: Vec<f32> = Vec::new();
-        match self.aac.decode(&packet) {
-            Ok(buf) => buf.copy_to_vec_interleaved(&mut decoded),
-            // A frame that won't decode: left out (as a lost packet would be).
-            Err(_) => return Vec::new(),
-        }
-        let stereo: Vec<f32> =
-            if self.channels == 1 { decoded.iter().flat_map(|v| [*v, *v]).collect() } else { decoded };
-        if self.rate == 48_000 {
-            self.pcm.extend_from_slice(&stereo);
-        } else {
-            self.resample(&stereo);
-        }
-        let mut out = Vec::new();
-        while self.pcm.len() >= OPUS_FRAME * 2 {
-            let chunk: Vec<f32> = self.pcm.drain(..OPUS_FRAME * 2).collect();
-            if let Ok(p) = self.opus.encode_vec_float(&chunk, 4000) {
-                out.push((self.samples, p));
-            }
-            self.samples += OPUS_FRAME as u64;
-        }
-        out
-    }
-
-    /// Stereo at the stream's rate onto the 48 kHz queue, by straight lines between samples
-    /// (carried across frames, so there's no seam).
-    fn resample(&mut self, stereo: &[f32]) {
-        let step = f64::from(self.rate) / 48_000.0;
-        let frames = stereo.len() / 2;
-        // Frame -1 is the last one of the frame before.
-        let at = |i: isize, c: usize| if i < 0 { self.last[c] } else { stereo[i as usize * 2 + c] };
-        while self.pos < frames as f64 - 1.0 {
-            let i = self.pos.floor() as isize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..2 {
-                let (a, b) = (at(i, c), at(i + 1, c));
-                self.pcm.push(a + (b - a) * t);
-            }
-            self.pos += step;
-        }
-        self.pos -= frames as f64;
-        if frames > 0 {
-            self.last = [stereo[(frames - 1) * 2], stereo[(frames - 1) * 2 + 1]];
-        }
-    }
-}
-
 pub(crate) async fn session(
     d: &Direct,
     hub: &Hub,
     health: &watch::Sender<Health>,
     stream: u64,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
 ) -> Result<Ended, DirectError> {
     let url = crate::direct::whip_address(&d.url)?;
     let host = url.host_str().unwrap_or_default().to_string();
@@ -193,7 +95,7 @@ pub(crate) async fn session(
     if d.layer.is_some() && !took {
         tracing::info!(dest = %d.id, "WHIP: the server doesn't take simulcast; the stream alone goes");
     }
-    let out = stream_to(&mut rtc, &socket, local, hub, layer, health, stream, vmid, amid, &name).await;
+    let out = stream_to(&mut rtc, &socket, local, hub, layer, health, telemetry, stream, vmid, amid, &name).await;
     rtc.disconnect();
     out
 }
@@ -310,10 +212,46 @@ async fn stream_to(
     hub: &Hub,
     layer: Option<&Hub>,
     health: &watch::Sender<Health>,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
     stream: u64,
     vmid: Mid,
     amid: Mid,
     name: &str,
+) -> Result<Ended, DirectError> {
+    let mut unsent_frames = 0u64;
+    let res = stream_to_inner(
+        rtc,
+        socket,
+        local,
+        hub,
+        layer,
+        health,
+        telemetry,
+        stream,
+        vmid,
+        amid,
+        name,
+        &mut unsent_frames,
+    )
+    .await;
+    flush_telemetry(telemetry, health, &mut unsent_frames);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_to_inner(
+    rtc: &mut Rtc,
+    socket: &UdpSocket,
+    local: SocketAddr,
+    hub: &Hub,
+    layer: Option<&Hub>,
+    health: &watch::Sender<Health>,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+    stream: u64,
+    vmid: Mid,
+    amid: Mid,
+    name: &str,
+    unsent_frames: &mut u64,
 ) -> Result<Ended, DirectError> {
     let Subscription { live, headers, mut rx } = hub.subscribe();
     if !live.on || live.stream != stream {
@@ -337,7 +275,7 @@ async fn stream_to(
     if let Some(a) = &headers.audio
         && a.get(1) == Some(&0)
     {
-        sound = Some(Sound::new(a.get(2..).unwrap_or_default(), kbps)?);
+        sound = Some(Sound::new(a.get(2..).unwrap_or_default(), kbps).map_err(DirectError::Refused)?);
     }
     let (vpt, hpt, apt) =
         (pt_for(rtc, vmid, Codec::H264), pt_for(rtc, vmid, Codec::H265), pt_for(rtc, amid, Codec::Opus));
@@ -366,6 +304,8 @@ async fn stream_to(
     let mut audio_base: Option<u64> = None;
     let mut buf = vec![0u8; 2048];
     let (mut window, mut sent) = (Instant::now(), 0u64);
+    let mut last_telem_flush = Instant::now();
+    let mut flushed_first = false;
     // The picture's packets and the receiver's asks for them again, at the last stats.
     let mut counted = (0u64, 0u64);
     loop {
@@ -382,6 +322,7 @@ async fn stream_to(
                         connected = true;
                         lost_since = None;
                         set_state(health, PushState::Live);
+                        push_telemetry(telemetry, |t| t.reached = true);
                     }
                     IceConnectionState::Disconnected => {
                         lost_since.get_or_insert_with(Instant::now);
@@ -471,14 +412,16 @@ async fn stream_to(
                     Ok(f) => f,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         health.send_modify(|h| h.dropped += n);
+                        flush_telemetry(telemetry, health, unsent_frames);
+                        last_telem_flush = Instant::now();
                         waiting_for_key = true;
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(Ended::StreamEnded),
                 };
-                match frame {
+                let sent_frame = match frame {
                     Frame::End => return Ok(Ended::StreamEnded),
-                    Frame::Metadata(_) => {}
+                    Frame::Metadata(_) => false,
                     Frame::Video { ts, data, .. } => {
                         if crate::flv::video_is_header(&data) {
                             let v = video_ready(&data)?;
@@ -501,19 +444,21 @@ async fn stream_to(
                         waiting_for_key = false;
                         let b = *base.get_or_insert(ts);
                         let t = MediaTime::new(u64::from(ts.saturating_sub(b)) * 90, Frequency::NINETY_KHZ);
+                        let mut wrote = false;
                         if let Some(mut w) = rtc.writer(vmid) {
                             if let Some(r) = rid_high {
                                 w = w.rid(r);
                             }
-                            let _ = w.write(pt, Instant::now(), t, es);
+                            wrote = w.write(pt, Instant::now(), t, es).is_ok();
                         }
+                        wrote
                     }
                     Frame::Audio { ts, data } => {
                         if crate::flv::audio_extra_track(&data).is_some() || data.first().map(|b| b >> 4) != Some(10) {
                             continue;
                         }
                         if data.get(1) == Some(&0) {
-                            sound = Some(Sound::new(data.get(2..).unwrap_or_default(), kbps)?);
+                            sound = Some(Sound::new(data.get(2..).unwrap_or_default(), kbps).map_err(DirectError::Refused)?);
                             // Its clock starts again from the next frame's time.
                             audio_base = None;
                             continue;
@@ -522,12 +467,24 @@ async fn stream_to(
                         // The sound starts where the pictures' clock is (48 kHz).
                         let b = *base.get_or_insert(ts);
                         let start = *audio_base.get_or_insert(u64::from(ts.saturating_sub(b)) * 48);
+                        let mut wrote = false;
                         for (at, packet) in s.push(data.get(2..).unwrap_or_default()) {
                             let t = MediaTime::new(start + at, Frequency::FORTY_EIGHT_KHZ);
-                            if let Some(w) = rtc.writer(amid) {
-                                let _ = w.write(pt, Instant::now(), t, packet);
+                            if let Some(w) = rtc.writer(amid)
+                                && w.write(pt, Instant::now(), t, packet).is_ok()
+                            {
+                                wrote = true;
                             }
                         }
+                        wrote
+                    }
+                };
+                if sent_frame {
+                    *unsent_frames = unsent_frames.saturating_add(1);
+                    if (*unsent_frames > 0 && !flushed_first) || last_telem_flush.elapsed() >= Duration::from_millis(200) {
+                        flush_telemetry(telemetry, health, unsent_frames);
+                        flushed_first = true;
+                        last_telem_flush = Instant::now();
                     }
                 }
             }

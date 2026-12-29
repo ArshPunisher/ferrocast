@@ -237,13 +237,13 @@ fn describe(e: ConnectorError) -> EngineError {
             401,
             "youtube_sign_in",
             "YouTube needs you to sign in again.",
-            "Open Settings, Accounts, and connect YouTube.",
+            "Open Settings, Platforms, and connect YouTube.",
         ),
         ConnectorError::NotSupported { .. } | ConnectorError::NotConnected(_) => refuse(
             422,
             "youtube_not_connected",
             "YouTube isn't connected.",
-            "Open Settings, Accounts, and connect YouTube.",
+            "Open Settings, Platforms, and connect YouTube.",
         ),
         ConnectorError::Network { message, .. } => refuse(
             502,

@@ -26,11 +26,15 @@ mod moderation;
 mod plugins;
 mod polls;
 mod pro;
+mod producer;
 mod recap;
+mod reels;
 pub(crate) mod remote_scope;
 mod schedule;
 mod smart;
+mod sponsors;
 mod store;
+mod stream_reports;
 mod studio;
 mod tip_pro;
 mod tts;
@@ -151,6 +155,12 @@ pub(crate) fn api() -> Router<AppState> {
         // Pro: tip page branding and goal (the images are in `uploads`)
         .route("/tips/brand", get(tip_pro::brand).put(tip_pro::save_brand).delete(tip_pro::reset_brand))
         .route("/tips/goal", get(tip_pro::goal).put(tip_pro::save_goal).delete(tip_pro::delete_goal))
+        // Pro: Paid Menu items (relay) merged with local PC sound choices, plus local requests list.
+        .route("/tips/menu", get(tip_pro::menu).put(tip_pro::save_menu))
+        .route("/tips/creator", get(tip_pro::creator).put(tip_pro::save_creator).delete(tip_pro::delete_creator))
+        .route("/tips/requests", get(tip_pro::requests))
+        .route("/tips/requests/{provider}/{payment_id}/done", post(tip_pro::mark_request_done))
+        .route("/tips/requests/{provider}/{payment_id}/open", post(tip_pro::mark_request_open))
         // Pro: the tip page's own address (Cloudflare for SaaS on the relay)
         .route("/pro/tips/domain", get(tip_pro::domain).put(tip_pro::save_domain).delete(tip_pro::delete_domain))
         // Discord go-live posts
@@ -172,6 +182,9 @@ pub(crate) fn api() -> Router<AppState> {
             get(diagnostics::pending_report).delete(diagnostics::discard_pending_report),
         )
         .route("/diagnostics/pending-report/send", post(diagnostics::send_pending_report))
+        .route("/stream-reports", get(stream_reports::get))
+        .route("/stream-reports/asked", post(stream_reports::asked))
+        .route("/stream-reports/choice", put(stream_reports::set_choice))
         .route("/themes", get(app::themes))
         .route("/stats/session", get(app::session_stats))
         .route("/channel-totals", get(app::channel_totals))
@@ -244,6 +257,8 @@ pub(crate) fn api() -> Router<AppState> {
         .merge(studio::routes())
         // Clips and highlights: browse, trim, compile, caption, send to YouTube
         .merge(clips::routes())
+        // Reels: moments of a recording as edited vertical videos
+        .merge(reels::routes())
         // Go live everywhere: destinations, OBS setup, the upload check
         .merge(golive::routes())
         // Stream scheduler: plans, scheduled broadcasts, reminders (routes/schedule.rs)
@@ -252,12 +267,16 @@ pub(crate) fn api() -> Router<AppState> {
         .merge(autoreplies::routes())
         // Pro dashboard from anywhere: devices, pairing links (see crate::remote)
         .merge(crate::remote::routes())
+        // Producer Seat: browser co-producer control & seat management (routes/producer.rs)
+        .merge(producer::routes())
         // Plugins: effects others make (see routes/plugins.rs; installing is an upload)
         .merge(plugins::routes())
         // "When X, do Y" rules (routes/automations.rs)
         .merge(automations::routes())
         // Community Theme Store (R37, routes/store.rs; PC only)
         .merge(store::routes())
+        // Sponsor Desk (CREATOR-PAGE Part 1, routes/sponsors.rs; PC only)
+        .merge(sponsors::routes())
 }
 
 /// Upload routes get a body limit just above the largest allowed file.
@@ -291,6 +310,8 @@ pub(crate) fn uploads() -> Router<AppState> {
                 .route("/tips/brand/{kind}", put(tip_pro::save_image).delete(tip_pro::delete_image))
                 .layer(axum::extract::DefaultBodyLimit::max(tip_pro::MAX_IMAGE_BODY)),
         )
+        .merge(reels::uploads())
+        .merge(sponsors::uploads())
         .merge(Router::new().route("/import", post(media::import)).layer(axum::extract::DefaultBodyLimit::max(
             usize::try_from(ferrocast_store::pack::MAX_PACK).unwrap_or(usize::MAX).saturating_add(64 * 1024),
         )))

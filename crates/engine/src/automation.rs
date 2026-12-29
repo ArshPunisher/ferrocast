@@ -83,6 +83,9 @@ pub enum Step {
         on: bool,
     },
     SaveReplay,
+    /// Takes back what the stream delay still holds. Only for a chat command of the streamer's and
+    /// the moderators', at most once in 10 seconds.
+    Oops,
     Record {
         on: bool,
     },
@@ -94,6 +97,9 @@ pub enum Step {
         seconds: u32,
     },
 }
+
+/// The shortest time between two runs of a rule with Oops in it.
+const OOPS_COOLDOWN_S: u32 = 10;
 
 fn yes() -> bool {
     true
@@ -182,6 +188,20 @@ pub fn check(rules: &[Rule]) -> Result<(), EngineError> {
         }
         if r.then.len() > MAX_STEPS {
             return Err(bad(format!("\"{name}\": up to {MAX_STEPS} steps.")));
+        }
+        if r.then.contains(&Step::Oops) {
+            // Never by a viewer: a follow or a tip that cuts the stream would be a toy.
+            if !matches!(r.when, When::Chat { anyone: false, .. }) {
+                return Err(bad(format!(
+                    "\"{name}\": Oops needs a chat command only you and your moderators can use."
+                )));
+            }
+            if r.cooldown_s < OOPS_COOLDOWN_S {
+                return Err(bad(format!("\"{name}\": Oops can run once in {OOPS_COOLDOWN_S} seconds or more.")));
+            }
+            if r.then.iter().filter(|s| **s == Step::Oops).count() > 1 {
+                return Err(bad(format!("\"{name}\": Oops fits in a rule once.")));
+            }
         }
         for s in &r.then {
             match s {
@@ -432,6 +452,7 @@ impl Engine {
                 .map(drop)
             }
             Step::SaveReplay => self.studio_replay_save().await.map(drop),
+            Step::Oops => self.studio_oops().map(drop),
             Step::Record { on } => self.studio_record(*on).await.map(drop),
             Step::Chat { text } => {
                 let out = self.send_chat(&fill(text, who), &[], None).await?;

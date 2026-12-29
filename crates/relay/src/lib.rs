@@ -31,6 +31,7 @@ mod migrate;
 pub mod quota;
 pub mod remote;
 pub mod smart;
+pub mod stream_reports;
 pub mod tips;
 pub mod tts;
 pub mod vault;
@@ -138,8 +139,12 @@ pub struct AppState {
     pub(crate) cloud: Arc<cloud::Runtime>,
     /// Guest cameras: the PCs' link sockets and the guests waiting for an answer.
     pub(crate) guests: Arc<guests::Runtime>,
+    /// Live status reported over active `/v1/link` sockets for Creator Pages.
+    pub(crate) creator_live: Arc<tips::creator::LiveLinks>,
     /// Opt-in crash reports: their limits and counters.
     pub(crate) crash: Arc<crash::Runtime>,
+    /// Opt-in stream reports: limits, GitHub download sync settings, and memory windows.
+    pub(crate) stream_reports: Arc<stream_reports::Runtime>,
     /// Wakes an install's link socket when something is queued for it.
     wakers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     /// Install registrations per IP per minute.
@@ -173,7 +178,9 @@ impl AppState {
             accounts: Arc::default(),
             cloud: Arc::default(),
             guests: Arc::default(),
+            creator_live: Arc::default(),
             crash: Arc::default(),
+            stream_reports: Arc::default(),
             wakers: Arc::default(),
             signups: Arc::default(),
             signups_hour: Arc::default(),
@@ -307,6 +314,22 @@ impl AppState {
         self
     }
 
+    /// Stream report limits and GitHub sync settings (tests use small limits and a local server).
+    pub fn with_stream_reports(
+        mut self,
+        limits: stream_reports::Limits,
+        github: stream_reports::GithubConfig,
+    ) -> AppState {
+        self.stream_reports = Arc::new(stream_reports::Runtime::new(limits, github));
+        self
+    }
+
+    /// Stream report GitHub download sync settings (`stream_reports::GithubConfig::from_env()` in production).
+    pub fn with_stream_reports_github(mut self, github: stream_reports::GithubConfig) -> AppState {
+        self.stream_reports = Arc::new(stream_reports::Runtime::new(stream_reports::Limits::default(), github));
+        self
+    }
+
     /// Cloud mode (`cloud::CloudConfig::from_env()` in production).
     pub fn with_cloud(mut self, cfg: cloud::CloudConfig) -> AppState {
         self.cloud = Arc::new(cloud::Runtime::new(cfg));
@@ -426,6 +449,7 @@ pub fn router(state: AppState) -> Router {
         .merge(cloud::routes())
         .merge(guests::routes())
         .merge(crash::routes())
+        .merge(stream_reports::routes())
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         // A streamer's own tip address (`Host` is theirs) gets only their tip pages.
         .layer(axum::middleware::from_fn_with_state(state.clone(), tips::domains::route_custom_hosts))
@@ -548,6 +572,8 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
     let wake = st.waker(&install);
     // Guests' offers for this PC come down this socket while it's open (guests.rs).
     let (_attached, mut guest_frames) = guests::Runtime::attach(&st, &install);
+    // Creator Page "Live now" lasts only while this `/v1/link` socket stays connected.
+    let live_guard = st.creator_live.attach(&install);
     let mut sent_up_to = 0i64;
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {
@@ -576,7 +602,7 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
                     return;
                 }
             }
-            msg = rx.next() => match msg {
+            msg = rx.next() => { if matches!(msg, Some(Ok(_))) { live_guard.heard(); } match msg {
                 Some(Ok(Message::Text(t))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&t) {
                         if v["type"] == "ack"
@@ -588,12 +614,16 @@ async fn link_loop(st: AppState, install: String, socket: WebSocket) {
                         } else if v["type"] == "bot_seen" {
                             // The PC's bot is on: the cloud bot stands by (bot::lease).
                             bot::seen_frame(&st, &install, &v);
+                        } else if v["type"] == "live"
+                            && let Some(live) = v["live"].as_bool()
+                        {
+                            live_guard.set_live(live);
                         }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                 Some(Ok(_)) => {}
-            },
+            } },
         }
     }
 }

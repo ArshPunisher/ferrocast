@@ -279,8 +279,14 @@ pub fn event_vars(event: &Event) -> Vars {
         EventKind::Tip { money, message, .. } => {
             v.insert("amount".into(), money.display());
             v.insert("currency".into(), money.currency.clone());
-            if let Some(m) = message {
-                v.insert("message".into(), m.clone());
+            let body = match (event.item_title.as_deref().map(str::trim).filter(|s| !s.is_empty()), message) {
+                (Some(title), Some(m)) if !m.trim().is_empty() => Some(format!("{title}: {m}")),
+                (Some(title), _) => Some(title.to_string()),
+                (None, Some(m)) => Some(m.clone()),
+                (None, None) => None,
+            };
+            if let Some(m) = body {
+                v.insert("message".into(), m);
             }
         }
         EventKind::Raid { viewers, .. } => {
@@ -466,5 +472,29 @@ mod tests {
         v.insert("name".into(), "é".repeat(MAX_OUTPUT_CHARS));
         let capped = long.render_parts(&v, &["name"]);
         assert_eq!(capped.iter().map(|p| p.text.chars().count()).sum::<usize>(), MAX_OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn menu_item_title_renders_through_existing_tip_template_and_old_events_stay_plain() {
+        let mut e = any_sample("tip", crate::event::Millis(0)).unwrap();
+        e.item_title = Some("Pick the next game".into());
+        let rules = crate::alert::default_rules();
+        let tip_rule = rules.iter().find(|r| r.id == "tip").unwrap();
+        let rendered = crate::alert::render("al_1", tip_rule, &tip_rule.variations[0], &e);
+        assert_eq!(rendered.title, "Asha tipped ₹500!");
+        assert_eq!(rendered.body, "Pick the next game");
+
+        // Sound request carrying a public viewer note renders both title and note cleanly.
+        if let crate::event::EventKind::Tip { message, .. } = &mut e.kind {
+            *message = Some("glhf".into());
+        }
+        let with_note = crate::alert::render("al_2", tip_rule, &tip_rule.variations[0], &e);
+        assert_eq!(with_note.body, "Pick the next game: glhf");
+
+        // Old stored events without `item_title` deserialize as None and behave identically.
+        let mut json = serde_json::to_value(any_sample("tip", crate::event::Millis(0)).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("item_title");
+        let restored: crate::event::Event = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.item_title, None);
     }
 }

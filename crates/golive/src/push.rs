@@ -226,7 +226,88 @@ pub enum PushError {
     NetworkDown(String),
 }
 
+/// Fixed, sanitized error reasons reported by the Go live pusher (no raw messages, keys, or hosts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NetworkLost,
+    ConnectFailed,
+    Timeout,
+    Dns,
+    Tls,
+    RefusedKey,
+    RefusedOther,
+    ServerClosed,
+    SlowUpload,
+    Other,
+}
+
+impl ErrorCode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkLost => "network_lost",
+            Self::ConnectFailed => "connect_failed",
+            Self::Timeout => "timeout",
+            Self::Dns => "dns",
+            Self::Tls => "tls",
+            Self::RefusedKey => "refused_key",
+            Self::RefusedOther => "refused_other",
+            Self::ServerClosed => "server_closed",
+            Self::SlowUpload => "slow_upload",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Cumulative counters for one Go live destination forwarder run (reset only when a new
+/// forwarder task is spawned).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PushTelemetry {
+    /// Whether this destination ever reached [`PushState::Live`] in this forwarder run.
+    pub reached: bool,
+    /// Video and audio frames successfully handed to the socket in this run.
+    pub sent: u64,
+    /// Frames skipped/lagged in this run (mirrors `Health::dropped`).
+    pub dropped: u64,
+    /// Total reconnect attempts triggered in this run (monotonic even when `attempt` resets).
+    pub reconnects: u64,
+    /// Distinct sanitized error codes seen during this run (at most 8).
+    pub errors: Vec<ErrorCode>,
+}
+
+const MAX_TELEMETRY_ERRORS: usize = 8;
+
+impl PushTelemetry {
+    pub(crate) fn record_error(&mut self, code: ErrorCode) {
+        if !self.errors.contains(&code) && self.errors.len() < MAX_TELEMETRY_ERRORS {
+            self.errors.push(code);
+        }
+    }
+}
+
 impl PushError {
+    /// Maps a [`PushError`] (plus whether TCP connect hit a DNS failure) to a fixed [`ErrorCode`].
+    #[must_use]
+    pub(crate) fn error_code(&self, is_dns: bool) -> ErrorCode {
+        match self {
+            Self::NetworkDown(_) => ErrorCode::NetworkLost,
+            Self::Unreachable(_) => {
+                if is_dns {
+                    ErrorCode::Dns
+                } else {
+                    ErrorCode::ConnectFailed
+                }
+            }
+            Self::Slow(_) => ErrorCode::Timeout,
+            Self::Tls(_) => ErrorCode::Tls,
+            Self::KeyRefused(_) => ErrorCode::RefusedKey,
+            Self::Refused(..) => ErrorCode::RefusedOther,
+            Self::Closed(_) | Self::Broken(_) | Self::PublishDropped(_) => ErrorCode::ServerClosed,
+            Self::Stalled(_) => ErrorCode::SlowUpload,
+            Self::NotRtmp(_) | Self::NoConnection(_) => ErrorCode::Other,
+        }
+    }
     /// The network failed (not the server saying no): another connection may do better.
     fn is_network(&self) -> bool {
         matches!(
@@ -295,9 +376,15 @@ pub fn sender_runtime_workers() -> usize {
     SENDER_WORKERS
 }
 
+pub(crate) fn push_telemetry(telemetry: Option<&watch::Sender<PushTelemetry>>, f: impl FnOnce(&mut PushTelemetry)) {
+    if let Some(tx) = telemetry {
+        tx.send_modify(f);
+    }
+}
+
 /// Runs one destination until `stop` turns true. Health is sent on `health`.
 pub async fn run(dest: Destination, hub: Arc<Hub>, health: watch::Sender<Health>, stop: watch::Receiver<bool>) {
-    run_with_siblings(dest, hub, health, stop, None).await;
+    run_with_telemetry(dest, hub, health, stop, None, None).await;
 }
 
 /// Runs one destination with sibling liveness context until `stop` turns true.
@@ -305,8 +392,21 @@ pub async fn run_with_siblings(
     dest: Destination,
     hub: Arc<Hub>,
     health: watch::Sender<Health>,
+    stop: watch::Receiver<bool>,
+    other_destinations_live: Option<watch::Receiver<bool>>,
+) {
+    run_with_telemetry(dest, hub, health, stop, other_destinations_live, None).await;
+}
+
+/// Runs one destination with optional sibling liveness context and cumulative [`PushTelemetry`]
+/// reporting until `stop` turns true.
+pub async fn run_with_telemetry(
+    dest: Destination,
+    hub: Arc<Hub>,
+    health: watch::Sender<Health>,
     mut stop: watch::Receiver<bool>,
     other_destinations_live: Option<watch::Receiver<bool>>,
+    telemetry: Option<watch::Sender<PushTelemetry>>,
 ) {
     let mut live = hub.live();
     health.send_replace(Health::new(PushState::Waiting));
@@ -345,11 +445,23 @@ pub async fn run_with_siblings(
             }
             let mut live_at: Option<Instant> = None;
             let mut sent_info = SentStreamInfo::default();
+            let mut dns_err = false;
             // `stop` is watched inside the session: while connecting it gives up at once, and once
             // live it closes the connection properly (not dropped mid-write).
-            let outcome =
-                session(&dest, target, &hub, &health, stream, via.as_ref(), &mut live_at, &mut sent_info, stop.clone())
-                    .await;
+            let outcome = session(
+                &dest,
+                target,
+                &hub,
+                &health,
+                telemetry.as_ref(),
+                stream,
+                via.as_ref(),
+                &mut live_at,
+                &mut sent_info,
+                &mut dns_err,
+                stop.clone(),
+            )
+            .await;
             match outcome {
                 Ok(Ended::Stopped) => break 'streams,
                 Ok(Ended::StreamEnded) => break,
@@ -367,19 +479,31 @@ pub async fn run_with_siblings(
                         Some(t) => (true, u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)),
                         None => (false, 0),
                     };
+                    let stayed_ms = {
+                        #[cfg(test)]
+                        {
+                            fault::STAYED_LIVE_OVERRIDE_MS.with(std::cell::Cell::get).unwrap_or(STAYED_LIVE_MS)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            STAYED_LIVE_MS
+                        }
+                    };
                     // Kick taking the stream and closing it at once (no multistream) doesn't prove the
                     // key or the address works; any other session that was live does, however short
                     // (a drop half a second in, then a reconnect, is still a server that took the key).
-                    ever_live |= was_live && !(live_for_ms < STAYED_LIVE_MS && is_kick(&dest));
+                    ever_live |= was_live && !(live_for_ms < stayed_ms && is_kick(&dest));
                     // A hang-up at the publish: a wrong key before the key ever worked in this
                     // stream (what it was always taken for), a server dropping the connection after.
                     let err = match err {
                         PushError::PublishDropped(h) if !ever_live => PushError::KeyRefused(h),
                         e => e,
                     };
+                    let err_code = err.error_code(dns_err);
+                    push_telemetry(telemetry.as_ref(), |t| t.record_error(err_code));
                     let key_refused = matches!(err, PushError::KeyRefused(_));
-                    let rapid_close = was_live && live_for_ms < STAYED_LIVE_MS;
-                    let stayed = was_live && live_for_ms >= STAYED_LIVE_MS;
+                    let rapid_close = was_live && live_for_ms < stayed_ms;
+                    let stayed = was_live && live_for_ms >= stayed_ms;
                     if stayed {
                         attempt = 0;
                     }
@@ -507,31 +631,40 @@ pub async fn run_with_siblings(
                                 _ = live.wait_for(|l| !still_on(l)) => break 'connect,
                                 _ = tokio::time::sleep(wait) => {}
                             }
+                            push_telemetry(telemetry.as_ref(), |t| t.reconnects = t.reconnects.saturating_add(1));
                             let mut probe_live: Option<Instant> = None;
                             let mut probe_info = SentStreamInfo::default();
+                            let mut probe_dns = false;
                             let probed = session(
                                 &dest,
                                 target,
                                 &hub,
                                 &health,
+                                telemetry.as_ref(),
                                 stream,
                                 via.as_ref(),
                                 &mut probe_live,
                                 &mut probe_info,
+                                &mut probe_dns,
                                 stop.clone(),
                             )
                             .await;
                             match probed {
                                 Ok(Ended::Stopped) => break 'streams,
                                 Ok(Ended::StreamEnded) => break 'connect,
-                                Err(_) => {
+                                Err(probe_err) => {
                                     if !still_on(&live.borrow()) {
                                         break 'connect;
                                     }
+                                    let probe_code = probe_err.error_code(probe_dns);
+                                    push_telemetry(telemetry.as_ref(), |t| t.record_error(probe_code));
                                     if probe_live.is_some() {
                                         attempt = 0;
                                         net_tries = 0;
                                         down_since = None;
+                                        push_telemetry(telemetry.as_ref(), |t| {
+                                            t.reconnects = t.reconnects.saturating_add(1);
+                                        });
                                         continue 'connect;
                                     }
                                     step += 1;
@@ -539,6 +672,7 @@ pub async fn run_with_siblings(
                             }
                         }
                     }
+                    push_telemetry(telemetry.as_ref(), |t| t.reconnects = t.reconnects.saturating_add(1));
                     let shown = if net_down { net_tries } else { attempt };
                     let wait = if net_down {
                         backoff(net_tries, &dest.retry).min(NETWORK_RETRY_MAX)
@@ -820,6 +954,19 @@ pub(crate) fn now_ms() -> u64 {
     t
 }
 
+fn is_dns_io_error(e: &std::io::Error) -> bool {
+    if matches!(e.raw_os_error(), Some(11001..=11004)) {
+        return true;
+    }
+    let msg = e.to_string().to_ascii_lowercase();
+    msg.contains("lookup address")
+        || msg.contains("name resolution")
+        || msg.contains("nodename nor servname")
+        || msg.contains("name or service not known")
+        || msg.contains("no such host")
+        || msg.contains("no address associated")
+}
+
 /// What a failed TCP connect says. No route, no network or an interface that's down is the network
 /// being down (waited for, even before the stream was ever live). A name that can't be looked up, a
 /// refusal or a reset is a wrong address or that server not taking it: counted like any failure,
@@ -850,6 +997,8 @@ pub(crate) mod fault {
     thread_local! {
         /// The wall clock stepped by this many ms in this test (an NTP correction, a wake from sleep).
         pub(crate) static CLOCK_STEP_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+        /// Optional test override for [`STAYED_LIVE_MS`] on single-threaded test runtimes.
+        pub(crate) static STAYED_LIVE_OVERRIDE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
     pub(crate) fn is_down(port: u16) -> bool {
         DOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
@@ -942,6 +1091,12 @@ pub(crate) async fn tcp_family(host: &str, port: u16, family: IpFamily) -> std::
 
 /// Connects to `t`, over `via` when given (else the system's default way).
 pub(crate) async fn connect(t: &Target, via: Option<&links::Network>) -> Result<Stream, PushError> {
+    let mut dns_err = false;
+    connect_classified(t, via, &mut dns_err).await
+}
+
+async fn connect_classified(t: &Target, via: Option<&links::Network>, dns_err: &mut bool) -> Result<Stream, PushError> {
+    *dns_err = false;
     let host = t.host.clone();
     #[cfg(test)]
     fault::count_connect(t.port);
@@ -958,6 +1113,7 @@ pub(crate) async fn connect(t: &Target, via: Option<&links::Network>) -> Result<
     }
     #[cfg(test)]
     if fault::no_name(t.port) {
+        *dns_err = true;
         return Err(connect_error(&std::io::Error::other("failed to lookup address information"), &host));
     }
     #[cfg(test)]
@@ -983,7 +1139,10 @@ pub(crate) async fn connect(t: &Target, via: Option<&links::Network>) -> Result<
     // Not answering at all looks the same whether the link or the server is down (or the address
     // is wrong): an ordinary failure, waited for only by a destination that was live before.
     .map_err(|_| PushError::Slow(host.clone()))?
-    .map_err(|e| connect_error(&e, &host))?;
+    .map_err(|e| {
+        *dns_err = is_dns_io_error(&e);
+        connect_error(&e, &host)
+    })?;
     let _ = tcp.set_nodelay(true);
     #[cfg(test)]
     if let Some(bytes) = fault::send_buffer(t.port) {
@@ -1013,13 +1172,65 @@ async fn session(
     target: &Target,
     hub: &Hub,
     health: &watch::Sender<Health>,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
     stream: u64,
     via: Option<&links::Network>,
     live_at: &mut Option<Instant>,
     sent_info: &mut SentStreamInfo,
-    mut stop: watch::Receiver<bool>,
+    dns_err: &mut bool,
+    stop: watch::Receiver<bool>,
 ) -> Result<Ended, PushError> {
-    let Some(mut p) = Publisher::open_until(target, &dest.key, via, &mut stop).await? else {
+    let mut unsent_packets = 0u64;
+    let res = session_inner(
+        dest,
+        target,
+        hub,
+        health,
+        telemetry,
+        stream,
+        via,
+        live_at,
+        sent_info,
+        dns_err,
+        stop,
+        &mut unsent_packets,
+    )
+    .await;
+    flush_telemetry(telemetry, health, &mut unsent_packets);
+    res
+}
+
+pub(crate) fn flush_telemetry(
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+    health: &watch::Sender<Health>,
+    unsent_packets: &mut u64,
+) {
+    let add = std::mem::take(unsent_packets);
+    let dropped = health.borrow().dropped;
+    if add > 0 || dropped > 0 {
+        push_telemetry(telemetry, |t| {
+            t.sent = t.sent.saturating_add(add);
+            t.dropped = t.dropped.max(dropped);
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_inner(
+    dest: &Destination,
+    target: &Target,
+    hub: &Hub,
+    health: &watch::Sender<Health>,
+    telemetry: Option<&watch::Sender<PushTelemetry>>,
+    stream: u64,
+    via: Option<&links::Network>,
+    live_at: &mut Option<Instant>,
+    sent_info: &mut SentStreamInfo,
+    dns_err: &mut bool,
+    mut stop: watch::Receiver<bool>,
+    unsent_packets: &mut u64,
+) -> Result<Ended, PushError> {
+    let Some(mut p) = Publisher::open_until_classified(target, &dest.key, via, &mut stop, dns_err).await? else {
         return Ok(Ended::Stopped);
     };
     // Its name asks the system (a quick command): off the async threads.
@@ -1088,16 +1299,20 @@ async fn session(
         }
     }
     set_state(health, PushState::Live);
+    push_telemetry(telemetry, |t| t.reached = true);
     // Measured on the monotonic clock: the wall clock steps (NTP, a wake from sleep).
     *live_at = Some(Instant::now());
     let mut base: Option<u32> = None;
     let mut started = false;
     let mut video_drop = VideoDrop::default();
+    let mut last_telemetry_flush = Instant::now();
+    let mut flushed_first = false;
     loop {
         tokio::select! {
             // Stopped (a destination unticked): the connection is closed properly, as at the
             // end of a stream, so the platform sees a clean end and not a reset.
             _ = async { let _ = stop.wait_for(|s| *s).await; } => {
+                flush_telemetry(telemetry, health, unsent_packets);
                 p.finish().await;
                 return Ok(Ended::Stopped);
             }
@@ -1106,24 +1321,28 @@ async fn session(
                     Ok(f) => f,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         health.send_modify(|h| h.dropped = h.dropped.saturating_add(n));
+                        flush_telemetry(telemetry, health, unsent_packets);
+                        last_telemetry_flush = Instant::now();
                         if started {
                             video_drop.on_lagged();
                         }
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
+                        flush_telemetry(telemetry, health, unsent_packets);
                         p.finish().await;
                         return Ok(Ended::StreamEnded);
                     }
                 };
-                let outbound = match frame {
+                let (outbound, is_av) = match frame {
                     Frame::End => {
+                        flush_telemetry(telemetry, health, unsent_packets);
                         p.finish().await;
                         return Ok(Ended::StreamEnded);
                     }
                     Frame::Metadata(m) => {
                         sent_info.update_from_metadata(&m);
-                        Some(p.client.publish_metadata(&m))
+                        (Some(p.client.publish_metadata(&m)), false)
                     }
                     // Codec headers always go through; initial frames wait for a main keyframe,
                     // and once live, stale non-keyframe video drops until its track's next keyframe.
@@ -1158,7 +1377,7 @@ async fn session(
                                 true
                             }
                         };
-                        send.then(|| p.client.publish_video_data(data, stamp(&mut base, ts), false))
+                        (send.then(|| p.client.publish_video_data(data, stamp(&mut base, ts), false)), true)
                     }
                     Frame::Audio { ts, data } => {
                         let extra = flv::audio_extra_track(&data);
@@ -1175,14 +1394,17 @@ async fn session(
                         } else {
                             true
                         };
-                        send.then(|| p.client.publish_audio_data(data, stamp(&mut base, ts), false))
+                        (send.then(|| p.client.publish_audio_data(data, stamp(&mut base, ts), false)), true)
                     }
                 };
-                if let Some(r) = outbound
-                    && send_result_with_stop(&mut p, r, &mut stop, health, &mut window, &progress).await?
-                {
-                    p.finish().await;
-                    return Ok(Ended::Stopped);
+                if let Some(r) = outbound {
+                    if send_result_with_stop(&mut p, r, &mut stop, health, &mut window, &progress).await? {
+                        p.finish().await;
+                        return Ok(Ended::Stopped);
+                    }
+                    if is_av {
+                        *unsent_packets = unsent_packets.saturating_add(1);
+                    }
                 }
             }
             // Only the read races the next packet (a read can be dropped safely); the answer
@@ -1193,6 +1415,11 @@ async fn session(
             }
         }
         report_rate(health, &mut window, progress.load(Ordering::Relaxed));
+        if (*unsent_packets > 0 && !flushed_first) || last_telemetry_flush.elapsed() >= Duration::from_millis(200) {
+            flush_telemetry(telemetry, health, unsent_packets);
+            flushed_first = true;
+            last_telemetry_flush = Instant::now();
+        }
     }
 }
 
@@ -1412,10 +1639,21 @@ impl Publisher {
         via: Option<&links::Network>,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<Option<Self>, PushError> {
+        let mut dns_err = false;
+        Self::open_until_classified(t, key, via, stop, &mut dns_err).await
+    }
+
+    pub(crate) async fn open_until_classified(
+        t: &Target,
+        key: &str,
+        via: Option<&links::Network>,
+        stop: &mut watch::Receiver<bool>,
+        dns_err: &mut bool,
+    ) -> Result<Option<Self>, PushError> {
         let host = t.host.clone();
         // Before any RTMP is said there is nothing for the platform to wait for: just stop.
         let early = async {
-            let mut s = connect(t, via).await?;
+            let mut s = connect_classified(t, via, dns_err).await?;
             let rest = timeout(STEP_DEADLINE, conn::handshake(&mut s, PeerType::Client))
                 .await
                 .map_err(|_| PushError::Slow(host.clone()))?
@@ -1870,5 +2108,37 @@ mod give_up_text_tests {
         let (r, d) = failure_text(&kick_dest, &err, true, &fits, Some(false));
         assert_eq!(r, "Kick closed the stream.");
         assert!(!d.unwrap().contains("Allow multistreaming"));
+    }
+}
+
+#[cfg(test)]
+mod telemetry_error_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind as K};
+
+    #[test]
+    fn error_codes_map_every_variant_without_exposing_hosts_or_keys() {
+        assert_eq!(PushError::NetworkDown("secret.host".into()).error_code(false), ErrorCode::NetworkLost);
+        assert_eq!(PushError::Unreachable("secret.host".into()).error_code(false), ErrorCode::ConnectFailed);
+        assert_eq!(PushError::Unreachable("secret.host".into()).error_code(true), ErrorCode::Dns);
+        assert_eq!(PushError::Slow("secret.host".into()).error_code(false), ErrorCode::Timeout);
+        assert_eq!(PushError::Tls("secret.host".into()).error_code(false), ErrorCode::Tls);
+        assert_eq!(PushError::KeyRefused("secret.host".into()).error_code(false), ErrorCode::RefusedKey);
+        assert_eq!(
+            PushError::Refused("secret.host".into(), "secret key xyz".into()).error_code(false),
+            ErrorCode::RefusedOther
+        );
+        assert_eq!(PushError::Closed("secret.host".into()).error_code(false), ErrorCode::ServerClosed);
+        assert_eq!(PushError::Broken("secret.host".into()).error_code(false), ErrorCode::ServerClosed);
+        assert_eq!(PushError::PublishDropped("secret.host".into()).error_code(false), ErrorCode::ServerClosed);
+        assert_eq!(PushError::Stalled("secret.host".into()).error_code(false), ErrorCode::SlowUpload);
+        assert_eq!(PushError::NotRtmp("secret.host".into()).error_code(false), ErrorCode::Other);
+        assert_eq!(PushError::NoConnection("Ethernet".into()).error_code(false), ErrorCode::Other);
+
+        assert!(is_dns_io_error(&Error::other("failed to lookup address information")));
+        for code in [11001, 11002, 11004] {
+            assert!(is_dns_io_error(&Error::from_raw_os_error(code)));
+        }
+        assert!(!is_dns_io_error(&Error::from(K::ConnectionRefused)));
     }
 }

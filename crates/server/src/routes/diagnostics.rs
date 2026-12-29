@@ -15,7 +15,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::extract::Body;
 use crate::remote::RemotePrincipal;
 
-fn ensure_local_loopback(
+pub(super) fn ensure_local_loopback(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     remote: Option<Extension<RemotePrincipal>>,
 ) -> ApiResult<()> {

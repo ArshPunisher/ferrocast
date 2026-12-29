@@ -139,6 +139,7 @@ impl Engine {
         }
         if changed {
             self.send_live(LiveFrame::new("queue", &v));
+            self.wake_sponsors_if_active();
         }
         if !retired_tts.is_empty() {
             // Delete retired ephemeral TTS files after notifying overlays so alert dispatch pays

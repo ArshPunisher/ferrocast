@@ -168,6 +168,15 @@ pub async fn download_model(m: &Model, dest: &Path, progress: impl Fn(u8) + Send
     Ok(())
 }
 
+/// A stand-in file where a downloaded model would be.
+#[cfg(test)]
+pub(crate) fn fake_model_for_test(e: &Engine, id: &str) {
+    *e.golive().data_dir.lock().unwrap() = Some(e.data_dir().to_path_buf());
+    let file = model_path(e.data_dir(), model(id).unwrap());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, b"model").unwrap();
+}
+
 impl Engine {
     fn models_dir(&self) -> Option<PathBuf> {
         self.golive_data_dir()

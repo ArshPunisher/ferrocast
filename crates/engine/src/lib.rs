@@ -57,10 +57,12 @@ pub mod plugin_logic;
 pub mod plugins;
 mod polls;
 mod pro;
+pub mod producer;
 pub mod speech_model;
 pub use pro::{ProStatus, ProView};
 pub mod obsws;
 mod recap;
+pub mod reels;
 mod relay;
 mod remote;
 pub mod safe_mode;
@@ -74,6 +76,9 @@ mod snapshot;
 pub mod speech;
 mod starter;
 pub mod store_catalog;
+pub mod stream_report;
+#[cfg(test)]
+mod stream_report_tests;
 pub mod studio;
 pub mod studio_host;
 mod timers;
@@ -83,6 +88,9 @@ pub use updates::{
     AvailableUpdate, CHECK_WAIT, CURRENT_VERSION, DOWNLOAD_URL, InstallPhase, InstallState, UpdateProblem, UpdateView,
     update_channel,
 };
+pub mod sponsor_counter;
+mod sponsor_report;
+mod sponsors;
 mod tip_pro;
 pub use tip_pro::TIP_IMAGES;
 mod viewers;
@@ -112,6 +120,8 @@ pub use discord::{DiscordFailure, DiscordView};
 pub use error::EngineError;
 use frames::{LiveFrame, OverlayFrame};
 pub use obs::{ObsDetectView, ObsView, PasswordChange};
+pub use sponsor_counter::{SponsorConfig, SponsorsStateView};
+pub use sponsors::{MAX_SPONSOR_IMAGE_BYTES, SponsorInput, SponsorReportSummary};
 pub use starter::StarterResult;
 use state::{ConnectorView, EngineSettings, State};
 
@@ -169,6 +179,7 @@ struct Inner {
     /// One total write at a time, and none while an account's totals are being removed.
     totals_io: tokio::sync::Mutex<()>,
     live_epoch: [AtomicU64; 3],
+    viewer_fresh_gen: [AtomicU64; 3],
     /// The Ferrocast account sign-in in progress (or its last problem).
     account_flow: Mutex<ferro_account::Flow>,
     relay_link: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -177,6 +188,8 @@ struct Inner {
     points_cooldown: Mutex<loyalty::PointsCooldowns>,
     poll: Mutex<polls::PollSlot>,
     poll_op: tokio::sync::Mutex<()>,
+    /// Held while the Paid Menu and its sounds are saved.
+    menu_save: tokio::sync::Mutex<()>,
     giveaway: tokio::sync::Mutex<giveaways::GiveawaySlot>,
     highlight: Mutex<widgets::HighlightSlot>,
     /// When the last welcome went out (they're spaced out during raids).
@@ -229,6 +242,8 @@ struct Inner {
     cloud_tts: speech::CloudTts,
     /// Pro dashboard from anywhere: the tunnel to the relay and the server's handler.
     remote: remote::Remote,
+    /// Producer Seat runtime state (run-scoped IDs, P7 conflict tracker, watch & seat state).
+    producer: producer::Producer,
     obsws: obsws::Runtime,
     /// Pro 24/7 cloud bot: the pushed config's version and hashes, counters seen.
     cloud_bot: cloud_bot::CloudBot,
@@ -242,6 +257,8 @@ struct Inner {
     music: music::Music,
     /// The Studio's engine, run by the desktop app (2.1, Track B).
     studio_host: studio_host::Slot,
+    /// Sponsor Desk timer, counter and reporting runtime.
+    sponsors: sponsors::Sponsors,
     /// "When X, do Y" rules and when each last ran.
     automations: Mutex<automation::Automations>,
     /// Logic plugins that are on, loaded and ready to be told about events.
@@ -259,6 +276,8 @@ struct Inner {
     crash_report_started: AtomicBool,
     /// Short-lived cache of slow OS/GPU/audio hardware enumeration for repeated diagnostics calls.
     hardware_probe_cache: diagnostics::HardwareProbeCache,
+    /// Opt-in stream telemetry session, sampling, persistence, and upload runtime.
+    stream_report: stream_report::StreamReportRuntime,
     /// Avoids repeating `/channels` handle discovery when a legacy YouTube account has no `@handle`.
     youtube_handle_checked: AtomicBool,
     /// Last `next_stream_at` timestamp broadcast to overlays, so schedule ticks detect pass-through.
@@ -298,6 +317,7 @@ impl Engine {
         engine.mark_unclean_stream_health().await;
         // After a crash: the report for a yes (or sent on its own when the person said always).
         engine.spawn_crash_report_startup();
+        engine.spawn_stream_report_startup();
         // OBS's own settings file in its usual place (`start_with` leaves this empty so
         // tests never read the developer's real OBS).
         engine.set_obs_detect_paths(ferrocast_obs::detect::default_paths());
@@ -388,12 +408,14 @@ impl Engine {
                 totals_task: Mutex::new(None),
                 totals_io: tokio::sync::Mutex::new(()),
                 live_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+                viewer_fresh_gen: std::array::from_fn(|_| AtomicU64::new(0)),
                 account_flow: Mutex::new(Default::default()),
                 relay_link: Mutex::new(None),
                 activity: Mutex::new(Default::default()),
                 points_cooldown: Mutex::new(Default::default()),
                 poll: Mutex::new(Default::default()),
                 poll_op: tokio::sync::Mutex::new(()),
+                menu_save: tokio::sync::Mutex::new(()),
                 giveaway: tokio::sync::Mutex::new(Default::default()),
                 highlight: Mutex::new(Default::default()),
                 last_welcome: Mutex::new(None),
@@ -426,6 +448,7 @@ impl Engine {
                 cloud_backup: Default::default(),
                 cloud_tts: Default::default(),
                 remote: Default::default(),
+                producer: Default::default(),
                 obsws: Default::default(),
                 cloud_bot: Default::default(),
                 cloud_sync: Mutex::new(Default::default()),
@@ -433,6 +456,7 @@ impl Engine {
                 golive: Default::default(),
                 music: Default::default(),
                 studio_host: Default::default(),
+                sponsors: Default::default(),
                 automations: Mutex::new(Default::default()),
                 plugin_logic: Mutex::new(Default::default()),
                 safe_mode: Mutex::new(Default::default()),
@@ -442,6 +466,7 @@ impl Engine {
                 crash_report_op: tokio::sync::Mutex::new(()),
                 crash_report_started: AtomicBool::new(false),
                 hardware_probe_cache: Default::default(),
+                stream_report: Default::default(),
                 youtube_handle_checked: AtomicBool::new(false),
                 last_pushed_next_stream_at: Mutex::new(None),
                 chat_tts: Default::default(),
@@ -449,6 +474,8 @@ impl Engine {
                 blocked_pending_tts_users: Mutex::new(Default::default()),
             }),
         };
+        // Before the pipeline and the accounts: a platform that still says live starts a new report.
+        engine.stream_report_load_leftover().await;
         tokio::spawn(prune(engine.clone()));
         tokio::spawn(backups::run(engine.clone()));
         tokio::spawn(pipeline::run(engine.clone(), rx));
@@ -486,10 +513,13 @@ impl Engine {
         tokio::spawn(labels::run(engine.clone()));
         tokio::spawn(ferro_account::run(engine.clone()));
         engine.guests_at_start();
+        engine.tips_at_start().await;
         tokio::spawn(cloud_sync::run(engine.clone()));
         engine.refresh_active_design().await;
         engine.resume_accounts().await;
         engine.recover_pending_auto_config_on_startup();
+        engine.load_sponsors().await;
+        tokio::spawn(sponsors::run(engine.clone()));
         Ok(engine)
     }
 
@@ -578,6 +608,24 @@ impl Engine {
         ]
     }
 
+    pub(crate) fn bump_viewer_fresh(&self, platform: Platform) {
+        let idx = match platform {
+            Platform::Twitch => 0,
+            Platform::Youtube => 1,
+            Platform::Kick => 2,
+            _ => return,
+        };
+        self.inner.viewer_fresh_gen[idx].fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn viewer_fresh_gens(&self) -> [u64; 3] {
+        [
+            self.inner.viewer_fresh_gen[0].load(Ordering::Acquire),
+            self.inner.viewer_fresh_gen[1].load(Ordering::Acquire),
+            self.inner.viewer_fresh_gen[2].load(Ordering::Acquire),
+        ]
+    }
+
     #[cfg(test)]
     pub(crate) fn stop_viewer_poller(&self) {
         if let Some(h) = self.inner.viewer_task.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -625,6 +673,7 @@ impl Engine {
     /// Flushes persistent engine state (SQLite WAL) cleanly during application quit, before
     /// deleting clean-exit markers.
     pub fn shutdown(&self) {
+        self.stream_report_shutdown();
         self.restore_pending_auto_config_on_shutdown();
         if let Err(err) = self.inner.store.checkpoint() {
             tracing::warn!(%err, "SQLite WAL checkpoint failed during engine shutdown");
@@ -842,6 +891,12 @@ async fn prune(engine: Engine) {
             Ok(n) if n > 0 => tracing::info!(removed = n, "pruned old tts audio"),
             Ok(_) => {}
             Err(err) => tracing::warn!(%err, "couldn't prune old tts audio"),
+        }
+        let req_cutoff = now().0 - repo::requests::RETENTION_MS;
+        match engine.db(move |s| repo::requests::prune(s, req_cutoff)).await {
+            Ok(n) if n > 0 => tracing::info!(removed = n, "pruned finished Paid Menu requests"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(%err, "couldn't prune finished Paid Menu requests"),
         }
         if let Some(dir) = engine.transcript_dir() {
             let now_ms = now().0;

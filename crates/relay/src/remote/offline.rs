@@ -46,6 +46,7 @@ pub(crate) fn offline_message(role: Role, cloud: CloudState) -> &'static str {
         (Role::Owner, false) => "Your PC is off. Chat and history still work.",
         (Role::Mod, true) => "Your PC is off. Chat and bans still work.",
         (Role::Mod, false) => "Your PC is off. Chat still works.",
+        (Role::Producer, _) => "The streamer's PC is offline.",
     }
 }
 /// Chat lines a phone may ask for at once (the ring keeps 200 per channel).

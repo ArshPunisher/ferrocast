@@ -358,6 +358,12 @@ pub(crate) fn features(st: &AppState) -> Value {
         "discord": crate::discord::available(st),
         "backups": crate::backups::available(st),
         "tip_brand": crate::tips::brand_available(st),
+        // Needs nothing set up; an older relay leaves it out and the app hides the Menu.
+        "tip_menu": true,
+        // Creator Page parts on the tip page (live indicator, schedule, sponsorships, links).
+        "creator_page": true,
+        // The producer's page and its calls go through the remote server.
+        "producer_seat": crate::remote::available(st),
         "history": crate::history::available(st),
         "weekly_email": crate::mail::available(st),
         "tip_domain": crate::tips::domain_available(st),

@@ -481,6 +481,9 @@ pub struct Event {
     /// The original payload, size-capped by the adapter. Never sent to overlays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
+    /// Paid Menu item title when this event is for a menu request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_title: Option<String>,
 }
 
 impl Event {
@@ -497,6 +500,7 @@ impl Event {
             origin: Origin::Live,
             kind,
             raw: None,
+            item_title: None,
         }
     }
 

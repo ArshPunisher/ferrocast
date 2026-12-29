@@ -16,6 +16,8 @@ mod naming;
 mod ndi_io;
 mod netmedia;
 pub use ndi_io::NdiOut;
+mod oops;
+pub use oops::{OopsCut, OopsRefused, OopsState};
 mod own;
 pub use own::matching_camera_holds_session;
 // Remove background: Vision through objc2 on a Mac (the same unsafe calls as ffi's), RVM on Windows.
@@ -886,6 +888,10 @@ pub struct StreamSettings {
     pub reconnect: Option<(u32, u32)>,
     /// Viewers see it this many seconds later (0: no delay).
     pub delay_s: u32,
+    /// Arm Oops to cut what the delay holds and cover the gap (requires delay_s of 5 or more,
+    /// and turns frame reordering off for this stream).
+    #[serde(default)]
+    pub oops: bool,
     /// Twitch's VOD track: this audio track (2 to 6) sent too, as a second track (OBS's own
     /// way, Enhanced RTMP multitrack audio). Twitch keeps it for the VOD (music left out there)
     /// while viewers hear track 1. None: one track.
@@ -1130,6 +1136,9 @@ pub struct StreamStats {
     /// What the stream delay holds now, in megabytes (left out without a delay).
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub delay_mb: f32,
+    /// A direct destination's own totals for this run, for stream reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ferrocast_golive::PushTelemetry>,
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -1161,6 +1170,26 @@ pub fn set_ntsc(on: bool) {
 /// Ends any delayed tail being sent (the streamer chose Stop now).
 pub fn discard_delay() {
     own::discard_delay();
+}
+
+/// Ends any delayed tail being sent and returns the maximum discarded delay duration in milliseconds.
+pub fn discard_delay_ms() -> u64 {
+    own::discard_delay_ms()
+}
+
+/// Cuts what every armed delayed stream holds and fills the gap with the cover until the next keyframe catches up.
+pub fn oops() -> Result<OopsCut, OopsRefused> {
+    own::oops()
+}
+
+/// Current Oops availability and countdown for the UI.
+pub fn oops_state() -> OopsState {
+    own::oops_state()
+}
+
+/// True while any Oops delay buffer is showing the cover on air.
+pub fn oops_covering() -> bool {
+    own::oops_covering()
 }
 
 fn is_zero_u32(v: &u32) -> bool {

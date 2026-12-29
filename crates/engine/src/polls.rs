@@ -494,7 +494,7 @@ impl Engine {
                 "notice",
                 &Notice::new(NoticeLevel::Warn, "No chat is connected")
                     .key("no-chat")
-                    .detail(format!("Ferrocast couldn't {what}. Connect a platform in Settings, Accounts.")),
+                    .detail(format!("Ferrocast couldn't {what}. Connect a platform in Settings, Platforms.")),
             ));
         }
     }

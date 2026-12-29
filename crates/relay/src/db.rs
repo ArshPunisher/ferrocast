@@ -279,7 +279,12 @@ impl Db {
         let tx = c.transaction()?;
         let handle: Option<String> =
             tx.query_row("SELECT handle FROM tip_pages WHERE install_id = ?1", [install], |r| r.get(0)).optional()?;
-        let Some(handle) = handle else { return Ok(false) };
+        // The streamer's own contact address and links go too, also when no page was ever made.
+        tx.execute("DELETE FROM tip_creator WHERE install_id = ?1", [install])?;
+        let Some(handle) = handle else {
+            tx.commit()?;
+            return Ok(false);
+        };
         release(&tx, install, &handle, now_ms())?;
         tx.execute("DELETE FROM tip_pages WHERE install_id = ?1", [install])?;
         // Viewers' names and messages go with the page.

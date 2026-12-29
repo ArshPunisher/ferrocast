@@ -157,6 +157,8 @@ pub(crate) struct Studio {
     pub clipboard: Mutex<Option<clipboard::Clip>>,
     /// The clips library's state: its folder override (tests) and the background jobs.
     pub clips: crate::clips::ClipsState,
+    /// The reels on this PC (its folder is known once the engine runs).
+    pub reels: std::sync::OnceLock<crate::reels::store::ReelStore>,
     /// Encoder stress benchmark and setting rollback state machine.
     pub auto_config: Mutex<encoder_bench::AutoConfigSlot>,
     /// Persisted hardware/software encoder throughput ceiling (`settings["studio_bench"]`).
@@ -209,6 +211,7 @@ impl Default for Studio {
             holds: Mutex::default(),
             clipboard: Mutex::default(),
             clips: crate::clips::ClipsState::default(),
+            reels: std::sync::OnceLock::new(),
             auto_config: Mutex::default(),
             studio_bench: RwLock::default(),
             pending_startup_restore: Mutex::default(),

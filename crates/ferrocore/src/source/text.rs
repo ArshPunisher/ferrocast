@@ -85,9 +85,15 @@ const MAX_SIDE: usize = 8192;
 /// cannot accumulate rasterized glyph bitmaps indefinitely.
 const CACHE_RESET_EVERY: usize = 2000;
 
+/// Hindi letters for a Linux computer that has no font for them (Mac and Windows always do).
+#[cfg(any(target_os = "linux", test))]
+const HINDI_FONT: &[u8] = include_bytes!("../../../engine/assets/reels/Mukta.ttf");
+
 impl TextRenderer {
     pub fn new() -> Self {
         let mut fonts = FontSystem::new();
+        #[cfg(target_os = "linux")]
+        fonts.db_mut().load_font_data(HINDI_FONT.to_vec());
         if let Some(dir) = crate::fonts::extra_fonts_dir()
             && dir.is_dir()
         {
@@ -289,6 +295,17 @@ mod tests {
         // Longer text is wider.
         let q = r.render("Ferrocore", &TextStyle::default());
         assert!(q.width > p.width);
+    }
+
+    #[test]
+    fn hindi_draws_with_only_the_bundled_font() {
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), cosmic_text::fontdb::Database::new());
+        fonts.db_mut().load_font_data(HINDI_FONT.to_vec());
+        let mut r = TextRenderer { fonts, cache: SwashCache::new(), renders: 0 };
+        let style = TextStyle { bold: true, ..Default::default() };
+        let (ka, kha) = (r.render("क", &style), r.render("ख", &style));
+        assert!(lit(&ka) > 50 && lit(&kha) > 50);
+        assert_ne!(ka.rgba, kha.rgba, "both letters came out as the same empty box");
     }
 
     #[test]

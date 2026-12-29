@@ -100,7 +100,8 @@ fn recap_body() -> Value {
             "tips": ["INR 200.00"], "raids": [], "thanks": ["ana", "bo"] })
 }
 
-const ROUTES: [&str; 3] = ["/v1/pro/smart/moderate", "/v1/pro/smart/reply", "/v1/pro/smart/recap"];
+const ROUTES: [&str; 4] =
+    ["/v1/pro/smart/moderate", "/v1/pro/smart/reply", "/v1/pro/smart/recap", "/v1/pro/smart/titles"];
 
 #[tokio::test]
 async fn the_gate_answers_401_402_then_503_without_a_key() {
@@ -183,6 +184,9 @@ async fn bodies_are_checked_before_the_model_is_asked() {
         ("/v1/pro/smart/reply", json!({ "question": "q", "about": "" }), 422, "invalid"),
         ("/v1/pro/smart/reply", json!({ "question": "q".repeat(301), "about": "x" }), 422, "invalid"),
         ("/v1/pro/smart/recap", json!({ "minutes": 0 }), 422, "invalid"),
+        ("/v1/pro/smart/titles", json!({ "said": " " }), 422, "invalid"),
+        ("/v1/pro/smart/titles", json!({ "said": "x".repeat(2_001) }), 422, "invalid"),
+        ("/v1/pro/smart/titles", json!({}), 400, "invalid"),
     ];
     for (path, body, status, code) in cases {
         let (s, v) = w.post(path, &auth, body.clone()).await;
@@ -215,6 +219,19 @@ async fn a_recap_comes_back() {
     assert_eq!(s, 200, "{v}");
     assert!(v["summary"].as_str().unwrap().starts_with("A steady"));
     assert!(w.fake.calls()[0].user.contains("\"minutes_live\":120"));
+}
+
+#[tokio::test]
+async fn titles_come_back_and_nonsense_is_not_shown() {
+    let w = world(r##"{"titles":["1 vs 4 and he won"],"hashtags":["#bgmi"]}"##).await;
+    let auth = w.pro("p", "sub_1");
+    let body = json!({ "said": "bhai one versus four", "game": "BGMI" });
+    let (s, v) = w.post("/v1/pro/smart/titles", &auth, body.clone()).await;
+    assert_eq!((s, &v), (200, &json!({ "titles": ["1 vs 4 and he won"], "hashtags": ["#bgmi"] })));
+    assert!(w.fake.calls()[0].user.contains("bhai one versus four"));
+    w.fake.then(Ok("I can't help with that".into()));
+    let (s, _) = w.post("/v1/pro/smart/titles", &auth, body).await;
+    assert_eq!(s, 502);
 }
 
 #[tokio::test]

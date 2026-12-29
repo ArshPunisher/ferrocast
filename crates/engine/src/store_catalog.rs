@@ -408,7 +408,7 @@ fn incompatible_error(title: &str, min_app_version: Option<&str>) -> EngineError
             crate::updates::CURRENT_VERSION
         ),
     };
-    refused(409, "store_needs_newer_app", msg, "Update Ferrocast in Settings > Updates, then try again.")
+    refused(409, "store_needs_newer_app", msg, "Update Ferrocast in Settings › Start and updates, then try again.")
 }
 
 fn refuse_if_app_too_old(item: &StoreItemRaw) -> Result<(), EngineError> {

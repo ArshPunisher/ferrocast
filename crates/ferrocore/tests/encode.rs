@@ -816,13 +816,16 @@ fn the_picked_h264_profile_reaches_the_encoder() {
     if !encodes() {
         return;
     }
-    for (profile, idc) in [
-        (ferrocore::video::H264Profile::Baseline, 66u8),
-        (ferrocore::video::H264Profile::Main, 77),
-        (ferrocore::video::H264Profile::High, 100),
+    for (profile, bframes, idc) in [
+        (ferrocore::video::H264Profile::Baseline, true, 66u8),
+        // An ordinary stream too: it takes whatever encoder this PC has, also the software one.
+        (ferrocore::video::H264Profile::Baseline, false, 66),
+        (ferrocore::video::H264Profile::Main, true, 77),
+        (ferrocore::video::H264Profile::High, true, 100),
     ] {
-        let mut enc = VideoEncoder::new(VideoConfig { profile, ..config(VideoCodec::H264, PixelFormat::Nv12) })
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut enc =
+            VideoEncoder::new(VideoConfig { profile, bframes, ..config(VideoCodec::H264, PixelFormat::Nv12) })
+                .unwrap_or_else(|e| panic!("{e}"));
         let (y, uv) = (vec![100u8; 640 * 360], vec![128u8; 640 * 180]);
         for i in 0..20u32 {
             let f = Frame::Nv12 { y: &y, y_stride: 640, uv: &uv, uv_stride: 640 };
@@ -830,6 +833,71 @@ fn the_picked_h264_profile_reaches_the_encoder() {
         }
         enc.flush().unwrap_or_else(|e| panic!("{e}"));
         let header = enc.header().unwrap_or_else(|| panic!("a codec header"));
-        assert_eq!(header[1], idc, "{profile:?}: avcC says profile {}", header[1]);
+        assert_eq!(header[1], idc, "{profile:?} bframes={bframes}: avcC says profile {}", header[1]);
+    }
+}
+
+/// Oops (docs/plan/OOPS.md): the held seconds of a delayed stream are swapped for a cover made by a
+/// second encoder with the same settings. That only works when both give the same codec header and
+/// the joined stream decodes without a word, also when the cut falls right after a keyframe.
+#[test]
+fn a_cover_from_a_second_encoder_joins_a_stream() {
+    if !encodes() {
+        return;
+    }
+    let mac = cfg!(target_os = "macos") && std::env::var("FERROCAST_AV_ENCODER").as_deref() != Ok("ffmpeg");
+    let mut kinds = vec![(VideoCodec::H264, false)];
+    // x264 is FFmpeg's, also on a Mac.
+    if ferrocore::ffenc::available() {
+        kinds.push((VideoCodec::H264, true));
+    }
+    if mac {
+        kinds.push((VideoCodec::Hevc, false));
+    }
+    let frames = |codec, software, n: u32, still: bool| {
+        let mut enc = lossless(VideoConfig { software, ..config(codec, PixelFormat::Bgra) });
+        let mut packets = Vec::new();
+        for i in 0..n {
+            let px = bgra(if still { 90 } else { i });
+            let frame = Frame::Bgra { data: &px, stride: 640 * 4 };
+            packets.extend(enc.encode(frame, i64::from(i) * 33_333, false).unwrap_or_else(|e| panic!("{e}")));
+        }
+        packets.extend(enc.flush().unwrap_or_else(|e| panic!("{e}")));
+        (enc.header().unwrap_or_else(|| panic!("a codec header")), packets)
+    };
+    for (codec, software) in kinds {
+        let what = format!("{codec:?} software={software}");
+        let (header, live) = frames(codec, software, 90, false);
+        let (cover_header, cover) = frames(codec, software, 60, true);
+        assert_eq!(header, cover_header, "{what}: the codec header");
+        let keys = |p: &[ferrocore::video::VideoPacket]| -> Vec<usize> {
+            p.iter().enumerate().filter(|(_, p)| p.key).map(|(i, _)| i).collect()
+        };
+        let (at, group) = (keys(&live), keys(&cover));
+        // Cut in the middle of a group, and right after a keyframe (two keyframes in a row then).
+        for cut in [at[1] + 10, at[1] + 1] {
+            let mut joined: Vec<&ferrocore::video::VideoPacket> = live[..cut].iter().collect();
+            for _ in 0..4 {
+                joined.extend(&cover[group[0]..group[1]]);
+            }
+            joined.extend(&live[at[2]..]);
+            let mut flv = FlvFile::new(false, true);
+            flv.tag(9, 0, &video_header(codec, &header));
+            for (i, p) in joined.iter().enumerate() {
+                flv.tag(9, i as u32 * 33, &video_tag(codec, p, 0).1);
+            }
+            let path = std::env::temp_dir().join(format!("ferrocore-oops-{codec:?}-{software}-{cut}.flv"));
+            std::fs::write(&path, &flv.bytes).unwrap_or_else(|e| panic!("{e}"));
+            let out = Command::new("ffmpeg")
+                .args(["-v", "warning", "-nostdin", "-i"])
+                .arg(&path)
+                .args(["-f", "framemd5", "-"])
+                .output();
+            let Ok(out) = out else { return };
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "", "{what}, cut at {cut}");
+            let shown = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).count();
+            assert_eq!(shown, joined.len(), "{what}, cut at {cut}: every picture is shown");
+        }
     }
 }

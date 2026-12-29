@@ -26,8 +26,10 @@ use crate::db::Saved;
 use crate::{ApiError, AppState, authed, now_ms};
 
 pub(crate) mod brand;
+pub(crate) mod creator;
 pub mod domains;
 pub(crate) mod goal;
+pub(crate) mod menu;
 #[cfg(test)]
 mod pro_tests;
 pub(crate) mod recent;
@@ -47,6 +49,11 @@ pub(crate) fn routes() -> axum::Router<AppState> {
         // The image is read with its own cap (1 MB / 3 MB), not the 256 KB JSON limit.
         .route("/v1/pro/tips/brand/{kind}", put(brand::put_image).delete(brand::delete_image))
         .route("/v1/pro/tips/goal", get(goal::get_goal).put(goal::put_goal).delete(goal::delete_goal))
+        .route("/v1/pro/tips/menu", get(menu::get_menu).put(menu::put_menu))
+        .route(
+            "/v1/pro/tips/creator",
+            get(creator::get_creator).put(creator::put_creator).delete(creator::delete_creator),
+        )
         .route("/v1/pro/tips/domain", get(domains::get_domain).put(domains::put_domain).delete(domains::delete_domain))
         .route("/t/a/{file}", get(brand::asset))
         .route("/t/{handle}", get(page))
@@ -79,11 +86,11 @@ pub(crate) fn install_is_pro(st: &AppState, install: &str) -> bool {
         .is_some_and(|s| crate::billing::access::is_pro(&s.access(), now_ms()))
 }
 
-/// How long a lapsed install's branding and goal are kept (R-04).
+/// How long a lapsed install's branding, goal and menu are kept (R-04).
 pub const LAPSED_KEEP_MS: i64 = 30 * 86_400_000;
 
-/// Hourly: goals that ended over 60 days ago go with their rows; branding and goals of
-/// installs without Pro are marked lapsed, and deleted (images too) after 30 days.
+/// Hourly: goals that ended over 60 days ago go with their rows; branding, goals and
+/// menus of installs without Pro are marked lapsed, and deleted (images too) after 30 days.
 pub async fn sweep(st: &AppState) {
     let now = now_ms();
     if let Err(e) = st.db.prune_tip_goals(now) {
@@ -113,10 +120,13 @@ pub async fn sweep(st: &AppState) {
 }
 
 impl crate::Db {
-    /// Installs with tip branding or a goal.
+    /// Installs with tip branding, a goal, a menu, or a creator page.
     fn tip_pro_installs(&self) -> rusqlite::Result<Vec<String>> {
         let c = self.c();
-        let mut q = c.prepare("SELECT install_id FROM tip_brand UNION SELECT install_id FROM tip_goals")?;
+        let mut q = c.prepare(
+            "SELECT install_id FROM tip_brand UNION SELECT install_id FROM tip_goals
+             UNION SELECT install_id FROM tip_menu UNION SELECT install_id FROM tip_creator",
+        )?;
         let rows = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
     }
@@ -128,7 +138,7 @@ impl crate::Db {
         let mut c = self.c();
         let tx = c.transaction()?;
         let mut gone = Vec::new();
-        for table in ["tip_brand", "tip_goals"] {
+        for table in ["tip_brand", "tip_goals", "tip_menu", "tip_creator"] {
             if pro {
                 tx.execute(&format!("UPDATE {table} SET lapsed_at = NULL WHERE install_id = ?1"), [install])?;
                 continue;
@@ -151,6 +161,13 @@ impl crate::Db {
             }
             tx.execute("DELETE FROM tip_brand WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
             tx.execute("DELETE FROM tip_goals WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
+            tx.execute("DELETE FROM tip_creator WHERE install_id = ?1 AND lapsed_at < ?2", params![install, cut])?;
+            // Only the count of codes stays, so an old payment link never means a new item.
+            tx.execute(
+                "UPDATE tip_menu SET items = json_object('last_code', json_extract(items, '$.last_code'))
+                 WHERE install_id = ?1 AND lapsed_at < ?2 AND json_extract(items, '$.items[0]') IS NOT NULL",
+                params![install, cut],
+            )?;
         }
         tx.commit()?;
         Ok(gone)
@@ -529,6 +546,8 @@ fn page_headers(res: &mut Response) {
         "content-security-policy",
         axum::http::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
+    // "Live now", goals and contact details change: no copy may outlive them.
+    h.insert("cache-control", axum::http::HeaderValue::from_static("no-store"));
     h.insert("referrer-policy", axum::http::HeaderValue::from_static("no-referrer"));
     h.insert("x-content-type-options", axum::http::HeaderValue::from_static("nosniff"));
 }
@@ -575,6 +594,7 @@ pub(crate) fn page_html(st: &AppState, handle: &str) -> Response {
         return res;
     };
     let pro = install_is_pro(st, &install);
+    let cloud = matches!(st.db.cloud_account_by_install(&install), Ok(Some(_)));
     let brand =
         if pro { st.db.tip_brand(&install).ok().flatten().unwrap_or_default() } else { brand::Brand::default() };
     let mut ways = String::new();
@@ -622,7 +642,9 @@ pub(crate) fn page_html(st: &AppState, handle: &str) -> Response {
         format!("<div class=\"card about rise d3\"><h2>About</h2><p>{}</p></div>", esc(&cfg.message))
     };
     let goal = if pro { goal_card(st, &install) } else { String::new() };
+    let menu = if pro && !cloud { menu::section(st, &install, &cfg) } else { String::new() };
     let recent = if pro { recent::card(st, &install) } else { String::new() };
+    let creator = if pro { creator::render(st, &install) } else { creator::Rendered::default() };
     let support_inner = if ways.is_empty() {
         format!("<h2>Support {name}</h2><p class=empty-tips>Tips aren't set up yet.</p>")
     } else {
@@ -634,15 +656,19 @@ pub(crate) fn page_html(st: &AppState, handle: &str) -> Response {
         )
     };
     let support = format!("<aside class=\"support rise d2\"><div class=card>{support_inner}</div></aside>");
-    let cols = if about.is_empty() && goal.is_empty() && recent.is_empty() {
+    let cols = if about.is_empty() && goal.is_empty() && menu.is_empty() && recent.is_empty() && !creator.has_cards() {
         format!("<div class=\"cols solo\">{support}</div>")
     } else {
-        format!("<div class=cols><div class=stack>{about}{goal}{recent}</div>{support}</div>")
+        format!(
+            "<div class=cols><div class=stack>{}{about}{goal}{menu}{}{}{recent}</div>{support}</div>",
+            creator.next_html, creator.work_html, creator.links_html
+        )
     };
     let body = format!(
-        "{banner}<section class=profile>{avatar}<div class=\"who rise d2\"><h1>{name}</h1></div></section>{cols}"
+        "{banner}<section class=profile>{avatar}<div class=\"who rise d2\"><h1>{name}</h1></div></section>{}{cols}",
+        creator.live_html
     );
-    let html = tip_shell(&format!("Tip {}", cfg.display_name), &body, &brand.palette());
+    let html = tip_shell(&format!("Tip {}", cfg.display_name), &body, &brand.palette(), creator.css());
     let mut res = Html(html).into_response();
     page_headers(&mut res);
     res
@@ -666,7 +692,7 @@ fn goal_card(st: &AppState, install: &str) -> String {
     )
 }
 
-fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
+fn tip_shell(title: &str, body: &str, p: &brand::Palette, extra_css: &str) -> String {
     let light = p.scheme == "light";
     let scheme_meta = if light { "only light" } else { "only dark" };
     let card_shadow = if light {
@@ -675,6 +701,7 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
         "0 1px 2px rgba(0,0,0,.3),0 24px 48px -28px rgba(0,0,0,.6)"
     };
     let logo_bg = if light { "var(--bg)" } else { "rgba(255,255,255,.95)" };
+    let backdrop = if light { "rgba(15,23,42,.42)" } else { "rgba(0,0,0,.6)" };
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
@@ -685,7 +712,7 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
          :root{{{css_vars};--ease:cubic-bezier(.22,1,.36,1)}}\
          *{{box-sizing:border-box}}html,body{{margin:0}}\
          body{{background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,\"Segoe UI\",sans-serif;-webkit-font-smoothing:antialiased}}\
-         a:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}\
+         a:focus-visible,button:focus-visible{{outline:2px solid var(--accent);outline-offset:2px}}\
          .num{{font-variant-numeric:tabular-nums}}\
          .wrap{{width:min(1080px,100% - 40px);margin:20px auto 0}}\
          .hero-banner{{aspect-ratio:3/1;border-radius:28px;overflow:hidden;background:var(--glow)}}\
@@ -708,6 +735,24 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
          .goal-top h2{{margin:0}}\
          .goal .raised{{font:800 40px/1 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;letter-spacing:-.03em;margin:16px 0 0;overflow-wrap:anywhere}}\
          .goal .raised small{{font:500 16px system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--muted);letter-spacing:0}}\
+         .menu-list{{display:grid;gap:10px}}\
+         .menu-item{{width:100%;font:inherit;color:var(--fg);text-align:left;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 16px;border-radius:18px;border:1px solid var(--line);background:var(--surface);cursor:pointer;transition:border-color .2s,transform .15s var(--ease),background .2s}}\
+         .menu-item:hover{{border-color:var(--accent);background:var(--glow)}}.menu-item:active{{transform:scale(.985)}}\
+         .menu-main{{min-width:0;flex:1 1 150px}}.menu-title{{display:block;font-weight:700;overflow-wrap:anywhere}}\
+         .menu-side{{display:flex;align-items:center;gap:10px;flex:none;margin-left:auto}}.menu-price{{font-weight:700;white-space:nowrap}}\
+         .menu-act{{padding:6px 12px;border-radius:99px;font-size:13px;font-weight:700;background:var(--accent-fill);color:var(--on-accent);white-space:nowrap}}\
+         .menu-act.off{{background:var(--surface);color:var(--fg);border:1px solid var(--line)}}\
+         .sheet{{inset:0;width:min(460px,calc(100% - 32px));max-height:calc(100dvh - 32px);margin:auto;padding:24px;border-radius:24px;border:1px solid var(--line);background:var(--surface);color:var(--fg);box-shadow:{card_shadow};overflow:auto}}\
+         .sheet:popover-open{{display:grid;gap:16px}}\
+         .sheet::backdrop{{background:{backdrop}}}\
+         .sheet-top{{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}}\
+         .sheet-head{{min-width:0}}.sheet-head h3{{font:800 22px/1.2 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;margin:0;letter-spacing:-.02em;overflow-wrap:anywhere}}\
+         .sheet-price{{margin:6px 0 0;font:800 24px/1.1 ui-rounded,system-ui,-apple-system,\"Segoe UI\",sans-serif;letter-spacing:-.02em}}\
+         .sheet-close{{width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:var(--surface);color:var(--fg);font:600 22px/1 system-ui,sans-serif;display:grid;place-items:center;flex:none;cursor:pointer;transition:border-color .2s,background .2s}}\
+         .sheet-close:hover{{border-color:var(--accent);background:var(--glow)}}\
+         .sheet-ask{{margin:0;background:var(--bg);border:1px solid var(--line);color:var(--fg);font-size:15px;padding:12px 14px;border-radius:14px;overflow-wrap:anywhere}}\
+         .sheet-unavailable{{margin:0;padding:14px;border-radius:16px;border:1px solid var(--line);color:var(--fg);font-weight:600;text-align:center}}\
+         .sheet-note{{margin:0;text-wrap:balance;color:var(--muted);font-size:13px;line-height:1.45;text-align:center}}\
          .recent ul{{list-style:none;margin:14px 0 0;padding:0;display:grid}}\
          .recent li{{display:grid;grid-template-columns:36px 1fr auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}}\
          .recent li:first-child{{border-top:0;padding-top:4px}}\
@@ -744,6 +789,8 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
            .d2{{animation-delay:.08s}}.d3{{animation-delay:.16s}}.d4{{animation-delay:.24s}}\
            @keyframes rise{{to{{opacity:1;transform:none}}}}\
            @keyframes bar{{from{{width:0}}}}\
+           @keyframes sheet{{from{{opacity:0;transform:translateY(24px)}}}}\
+           .sheet:popover-open{{animation:sheet .28s var(--ease)}}\
            .bar span{{animation:bar 1.2s var(--ease) .25s backwards}}\
          }}\
          @media (max-width:900px){{\
@@ -762,8 +809,10 @@ fn tip_shell(title: &str, body: &str, p: &brand::Palette) -> String {
            .cols{{margin-top:22px;gap:16px}}\
            .stack{{gap:16px}}\
            .goal .raised{{font-size:34px}}\
+           .menu-act:not(.off){{display:none}}\
+           .sheet{{inset:auto 0 0 0;width:100%;max-width:100%;max-height:85dvh;margin:0;border-radius:24px 24px 0 0;border-left:0;border-right:0;border-bottom:0;padding:20px 20px calc(20px + env(safe-area-inset-bottom))}}\
          }}\
-         </style></head><body><div class=wrap><main>{body}</main><footer>Tip page by Ferrocast</footer></div></body></html>",
+         {extra_css}</style></head><body><div class=wrap><main>{body}</main><footer>Tip page by Ferrocast</footer></div></body></html>",
         esc(title),
         css_vars = p.css_vars(),
     )
@@ -958,6 +1007,11 @@ struct Notice<'a> {
     currency: &'a str,
     name: &'a str,
     message: &'a str,
+    menu_code: Option<&'a str>,
+    signed: bool,
+    refund_id: Option<&'a str>,
+    total_refunded_minor: Option<i64>,
+    dedupe: Option<&'a str>,
 }
 
 impl<'a> Notice<'a> {
@@ -972,6 +1026,11 @@ impl<'a> Notice<'a> {
             currency: "",
             name: "",
             message: "",
+            menu_code: None,
+            signed: false,
+            refund_id: None,
+            total_refunded_minor: None,
+            dedupe: None,
         }
     }
 }
@@ -983,21 +1042,58 @@ fn queue_tip(st: &AppState, install: &str, n: Notice<'_>) -> Response {
     if n.payment_id.is_empty() {
         return StatusCode::OK.into_response();
     }
-    let key = format!("tip:{install}:{}:{}:{}", n.provider, n.payment_id, n.status);
+    let key = match n.dedupe {
+        Some(d) => format!("tip:{install}:{}:{}:{}:{d}", n.provider, n.payment_id, n.status),
+        None => format!("tip:{install}:{}:{}:{}", n.provider, n.payment_id, n.status),
+    };
     // Claim the key first, so two copies delivered at once can't both be queued.
     match st.db.first_time(&key) {
         Ok(true) => {}
         Ok(false) => return StatusCode::OK.into_response(),
         Err(e) => return ApiError::db(e).into_response(),
     }
-    let name = clean_text(n.name, 40);
-    let payload = json!({
-        "provider": n.provider, "status": n.status, "payment_id": n.payment_id,
-        "amount_minor": n.amount_minor, "digits": n.digits, "amount": n.amount, "currency": n.currency.to_ascii_uppercase(),
-        "name": if name.is_empty() { "Someone".to_string() } else { name }, "message": clean_text(n.message, 300), "at": now_ms(),
-    });
-    // A cloud install has no PC to deliver to: its tips go to the account's bus only.
+    // A cloud install has no PC to deliver to: its tips go to the account's bus only, and
+    // Paid Menu is hidden in cloud mode (M7).
     let cloud = matches!(st.db.cloud_account_by_install(install), Ok(Some(_)));
+    let (matched, is_private) = match menu::request(st, install, &n, cloud, now_ms()) {
+        Ok(r) => r,
+        Err(e) => {
+            // Let the provider's retry try again.
+            if let Err(err) = st.db.unsee(&key) {
+                tracing::error!(error = %err, "couldn't release a tip's key, so its retry will be ignored");
+            }
+            return ApiError::db(e).into_response();
+        }
+    };
+
+    let mut payload = if n.status == "partially_refunded" {
+        json!({
+            "provider": n.provider,
+            "status": n.status,
+            "payment_id": n.payment_id,
+            "refund_id": n.refund_id,
+            "amount_minor": n.amount_minor,
+            "total_refunded_minor": n.total_refunded_minor,
+            "digits": n.digits,
+            "currency": n.currency.to_ascii_uppercase(),
+            "name": "",
+            "message": "",
+            "at": now_ms(),
+        })
+    } else {
+        let name = clean_text(n.name, 40);
+        json!({
+            "provider": n.provider, "status": n.status, "payment_id": n.payment_id,
+            "amount_minor": n.amount_minor, "digits": n.digits, "amount": n.amount, "currency": n.currency.to_ascii_uppercase(),
+            "name": if name.is_empty() { "Someone".to_string() } else { name }, "message": clean_text(n.message, 300), "at": now_ms(),
+        })
+    };
+    if let Some(m) = &matched {
+        payload["menu"] = json!(m);
+    }
+    if is_private {
+        payload["private"] = json!(true);
+    }
     if let Err(e) = if cloud { Ok(()) } else { st.enqueue(install, "tip", &payload) } {
         // Let the provider's retry try again.
         if let Err(err) = st.db.unsee(&key) {
@@ -1017,7 +1113,7 @@ fn queue_tip(st: &AppState, install: &str, n: Notice<'_>) -> Response {
     }
     // Pro: count it towards the goal page (or take a refunded one back).
     goal::record(st, install, &n);
-    recent::record(st, install, &n);
+    recent::record(st, install, &n, is_private);
     StatusCode::OK.into_response()
 }
 
@@ -1119,13 +1215,20 @@ pub async fn razorpay(
         return StatusCode::OK.into_response();
     }
     let pay = &v["payload"]["payment"]["entity"];
-    let captured = |link_notes: &Value| {
-        let currency = pay["currency"].as_str().unwrap_or("INR");
+    let captured = |link_notes: &Value, allow_menu: bool| {
+        let raw_currency = pay["currency"].as_str();
+        let currency = raw_currency.unwrap_or("INR");
         let pick = |keys: &[&str]| {
             let n = note(pay, keys);
             if n.is_empty() { note(link_notes, keys) } else { n }
         };
         let (name, message) = (pick(&["name", "full_name", "your_name"]), pick(&["message", "msg", "comment"]));
+        let item_note = if allow_menu && raw_currency.is_some() {
+            let v = note(pay, &["item", "Item"]);
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        };
         queue_tip(
             &st,
             &install,
@@ -1139,22 +1242,56 @@ pub async fn razorpay(
                 currency,
                 name: &name,
                 message: &message,
+                menu_code: item_note.as_deref(),
+                signed: true,
+                refund_id: None,
+                total_refunded_minor: None,
+                dedupe: None,
             },
         )
     };
     match v["event"].as_str().unwrap_or("") {
-        "payment.captured" if p.page_id.is_none() && !pays_invoice(pay) => captured(&Value::Null),
+        "payment.captured" if p.page_id.is_none() && !pays_invoice(pay) => captured(&Value::Null, true),
         "payment_link.paid" => {
             let link = &v["payload"]["payment_link"]["entity"];
             match &p.page_id {
                 Some(want) if link["id"].as_str() != Some(want.as_str()) => StatusCode::OK.into_response(),
-                _ => captured(&link.clone()),
+                _ => captured(&link.clone(), false),
             }
         }
-        // Only a payment refunded in full takes the tip back; partial refunds leave it.
+        // Full refunds reverse everywhere. Partial ones only matter to a menu's request list: the
+        // PC knows which payments those are, however long ago they were.
         "refund.processed" if pay["status"] == "refunded" => {
             let id = v["payload"]["refund"]["entity"]["payment_id"].as_str().or(pay["id"].as_str()).unwrap_or("");
             queue_tip(&st, &install, Notice::reversal("razorpay", "refunded", id))
+        }
+        "refund.processed" if v["payload"]["refund"]["entity"]["status"].as_str() != Some("failed") => {
+            let refund = &v["payload"]["refund"]["entity"];
+            let id = refund["payment_id"].as_str().or(pay["id"].as_str()).unwrap_or("");
+            match st.db.has_tip_menu(&install) {
+                Ok(true) => {}
+                Ok(false) => return StatusCode::OK.into_response(),
+                Err(e) => return ApiError::db(e).into_response(),
+            }
+            let refund_id = refund["id"].as_str().filter(|s| !s.is_empty());
+            let amount_minor = refund["amount"].as_i64().filter(|a| *a > 0);
+            let total_refunded_minor = pay["amount_refunded"].as_i64().filter(|a| *a > 0);
+            let currency = refund["currency"].as_str().or(pay["currency"].as_str()).unwrap_or("");
+            let digits = (!currency.is_empty()).then(|| provider_digits("razorpay", currency));
+            let dedupe = refund_id.map(str::to_string).or_else(|| amount_minor.map(|a| format!("amt:{a}")));
+            queue_tip(
+                &st,
+                &install,
+                Notice {
+                    refund_id,
+                    amount_minor,
+                    total_refunded_minor,
+                    digits,
+                    currency,
+                    dedupe: dedupe.as_deref(),
+                    ..Notice::reversal("razorpay", "partially_refunded", id)
+                },
+            )
         }
         "payment.dispute.created" => {
             let id = v["payload"]["dispute"]["entity"]["payment_id"].as_str().unwrap_or("");
@@ -1227,6 +1364,11 @@ pub async fn kofi(State(st): State<AppState>, Path(install): Path<String>, Raw(b
             currency: v["currency"].as_str().unwrap_or("USD"),
             name: if public { v["from_name"].as_str().unwrap_or("") } else { "" },
             message: if public { v["message"].as_str().unwrap_or("") } else { "" },
+            menu_code: None,
+            signed: false,
+            refund_id: None,
+            total_refunded_minor: None,
+            dedupe: None,
         },
     )
 }
@@ -1271,7 +1413,9 @@ pub async fn stripe(
             {
                 return StatusCode::OK.into_response(); // a sale, not a tip
             }
-            let currency = obj["currency"].as_str().unwrap_or("usd").to_uppercase();
+            let raw_currency = obj["currency"].as_str();
+            let currency = raw_currency.unwrap_or("usd").to_uppercase();
+            let menu_code = raw_currency.and_then(|_| obj["client_reference_id"].as_str());
             let field = |key: &str| {
                 obj["custom_fields"]
                     .as_array()
@@ -1297,12 +1441,44 @@ pub async fn stripe(
                     currency: &currency,
                     name: &name,
                     message: &message,
+                    menu_code,
+                    signed: true,
+                    refund_id: None,
+                    total_refunded_minor: None,
+                    dedupe: None,
                 },
             )
         }
-        // `charge.refunded` also fires for partial refunds; only a full refund reverses.
-        "charge.refunded" if obj["refunded"] == true => {
+        // `charge.refunded` also fires for partial refunds; full refunds reverse everywhere,
+        // partial ones are passed on to installs with a menu (as for Razorpay above).
+        "charge.refunded" if obj["refunded"].as_bool() == Some(true) => {
             queue_tip(&st, &install, Notice::reversal("stripe", "refunded", intent))
+        }
+        "charge.refunded" if obj["refunded"].as_bool() == Some(false) => {
+            match st.db.has_tip_menu(&install) {
+                Ok(true) => {}
+                Ok(false) => return StatusCode::OK.into_response(),
+                Err(e) => return ApiError::db(e).into_response(),
+            }
+            let total_refunded_minor = obj["amount_refunded"].as_i64().filter(|a| *a > 0);
+            let currency = obj["currency"].as_str().unwrap_or("");
+            let digits = (!currency.is_empty()).then(|| provider_digits("stripe", currency));
+            let dedupe = v["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| total_refunded_minor.map(|a| format!("amt:{a}")));
+            queue_tip(
+                &st,
+                &install,
+                Notice {
+                    total_refunded_minor,
+                    digits,
+                    currency,
+                    dedupe: dedupe.as_deref(),
+                    ..Notice::reversal("stripe", "partially_refunded", intent)
+                },
+            )
         }
         // Inquiries ("warning_…") take no money; only a real dispute reverses. A dispute the
         // streamer later wins isn't added back: goals stay on the safe side.

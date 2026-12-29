@@ -196,7 +196,7 @@ async fn jobs_start_with_202_and_bad_requests_start_none() {
     assert_eq!((s, c.as_str()), (StatusCode::BAD_REQUEST, "bad_upload"));
     let (s, c, h) = error(r.post("/clips/a.mp4/upload", json!({ "title": "Hi" })).await).await;
     assert_eq!((s, c.as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "youtube_not_connected"));
-    assert!(h.contains("Accounts"));
+    assert!(h.contains("Platforms"));
     // Trim: the range is checked (or FFmpeg's absence said), never a 500.
     let (s, c, _) = error(r.post("/clips/a.mp4/trim", json!({ "start_ms": 0, "end_ms": 1000 })).await).await;
     assert!(s.is_client_error(), "{s} {c}");

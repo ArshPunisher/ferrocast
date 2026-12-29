@@ -407,6 +407,41 @@ const CLIPS_ROUTES: &[RouteDoc] = &[
     doc("GET", "/clips/{id}/captions.srt", "Clips", "The captions as a .srt download.", None, None),
     doc("POST", "/clips/{id}/captions/burn", "Clips", "Burn the captions into a new copy (a job).", None, None),
     doc("POST", "/clips/{id}/upload", "Clips", "Send the clip to YouTube (a job; private by default).", None, None),
+    doc("GET", "/reels", "Reels", "The reels on this PC, the last changed first.", None, None),
+    doc("POST", "/reels", "Reels", "Make a reel of a clip, or keep an edited document.", None, None),
+    doc(
+        "POST",
+        "/reels/find",
+        "Reels",
+        "Find the best moments of a recording and make a reel of each (a job).",
+        None,
+        None,
+    ),
+    doc("GET", "/reels/{id}", "Reels", "One reel with its document.", None, None),
+    doc("PUT", "/reels/{id}", "Reels", "Save a reel's document (409 when it changed elsewhere).", None, None),
+    doc("DELETE", "/reels/{id}", "Reels", "Move a reel to the Trash.", None, None),
+    doc("POST", "/reels/{id}/decision", "Reels", "Keep or skip a reel.", None, None),
+    doc("GET", "/reels/{id}/thumbnail", "Reels", "A small picture of a reel.", None, None),
+    doc("POST", "/reels/{id}/frame", "Reels", "One frame of a reel as the export draws it.", None, None),
+    doc("POST", "/reels/{id}/export", "Reels", "Make the finished video, a new clip (a job).", None, None),
+    doc("GET", "/reels/{id}/words", "Reels", "What was heard in a reel, with times.", None, None),
+    doc("POST", "/reels/{id}/words", "Reels", "Write down what is said in a reel (a job).", None, None),
+    doc("GET", "/reels/{id}/proxy", "Reels", "Which small copies the editor can play.", None, None),
+    doc("POST", "/reels/{id}/proxy", "Reels", "Make the small copies the editor plays (a job).", None, None),
+    doc("GET", "/reels/{id}/proxy/{media}", "Reels", "A small copy's bytes (byte ranges supported).", None, None),
+    doc("GET", "/reels/{id}/peaks/{media}", "Reels", "The waveform of one of a reel's files.", None, None),
+    doc("DELETE", "/reels/media/{id}", "Reels", "Put one of your own files in the Trash.", None, None),
+    doc("POST", "/clips/{id}/show", "Clips", "Show a clip in Finder or Explorer.", None, None),
+    doc("POST", "/reels/{id}/smart", "Reels", "Title and hashtag ideas for a reel (Pro).", None, None),
+    doc("GET", "/reels/media", "Reels", "The user's own files for reels.", None, None),
+    doc("POST", "/reels/media", "Reels", "Add a video, picture, sound or font (checked by its bytes).", None, None),
+    doc("GET", "/reels/media/{id}", "Reels", "An added file's bytes (byte ranges supported).", None, None),
+    doc("GET", "/reels/packs", "Reels", "The resource packs and which are installed.", None, None),
+    doc("POST", "/reels/packs/{id}", "Reels", "Download and install a resource pack (a job).", None, None),
+    doc("DELETE", "/reels/packs/{id}", "Reels", "Take a resource pack off this PC.", None, None),
+    doc("GET", "/reels/packs/{id}/file/{path}", "Reels", "A file of an installed pack.", None, None),
+    doc("GET", "/reels/styles", "Reels", "The user's saved reel styles.", None, None),
+    doc("PUT", "/reels/styles", "Reels", "Save the user's reel styles.", None, None),
 ];
 
 const SCHEDULE_ROUTES: &[RouteDoc] = &[
@@ -854,6 +889,14 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
         None,
     ),
     doc("POST", "/studio/engine/black", "Studio Engine", "Fade program output to black.", None, None),
+    doc(
+        "POST",
+        "/studio/engine/oops",
+        "Studio Engine",
+        "Oops: take back what the stream delay still holds, on every stream (409 not_live or not_armed).",
+        None,
+        None,
+    ),
     doc(
         "PUT",
         "/studio/engine/scenes/{scene}/items/{id}/transition",
@@ -1770,6 +1813,70 @@ const ACCOUNTS_AND_PRO: &[RouteDoc] = &[
     doc("GET", "/tips/goal", "Accounts & Pro", "Tip page progress goal (PC only).", None, None),
     doc("PUT", "/tips/goal", "Accounts & Pro", "Save tip page progress goal (PC only).", None, None),
     doc("DELETE", "/tips/goal", "Accounts & Pro", "Delete tip page progress goal (PC only).", None, None),
+    doc(
+        "GET",
+        "/tips/menu",
+        "Accounts & Pro",
+        "Paid Menu items from relay merged with local PC sound choices (Pro).",
+        None,
+        Some("TipMenuView"),
+    ),
+    doc(
+        "PUT",
+        "/tips/menu",
+        "Accounts & Pro",
+        "Save Paid Menu items on relay and update local PC sound choices (PC only, Pro).",
+        Some("TipMenuPut"),
+        Some("TipMenuView"),
+    ),
+    doc(
+        "GET",
+        "/tips/requests",
+        "Accounts & Pro",
+        "Paid Menu requests (`open` first, then newest) with cursor pagination and `open_count`. Works without Pro.",
+        None,
+        Some("TipRequestsPage"),
+    ),
+    doc(
+        "POST",
+        "/tips/requests/{provider}/{payment_id}/done",
+        "Accounts & Pro",
+        "Mark a Paid Menu request as done. Works without Pro.",
+        None,
+        Some("TipRequest"),
+    ),
+    doc(
+        "POST",
+        "/tips/requests/{provider}/{payment_id}/open",
+        "Accounts & Pro",
+        "Mark a finished Paid Menu request back as open. Works without Pro.",
+        None,
+        Some("TipRequest"),
+    ),
+    doc(
+        "GET",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Creator Page settings on the tip page (PC only, Pro).",
+        None,
+        Some("CreatorPage"),
+    ),
+    doc(
+        "PUT",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Save Creator Page settings on the tip page (PC only, Pro).",
+        Some("CreatorPage"),
+        Some("CreatorPage"),
+    ),
+    doc(
+        "DELETE",
+        "/tips/creator",
+        "Accounts & Pro",
+        "Turn off all Creator Page parts on the tip page (PC only, Pro).",
+        None,
+        None,
+    ),
     doc("GET", "/discord", "Accounts & Pro", "Discord go-live webhook configuration (PC only).", None, None),
     doc("PUT", "/discord", "Accounts & Pro", "Save Discord webhook URL and template (PC only).", None, None),
     doc("POST", "/discord/test", "Accounts & Pro", "Send a test Discord webhook notification (PC only).", None, None),
@@ -2032,6 +2139,261 @@ const PLUGINS_AND_DIAGNOSTICS: &[RouteDoc] = &[
         Some("SendPendingReportRequest"),
         Some("SendPendingReportResult"),
     ),
+    doc(
+        "GET",
+        "/stream-reports",
+        "Diagnostics",
+        "Opt-in stream reports choice, one-time ask flag, newest preview JSON, and relay deletion progress (`{ choice, ask, report, forgetting }`, PC only).",
+        None,
+        Some("StreamReportsState"),
+    ),
+    doc(
+        "POST",
+        "/stream-reports/asked",
+        "Diagnostics",
+        "Record that the one-time stream reports question was shown so it is never asked twice (204, PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/stream-reports/choice",
+        "Diagnostics",
+        "Set opt-in stream reports choice (`on` or `off`, optionally naming the shown `report_id` whose report is queued on `on`) -> `StreamReportsState` (PC only).",
+        Some("StreamReportsChoiceRequest"),
+        Some("StreamReportsState"),
+    ),
+];
+
+const PRODUCER_ROUTES: &[RouteDoc] = &[
+    doc(
+        "GET",
+        "/producer/show",
+        "Producer Seat",
+        "Producer-safe live show view (`on_air`, non-private scenes/sounds, alert state, Oops readiness, replay buffer, streamer display name).",
+        None,
+        Some("ProducerShow"),
+    ),
+    doc(
+        "POST",
+        "/producer/scene",
+        "Producer Seat",
+        "Switch the scene on air by its run-scoped hashed id (204). Private or unknown ids return 404; streamer conflicts within 3 s return 409 `streamer_busy`; over 8 changes/s returns 429.",
+        Some("ProducerSceneRequest"),
+        None,
+    ),
+    doc(
+        "PUT",
+        "/producer/sounds/{id}",
+        "Producer Seat",
+        "Adjust volume (`0.0` to `1.0`) and/or mute a non-private sound by its hashed id (204). Volume changes are limited to 8/s; mute-only changes are exempt from rate limits; streamer conflicts within 3 s return 409 `streamer_busy`.",
+        Some("ProducerSoundRequest"),
+        None,
+    ),
+    doc(
+        "POST",
+        "/producer/oops",
+        "Producer Seat",
+        "Cut the stream delay back immediately via Studio Oops (never rate-limited).",
+        None,
+        Some("ProducerOopsDone"),
+    ),
+    doc(
+        "POST",
+        "/producer/brb",
+        "Producer Seat",
+        "Turn the BRB scene on or off (never rate-limited; blanks the producer picture before entering a private BRB scene).",
+        Some("ProducerBrbRequest"),
+        Some("ProducerBrb"),
+    ),
+    doc(
+        "POST",
+        "/producer/replay",
+        "Producer Seat",
+        "Save the replay buffer without exposing local file paths.",
+        None,
+        Some("ProducerReplaySaved"),
+    ),
+    doc(
+        "POST",
+        "/producer/marker",
+        "Producer Seat",
+        "Drop a stream timeline marker (201) without exposing local clip paths.",
+        None,
+        Some("ProducerMarkerSaved"),
+    ),
+    doc("POST", "/producer/alerts/pause", "Producer Seat", "Pause alert queue playback.", None, Some("ProducerAlerts")),
+    doc(
+        "POST",
+        "/producer/alerts/resume",
+        "Producer Seat",
+        "Resume alert queue playback.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/alerts/skip",
+        "Producer Seat",
+        "Skip the currently playing alert.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/alerts/again",
+        "Producer Seat",
+        "Replay the most recent alertable stream event.",
+        None,
+        Some("ProducerAlerts"),
+    ),
+    doc(
+        "POST",
+        "/producer/cue",
+        "Producer Seat",
+        "Send a silent cue (`mic`, `camera`, `loud`, `wrap`, or `chat`) to the streamer's Studio screen (204).",
+        Some("ProducerCueRequest"),
+        None,
+    ),
+    doc(
+        "GET",
+        "/producer/chat",
+        "Producer Seat",
+        "Last 100 public chat lines (`platform`, `name`, `colour`, `text`); never includes tips or moderator notes.",
+        None,
+        Some("ProducerChatLines"),
+    ),
+    doc(
+        "POST",
+        "/producer/watch",
+        "Producer Seat",
+        "Start low-latency WebRTC video/audio preview from an SDP offer (503 `picture_unavailable` when no video provider is attached).",
+        Some("ProducerWatchOffer"),
+        Some("ProducerWatchAnswer"),
+    ),
+    doc(
+        "DELETE",
+        "/producer/watch",
+        "Producer Seat",
+        "Stop the active WebRTC producer preview (204; 503 `picture_unavailable` when no video provider is attached).",
+        None,
+        None,
+    ),
+    doc(
+        "GET",
+        "/producer/seat",
+        "Producer Seat",
+        "Inspect active producer link, joined producer, and private scene/sound lists (PC only).",
+        None,
+        Some("ProducerSeatView"),
+    ),
+    doc(
+        "POST",
+        "/producer/seat",
+        "Producer Seat",
+        "Create a single-use 2-hour producer invite link (201; 402 without Pro, 409 `seat_taken` unless `replace: true`; PC only).",
+        None,
+        Some("ProducerSeatCreated"),
+    ),
+    doc(
+        "DELETE",
+        "/producer/seat",
+        "Producer Seat",
+        "Remove the producer seat, disconnect any active socket, and stop video at once (204; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/producer/private",
+        "Producer Seat",
+        "Set private scene and sound names kept out of producer lists, actions, and preview picture (PC only).",
+        Some("ProducerPrivate"),
+        Some("ProducerPrivate"),
+    ),
+];
+
+const SPONSOR_ROUTES: &[RouteDoc] = &[
+    doc(
+        "GET",
+        "/sponsors",
+        "Sponsor Desk",
+        "List saved sponsors along with current showing, timer wait reason (`alert`, `oops`, `brb`, `offline`), and next scheduled turn (PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "POST",
+        "/sponsors",
+        "Sponsor Desk",
+        "Create a sponsor entry (up to 20 saved sponsors; PC only).",
+        Some("SponsorInput"),
+        Some("Sponsor"),
+    ),
+    doc(
+        "PUT",
+        "/sponsors/{id}",
+        "Sponsor Desk",
+        "Update a sponsor's name, fixed disclosure label, language, corner position, size, interval, duration or enabled switch (PC only).",
+        Some("SponsorInput"),
+        Some("Sponsor"),
+    ),
+    doc(
+        "DELETE",
+        "/sponsors/{id}",
+        "Sponsor Desk",
+        "Remove a sponsor and its uploaded picture while retaining historical stream reports (204; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "PUT",
+        "/sponsors/{id}/image",
+        "Sponsor Desk",
+        "Upload raw PNG, JPEG, or WebP picture bytes for a sponsor (up to 10 MB; PC only).",
+        None,
+        Some("Sponsor"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/{id}/image",
+        "Sponsor Desk",
+        "Fetch the sponsor's stored picture bytes (`Content-Type` matches image format; `nosniff`, sandbox CSP; PC only).",
+        None,
+        None,
+    ),
+    doc(
+        "POST",
+        "/sponsors/{id}/show",
+        "Sponsor Desk",
+        "Show the sponsor layer immediately on Ferrocast Studio's program output (409 `not_ready` without picture or running own Studio; PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "POST",
+        "/sponsors/hide",
+        "Sponsor Desk",
+        "Hide the active sponsor layer immediately (PC only).",
+        None,
+        Some("SponsorsStateView"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/reports",
+        "Sponsor Desk",
+        "List per-stream sponsor summary rows newest first (`shown`, `planned`, per-platform counted `seconds`; PC only).",
+        None,
+        Some("SponsorReportList"),
+    ),
+    doc(
+        "GET",
+        "/sponsors/reports/{session_id}/{sponsor_id}",
+        "Sponsor Desk",
+        "Download the self-contained single-file HTML sponsor report with embedded program screenshots (PC only).",
+        None,
+        None,
+    ),
 ];
 
 /// Every HTTP REST route registered on `/api/v1`.
@@ -2051,6 +2413,8 @@ pub fn all_rest_routes() -> impl Iterator<Item = &'static RouteDoc> {
         .chain(ACCOUNTS_AND_PRO)
         .chain(PLUGINS_AND_DIAGNOSTICS)
         .chain(STORE_ROUTES)
+        .chain(PRODUCER_ROUTES)
+        .chain(SPONSOR_ROUTES)
 }
 
 static OPENAPI: LazyLock<Value> = LazyLock::new(build_openapi);
@@ -2168,12 +2532,18 @@ fn multipart_form(method: &str, rel_path: &str) -> Option<Value> {
 fn file_response(method: &str, rel_path: &str) -> Option<Value> {
     // A Store picture or sound is shown, not downloaded: no Content-Disposition, the type is the
     // item's own, and a locked-down CSP and `nosniff` come with it.
-    if (method, rel_path) == ("GET", "/store/assets/{item_id}/{name}") {
-        let types = ["image/png", "image/jpeg", "image/webp", "image/gif", "audio/mpeg", "audio/ogg", "audio/wav"];
+    if (method, rel_path) == ("GET", "/store/assets/{item_id}/{name}")
+        || (method, rel_path) == ("GET", "/sponsors/{id}/image")
+    {
+        let types: &[&str] = if rel_path.starts_with("/sponsors/") {
+            &["image/png", "image/jpeg", "image/webp"]
+        } else {
+            &["image/png", "image/jpeg", "image/webp", "image/gif", "audio/mpeg", "audio/ogg", "audio/wav"]
+        };
         let content: Map<String, Value> =
             types.iter().map(|t| ((*t).to_string(), json!({ "schema": BINARY() }))).collect();
         return Some(json!({
-            "description": "The asset's bytes (the type is the one the catalog lists).",
+            "description": "The asset's bytes (the type is the one saved or listed).",
             "headers": {
                 "Content-Security-Policy": { "description": "`default-src 'none'; sandbox`.", "schema": { "type": "string" } },
                 "X-Content-Type-Options": { "description": "`nosniff`.", "schema": { "type": "string" } }
@@ -2192,10 +2562,46 @@ fn file_response(method: &str, rel_path: &str) -> Option<Value> {
             &["video/mp4", "video/quicktime", "video/x-matroska"],
             "The clip's bytes; the type follows the file (`.mp4`, `.mov`, `.mkv`). A `Range` header gets `206` (`Content-Range`).",
         ),
+        ("GET", "/reels/{id}/proxy/{media}") => {
+            (&["video/mp4"], "The small copy's bytes. A `Range` header gets `206`.")
+        }
+        ("GET", "/reels/media/{id}") => (
+            &[
+                "video/mp4",
+                "video/quicktime",
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/wav",
+                "font/ttf",
+                "font/otf",
+            ],
+            "The file's bytes; the type follows what its bytes are. A `Range` header gets `206`.",
+        ),
+        ("GET", "/reels/packs/{id}/file/{path}") => (
+            &[
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "audio/wav",
+                "audio/mp4",
+                "font/ttf",
+                "font/otf",
+                "application/octet-stream",
+            ],
+            "The file's bytes; `path` is the asset's path in the pack and may hold slashes.",
+        ),
         ("GET", "/clips/{id}/captions.srt") => (&["application/x-subrip"], "The captions as SubRip text (UTF-8)."),
+        ("GET", "/pro/history/export.csv") => (&["text/csv"], "The stream history as CSV (UTF-8)."),
         ("GET", "/moments/markers/export") => {
             (&["text/csv", "text/plain"], "The markers: CSV, or text (`format=csv|txt|youtube`).")
         }
+        ("GET", "/sponsors/reports/{session_id}/{sponsor_id}") => (
+            &["text/html"],
+            "Self-contained single-file HTML sponsor report with embedded program screenshots (UTF-8 attachment download).",
+        ),
         _ => return None,
     };
     let content: Map<String, Value> = types.iter().map(|t| ((*t).to_string(), json!({ "schema": BINARY() }))).collect();
@@ -2254,7 +2660,10 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "description": "`main` or `vertical`: take the sound off that picture only (the other keeps it; a sound left on neither is deleted). Leave it out to take it off both. Anything else is a 400.",
             "schema": { "type": "string", "enum": ["main", "vertical"] }
         })],
-        ("GET", "/clips/{id}/file") => vec![json!({
+        (
+            "GET",
+            "/clips/{id}/file" | "/reels/{id}/proxy/{media}" | "/reels/media/{id}" | "/reels/packs/{id}/file/{path}",
+        ) => vec![json!({
             "name": "Range",
             "in": "header",
             "required": false,
@@ -2268,6 +2677,22 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
             "description": "The `updated_at` of the design as you loaded it. If the stored design has changed since, nothing is written and the answer is 409 `design_changed`. Leave it out to save without the check.",
             "schema": { "type": "integer", "format": "int64" }
         })],
+        ("GET", "/tips/requests") => vec![
+            json!({
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "description": "How many requests to answer with; more than 200 gives 200. `0` or not a number is a 400.",
+                "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+            }),
+            json!({
+                "name": "cursor",
+                "in": "query",
+                "required": false,
+                "description": "`next_cursor` of the page before. Anything else is a 400.",
+                "schema": { "type": "string" }
+            }),
+        ],
         ("GET", "/store/catalog") => vec![json!({
             "name": "fresh",
             "in": "query",
@@ -2334,6 +2759,8 @@ fn query_params(method: &str, rel_path: &str) -> Vec<Value> {
 fn optional_req_schema(method: &str, rel_path: &str) -> Option<&'static str> {
     match (method, rel_path) {
         ("POST", "/studio/engine/sources/{name}/screenshot") => Some("StudioSourceScreenshotRequest"),
+        ("POST", "/producer/marker") => Some("ProducerMarkerRequest"),
+        ("POST", "/producer/seat") => Some("ProducerSeatCreateRequest"),
         _ => None,
     }
 }
@@ -2391,6 +2818,19 @@ fn build_openapi() -> Value {
                     }
                 }),
             );
+        } else if (r.method, r.rel_path) == ("PUT", "/sponsors/{id}/image") {
+            let mut img_content = Map::new();
+            for mime in ["image/png", "image/jpeg", "image/webp", "application/octet-stream"] {
+                img_content.insert(mime.into(), json!({ "schema": BINARY() }));
+            }
+            op.insert(
+                "requestBody".into(),
+                json!({
+                    "required": true,
+                    "description": "Raw PNG, JPEG, or WebP bytes (up to 10 MB).",
+                    "content": img_content
+                }),
+            );
         } else if matches!(r.method, "POST" | "PUT") {
             op.insert(
                 "requestBody".into(),
@@ -2412,9 +2852,13 @@ fn build_openapi() -> Value {
 
         let ok_status = match r.method {
             "POST" if r.rel_path == "/api-keys" => "201",
+            "POST" if r.rel_path == "/sponsors" => "201",
             "POST" if r.rel_path == "/store/install" => "201",
             "POST" if r.rel_path == "/schedule" => "201",
             "POST" if r.rel_path == "/alert-rules/{id}/clone-platform" => "201",
+            "POST" if matches!(r.rel_path, "/producer/marker" | "/producer/seat") => "201",
+            "POST" if matches!(r.rel_path, "/producer/scene" | "/producer/cue" | "/stream-reports/asked") => "204",
+            "PUT" if r.rel_path == "/producer/sounds/{id}" => "204",
             "DELETE" => "204",
             _ => "200",
         };
@@ -2463,20 +2907,27 @@ fn build_openapi() -> Value {
                 );
             }
         }
-        if r.method == "GET" && r.rel_path == "/clips/{id}/file" {
-            let video: Map<String, Value> = ["video/mp4", "video/quicktime", "video/x-matroska"]
-                .iter()
-                .map(|t| ((*t).to_string(), json!({ "schema": BINARY() })))
-                .collect();
+        if r.method == "GET"
+            && matches!(
+                r.rel_path,
+                "/clips/{id}/file"
+                    | "/reels/media/{id}"
+                    | "/reels/{id}/proxy/{media}"
+                    | "/reels/packs/{id}/file/{path}"
+            )
+        {
+            // The same types as the whole file's answer.
+            let content =
+                responses.get("200").and_then(|whole| whole.get("content")).cloned().unwrap_or_else(|| json!({}));
             responses.insert(
                 "206".into(),
                 json!({
-                    "description": "The part of the clip the `Range` header asked for.",
+                    "description": "The part of the file the `Range` header asked for.",
                     "headers": {
                         "Content-Range": { "description": "`bytes <first>-<last>/<size>`.", "schema": { "type": "string" } },
                         "Accept-Ranges": { "description": "`bytes`.", "schema": { "type": "string" } }
                     },
-                    "content": video
+                    "content": content
                 }),
             );
             responses.insert(
@@ -2553,6 +3004,147 @@ fn build_openapi() -> Value {
                     "description": "`design_changed`: the design changed since `base_updated_at` (reload it); `built_in` for a built-in; `conflict` when the kind would change.",
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                 }),
+            );
+        }
+        if r.rel_path == "/studio/engine/oops" {
+            responses.insert(
+                "409".into(),
+                json!({
+                    "description": "`not_live`: nothing is streaming; `not_armed`: Oops is off for a running stream or isn't ready yet. Nothing was cut.",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                }),
+            );
+        }
+        let paid_menu: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("GET", "/tips/menu") => &[
+                ("402", "`pro_required`: the Paid Menu needs Ferrocast Pro."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("PUT", "/tips/menu") => &[
+                ("400", "An item, a page currency or a chosen sound isn't valid."),
+                ("402", "`pro_required`: the Paid Menu needs Ferrocast Pro."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("GET", "/tips/requests") => &[("400", "`limit` or `cursor` isn't valid.")],
+            ("POST", "/tips/requests/{provider}/{payment_id}/done" | "/tips/requests/{provider}/{payment_id}/open") => {
+                &[("404", "There's no such request.")]
+            }
+            _ => &[],
+        };
+        for (code, desc) in paid_menu {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
+        let creator_page: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("GET", "/tips/creator") => &[
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("PUT", "/tips/creator") => &[
+                ("400", "A Creator Page field, time, contact, or link host isn't valid."),
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            ("DELETE", "/tips/creator") => &[
+                ("402", "`pro_required`: Creator Page needs Ferrocast Pro."),
+                ("403", "`not_allowed_for_role`: Creator Page stays on the streaming PC."),
+                ("503", "Ferrocast's tip page service can't be reached right now."),
+            ],
+            _ => &[],
+        };
+        for (code, desc) in creator_page {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
+        let producer_errs: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("POST", "/producer/scene") => &[
+                ("400", "Missing or invalid scene id."),
+                ("404", "`not_found`: scene does not exist or is marked private."),
+                ("409", "`streamer_busy`: the streamer changed scenes in the last 3 seconds."),
+                ("429", "`producer_rate`: more than 8 scene/fader changes per second."),
+            ],
+            ("PUT", "/producer/sounds/{id}") => &[
+                ("400", "Missing fields or `volume` outside `0.0..=1.0`."),
+                ("404", "`not_found`: sound does not exist or is marked private."),
+                ("409", "`streamer_busy`: the streamer adjusted this fader in the last 3 seconds."),
+                ("429", "`producer_rate`: more than 8 fader changes per second (mute-only changes are exempt)."),
+            ],
+            ("POST", "/producer/oops") => {
+                &[("409", "`oops_not_ready` / `oops_not_live`: Oops is not ready or nothing is streaming.")]
+            }
+            ("POST", "/producer/brb") => {
+                &[("422", "`no_brb_scene` / `no_return_scene`: no BRB or return scene configured.")]
+            }
+            ("POST", "/producer/replay") => &[("422", "`studio_replay_off`: the replay buffer is turned off.")],
+            ("POST", "/producer/alerts/again") => &[("404", "`not_found`: no recent alertable stream event exists.")],
+            ("POST", "/producer/cue") => &[("400", "Invalid cue value (`mic`, `camera`, `loud`, `wrap`, or `chat`).")],
+            ("POST", "/producer/watch") => &[
+                ("400", "Invalid or empty WebRTC SDP offer."),
+                ("409", "`busy`: another watch session is already active."),
+                ("503", "`picture_unavailable`: Studio has no WebRTC watch provider attached."),
+            ],
+            ("DELETE", "/producer/watch") => {
+                &[("503", "`picture_unavailable`: Studio has no WebRTC watch provider attached.")]
+            }
+            ("POST", "/producer/seat") => &[
+                ("400", "Invalid seat name or flag."),
+                ("402", "`pro_required`: Ferrocast Pro is required to create producer links."),
+                ("409", "`seat_taken`: an active seat or unused link already exists unless `replace: true`."),
+                ("503", "`remote_unavailable`: relay unavailable or remote host unconfigured."),
+            ],
+            ("PUT", "/producer/private") => &[("400", "Invalid private scene or sound names.")],
+            _ => &[],
+        };
+        for (code, desc) in producer_errs {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
+            );
+        }
+        let sponsor_errs: &[(&str, &str)] = match (r.method, r.rel_path) {
+            ("POST", "/sponsors") => &[
+                (
+                    "400",
+                    "`invalid_input`: Sponsor name, label, language, position, size, `every_min`, or `show_s` is invalid.",
+                ),
+                ("409", "`limit_reached`: Maximum of 20 sponsors saved."),
+            ],
+            ("PUT", "/sponsors/{id}") => &[
+                ("400", "`invalid_input`: Sponsor field validation failed."),
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+            ],
+            ("DELETE", "/sponsors/{id}") => &[("404", "`sponsor_not_found`: No sponsor with that id.")],
+            ("PUT", "/sponsors/{id}/image") => &[
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+                ("413", "`too_large`: Image exceeds the 10 MB limit."),
+                ("415", "`unsupported_type`: Only PNG, JPEG, or WebP images are supported."),
+                ("422", "`image_unreadable`: Image file is empty or corrupt."),
+            ],
+            ("GET", "/sponsors/{id}/image") => {
+                &[("404", "`sponsor_not_found` or `image_not_found`: Sponsor or picture missing.")]
+            }
+            ("POST", "/sponsors/{id}/show") => &[
+                ("404", "`sponsor_not_found`: No sponsor with that id."),
+                (
+                    "409",
+                    "`not_ready`: Own Studio isn't running (e.g. OBS mode), image is missing, or Oops/BRB is active.",
+                ),
+            ],
+            ("GET", "/sponsors/reports/{session_id}/{sponsor_id}") => {
+                &[("404", "`report_not_found`: No sponsor report matches that session and sponsor.")]
+            }
+            _ => &[],
+        };
+        for (code, desc) in sponsor_errs {
+            responses.insert(
+                (*code).into(),
+                json!({ "description": desc, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }),
             );
         }
         responses.insert("401".into(), json!({ "description": "Missing, invalid, revoked, or expired credentials.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }));
@@ -3685,6 +4277,33 @@ fn schemas() -> Value {
                 }
             }
         },
+        "StreamReportPreview": {
+            "type": "object",
+            "required": ["id", "text"],
+            "properties": {
+                "id": { "type": "string", "description": "32 lowercase hex report id." },
+                "text": { "type": "string", "description": "Exact pretty-printed JSON report shown to the user." }
+            }
+        },
+        "StreamReportsState": {
+            "type": "object",
+            "required": ["choice", "ask", "report", "forgetting"],
+            "properties": {
+                "choice": { "type": "string", "enum": ["unset", "on", "off"] },
+                "ask": { "type": "boolean", "description": "True only while choice is unset, a first report waits, not streaming, and not asked yet." },
+                "report": { "oneOf": [{ "$ref": "#/components/schemas/StreamReportPreview" }, { "type": "null" }] },
+                "forgetting": { "type": "boolean", "description": "True while a forget request for the previous reporter id is still awaiting relay acknowledgement." }
+            }
+        },
+        "StreamReportsChoiceRequest": {
+            "type": "object",
+            "required": ["choice"],
+            "additionalProperties": false,
+            "properties": {
+                "choice": { "type": "string", "enum": ["on", "off"] },
+                "report_id": { "type": ["string", "null"], "description": "Optional shown 32-hex report id; only that report is sent when switching on from the prompt." }
+            }
+        },
         "ClonePlatformRuleRequest": {
             "type": "object",
             "required": ["platform"],
@@ -3766,8 +4385,447 @@ fn schemas() -> Value {
         map.extend(schedule_schemas());
         map.extend(links_and_labels_schemas());
         map.extend(poll_schemas());
+        map.extend(paid_menu_schemas());
+        map.extend(creator_page_schemas());
+        map.extend(producer_schemas());
+        map.extend(sponsor_schemas());
     }
     doc
+}
+
+fn paid_menu_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    let item = |require_code: bool| {
+        let required: Vec<&str> = if require_code {
+            vec!["code", "kind", "title", "amount", "currency", "on"]
+        } else {
+            vec!["kind", "title", "amount", "currency", "on"]
+        };
+        json!({
+            "type": "object",
+            "required": required,
+            "properties": {
+                "code": { "type": ["string", "null"] },
+                "kind": { "type": "string", "enum": ["ask", "sound"] },
+                "title": { "type": "string" },
+                "amount": { "type": "integer", "minimum": 1, "description": "Price in the currency's smallest minor unit." },
+                "currency": { "type": "string" },
+                "ask": { "type": ["string", "null"] },
+                "on": { "type": "boolean" },
+                "sound": { "type": ["string", "null"], "description": "Local PC audio media library id for `sound` items." }
+            }
+        })
+    };
+    let pages = json!({
+        "type": "object",
+        "description": "The currency each payment page takes; `null` leaves the page out of the menu.",
+        "properties": {
+            "razorpay": { "type": ["string", "null"] },
+            "stripe": { "type": ["string", "null"] }
+        }
+    });
+    m.insert(
+        "TipMenuPut".into(),
+        json!({
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "pages": pages,
+                "items": { "type": "array", "maxItems": 20, "items": item(false) }
+            }
+        }),
+    );
+    m.insert(
+        "TipMenuView".into(),
+        json!({
+            "type": "object",
+            "required": ["pages", "items", "updated_at"],
+            "properties": {
+                "pages": pages,
+                "items": { "type": "array", "items": item(true) },
+                "updated_at": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    m.insert(
+        "TipRequest".into(),
+        json!({
+            "type": "object",
+            "required": [
+                "provider", "payment_id", "code", "kind", "title", "price", "currency",
+                "paid", "viewer", "message", "state", "refund_state", "refunded",
+                "created_at", "done_at"
+            ],
+            "properties": {
+                "provider": { "type": "string" },
+                "payment_id": { "type": "string" },
+                "code": { "type": "string" },
+                "kind": { "type": "string", "enum": ["ask", "sound"] },
+                "title": { "type": "string" },
+                "price": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "currency": { "type": "string" },
+                "paid": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "viewer": { "type": "string" },
+                "message": { "type": "string" },
+                "state": { "type": "string", "enum": ["open", "done"] },
+                "refund_state": { "type": "string", "enum": ["none", "partial", "refunded", "disputed"] },
+                "refunded": { "type": "integer", "minimum": 0, "description": "In the currency's smallest unit." },
+                "created_at": { "type": "integer" },
+                "done_at": { "type": ["integer", "null"] }
+            }
+        }),
+    );
+    m.insert(
+        "TipRequestsPage".into(),
+        json!({
+            "type": "object",
+            "required": ["requests", "next_cursor", "open_count"],
+            "properties": {
+                "requests": { "type": "array", "items": { "$ref": "#/components/schemas/TipRequest" } },
+                "next_cursor": { "type": ["string", "null"] },
+                "open_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m
+}
+
+fn creator_page_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "CreatorPage".into(),
+        json!({
+            "type": "object",
+            "required": ["live", "next", "work", "links"],
+            "properties": {
+                "live": { "type": "boolean" },
+                "next": { "$ref": "#/components/schemas/CreatorPageNext" },
+                "work": { "$ref": "#/components/schemas/CreatorPageWork" },
+                "links": { "$ref": "#/components/schemas/CreatorPageLinks" }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageNext".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "at", "title"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "at": { "type": ["string", "null"], "format": "date-time" },
+                "title": { "type": "string", "maxLength": 80 }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageWork".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "text", "contact"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "text": { "type": "string", "maxLength": 600 },
+                "contact": { "type": ["string", "null"], "description": "Email address or https:// link." }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageLinks".into(),
+        json!({
+            "type": "object",
+            "required": ["on", "items"],
+            "properties": {
+                "on": { "type": "boolean" },
+                "items": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": { "$ref": "#/components/schemas/CreatorPageLink" }
+                }
+            }
+        }),
+    );
+    m.insert(
+        "CreatorPageLink".into(),
+        json!({
+            "type": "object",
+            "required": ["platform", "url"],
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["twitch", "youtube", "kick", "instagram", "x", "tiktok", "discord", "facebook"]
+                },
+                "url": { "type": "string", "format": "uri" }
+            }
+        }),
+    );
+    m
+}
+
+fn producer_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert(
+        "ProducerScene".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSound".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name", "volume", "muted"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerAlerts".into(),
+        json!({
+            "type": "object",
+            "required": ["paused", "waiting"],
+            "properties": {
+                "paused": { "type": "boolean" },
+                "waiting": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerOops".into(),
+        json!({
+            "type": "object",
+            "required": ["ready", "back_ms"],
+            "properties": {
+                "ready": { "type": "boolean" },
+                "back_ms": { "type": "integer", "minimum": 0 },
+                "why_not_ready": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerShow".into(),
+        json!({
+            "type": "object",
+            "required": ["live", "live_since", "on_air", "scenes", "sounds", "alerts", "brb", "oops", "replay", "streamer"],
+            "properties": {
+                "live": { "type": "boolean" },
+                "live_since": { "type": ["integer", "null"], "format": "int64" },
+                "on_air": { "type": ["string", "null"] },
+                "scenes": { "type": "array", "items": { "$ref": "#/components/schemas/ProducerScene" } },
+                "sounds": { "type": "array", "items": { "$ref": "#/components/schemas/ProducerSound" } },
+                "alerts": { "$ref": "#/components/schemas/ProducerAlerts" },
+                "brb": { "type": "boolean" },
+                "oops": { "oneOf": [{ "$ref": "#/components/schemas/ProducerOops" }, { "type": "null" }] },
+                "replay": { "type": "boolean" },
+                "streamer": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSceneRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": { "id": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerSoundRequest".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerOopsDone".into(),
+        json!({
+            "type": "object",
+            "required": ["cut_ms", "back_ms"],
+            "properties": {
+                "cut_ms": { "type": "integer", "minimum": 0 },
+                "back_ms": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerBrbRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["on"],
+            "properties": { "on": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerBrb".into(),
+        json!({
+            "type": "object",
+            "required": ["on"],
+            "properties": { "on": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerReplaySaved".into(),
+        json!({
+            "type": "object",
+            "required": ["saved"],
+            "properties": { "saved": { "type": "boolean" } }
+        }),
+    );
+    m.insert(
+        "ProducerMarkerRequest".into(),
+        json!({
+            "type": "object",
+            "properties": { "label": { "type": "string", "maxLength": 100 } }
+        }),
+    );
+    m.insert(
+        "ProducerMarkerSaved".into(),
+        json!({
+            "type": "object",
+            "required": ["saved", "at"],
+            "properties": {
+                "saved": { "type": "boolean" },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerCueRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["cue"],
+            "properties": {
+                "cue": { "type": "string", "enum": ["mic", "camera", "loud", "wrap", "chat"] }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerCueFrame".into(),
+        json!({
+            "type": "object",
+            "required": ["cue", "at"],
+            "properties": {
+                "cue": { "type": "string", "enum": ["mic", "camera", "loud", "wrap", "chat"] },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerChatLine".into(),
+        json!({
+            "type": "object",
+            "required": ["platform", "name", "colour", "text"],
+            "properties": {
+                "platform": { "type": "string" },
+                "name": { "type": "string" },
+                "colour": { "type": ["string", "null"] },
+                "text": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerChatLines".into(),
+        json!({
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProducerChatLine" }
+        }),
+    );
+    m.insert(
+        "ProducerWatchOffer".into(),
+        json!({
+            "type": "object",
+            "required": ["offer"],
+            "properties": { "offer": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerWatchAnswer".into(),
+        json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": { "answer": { "type": "string" } }
+        }),
+    );
+    m.insert(
+        "ProducerSeatLink".into(),
+        json!({
+            "type": "object",
+            "required": ["url", "expires_at"],
+            "properties": {
+                "url": { "type": "string" },
+                "expires_at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatCreateRequest".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "maxLength": 40 },
+                "replace": { "type": "boolean", "default": false }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatCreated".into(),
+        json!({
+            "type": "object",
+            "required": ["url", "expires_at", "name"],
+            "properties": {
+                "url": { "type": "string" },
+                "expires_at": { "type": "integer", "format": "int64" },
+                "name": { "type": "string" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatPerson".into(),
+        json!({
+            "type": "object",
+            "required": ["name", "joined_at", "watching"],
+            "properties": {
+                "name": { "type": "string" },
+                "joined_at": { "type": "integer", "format": "int64" },
+                "watching": { "type": "boolean" }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerPrivate".into(),
+        json!({
+            "type": "object",
+            "required": ["scenes", "sounds"],
+            "properties": {
+                "scenes": { "type": "array", "items": { "type": "string" } },
+                "sounds": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    m.insert(
+        "ProducerSeatView".into(),
+        json!({
+            "type": "object",
+            "required": ["link", "person", "private"],
+            "properties": {
+                "link": { "oneOf": [{ "$ref": "#/components/schemas/ProducerSeatLink" }, { "type": "null" }] },
+                "person": { "oneOf": [{ "$ref": "#/components/schemas/ProducerSeatPerson" }, { "type": "null" }] },
+                "private": { "$ref": "#/components/schemas/ProducerPrivate" }
+            }
+        }),
+    );
+    m
 }
 
 fn poll_schemas() -> Map<String, Value> {
@@ -4284,6 +5342,14 @@ fn build_asyncapi() -> Value {
                     "counter": live_message("counter", "Updated bot counter (`{ name, value }`).", "read_only, chat, studio_control", json!({ "type": "object" })),
                     "show": live_message("show", "Show countdown and live rundown state (`{ show }`).", "read_only, studio_control, go_live", json!({ "type": "object" })),
                     "auto_config": live_message("auto_config", "Encoder auto-config progress and result: the same `AutoConfigView` the `/studio/engine/auto-config` routes return. Sent on connect only while a run is not idle.", "PC session and the owner's remote only; never sent to API keys", json!({ "$ref": "#/components/schemas/AutoConfigView" })),
+                    "tip_requests": live_message("tip_requests", "Paid Menu requests list changed (`{ open_count }`).", "PC session and the owner's remote only; never sent to API keys or mods", json!({ "type": "object", "required": ["open_count"], "properties": { "open_count": { "type": "integer", "minimum": 0 } } })),
+                    "producer": live_message("producer", "Current Producer Seat show state (same payload as `GET /producer/show`, at most 8/s).", "producer role only", json!({ "$ref": "#/components/schemas/ProducerShow" })),
+                    "producer_levels": live_message("producer_levels", "Per-sound audio meter levels (`{ id: level }`, 0 to 1, at most 8/s while a producer live socket is open).", "producer role only", json!({ "type": "object", "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 1.0 } })),
+                    "producer_chat": live_message("producer_chat", "One filtered public chat line (`{ platform, name, colour, text }`).", "producer role only", json!({ "$ref": "#/components/schemas/ProducerChatLine" })),
+                    "producer_seat": live_message("producer_seat", "Updated Producer Seat status for the streamer's dashboard.", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerSeatView" })),
+                    "producer_cue": live_message("producer_cue", "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).", "PC session and the owner's remote only; never sent to producers or mods", json!({ "$ref": "#/components/schemas/ProducerCueFrame" })),
+                    "sponsors": live_message("sponsors", "Current Sponsor Desk state (`sponsors`, `showing`, `waiting`, `due`), emitted when anything changes.", "PC session only (never sent to API keys, mods or producers)", json!({ "$ref": "#/components/schemas/SponsorsStateView" })),
+                    "stream_reports": live_message("stream_reports", "Stream reports opt-in prompt became due (`{ ask: true }`) or changed (`{ ask: false }`).", "PC session only (never sent to API keys, mods or producers)", json!({ "type": "object", "required": ["ask"], "properties": { "ask": { "type": "boolean" } } })),
                     "snapshot": live_message("snapshot", "Overlay reconnect full state snapshot.", "overlay channel only", json!({ "type": "object" }))
                 }
             },
@@ -4346,6 +5412,21 @@ fn build_asyncapi() -> Value {
         "EncodeGroupView",
         "EncodeBudgetCheck",
         "DestinationView",
+        "ProducerShow",
+        "ProducerScene",
+        "ProducerSound",
+        "ProducerAlerts",
+        "ProducerOops",
+        "ProducerChatLine",
+        "ProducerCueFrame",
+        "ProducerSeatView",
+        "ProducerSeatLink",
+        "ProducerSeatPerson",
+        "ProducerPrivate",
+        "Sponsor",
+        "SponsorShowingView",
+        "SponsorDueView",
+        "SponsorsStateView",
     ] {
         if let Some(def) = all.get(name) {
             shared.insert(name.to_string(), def.clone());
@@ -4353,6 +5434,130 @@ fn build_asyncapi() -> Value {
     }
     doc["components"] = json!({ "schemas": shared });
     doc
+}
+
+fn sponsor_schemas() -> Map<String, Value> {
+    let mut m = Map::new();
+    let label_enum = json!(["ad", "sponsored", "paid_partnership"]);
+    let lang_enum = json!(["en", "de", "fr", "es", "pt", "it", "hi"]);
+    let pos_enum = json!(["top_left", "top_right", "bottom_left", "bottom_right"]);
+    let size_enum = json!(["small", "medium", "large"]);
+    // Fractions of the picture: the card's top left corner and width. Null: `position` and `size` count.
+    let place = json!({
+        "type": ["object", "null"],
+        "required": ["x", "y", "w"],
+        "properties": {
+            "x": { "type": "number", "minimum": 0, "maximum": 1 },
+            "y": { "type": "number", "minimum": 0, "maximum": 1 },
+            "w": { "type": "number", "minimum": 0.02, "maximum": 0.6 }
+        }
+    });
+    // What is sent may lie outside: it is brought inside.
+    let place_sent = json!({
+        "type": ["object", "null"],
+        "required": ["x", "y", "w"],
+        "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "w": { "type": "number" } }
+    });
+    m.insert(
+        "Sponsor".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "name", "label", "language", "position", "size", "place", "every_min", "show_s", "enabled", "has_image", "image_version"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+                "label": { "type": "string", "enum": label_enum },
+                "language": { "type": "string", "enum": lang_enum },
+                "position": { "type": "string", "enum": pos_enum },
+                "size": { "type": "string", "enum": size_enum },
+                "place": place,
+                "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
+                "show_s": { "type": "integer", "minimum": 5, "maximum": 120 },
+                "enabled": { "type": "boolean" },
+                "has_image": { "type": "boolean" },
+                "image_version": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorInput".into(),
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+                "label": { "type": "string", "enum": label_enum, "default": "ad" },
+                "language": { "type": ["string", "null"], "enum": ["en", "de", "fr", "es", "pt", "it", "hi", null] },
+                "position": { "type": "string", "enum": pos_enum, "default": "bottom_right" },
+                "size": { "type": "string", "enum": size_enum, "default": "medium" },
+                "place": place_sent,
+                "every_min": { "type": ["integer", "null"], "minimum": 5, "maximum": 180 },
+                "show_s": { "type": "integer", "minimum": 5, "maximum": 120, "default": 15 },
+                "enabled": { "type": "boolean", "default": true }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorShowingView".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "since", "until"],
+            "properties": {
+                "id": { "type": "string" },
+                "since": { "type": "integer", "format": "int64" },
+                "until": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorDueView".into(),
+        json!({
+            "type": "object",
+            "required": ["id", "at"],
+            "properties": {
+                "id": { "type": "string" },
+                "at": { "type": "integer", "format": "int64" }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorsStateView".into(),
+        json!({
+            "type": "object",
+            "required": ["sponsors", "showing", "waiting", "due"],
+            "properties": {
+                "sponsors": { "type": "array", "items": { "$ref": "#/components/schemas/Sponsor" } },
+                "showing": { "oneOf": [{ "$ref": "#/components/schemas/SponsorShowingView" }, { "type": "null" }] },
+                "waiting": { "type": ["string", "null"], "enum": ["alert", "oops", "brb", "offline", null] },
+                "due": { "oneOf": [{ "$ref": "#/components/schemas/SponsorDueView" }, { "type": "null" }] }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorReportSummary".into(),
+        json!({
+            "type": "object",
+            "required": ["session_id", "sponsor_id", "sponsor", "started_at", "ended_at", "shown", "planned", "seconds"],
+            "properties": {
+                "session_id": { "type": "string" },
+                "sponsor_id": { "type": "string" },
+                "sponsor": { "type": "string" },
+                "started_at": { "type": "integer", "format": "int64" },
+                "ended_at": { "type": ["integer", "null"], "format": "int64" },
+                "shown": { "type": "integer", "minimum": 0 },
+                "planned": { "type": "integer", "minimum": 0 },
+                "seconds": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+            }
+        }),
+    );
+    m.insert(
+        "SponsorReportList".into(),
+        json!({
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SponsorReportSummary" }
+        }),
+    );
+    m
 }
 
 fn golive_live_frame_schema() -> Value {

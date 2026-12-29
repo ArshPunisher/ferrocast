@@ -7,6 +7,8 @@
 //! The offer and answer travel some other way (the relay, or the app's own page on this network):
 //! this crate only sees their text.
 
+pub mod watch;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,7 +51,7 @@ impl Video {
 }
 
 /// How long a guest may stay unreachable before they count as gone.
-const GONE_AFTER: Duration = Duration::from_secs(15);
+pub(crate) const GONE_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum GuestError {
@@ -313,7 +315,7 @@ const STUN: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 
 /// This socket's address as the internet sees it (its router's public address and port), asked
 /// of a public STUN server; None without a network or an answer within a second and a half.
-fn public_address(socket: &UdpSocket) -> Option<SocketAddr> {
+pub(crate) fn public_address(socket: &UdpSocket) -> Option<SocketAddr> {
     use std::hash::{BuildHasher, Hasher};
     use std::net::ToSocketAddrs;
     let servers: Vec<SocketAddr> =

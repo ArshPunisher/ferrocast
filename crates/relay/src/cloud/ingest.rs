@@ -432,6 +432,7 @@ pub(crate) fn tip_event(p: &Value) -> Option<Event> {
     let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Someone");
     let mut actor = Actor::named(Platform::Tips, name);
     actor.login = None;
+    let private = p["private"].as_bool() == Some(true) || p["menu"]["kind"].as_str() == Some("ask");
     Some(Event::live(
         Platform::Tips,
         Some(format!("{provider_key}:{payment}")),
@@ -439,7 +440,11 @@ pub(crate) fn tip_event(p: &Value) -> Option<Event> {
         EventKind::Tip {
             actor,
             money,
-            message: p["message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from),
+            message: if private {
+                None
+            } else {
+                p["message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from)
+            },
             provider,
             payment_ref: payment.to_string(),
             status: PaymentStatus::Captured,

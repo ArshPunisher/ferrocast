@@ -106,6 +106,7 @@ impl Engine {
                         .map(|(p, c)| (platform_key(*p).to_string(), *c))
                         .collect::<std::collections::HashMap<_, _>>()
                 };
+                self.bump_viewer_fresh(e.platform);
                 self.send_overlay(OverlayFrame::new(Audience::All, e.seq, "state", &json!({ "viewers": viewers })));
                 self.send_live(LiveFrame::new("event", &e));
                 self.history_saw(&e, None);
@@ -257,6 +258,7 @@ impl Engine {
                 }
                 if e.origin == Origin::Live {
                     self.health_stream_started(at, e.platform).await;
+                    self.stream_report_obs_online(e.platform);
                 }
             }
             EventKind::StreamOffline => {
@@ -289,6 +291,7 @@ impl Engine {
                         self.health_end_deferred();
                     } else {
                         self.health_stream_ended(at).await;
+                        self.stream_report_platforms_offline().await;
                     }
                 }
             }
@@ -552,6 +555,16 @@ impl Engine {
                 ferrocast_core::design::render_onto(&mut alert, d, key, dv, e);
                 if !ferrocast_core::design::allows_tts(&dv.look, e) && !matches!(decision, Decision::Skip { .. }) {
                     decision = Decision::Skip { reason: "the alert design doesn't read messages aloud".into() };
+                }
+            }
+            if let EventKind::Tip {
+                provider, payment_ref, status: ferrocast_core::event::PaymentStatus::Captured, ..
+            } = &e.kind
+                && let Some(sound_id) = self.resolve_menu_sound(*provider, payment_ref).await
+            {
+                alert.sound = Some(sound_id.clone());
+                if let Some(d) = &mut alert.design {
+                    d.look.sound.media_ref = Some(sound_id);
                 }
             }
             if let Decision::Speak { text } = &decision {

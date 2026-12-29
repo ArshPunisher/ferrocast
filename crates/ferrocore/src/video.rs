@@ -272,13 +272,32 @@ fn ffmpeg_asked() -> bool {
 
 impl VideoEncoder {
     pub fn new(config: VideoConfig) -> Result<Self, AvError> {
+        Self::new_with_drop_tracking(config, true)
+    }
+
+    /// Creates a video encoder whose dropped frames never increment global `dropped_frames()`.
+    pub fn new_isolated(config: VideoConfig) -> Result<Self, AvError> {
+        Self::new_with_drop_tracking(config, false)
+    }
+
+    fn new_with_drop_tracking(config: VideoConfig, record_global_drops: bool) -> Result<Self, AvError> {
         Self::check(&config)?;
         #[cfg(target_os = "macos")]
         if !ffmpeg_asked() && !config.software {
-            return Ok(Self { inner: Inner::Native(crate::apple::vt::Encoder::new(&config)?), config });
+            let native = if record_global_drops {
+                crate::apple::vt::Encoder::new(&config)?
+            } else {
+                crate::apple::vt::Encoder::new_isolated(&config)?
+            };
+            return Ok(Self { inner: Inner::Native(native), config });
         }
         let _ = ffmpeg_asked();
-        Self::ffmpeg(config)
+        let ff = if record_global_drops {
+            crate::ffenc::Video::new(&config)?
+        } else {
+            crate::ffenc::Video::new_isolated(&config)?
+        };
+        Ok(Self { inner: Inner::Ffmpeg(Box::new(ff)), config })
     }
 
     /// Through FFmpeg, whatever the system.

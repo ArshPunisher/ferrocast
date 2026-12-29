@@ -763,6 +763,166 @@
           "summary": "Active poll progress or end state.",
           "x-ferrocast-scopes": "read_only, chat"
         },
+        "producer": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerShow"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Current Producer Seat show state (same payload as `GET /producer/show`, at most 8/s).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_chat": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerChatLine"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_chat",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "One filtered public chat line (`{ platform, name, colour, text }`).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_cue": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerCueFrame"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_cue",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Silent cue tapped by the producer (`mic`, `camera`, `loud`, `wrap`, `chat`).",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to producers or mods"
+        },
+        "producer_levels": {
+          "payload": {
+            "properties": {
+              "data": {
+                "additionalProperties": {
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_levels",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Per-sound audio meter levels (`{ id: level }`, 0 to 1, at most 8/s while a producer live socket is open).",
+          "x-ferrocast-scopes": "producer role only"
+        },
+        "producer_seat": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProducerSeatView"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "producer_seat",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Updated Producer Seat status for the streamer's dashboard.",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to producers or mods"
+        },
         "queue": {
           "payload": {
             "properties": {
@@ -923,6 +1083,37 @@
           "summary": "Overlay reconnect full state snapshot.",
           "x-ferrocast-scopes": "overlay channel only"
         },
+        "sponsors": {
+          "payload": {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/SponsorsStateView"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "sponsors",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Current Sponsor Desk state (`sponsors`, `showing`, `waiting`, `due`), emitted when anything changes.",
+          "x-ferrocast-scopes": "PC session only (never sent to API keys, mods or producers)"
+        },
         "status": {
           "payload": {
             "properties": {
@@ -967,6 +1158,85 @@
           },
           "summary": "Connector and OBS health snapshots.",
           "x-ferrocast-scopes": "read_only, chat, alerts, studio_control, go_live"
+        },
+        "stream_reports": {
+          "payload": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "ask": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "ask"
+                ],
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "stream_reports",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Stream reports opt-in prompt became due (`{ ask: true }`) or changed (`{ ask: false }`).",
+          "x-ferrocast-scopes": "PC session only (never sent to API keys, mods or producers)"
+        },
+        "tip_requests": {
+          "payload": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "open_count": {
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "open_count"
+                ],
+                "type": "object"
+              },
+              "seq": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "tip_requests",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          "summary": "Paid Menu requests list changed (`{ open_count }`).",
+          "x-ferrocast-scopes": "PC session and the owner's remote only; never sent to API keys or mods"
         },
         "tts_pending": {
           "payload": {
@@ -2363,6 +2633,287 @@
         ],
         "type": "object"
       },
+      "ProducerAlerts": {
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          },
+          "waiting": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "paused",
+          "waiting"
+        ],
+        "type": "object"
+      },
+      "ProducerChatLine": {
+        "properties": {
+          "colour": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "name",
+          "colour",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ProducerCueFrame": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cue": {
+            "enum": [
+              "mic",
+              "camera",
+              "loud",
+              "wrap",
+              "chat"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "cue",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ProducerOops": {
+        "properties": {
+          "back_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "why_not_ready": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ready",
+          "back_ms"
+        ],
+        "type": "object"
+      },
+      "ProducerPrivate": {
+        "properties": {
+          "scenes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sounds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scenes",
+          "sounds"
+        ],
+        "type": "object"
+      },
+      "ProducerScene": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatLink": {
+        "properties": {
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatPerson": {
+        "properties": {
+          "joined_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "watching": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "joined_at",
+          "watching"
+        ],
+        "type": "object"
+      },
+      "ProducerSeatView": {
+        "properties": {
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerSeatLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "person": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerSeatPerson"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "private": {
+            "$ref": "#/components/schemas/ProducerPrivate"
+          }
+        },
+        "required": [
+          "link",
+          "person",
+          "private"
+        ],
+        "type": "object"
+      },
+      "ProducerShow": {
+        "properties": {
+          "alerts": {
+            "$ref": "#/components/schemas/ProducerAlerts"
+          },
+          "brb": {
+            "type": "boolean"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "live_since": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "on_air": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oops": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProducerOops"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replay": {
+            "type": "boolean"
+          },
+          "scenes": {
+            "items": {
+              "$ref": "#/components/schemas/ProducerScene"
+            },
+            "type": "array"
+          },
+          "sounds": {
+            "items": {
+              "$ref": "#/components/schemas/ProducerSound"
+            },
+            "type": "array"
+          },
+          "streamer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "live",
+          "live_since",
+          "on_air",
+          "scenes",
+          "sounds",
+          "alerts",
+          "brb",
+          "oops",
+          "replay",
+          "streamer"
+        ],
+        "type": "object"
+      },
+      "ProducerSound": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "muted": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "volume": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "volume",
+          "muted"
+        ],
+        "type": "object"
+      },
       "ResolvedQuality": {
         "properties": {
           "audio_kbps": {
@@ -2418,6 +2969,208 @@
           "shared_with"
         ],
         "type": "object"
+      },
+      "Sponsor": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "every_min": {
+            "maximum": 180,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "has_image": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "label": {
+            "enum": [
+              "ad",
+              "sponsored",
+              "paid_partnership"
+            ],
+            "type": "string"
+          },
+          "language": {
+            "enum": [
+              "en",
+              "de",
+              "fr",
+              "es",
+              "pt",
+              "it",
+              "hi"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 60,
+            "minLength": 1,
+            "type": "string"
+          },
+          "place": {
+            "properties": {
+              "w": {
+                "maximum": 0.6,
+                "minimum": 0.02,
+                "type": "number"
+              },
+              "x": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "y": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y",
+              "w"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "position": {
+            "enum": [
+              "top_left",
+              "top_right",
+              "bottom_left",
+              "bottom_right"
+            ],
+            "type": "string"
+          },
+          "show_s": {
+            "maximum": 120,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "size": {
+            "enum": [
+              "small",
+              "medium",
+              "large"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "label",
+          "language",
+          "position",
+          "size",
+          "place",
+          "every_min",
+          "show_s",
+          "enabled",
+          "has_image",
+          "image_version"
+        ],
+        "type": "object"
+      },
+      "SponsorDueView": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "at"
+        ],
+        "type": "object"
+      },
+      "SponsorShowingView": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "since": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "until": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "since",
+          "until"
+        ],
+        "type": "object"
+      },
+      "SponsorsStateView": {
+        "properties": {
+          "due": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SponsorDueView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "showing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SponsorShowingView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sponsors": {
+            "items": {
+              "$ref": "#/components/schemas/Sponsor"
+            },
+            "type": "array"
+          },
+          "waiting": {
+            "enum": [
+              "alert",
+              "oops",
+              "brb",
+              "offline",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "sponsors",
+          "showing",
+          "waiting",
+          "due"
+        ],
+        "type": "object"
       }
     }
   },
@@ -2425,7 +3178,7 @@
     "description": "Clients authenticate on `/api/v1/live` using `Authorization: Bearer fc_key_...` (recommended), `?key=...`, or `?session=...`. Reconnecting with `?since=<seq>` replays buffered frames in order. Overlay browser sources connect to `/o/{token}/ws`.",
     "summary": "Real-time event, queue, status, studio telemetry, and browser-source overlay streams.",
     "title": "Ferrocast Live & Overlay WebSocket API",
-    "version": "4.4.1"
+    "version": "5.0.0"
   },
   "operations": {
     "receiveLiveFrames": {

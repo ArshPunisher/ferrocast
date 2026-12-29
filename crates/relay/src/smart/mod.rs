@@ -10,7 +10,7 @@
 //!
 //! **Hard caps, so a free tier can't run out under someone else or ever bill:**
 //! - per subscription a UTC day: [`MODERATION`] checks (up to [`MAX_MESSAGES`] messages
-//!   each), [`REPLIES`] replies, [`RECAPS`] recaps, and [`SUB_RATE`] calls a minute;
+//!   each), [`REPLIES`] replies, [`RECAPS`] recaps, [`TITLES`] reel titles, and [`SUB_RATE`] calls a minute;
 //! - relay-wide: `SMART_DAILY_CALLS` model calls a UTC day (default [`DEFAULT_DAILY_CALLS`],
 //!   never above [`MAX_DAILY_CALLS`]) and [`GLOBAL_PER_MINUTE`] a minute. Once the day's
 //!   calls are used, or the provider says its free allowance is, nothing is asked of it
@@ -52,6 +52,8 @@ pub const MODERATION: Limit = Limit { name: "smart_moderation", period: Period::
 pub const REPLIES: Limit = Limit { name: "smart_replies", period: Period::Day, limit: 20 };
 /// Stream recaps per subscription per UTC day.
 pub const RECAPS: Limit = Limit { name: "smart_recaps", period: Period::Day, limit: 3 };
+/// Title ideas for reels.
+pub const TITLES: Limit = Limit { name: "smart_titles", period: Period::Day, limit: 15 };
 /// Calls per subscription per minute: a request rate, not a quota.
 pub const SUB_RATE: Limit = Limit { name: "smart_requests", period: Period::Minute, limit: 10 };
 /// Relay-wide model calls a UTC day when `SMART_DAILY_CALLS` is unset. With the inputs and
@@ -216,6 +218,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/pro/smart/moderate", post(moderate))
         .route("/v1/pro/smart/reply", post(reply))
         .route("/v1/pro/smart/recap", post(recap))
+        .route("/v1/pro/smart/titles", post(titles))
 }
 
 /// `features.smart`: a provider is set up.
@@ -224,7 +227,7 @@ pub(crate) fn available(st: &AppState) -> bool {
 }
 
 /// Listed in `/v1/pro/status` `quotas`.
-pub(crate) const QUOTAS: &[Limit] = &[MODERATION, REPLIES, RECAPS];
+pub(crate) const QUOTAS: &[Limit] = &[MODERATION, REPLIES, RECAPS, TITLES];
 
 /// For the Control Center: (calls used today relay-wide, the cap, resting, provider).
 pub(crate) fn admin_view(st: &AppState) -> Value {
@@ -449,7 +452,7 @@ fn no_store(v: Value) -> Response {
 
 // ── Routes ───────────────────────────────────────────────────────────────────────────
 
-/// `GET /v1/pro/smart` → `{provider, resting, quotas: {smart_moderation, smart_replies, smart_recaps}}`.
+/// `GET /v1/pro/smart` → `{provider, resting, quotas: {smart_moderation, smart_replies, smart_recaps, smart_titles}}`.
 async fn status(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let (ctx, provider) = gate(&st, &headers).await?;
     let mut quotas = serde_json::Map::new();
@@ -559,6 +562,29 @@ async fn recap(State(st): State<AppState>, headers: HeaderMap, RawBody(body): Ra
         let raw = call(&st, &ctx, provider.as_ref(), RECAPS, "You've used today's stream recaps.", &prompt).await?;
         let summary = prompts::read_recap(&raw, &r).ok_or_else(unavailable)?;
         Ok::<_, ApiError>(no_store(json!({ "summary": summary })))
+    };
+    run.await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `POST /v1/pro/smart/titles {said, game?}` (what is said in one reel, at most
+/// [`prompts::MAX_SAID`] characters) → `{titles: ["…"], hashtags: ["#…"]}`.
+async fn titles(State(st): State<AppState>, headers: HeaderMap, RawBody(body): RawBody) -> Response {
+    let run = async {
+        let (ctx, provider) = gate(&st, &headers).await?;
+        let mut r: prompts::TitlesIn = parse(&headers, &body)?;
+        r.said = clean(&r.said);
+        if r.said.is_empty() || r.said.chars().count() > prompts::MAX_SAID {
+            return Err(invalid(format!("said: what is said in the reel, 1 to {} characters.", prompts::MAX_SAID)));
+        }
+        let prompt = Prompt {
+            system: prompts::TITLES_SYSTEM.into(),
+            user: prompts::titles_user(&r),
+            max_tokens: 300,
+            json: true,
+        };
+        let raw = call(&st, &ctx, provider.as_ref(), TITLES, "You've used today's title ideas.", &prompt).await?;
+        let (titles, hashtags) = prompts::read_titles(&raw).ok_or_else(unavailable)?;
+        Ok::<_, ApiError>(no_store(json!({ "titles": titles, "hashtags": hashtags })))
     };
     run.await.unwrap_or_else(IntoResponse::into_response)
 }

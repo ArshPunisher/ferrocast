@@ -86,13 +86,13 @@ impl Db {
 
 /// Keeps a tip the relay just queued for the card, or removes a reversed one. Never fails the
 /// webhook: the tip itself is already queued.
-pub(super) fn record(st: &AppState, install: &str, n: &Notice<'_>) {
-    if let Err(e) = try_record(st, install, n) {
+pub(super) fn record(st: &AppState, install: &str, n: &Notice<'_>, private: bool) {
+    if let Err(e) = try_record(st, install, n, private) {
         tracing::warn!(error = %e, "couldn't update recent tips");
     }
 }
 
-fn try_record(st: &AppState, install: &str, n: &Notice<'_>) -> rusqlite::Result<()> {
+fn try_record(st: &AppState, install: &str, n: &Notice<'_>, private: bool) -> rusqlite::Result<()> {
     let hash = payment_hash(install, n.provider, n.payment_id);
     if matches!(n.status, "refunded" | "disputed") {
         st.db.remove_recent_tip(install, &hash)?;
@@ -117,7 +117,7 @@ fn try_record(st: &AppState, install: &str, n: &Notice<'_>) -> rusqlite::Result<
     let Some(amount_minor) = amount.filter(|a| *a > 0) else { return Ok(()) };
     let tip = RecentTip {
         name: clean_text(n.name, 40),
-        message: clean_text(n.message, 140),
+        message: if private { String::new() } else { clean_text(n.message, 140) },
         amount_minor,
         currency,
         at: now_ms(),

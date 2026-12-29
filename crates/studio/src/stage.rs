@@ -179,6 +179,8 @@ pub struct Stage {
     low_latency: std::cell::Cell<bool>,
     /// Ferrocast's own engine with it open, once something asked for it.
     engine: RefCell<Option<Arc<own::Shared>>>,
+    /// Program-only Sponsor Desk picture overlay (never part of `doc`, undo, or exports).
+    sponsor_overlay: RefCell<Option<(ferrocore::Picture, ferrocore::sponsor::SponsorPos)>>,
     /// Web page sources, each a page rendered for our engine, with the settings it opened with.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pages: RefCell<std::collections::HashMap<String, (Value, crate::ffi::web::FedPage)>>,
@@ -847,6 +849,7 @@ impl Stage {
             true_peak: std::cell::Cell::new(false),
             low_latency: std::cell::Cell::new(false),
             engine: RefCell::new(None),
+            sponsor_overlay: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             pages: RefCell::default(),
             nets: RefCell::default(),
@@ -881,6 +884,7 @@ impl Stage {
             true_peak: std::cell::Cell::new(false),
             low_latency: std::cell::Cell::new(false),
             engine: RefCell::new(None),
+            sponsor_overlay: RefCell::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             pages: RefCell::default(),
             nets: RefCell::default(),
@@ -944,6 +948,11 @@ impl Stage {
         shared.engine.set_true_peak(self.true_peak.get());
         shared.engine.set_low_latency(self.low_latency.get());
         *self.engine.borrow_mut() = Some(shared.clone());
+        if let Some(layer) = self.sponsor_overlay.borrow().clone()
+            && let Err(e) = shared.engine.set_sponsor_overlay(Some(layer))
+        {
+            tracing::warn!("sponsor overlay restore failed: {e}");
+        }
         publish_engine(Some(&shared));
         self.sync_pages();
         Ok(shared)
@@ -1331,6 +1340,34 @@ impl Stage {
     pub fn top_layer(&self) -> Option<String> {
         let top = self.doc.borrow().get("ferrocast_top_layer").and_then(Value::as_str).map(String::from)?;
         self.order().contains(&top).then_some(top)
+    }
+
+    /// Shows or clears the Sponsor Desk overlay in the program picture only (never in scene files).
+    pub fn set_sponsor_layer(
+        &self,
+        layer: Option<(ferrocore::Picture, ferrocore::sponsor::SponsorPos)>,
+    ) -> Result<(), StudioError> {
+        match layer {
+            Some(layer) => {
+                let e = self.engine()?;
+                e.engine.set_sponsor_overlay(Some(layer.clone())).map_err(|x| fail(x.to_string()))?;
+                *self.sponsor_overlay.borrow_mut() = Some(layer);
+                Ok(())
+            }
+            None => {
+                *self.sponsor_overlay.borrow_mut() = None;
+                let existing = self.engine.borrow().as_ref().cloned();
+                if let Some(e) = existing {
+                    e.engine.set_sponsor_overlay(None).map_err(|x| fail(x.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// True when the active collection expects the sponsor layer to be visible on air.
+    pub fn has_sponsor_layer(&self) -> bool {
+        self.sponsor_overlay.borrow().is_some()
     }
 
     /// Shows `scene` over every scene on air, or none.
@@ -4077,6 +4114,9 @@ impl Stage {
         if let Some(why) = own::unsupported(s, true) {
             return Err(fail(format!("Ferrocast's own engine doesn't do {why} yet.")));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         for what in own::not_applied(&s.encode, "") {
             say_once(format!("the stream starts without {what}: Ferrocore's encoders don't take them"));
         }
@@ -4090,6 +4130,7 @@ impl Stage {
             encode: &s.encode,
             tracks: &tracks,
             delay_s: s.delay_s,
+            oops: s.oops,
             vertical: false,
             replay: None,
             solo: None,
@@ -4122,6 +4163,14 @@ impl Stage {
         self.stream_drawing(None, Some(hub), fps, s)
     }
 
+    /// Starts the isolated Producer Seat watch output of the main program into `hub`: H.264
+    /// Baseline without B-frames, fit to `<= 960x540` (never upscaled), `<= 30 fps`, 800 kbps
+    /// starting bitrate (250–1500 kbps live updates), zero stream delay, and excluded from Oops
+    /// and global streaming/stats accounting.
+    pub fn watch_output(&self, hub: Arc<ferrocast_golive::Hub>) -> Result<StageOutput, StudioError> {
+        Ok(StageOutput::new(own::OwnStream::watch(self.engine()?, hub)?, None, self.canvas))
+    }
+
     /// Records what's on air (or `solo`, one scene or source on its own) to a file named as
     /// `plan` says → the recording; `StageOutput::path` says where.
     pub fn record(&self, plan: &RecordPlan, solo: Option<&str>) -> Result<StageOutput, StudioError> {
@@ -4147,6 +4196,7 @@ impl Stage {
             encode: &plan.encode,
             tracks: &plan.tracks,
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: None,
             solo,
@@ -4194,8 +4244,11 @@ impl Stage {
         if !self.started(recording) {
             return Err(StudioError::Failed("The recording runs in another collection.".into()));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         let send = own::Send { server, key, reconnect: s.reconnect };
-        let own = recording.own.stream_joining(send, &s.encode, s.delay_s)?;
+        let own = recording.own.stream_joining(send, &s.encode, s.delay_s, s.oops)?;
         Ok(StageOutput::new(own, None, self.canvas))
     }
 
@@ -4209,7 +4262,10 @@ impl Stage {
         if !self.started(recording) {
             return Err(StudioError::Failed("The recording runs in another collection.".into()));
         }
-        let own = recording.own.stream_joining_to_hub(hub, &s.encode, s.delay_s)?;
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
+        let own = recording.own.stream_joining_to_hub(hub, &s.encode, s.delay_s, s.oops)?;
         Ok(StageOutput::new(own, None, self.canvas))
     }
 
@@ -4252,6 +4308,7 @@ impl Stage {
             encode: &plan.encode,
             tracks: &plan.tracks,
             delay_s: 0,
+            oops: false,
             vertical: false,
             replay: Some((plan.seconds, plan.mb)),
             solo: None,
@@ -5420,6 +5477,9 @@ impl Stage {
         if let Some(why) = own::unsupported(&s, true) {
             return Err(fail(format!("Ferrocast's own engine doesn't do {why} yet.")));
         }
+        if s.oops && s.delay_s < 5 {
+            return Err(fail("Oops needs a stream delay of at least 5 seconds."));
+        }
         let how = own::Drawing {
             send_to,
             hub,
@@ -5428,6 +5488,7 @@ impl Stage {
             encode: &s.encode,
             tracks: &[],
             delay_s: s.delay_s,
+            oops: s.oops,
             vertical: true,
             replay: None,
             solo: None,
@@ -6268,6 +6329,11 @@ impl Stage {
     // libobs's housekeeping, which our engine doesn't need: kept so the app calls the same.
 
     /// A Move transition under way: our engine plays it itself.
+    /// Whether a fade, a stinger or any other scene transition is still in the picture.
+    pub fn transitioning(&self) -> bool {
+        self.engine.borrow().as_ref().is_some_and(|e| e.engine.transitioning())
+    }
+
     pub fn moving(&self) -> bool {
         false
     }
@@ -7258,6 +7324,16 @@ impl StageOutput {
         self.own.set_video_kbps(kbps);
     }
 
+    /// Requests a keyframe on the next encoded frame where supported (no-op if stopped).
+    pub fn request_keyframe(&self) {
+        self.own.request_keyframe();
+    }
+
+    /// Current video target bitrate in kbps while running.
+    pub fn video_kbps(&self) -> Option<u32> {
+        self.own.video_kbps()
+    }
+
     /// A new encoder, output size and frame rate while live, without stopping (Optimize).
     pub fn reshape(&self, e: &crate::EncodeSettings, fps: u32) -> Result<(), StudioError> {
         self.own.reshape(e, fps)
@@ -7511,6 +7587,7 @@ impl Stage {
                 return Err(fail(format!("the preview couldn't be made: {e}")));
             }
         };
+        shared.engine.set_preview_vertical(id, vertical);
         let look = ViewLook {
             background: [10.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 1.0],
             margin: crate::edge_px(scale) as f32,
@@ -8696,6 +8773,9 @@ pub fn can_share(
     let mut stream_encode = s.encode.clone();
     stream_encode.scale = None;
     stream_encode.video_kbps = plan.encode.video_kbps;
+    if s.oops {
+        stream_encode.bframes = false;
+    }
     // The rate control is compared too: a stream held strictly under a platform's limit
     // (`strict_cbr`) that joined a recording's plain CBR encoder would lose its 1x VBV and burst
     // past the limit with nothing saying so.
@@ -8826,6 +8906,7 @@ mod tests {
             encode: enc.clone(),
             reconnect: None,
             delay_s: 0,
+            oops: false,
             vod_track: None,
             own_encoder: false,
             video_tracks: Vec::new(),
@@ -8856,9 +8937,16 @@ mod tests {
         let strict = crate::EncodeSettings { strict_cbr: true, ..enc };
         let strict_stream = StreamSettings { encode: strict.clone(), ..s.clone() };
         assert!(why(&strict_stream, &plan, true, 60).contains("another way"));
-        let strict_plan = RecordPlan { encode: strict, ..plan };
+        let strict_plan = RecordPlan { encode: strict, ..plan.clone() };
         assert_eq!(can_share(&strict_stream, &strict_plan, true, 60, 60, false), Ok(()));
         assert!(why(&s, &strict_plan, true, 60).contains("another way"));
+        // Oops forces B-frames off for the stream: it cannot share a B-frames recording,
+        // and still shares when the recording also has B-frames off.
+        let bf = crate::EncodeSettings { bframes: true, ..s.encode.clone() };
+        let bf_plan = RecordPlan { encode: bf, ..plan.clone() };
+        let oops_stream = StreamSettings { delay_s: 8, oops: true, ..s.clone() };
+        assert!(why(&oops_stream, &bf_plan, true, 60).contains("another way"));
+        assert_eq!(can_share(&oops_stream, &plan, true, 60, 60, false), Ok(()));
     }
 
     /// A picked display is noted by its UUID (found again when its number changes); a window's
@@ -12846,5 +12934,252 @@ mod tests {
         assert_eq!(gate.on_live_resize(true), (Some(true), false));
         assert!(!gate.on_resize(false));
         assert_eq!(gate.on_live_resize(false), (Some(false), false));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watch_output_leaves_oops_working_while_running() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() || !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "Color", &json!({ "color": 0xFF22_66CCu32 }), false));
+        let enc_id = if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+        let stream_settings = StreamSettings {
+            encode: crate::EncodeSettings { video_kbps: 1200, ..crate::EncodeSettings::with_encoder(enc_id) },
+            reconnect: None,
+            delay_s: 5,
+            oops: true,
+            vod_track: None,
+            own_encoder: false,
+            video_tracks: Vec::new(),
+        };
+        let main_hub = ferrocast_golive::Hub::new();
+        let mut main_sub = main_hub.subscribe();
+        let stream_out = ok(s.stream_to_hub(main_hub.clone(), &stream_settings));
+        let before_oops_entries = own::oops_output_count_for_test();
+        assert_eq!(before_oops_entries, 1, "only the armed stream should be on the Oops list");
+
+        // Wait until Oops cover builds and the 5 s delay buffer starts sending frames live.
+        let mut main_live = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+        while std::time::Instant::now() < deadline && !(crate::oops_state().ready && main_live) {
+            while let Ok(f) = main_sub.rx.try_recv() {
+                if let ferrocast_golive::hub::Frame::Video { data, .. } = f
+                    && !ferrocast_golive::flv::video_is_header(&data)
+                {
+                    main_live = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(crate::oops_state().armed, "stream oops should be armed");
+        assert!(
+            crate::oops_state().ready && main_live,
+            "stream oops should be ready & live: {:?}",
+            crate::oops_state()
+        );
+
+        let watch_hub = ferrocast_golive::Hub::new();
+        let mut watch_sub = watch_hub.subscribe();
+        let watch_out = ok(s.watch_output(watch_hub));
+        assert_eq!(
+            own::oops_output_count_for_test(),
+            before_oops_entries,
+            "watch_output must NEVER call register_unarmed or touch the Oops list"
+        );
+        assert!(crate::oops_state().armed && crate::oops_state().ready, "Oops must stay ready while watch runs");
+
+        // Verify watch output produces Baseline H.264 without reordering.
+        let mut got_baseline = false;
+        let mut got_audio = false;
+        let deadline_watch = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline_watch && !(got_baseline && got_audio) {
+            if let Ok(frame) = watch_sub.rx.try_recv() {
+                match frame {
+                    ferrocast_golive::hub::Frame::Video { data, .. } => {
+                        if ferrocast_golive::flv::video_is_header(&data) && data.len() >= 7 {
+                            assert_eq!(data[6], 66, "expected H.264 Baseline profile_idc (66), got {}", data[6]);
+                            got_baseline = true;
+                        } else if data.len() >= 5 && data[1] == 1 {
+                            assert_eq!(&data[2..5], &[0, 0, 0], "watch output must have zero CTS / no reordering");
+                        }
+                    }
+                    ferrocast_golive::hub::Frame::Audio { .. } => got_audio = true,
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            got_baseline && got_audio,
+            "watch output must deliver Baseline video & audio: v={got_baseline} a={got_audio}"
+        );
+
+        // Trigger Oops while watch output is actively running!
+        let cut = crate::oops().unwrap_or_else(|e| panic!("Oops failed while watch_output ran: {e:?}"));
+        assert!(
+            cut.cut_ms > 0 && cut.back_ms > 0,
+            "Oops cut should cover live delayed stream while watch runs: {cut:?}"
+        );
+        assert!(stream_out.active());
+        assert!(watch_out.active());
+        drop(watch_out);
+        drop(stream_out);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn watch_output_leaves_running_stream_frames_and_stats_alone() {
+        let s = Stage::new(Canvas { width: 1280, height: 720, fps: 60 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() || !(cfg!(target_os = "macos") || ferrocore::ffenc::h264_encoder().is_some()) {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "Color", &json!({ "color": 0xFF33_9933u32 }), false));
+        let enc_id = if cfg!(target_os = "macos") { "com.apple.videotoolbox.videoencoder.ave.avc" } else { "obs_x264" };
+        let stream_settings = StreamSettings {
+            encode: crate::EncodeSettings { video_kbps: 2000, ..crate::EncodeSettings::with_encoder(enc_id) },
+            reconnect: None,
+            delay_s: 0,
+            oops: false,
+            vod_track: None,
+            own_encoder: false,
+            video_tracks: Vec::new(),
+        };
+        let main_hub = ferrocast_golive::Hub::new();
+        let mut main_sub = main_hub.subscribe();
+        let stream_out = ok(s.stream_to_hub(main_hub, &stream_settings));
+
+        // Let main stream emit initial frames.
+        let mut main_frames_before = 0u64;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(3) && main_frames_before < 15 {
+            while let Ok(f) = main_sub.rx.try_recv() {
+                if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                    main_frames_before += 1;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(main_frames_before >= 15, "main stream should be flowing: {main_frames_before}");
+        let stats_before = s.stats();
+
+        // Start watch output (720p60 canvas must scale to 960x540 @ <= 30fps, 800 kbps).
+        let watch_hub = ferrocast_golive::Hub::new();
+        let mut watch_sub = watch_hub.subscribe();
+        let watch_out = ok(s.watch_output(watch_hub));
+        let mut saw_header_960x540 = false;
+        let mut watch_frames = 0u64;
+        let t1 = std::time::Instant::now();
+        while t1.elapsed() < std::time::Duration::from_secs(2) && !(saw_header_960x540 && watch_frames >= 10) {
+            while let Ok(f) = watch_sub.rx.try_recv() {
+                if let ferrocast_golive::hub::Frame::Video { data, .. } = f {
+                    if ferrocast_golive::flv::video_is_header(&data) {
+                        if let Some((w, h)) = ferrocast_golive::flv::avcc_sps_dimensions(&data) {
+                            assert_eq!((w, h), (960, 540), "720p canvas must produce 960x540 watch output");
+                        }
+                        assert_eq!(data.get(6).copied(), Some(66), "watch SPS must be H.264 Baseline (66)");
+                        saw_header_960x540 = true;
+                    } else {
+                        assert_eq!(&data[2..5], &[0, 0, 0], "watch frame CTS must be 0");
+                        watch_frames += 1;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            saw_header_960x540 && watch_frames >= 10,
+            "watch failed: hdr={saw_header_960x540} frames={watch_frames}"
+        );
+
+        // Exercise on-demand keyframe and clamped bitrate updates while running.
+        watch_out.request_keyframe();
+        watch_out.set_video_kbps(400);
+        watch_out.set_video_kbps(50);
+        watch_out.set_video_kbps(9999);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(watch_out.active() && stream_out.active());
+
+        let mut main_frames_during = main_frames_before;
+        while let Ok(f) = main_sub.rx.try_recv() {
+            if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                main_frames_during += 1;
+            }
+        }
+        assert!(main_frames_during > main_frames_before, "main stream must keep delivering while watch runs");
+
+        // Stop watch output and verify main stream and stats stay undisturbed.
+        let watch_drain = watch_out.own.drain_handle_for_test();
+        drop(watch_out);
+        assert!(!watch_drain.is_running(), "stopping watch output must never start a stream delay drain");
+        assert_eq!(std::sync::Arc::strong_count(&watch_drain), 1, "watch output must not leak a drain gate");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let mut main_frames_after = main_frames_during;
+        while let Ok(f) = main_sub.rx.try_recv() {
+            if matches!(f, ferrocast_golive::hub::Frame::Video { .. }) {
+                main_frames_after += 1;
+            }
+        }
+        let stats_after = s.stats();
+        assert!(main_frames_after > main_frames_during, "main stream must continue after watch stops");
+        assert!(stream_out.active() && stream_out.last_error().is_none());
+        assert_eq!(stream_out.stats().dropped, 0, "main stream must have zero drops");
+        assert_eq!(stats_after.skipped, stats_before.skipped, "watch must not increment engine skipped count");
+        drop(stream_out);
+    }
+
+    #[test]
+    fn sponsor_layer_draws_into_program_never_saves_to_doc_and_hides_at_once() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        if s.engine().is_err() {
+            return;
+        }
+        ok(s.add_source("Main", "color_source_v3", "BG", &json!({ "color": 0xFF90_3010u32 }), false));
+        let (before_px, size) = ok(s.screenshot_program_pixels());
+        assert_eq!(size, (320, 180));
+        let doc_before = s.save("Collection");
+
+        // Build a synthetic sponsor card Picture directly.
+        let card = ferrocore::Picture {
+            width: 80,
+            height: 40,
+            rgba: vec![255, 210, 40, 255].into_iter().cycle().take(80 * 40 * 4).collect(),
+            premultiplied: false,
+        };
+        ok(s.set_sponsor_layer(Some((card, ferrocore::sponsor::SponsorPos::TopLeft))));
+        let (shown_px, _) = ok(s.screenshot_program_pixels());
+        assert_ne!(before_px, shown_px, "sponsor layer must appear in program screenshot");
+
+        // Scene collection save JSON must never contain sponsor data.
+        let doc_during = s.save("Collection");
+        assert_eq!(doc_before, doc_during, "sponsor layer must never enter scene files");
+
+        // Hiding removes it immediately.
+        ok(s.set_sponsor_layer(None));
+        let (hidden_px, _) = ok(s.screenshot_program_pixels());
+        assert_eq!(before_px, hidden_px, "sponsor layer must disappear immediately on hide");
+    }
+
+    #[test]
+    fn sponsor_layer_none_never_boots_engine_and_failed_set_does_not_cache() {
+        let s = Stage::new(Canvas { width: 320, height: 180, fps: 30 }, "Main").unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.engine.borrow().is_none());
+        // Clearing when engine isn't open must succeed without lazily booting ferrocore Engine.
+        ok(s.set_sponsor_layer(None));
+        assert!(s.engine.borrow().is_none(), "clearing sponsor layer during shutdown must not boot engine");
+
+        if s.engine().is_err() {
+            return;
+        }
+        // Attempting to upload an invalid 0x0 layer returns Err and must NOT cache a zombie overlay.
+        let bad = ferrocore::Picture { width: 0, height: 0, rgba: Vec::new(), premultiplied: false };
+        let res = s.set_sponsor_layer(Some((bad, ferrocore::sponsor::SponsorPos::TopRight)));
+        assert!(res.is_err());
+        assert!(
+            s.sponsor_overlay.borrow().is_none(),
+            "failed set_sponsor_layer must never leave a cached sponsor overlay"
+        );
     }
 }

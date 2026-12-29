@@ -351,6 +351,13 @@ impl World {
         assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
         let goal = json!({ "title": "New mic", "target": 1_000_000, "currency": "INR" });
         self.ok(M::PUT, "/v1/pro/tips/goal", auth, Some(goal), 200).await;
+        let creator = json!({
+            "live": true,
+            "next": { "on": true, "at": "2027-01-15T20:00:00+05:30", "title": "Finals" },
+            "work": { "on": true, "text": "Reach out", "contact": "hi@creator.example" },
+            "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://twitch.tv/creator" }] }
+        });
+        self.ok(M::PUT, "/v1/pro/tips/creator", auth, Some(creator), 200).await;
         let proof = ProofKeys::new(&SECRET).unwrap().value(install, HOST);
         self.dns.set(&crate::tips::domains::proof::record_name(HOST), &[&proof]);
         let v = self.ok(M::PUT, "/v1/pro/tips/domain", auth, Some(json!({ "hostname": HOST })), 201).await;
@@ -561,6 +568,9 @@ impl World {
             (M::PUT, "/v1/pro/tips/brand", Some(json!({ "accent": "#000000" }))),
             (M::GET, "/v1/pro/tips/goal", None),
             (M::PUT, "/v1/pro/tips/goal", Some(json!({}))),
+            (M::GET, "/v1/pro/tips/creator", None),
+            (M::PUT, "/v1/pro/tips/creator", Some(json!({}))),
+            (M::DELETE, "/v1/pro/tips/creator", None),
             (M::GET, "/v1/pro/tips/domain", None),
             (M::PUT, "/v1/pro/tips/domain", Some(json!({ "hostname": HOST }))),
             (M::POST, "/v1/pro/tts", Some(json!({ "text": "hi", "voice": "google:en-IN-Neural2-B" }))),
@@ -664,9 +674,16 @@ async fn lapse_halted_then_recovered_within_the_grace_gets_everything_back() {
     assert!(w.yt.with(|y| y.revoked.is_empty()));
     assert_eq!(w.count("SELECT COUNT(*) FROM tip_domains WHERE lapsed_at IS NOT NULL"), 1);
     assert_eq!(w.count("SELECT COUNT(*) FROM tip_brand WHERE lapsed_at IS NOT NULL"), 1);
-    for table in
-        ["streams", "cloud_backups", "tip_brand", "tip_goals", "mail_addresses", "bot_channels", "discord_guilds"]
-    {
+    for table in [
+        "streams",
+        "cloud_backups",
+        "tip_brand",
+        "tip_goals",
+        "tip_creator",
+        "mail_addresses",
+        "bot_channels",
+        "discord_guilds",
+    ] {
         assert!(w.count(&format!("SELECT COUNT(*) FROM {table}")) > 0, "{table} kept during the 30 days");
     }
     assert!(w.dc.with(|d| d.joined.contains(GUILD)), "the Discord bot stays");
@@ -691,6 +708,8 @@ async fn lapse_halted_then_recovered_within_the_grace_gets_everything_back() {
     w.exports_open(&p).await;
     let v = w.ok(M::GET, "/v1/pro/tips/goal", &auth, None, 200).await;
     assert_eq!(v["title"], "New mic", "{v}");
+    let v = w.ok(M::GET, "/v1/pro/tips/creator", &auth, None, 200).await;
+    assert_eq!(v["next"]["title"], "Finals", "{v}");
     assert!(w.page_branded().await, "branding is back");
     w.ok(M::GET, "/r/v1/me", &p.phone, None, 200).await;
     let v = w.ok(M::GET, "/v1/pro/history/email", &auth, None, 200).await;
@@ -738,7 +757,7 @@ async fn lapse_cancelled_deletes_everything_after_30_days_and_a_new_subscription
     // 31 days after the period ended (and as long since the hourly sweep first saw it).
     let long_ago = now_ms() - 31 * DAY;
     w.st.db.c().execute("UPDATE pro_subs SET current_end = ?1", [long_ago]).unwrap();
-    for table in ["tip_brand", "tip_goals", "tip_domains"] {
+    for table in ["tip_brand", "tip_goals", "tip_creator", "tip_domains"] {
         w.st.db.c().execute(&format!("UPDATE {table} SET lapsed_at = ?1"), [long_ago]).unwrap();
     }
     w.hourly().await;
@@ -748,6 +767,7 @@ async fn lapse_cancelled_deletes_everything_after_30_days_and_a_new_subscription
         "cloud_backups",
         "tip_brand",
         "tip_goals",
+        "tip_creator",
         "tip_domains",
         "mail_addresses",
         "bot_channels",

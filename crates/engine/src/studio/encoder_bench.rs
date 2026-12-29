@@ -3749,7 +3749,11 @@ mod tests {
             let host1 = Arc::new(BenchMockHost::default());
             *host1.settings.lock().unwrap() = initial.clone();
             engine1.set_studio_host(host1.clone());
-            engine1.set_auto_config_timing_for_test(BenchTiming::fast_test());
+            // Never unconfirmed for long enough here: a crash takes that timer with it.
+            engine1.set_auto_config_timing_for_test(BenchTiming {
+                confirm_timeout: Duration::from_secs(120),
+                ..BenchTiming::fast_test()
+            });
 
             engine1
                 .auto_config_apply(ApplyReq {

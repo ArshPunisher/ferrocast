@@ -418,6 +418,21 @@ impl Pipeline {
         record: Option<&Path>,
         extra: usize,
     ) -> Result<Self, AvError> {
+        Self::with_tracks_internal(video, audio, record, extra, false)
+    }
+
+    /// Creates an isolated streaming pipeline whose video drops never increment global `DROPPED`.
+    pub fn new_isolated(video: VideoConfig, audio: AudioConfig) -> Result<Self, AvError> {
+        Self::with_tracks_internal(video, audio, None, 0, true)
+    }
+
+    fn with_tracks_internal(
+        video: VideoConfig,
+        audio: AudioConfig,
+        record: Option<&Path>,
+        extra: usize,
+        isolated: bool,
+    ) -> Result<Self, AvError> {
         let recording = match record {
             Some(p) => {
                 let f = File::create(p).map_err(|e| {
@@ -427,7 +442,7 @@ impl Pipeline {
             }
             None => None,
         };
-        let video = VideoEncoder::new(video)?;
+        let video = if isolated { VideoEncoder::new_isolated(video)? } else { VideoEncoder::new(video)? };
         let stream_from_us = -video.dts_shift();
         Ok(Self {
             video,
@@ -702,6 +717,11 @@ impl Pipeline {
             Some(Recording::Failed(p)) => p.kept,
             _ => 0,
         }
+    }
+
+    /// Requests a keyframe on the next encoded video frame where the encoder supports it.
+    pub fn request_keyframe(&mut self) {
+        self.key_next = true;
     }
 
     /// A new video bitrate from now on; false when the encoder takes it only at the next start.

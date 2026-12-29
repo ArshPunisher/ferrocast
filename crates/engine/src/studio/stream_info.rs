@@ -69,10 +69,10 @@ impl Engine {
                 // real list; Kick records what was asked for at the time).
                 let has_scope = account.is_none_or(|a| a.scopes.is_empty() || a.scopes.iter().any(|s| s == scope));
                 let needs = if !connected {
-                    Some(format!("Connect {} in Settings, Accounts.", p.label()))
+                    Some(format!("Connect {} in Settings, Platforms.", p.label()))
                 } else if !has_scope {
                     Some(format!(
-                        "Reconnect {} in Settings, Accounts to allow stream info changes (\"{scope}\").",
+                        "Reconnect {} in Settings, Platforms to allow stream info changes (\"{scope}\").",
                         p.label()
                     ))
                 } else {
@@ -129,7 +129,7 @@ impl Engine {
                 status: 422,
                 code: "no_platforms",
                 message: "No platform is connected, so there's nowhere to send this.".into(),
-                hint: "Connect Twitch, YouTube or Kick in Settings, Accounts.".into(),
+                hint: "Connect Twitch, YouTube or Kick in Settings, Platforms.".into(),
                 retry_after: None,
             });
         }
@@ -400,7 +400,7 @@ async fn push_one(
         return fail(
             "not_connected",
             format!("{} isn't connected.", p.label()),
-            Some("Connect it in Settings, Accounts."),
+            Some("Connect it in Settings, Platforms."),
             skipped,
         );
     };
@@ -474,11 +474,11 @@ async fn push_one(
         Ok(Err(e)) => {
             let (code, hint) = match &e {
                 ConnectorError::MissingScope { .. } | ConnectorError::SignInNeeded(_) => {
-                    ("reconnect_needed", "Reconnect it in Settings, Accounts, then try again.")
+                    ("reconnect_needed", "Reconnect it in Settings, Platforms, then try again.")
                 }
                 ConnectorError::RateLimited { .. } => ("rate_limited", "Wait a minute, then try again."),
                 ConnectorError::Network { .. } => ("unreachable", "Check your connection and try again."),
-                ConnectorError::NotConnected(_) => ("not_connected", "Connect it in Settings, Accounts."),
+                ConnectorError::NotConnected(_) => ("not_connected", "Connect it in Settings, Platforms."),
                 ConnectorError::NotSupported { .. } => ("not_supported", "Change it on the platform's own site."),
                 ConnectorError::Refused { message, .. } if message.contains("no category called") => {
                     ("unknown_category", "Pick the category from the search list.")
@@ -490,7 +490,7 @@ async fn push_one(
             };
             let message = match &e {
                 ConnectorError::MissingScope { scope, .. } => {
-                    format!("{} needs more permission (\"{scope}\"): reconnect it in Settings, Accounts.", p.label())
+                    format!("{} needs more permission (\"{scope}\"): reconnect it in Settings, Platforms.", p.label())
                 }
                 other => sentence(&other.to_string()),
             };

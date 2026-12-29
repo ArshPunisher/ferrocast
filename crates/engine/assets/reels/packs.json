@@ -1,0 +1,162 @@
+{
+  "v": 1,
+  "packs": [
+    {
+      "id": "essentials",
+      "name": "Essentials",
+      "version": "1.1.0",
+      "file": "essentials-1.1.0.ferroreel",
+      "bytes": 2476840,
+      "sha256": "58692cbef92315491c13faf0e2d5f809b890cf6c054f85326d3dce57525a547c",
+      "counts": {
+        "fonts": 10,
+        "sounds": 24,
+        "stickers": 24
+      },
+      "about": "10 bold short-video caption fonts, 24 punchy sound effects, and 24 stickers & shapes.",
+      "licences": [
+        "Apache-2.0",
+        "CC0-1.0",
+        "MIT",
+        "OFL-1.1"
+      ]
+    },
+    {
+      "id": "fonts-latin",
+      "name": "Latin Fonts",
+      "version": "1.1.0",
+      "file": "fonts-latin-1.1.0.ferroreel",
+      "bytes": 5092465,
+      "sha256": "5e9a55ea12bbe2d47b5406a4a3fd062acf7b101353fa95c23335ed4a07f7f870",
+      "counts": {
+        "fonts": 81
+      },
+      "about": "81 static display, sans, serif, handwritten, gaming, and monospace fonts for captions and titles.",
+      "licences": [
+        "Apache-2.0",
+        "OFL-1.1"
+      ]
+    },
+    {
+      "id": "fonts-india",
+      "name": "Indian Script Fonts",
+      "version": "1.1.0",
+      "file": "fonts-india-1.1.0.ferroreel",
+      "bytes": 5290846,
+      "sha256": "220c94ee80621f0181b799d225940265083a100b6f33119b837120b0c99a112f",
+      "counts": {
+        "fonts": 42
+      },
+      "about": "42 static display and body fonts covering Devanagari, Gurmukhi, Tamil, Telugu, Bengali, Gujarati, Kannada, and Malayalam.",
+      "licences": [
+        "OFL-1.1"
+      ]
+    },
+    {
+      "id": "sounds",
+      "name": "Sound Effects",
+      "version": "1.1.0",
+      "file": "sounds-1.1.0.ferroreel",
+      "bytes": 16013509,
+      "sha256": "9a1737de89922f7b5427625ce2546e5b0d90607643db86752c201fbd18872fec",
+      "counts": {
+        "sounds": 410
+      },
+      "about": "410 royalty-free WAV sound effects from Kenney CC0 packs and custom DSP synthesis (whooshes, risers, impacts, sub drops, glitches, foley, jingles, ambience).",
+      "licences": [
+        "CC0-1.0"
+      ]
+    },
+    {
+      "id": "music",
+      "name": "Background Music Loops",
+      "version": "1.0.0",
+      "file": "music-1.0.0.ferroreel",
+      "bytes": 13524645,
+      "sha256": "8825e93f3b57c058546359ccb25b36d3752ef4685172a31446761ebc66107253",
+      "counts": {
+        "sounds": 30
+      },
+      "about": "30 seamless looping stereo M4A background music tracks (lofi, synth, chiptune, tense, upbeat, jazz, funk) tagged with mood and BPM.",
+      "licences": [
+        "CC0-1.0"
+      ]
+    },
+    {
+      "id": "stickers",
+      "name": "Stickers & Shapes",
+      "version": "1.1.0",
+      "file": "stickers-1.1.0.ferroreel",
+      "bytes": 19255976,
+      "sha256": "a953c34faac470584e373781245e19a36748ed51160a7ad22b24a9368332fd6d",
+      "counts": {
+        "stickers": 599
+      },
+      "about": "529 Microsoft Fluent Emoji 3D PNGs (no country flags) plus 70 custom 512px vector shapes, arrows, badges, and callouts.",
+      "licences": [
+        "CC0-1.0",
+        "MIT"
+      ]
+    },
+    {
+      "id": "stickers-animated",
+      "name": "Animated Stickers",
+      "version": "1.0.0",
+      "file": "stickers-animated-1.0.0.ferroreel",
+      "bytes": 33925052,
+      "sha256": "003cb18b26c77fb95cf45683f4f7277e96f67497c17b9f07715d660a4fba80db",
+      "counts": {
+        "stickers": 60
+      },
+      "about": "60 seamless looping Microsoft Fluent Animated Emoji sprite sheets (MIT).",
+      "licences": [
+        "MIT"
+      ]
+    },
+    {
+      "id": "overlays",
+      "name": "Video Overlays",
+      "version": "1.1.0",
+      "file": "overlays-1.1.0.ferroreel",
+      "bytes": 31825835,
+      "sha256": "e96ee5f815aa3471cfcb2f38eba9c119650f6e9ab8536b54e3b473d3c2ddd05b",
+      "counts": {
+        "overlays": 40
+      },
+      "about": "40 transparent PNG borders, vignettes, film leaks, weather, and looping sprite-sheet overlays.",
+      "licences": [
+        "CC0-1.0"
+      ]
+    },
+    {
+      "id": "overlays-2",
+      "name": "Video Overlays Vol. 2",
+      "version": "1.0.0",
+      "file": "overlays-2-1.0.0.ferroreel",
+      "bytes": 22254222,
+      "sha256": "840dc56c38532571d4d8dcf0473370e56d2f3f43842b97173a3765e617e696db",
+      "counts": {
+        "overlays": 40
+      },
+      "about": "40 additional transparent borders, gaming HUDs, weather effects, energy ripples, and brand-free end screens.",
+      "licences": [
+        "CC0-1.0"
+      ]
+    },
+    {
+      "id": "looks",
+      "name": "Colour Looks",
+      "version": "1.1.0",
+      "file": "looks-1.1.0.ferroreel",
+      "bytes": 28496460,
+      "sha256": "b7840eeae1d8276a32f38d25497cdfcc77f77aebcc4db34fb21704ffbefde6cb",
+      "counts": {
+        "looks": 80
+      },
+      "about": "80 distinct 33-point .cube colour looks across cinema, warm, cool, noir, vintage, pastel, neon, game, and skin-safe portrait groups.",
+      "licences": [
+        "CC0-1.0"
+      ]
+    }
+  ]
+}

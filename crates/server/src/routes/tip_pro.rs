@@ -5,9 +5,10 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -117,6 +118,43 @@ pub async fn delete_goal(State(app): State<AppState>) -> ApiResult<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn require_pc_only(remote: Option<&Extension<crate::remote::RemotePrincipal>>) -> ApiResult<()> {
+    if let Some(Extension(p)) = remote {
+        return Err(crate::remote::not_allowed(p.role));
+    }
+    Ok(())
+}
+
+/// `GET /tips/creator` (PC only, Pro).
+pub async fn creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+) -> ApiResult<Json<Value>> {
+    require_pc_only(remote.as_ref())?;
+    Ok(Json(app.engine.tip_creator().await?))
+}
+
+/// `PUT /tips/creator {live, next, work, links}` (PC only, Pro).
+pub async fn save_creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+    Body(b): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    require_pc_only(remote.as_ref())?;
+    object(&b, "Send { live, next, work, links }.")?;
+    Ok(Json(app.engine.save_tip_creator(b).await?))
+}
+
+/// `DELETE /tips/creator` (PC only, Pro).
+pub async fn delete_creator(
+    State(app): State<AppState>,
+    remote: Option<Extension<crate::remote::RemotePrincipal>>,
+) -> ApiResult<StatusCode> {
+    require_pc_only(remote.as_ref())?;
+    app.engine.delete_tip_creator().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /pro/tips/domain`: the custom address and its status (404 `not_found` without one).
 pub async fn domain(State(app): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(app.engine.tip_domain().await?))
@@ -145,6 +183,57 @@ pub async fn save_domain(State(app): State<AppState>, Body(b): Body<Value>) -> A
 pub async fn delete_domain(State(app): State<AppState>) -> ApiResult<StatusCode> {
     app.engine.delete_tip_domain().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /tips/menu`: the tip menu from the relay merged with this PC's sound choices per item code.
+pub async fn menu(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(app.engine.tip_menu().await?))
+}
+
+/// `PUT /tips/menu {items: [...]}`: validates local sound choices, saves menu on relay, keeps matching choices.
+pub async fn save_menu(State(app): State<AppState>, Body(b): Body<Value>) -> ApiResult<Json<Value>> {
+    object(&b, "Send { items: [...] }.")?;
+    Ok(Json(app.engine.save_tip_menu(b).await?))
+}
+
+#[derive(Deserialize)]
+pub struct RequestsQuery {
+    limit: Option<String>,
+    cursor: Option<String>,
+}
+
+/// `GET /tips/requests`: Paid Menu requests (`open` first, then newest) plus `open_count`. Works without Pro.
+pub async fn requests(State(app): State<AppState>, Query(q): Query<RequestsQuery>) -> ApiResult<Json<Value>> {
+    let limit = match q.limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => 50u32,
+        Some(raw) => {
+            let n: u32 = raw.parse().map_err(|_| ApiError::invalid("limit must be a positive whole number."))?;
+            if n == 0 {
+                return Err(ApiError::invalid("limit must be at least 1."));
+            }
+            n.clamp(1, 200)
+        }
+    };
+    let page = app.engine.tip_requests(q.cursor.as_deref(), limit).await?;
+    Ok(Json(json!(page)))
+}
+
+/// `POST /tips/requests/{provider}/{payment_id}/done`: marks a request done. Works without Pro.
+pub async fn mark_request_done(
+    State(app): State<AppState>,
+    Path((provider, payment_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let row = app.engine.set_tip_request_state(&provider, &payment_id, "done").await?;
+    Ok(Json(json!(row)))
+}
+
+/// `POST /tips/requests/{provider}/{payment_id}/open`: re-opens a done request. Works without Pro.
+pub async fn mark_request_open(
+    State(app): State<AppState>,
+    Path((provider, payment_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let row = app.engine.set_tip_request_state(&provider, &payment_id, "open").await?;
+    Ok(Json(json!(row)))
 }
 
 /// End to end: dashboard API → engine → a real relay (with a file store).
@@ -357,5 +446,294 @@ mod tests {
         assert_eq!(s, 502);
         let (s, v) = w.call(M::GET, "/pro/tips/domain", None).await;
         assert_eq!((s, v["error"]["code"].as_str()), (502, Some("relay_unreachable")), "{v}");
+    }
+
+    #[tokio::test]
+    async fn paid_menu_and_requests_routes_live_frame_pro_lapse_and_cloud_mode() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let w = world(true).await;
+
+        // Without Pro: GET and PUT /tips/menu return 402 pro_required.
+        let (s, v) = w.call(M::GET, "/tips/menu", None).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")), "{v}");
+        let (s, v) = w.call(M::PUT, "/tips/menu", Some(json!({ "items": [] }))).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (402, Some("pro_required")), "{v}");
+
+        // Bad input returns 400 before hitting the relay.
+        assert_eq!(w.call(M::PUT, "/tips/menu", Some(json!([1]))).await.0, 400);
+        assert_eq!(w.call(M::PUT, "/tips/menu", Some(json!({ "items": "no" }))).await.0, 400);
+        assert_eq!(
+            w.call(
+                M::PUT,
+                "/tips/menu",
+                Some(json!({ "items": [{ "kind": "sound", "title": "Horn", "amount": 500, "currency": "INR", "on": true, "sound": "missing_id" }] }))
+            )
+            .await
+            .0,
+            400
+        );
+
+        // Upload a PNG (wrong media kind) and a tiny WAV sound.
+        let img = w._keep.0.db(|s| Ok(ferrocast_store::repo::media::save(s, "pic.png", &PNG).unwrap())).await.unwrap();
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+        let snd =
+            w._keep.0.db(move |s| Ok(ferrocast_store::repo::media::save(s, "horn.wav", wav).unwrap())).await.unwrap();
+
+        let (s, _) = w
+            .call(
+                M::PUT,
+                "/tips/menu",
+                Some(json!({ "items": [{ "kind": "sound", "title": "Horn", "amount": 500, "currency": "INR", "on": true, "sound": img.id }] }))
+            )
+            .await;
+        assert_eq!(s, 400, "image media file rejected for sound item");
+
+        w.make_pro();
+        let put_body = json!({
+            "items": [
+                { "kind": "ask", "title": "Pick game", "amount": 20_000, "currency": "INR", "ask": "Game ID", "on": true },
+                { "kind": "sound", "title": "Airhorn", "amount": 500, "currency": "INR", "on": true, "sound": snd.id }
+            ]
+        });
+        let (s, saved) = w.call(M::PUT, "/tips/menu", Some(put_body)).await;
+        assert_eq!(s, 200, "{saved}");
+        assert_eq!(saved["items"][0]["code"], "M1");
+        assert_eq!(saved["items"][0]["sound"], Value::Null);
+        assert_eq!(saved["items"][1]["code"], "M2");
+        assert_eq!(saved["items"][1]["sound"], snd.id);
+
+        let (s, fetched) = w.call(M::GET, "/tips/menu", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(fetched["items"][1]["sound"], snd.id);
+
+        // Removing M2 from menu drops its stored local sound choice.
+        let (s, dropped) = w
+            .call(
+                M::PUT,
+                "/tips/menu",
+                Some(json!({ "items": [{ "code": "M1", "kind": "ask", "title": "Pick game", "amount": 20_000, "currency": "INR", "ask": "Game ID", "on": true }] })),
+            )
+            .await;
+        assert_eq!(s, 200, "{dropped}");
+        let stored_sounds: std::collections::BTreeMap<String, String> = w
+            ._keep
+            .0
+            .db(|s| Ok(ferrocast_store::repo::settings::get(s, "tip_menu_sounds")?.unwrap_or_default()))
+            .await
+            .unwrap();
+        assert!(!stored_sounds.contains_key("M2"), "removed code's sound choice dropped: {stored_sounds:?}");
+
+        // Connect dashboard live socket to verify `tip_requests` live frames.
+        let ws_url = format!("{}/api/v1/live?session={}", w.base.replacen("http://", "ws://", 1), w.token);
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Deliver an Ask request into engine.
+        w._keep
+            .0
+            .ingest_tip_notice(&json!({
+                "provider": "stripe",
+                "status": "captured",
+                "payment_id": "pi_route_1",
+                "amount_minor": 20_000,
+                "digits": 2,
+                "currency": "INR",
+                "name": "Asha",
+                "message": "id: asha_99",
+                "at": 1_700_000_000_000i64,
+                "private": true,
+                "menu": { "code": "M1", "kind": "ask", "title": "Pick game", "amount": 20_000, "currency": "INR" }
+            }))
+            .await
+            .unwrap();
+
+        async fn next_tip_frame(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        ) -> Value {
+            loop {
+                let msg =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await.unwrap().unwrap().unwrap();
+                if let WsMsg::Text(t) = msg {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "tip_requests" {
+                        return v;
+                    }
+                }
+            }
+        }
+        assert_eq!(next_tip_frame(&mut ws).await["data"]["open_count"], 1);
+
+        // Even WITHOUT Pro (subscription halted): requests remain readable and finishable, and emit live updates.
+        w.relay
+            .db
+            .sync_pro_sub(
+                None,
+                "sub_e2e",
+                &Synced {
+                    status: "halted".into(),
+                    current_end: Some(ferrocast_relay::now_ms() + 30 * 86_400_000),
+                    cancel_at_end: Some(false),
+                },
+            )
+            .unwrap();
+        assert_eq!(w.call(M::GET, "/tips/menu", None).await.0, 402);
+
+        let (s, list) = w.call(M::GET, "/tips/requests?limit=1", None).await;
+        assert_eq!(s, 200, "{list}");
+        assert_eq!(list["open_count"], 1);
+        assert_eq!(list["requests"][0]["payment_id"], "pi_route_1");
+        assert_eq!(list["requests"][0]["message"], "id: asha_99");
+
+        // Add a second Done request and test full cursor pagination + open-first ordering.
+        w._keep
+            .0
+            .ingest_tip_notice(&json!({
+                "provider": "razorpay",
+                "status": "captured",
+                "payment_id": "pay_snd_http",
+                "amount_minor": 500,
+                "digits": 2,
+                "currency": "INR",
+                "name": "Rohan",
+                "message": "ping",
+                "at": 1_700_000_005_000i64,
+                "menu": { "code": "M2", "kind": "sound", "title": "Horn", "amount": 500, "currency": "INR" }
+            }))
+            .await
+            .unwrap();
+        let (s, p1) = w.call(M::GET, "/tips/requests?limit=1", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(p1["requests"][0]["payment_id"], "pi_route_1", "open request comes before newer done request");
+        let cur = p1["next_cursor"].as_str().expect("next_cursor present");
+        let (s, p2) = w.call(M::GET, &format!("/tips/requests?limit=1&cursor={cur}"), None).await;
+        assert_eq!(s, 200);
+        assert_eq!(p2["requests"][0]["payment_id"], "pay_snd_http");
+        assert!(p2["next_cursor"].is_null());
+        assert_eq!(next_tip_frame(&mut ws).await["data"]["open_count"], 1);
+
+        // API key with ReadOnly + Alerts cannot hit `/tips/*` and does not receive `tip_requests` on `/live`.
+        let (ks, key_json) = w
+            .call(M::POST, "/api-keys", Some(json!({ "name": "paid-menu-test", "scopes": ["read_only", "alerts"] })))
+            .await;
+        assert_eq!(ks, 201, "{key_json}");
+        let created_token = key_json["token"].as_str().unwrap().to_string();
+        let key_res =
+            w.http.get(format!("{}/api/v1/tips/requests", w.base)).bearer_auth(&created_token).send().await.unwrap();
+        assert_eq!(key_res.status().as_u16(), 403);
+        let key_ws_url = format!("{}/api/v1/live?key={}", w.base.replacen("http://", "ws://", 1), created_token);
+        let (mut key_ws, _) = tokio_tungstenite::connect_async(&key_ws_url).await.unwrap();
+
+        // Bad query / missing rows return 400 / 404.
+        assert_eq!(w.call(M::GET, "/tips/requests?cursor=bad", None).await.0, 400);
+        assert_eq!(w.call(M::GET, "/tips/requests?limit=0", None).await.0, 400);
+        assert_eq!(w.call(M::POST, "/tips/requests/stripe/missing/done", Some(json!({}))).await.0, 404);
+
+        // Mark done & undo back to open without Pro; dashboard receives `tip_requests`, API key does NOT.
+        let (s, done) = w.call(M::POST, "/tips/requests/stripe/pi_route_1/done", Some(json!({}))).await;
+        assert_eq!((s, done["state"].as_str()), (200, Some("done")), "{done}");
+        assert_eq!(next_tip_frame(&mut ws).await["data"]["open_count"], 0);
+        let (s, reopened) = w.call(M::POST, "/tips/requests/stripe/pi_route_1/open", Some(json!({}))).await;
+        assert_eq!((s, reopened["state"].as_str()), (200, Some("open")), "{reopened}");
+        assert_eq!(next_tip_frame(&mut ws).await["data"]["open_count"], 1);
+        // Both frames went out before now. Whatever else the key got, neither may be among it.
+        let mut key_frames = 0;
+        while let Ok(Some(Ok(m))) = tokio::time::timeout(std::time::Duration::from_millis(300), key_ws.next()).await {
+            let WsMsg::Text(t) = m else { continue };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            assert_ne!(v["type"], "tip_requests", "API key must never receive tip_requests frame");
+            key_frames += 1;
+        }
+        assert!(key_frames > 0, "the key's own live connection works");
+
+        // Cloud mode check (neighbours `/tips/brand` and `/tips/goal` do not return 409 on PC when cloud sync is set,
+        // so `/tips/menu` and `/tips/requests` keep the same behaviour; cloud installs stay isolated on the relay).
+        w.relay
+            .db
+            .sync_pro_sub(
+                None,
+                "sub_e2e",
+                &Synced {
+                    status: "active".into(),
+                    current_end: Some(ferrocast_relay::now_ms() + 30 * 86_400_000),
+                    cancel_at_end: Some(false),
+                },
+            )
+            .unwrap();
+        let cs = json!({ "enabled": true, "use_cloud_overlays": true });
+        w._keep.0.db(move |s| ferrocast_store::repo::settings::set(s, "cloud_sync", &cs)).await.unwrap();
+        let (s, _) = w.call(M::GET, "/tips/requests", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(w.call(M::GET, "/tips/menu", None).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn creator_page_routes_roundtrip_and_block_phones_mods_and_producers() {
+        let w = world(true).await;
+
+        // Free install -> 402 pro_required (first call registers install with relay).
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await.0, 402);
+
+        // Grant Pro to this engine's install.
+        w.make_pro();
+
+        // Initial GET -> all off.
+        let (s, init) = w.call(M::GET, "/tips/creator", None).await;
+        assert_eq!(s, 200);
+        assert_eq!(init["live"], false);
+
+        // Malformed body rejected locally before calling relay; domain errors pass through as 400 invalid.
+        assert_eq!(w.call(M::PUT, "/tips/creator", Some(json!([]))).await.0, 400);
+        let (s, bad) = w
+            .call(
+                M::PUT,
+                "/tips/creator",
+                Some(json!({ "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://evil.example/a" }] } })),
+            )
+            .await;
+        assert_eq!((s, bad["error"]["code"].as_str()), (400, Some("invalid")), "{bad}");
+
+        // Valid PUT -> persisted in relay DB & readable on GET.
+        let payload = json!({
+            "live": true,
+            "next": { "on": true, "at": "2026-12-30T20:00:00+05:30", "title": "Rank push" },
+            "work": { "on": true, "text": "Sponsor contact open", "contact": "deals@creator.example" },
+            "links": { "on": true, "items": [{ "platform": "twitch", "url": "https://twitch.tv/nova" }] }
+        });
+        let (s, saved) = w.call(M::PUT, "/tips/creator", Some(payload.clone())).await;
+        assert_eq!(s, 200, "{saved}");
+        assert_eq!(saved, payload);
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await, (200, payload));
+
+        // Paired phones (owner, mod, producer) are all refused 403 not_allowed_for_role.
+        use ferrocast_engine::{RemoteHandler, RemoteRequest};
+        let state = crate::AppState {
+            engine: w._keep.0.clone(),
+            sessions: std::sync::Arc::new(crate::auth::Sessions::new()),
+            guard: crate::auth::Guard { port: 47999, lan: false, dev_origins: vec![] },
+            api_limiter: crate::rate_limit::ApiKeyRateLimiter::default(),
+        };
+        let handler = crate::remote::Handler::new(crate::router(state), w._keep.0.clone(), 47999);
+        for role in ["owner", "mod", "producer"] {
+            for (method, body) in [("GET", vec![]), ("PUT", b"{}".to_vec()), ("DELETE", vec![])] {
+                let res = handler
+                    .handle(RemoteRequest {
+                        method: method.into(),
+                        path: "/api/v1/tips/creator".into(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body,
+                        device_id: "dev_1".into(),
+                        role: role.into(),
+                    })
+                    .await;
+                assert_eq!(res.status, 403, "{role} {method}");
+                let v: Value = serde_json::from_slice(&res.body).unwrap();
+                assert_eq!(v["error"]["code"], "not_allowed_for_role", "{role} {method}: {v}");
+            }
+        }
+
+        // DELETE returns 204 and resets to all off.
+        assert_eq!(w.call(M::DELETE, "/tips/creator", None).await.0, 204);
+        assert_eq!(w.call(M::GET, "/tips/creator", None).await.1["live"], false);
     }
 }
