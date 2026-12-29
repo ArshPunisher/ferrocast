@@ -566,6 +566,23 @@ impl StreamReportRuntime {
     }
 }
 
+/// How long the end of a stream waits for the PC's profile when nothing has read it yet.
+const PROFILE_WAIT: Duration = Duration::from_secs(1);
+
+/// What is known without asking the PC anything.
+fn bare_system_profile() -> SystemProfile {
+    SystemProfile {
+        version: clean_semver(env!("CARGO_PKG_VERSION")),
+        os: clean_os(std::env::consts::OS),
+        os_version: None,
+        arch: clean_arch(std::env::consts::ARCH),
+        cpu_cores: None,
+        memory_gb: None,
+        gpu: None,
+        gpu_vendor: None,
+    }
+}
+
 pub(crate) fn probe_system_profile_blocking() -> SystemProfile {
     let os = clean_os(std::env::consts::OS);
     let arch = clean_arch(std::env::consts::ARCH);
@@ -647,16 +664,7 @@ impl Engine {
             return cached;
         }
         let probed =
-            tokio::task::spawn_blocking(probe_system_profile_blocking).await.unwrap_or_else(|_| SystemProfile {
-                version: clean_semver(env!("CARGO_PKG_VERSION")),
-                os: clean_os(std::env::consts::OS),
-                os_version: None,
-                arch: clean_arch(std::env::consts::ARCH),
-                cpu_cores: None,
-                memory_gb: None,
-                gpu: None,
-                gpu_vendor: None,
-            });
+            tokio::task::spawn_blocking(probe_system_profile_blocking).await.unwrap_or_else(|_| bare_system_profile());
         let mut guard = self.inner.stream_report.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.cached_system.get_or_insert_with(|| probed.clone()).clone()
     }
@@ -1156,9 +1164,17 @@ impl Engine {
         let dir = stream_reports_dir(&self.inner.data_dir);
 
         // Quick-check `< 30 s` filter before touching system probe or reporter id, EXCEPT always remove checkpoint.
+        if !should_report(duration, snap.via, end, &snap.destinations) {
+            let _io = self.inner.stream_report.io_lock.lock().await;
+            let _ = tokio::task::spawn_blocking(move || remove_checkpoint(&dir)).await;
+            return;
+        }
+        // Stopping (and the next start) waits for this: a slow graphics driver must not hold it up.
         let sys = match cached_sys {
             Some(s) => s,
-            None => self.stream_report_system_profile().await,
+            None => tokio::time::timeout(PROFILE_WAIT, self.stream_report_system_profile())
+                .await
+                .unwrap_or_else(|_| bare_system_profile()),
         };
         let today_day = day_from_ms(now().0);
 
@@ -1176,10 +1192,6 @@ impl Engine {
                 if rec.choice == ChoiceState::Off || opt_out_blocked {
                     return (false, false);
                 }
-                if !should_report(duration, snap.via, end, &snap.destinations) {
-                    return (false, false);
-                }
-
                 let reporter = match &rec.reporter {
                     Some(r) => r.clone(),
                     None => {
