@@ -434,6 +434,9 @@ pub struct EncodeGroup {
     pub is_twitch_eb: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_kbps: Option<u32>,
+    /// Tightest `(max_long_edge, max_short_edge)` among non-ignored members of this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_size: Option<(u32, u32)>,
 }
 
 /// Effective encode decision for a single destination in [`EncodePlan`].
@@ -1564,6 +1567,12 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
                     working[i].limit.as_ref().map(|lim| lim.max_kbps_for(g.key.width, g.key.height, g.key.fps))
                 })
                 .min();
+            let cap_size = g
+                .members
+                .iter()
+                .filter(|&&i| !effective_ignore_limits(&working[i].input, input.ignore_service_limits))
+                .filter_map(|&i| working[i].limit.as_ref().map(|lim| (lim.max_long_edge, lim.max_short_edge)))
+                .reduce(|(al, as_), (bl, bs)| (al.min(bl), as_.min(bs)));
             let members = g.members.iter().map(|&i| working[i].input.id.clone()).collect();
             EncodeGroup {
                 id: g.id,
@@ -1574,6 +1583,7 @@ pub fn plan_encodes(input: &PlannerInput) -> EncodePlan {
                 is_light: g.is_light,
                 is_twitch_eb: g.is_twitch_eb,
                 cap_kbps,
+                cap_size,
             }
         })
         .collect();
@@ -2674,6 +2684,7 @@ mod tests {
                 is_light: false,
                 is_twitch_eb: false,
                 cap_kbps: None,
+                cap_size: None,
             },
             crate::studio_host::EncodeGroupSpec {
                 id: "g_kick".into(),
@@ -2695,6 +2706,7 @@ mod tests {
                 is_light: false,
                 is_twitch_eb: false,
                 cap_kbps: None,
+                cap_size: None,
             },
         ];
         let _ = kick;
@@ -2724,12 +2736,33 @@ mod tests {
             Some(6_000),
             "GROUP_MAIN sharing Twitch 6000 limit at equal 6000 video_kbps must still report explicit cap_kbps"
         );
+        assert_eq!(main_group.cap_size, Some((3840, 2160)));
+
+        let plan_kick = plan_encodes(&PlannerInput {
+            main,
+            vertical: None,
+            vertical_cut: false,
+            destinations: vec![
+                dest("kick", "Kick", Service::Kick, Canvas::Main),
+                dest("youtube", "YouTube", Service::Youtube, Canvas::Main),
+            ],
+            ignore_service_limits: false,
+            twitch_eb: None,
+            whip_simulcast: false,
+            budget: PcBudget::with_limits(BudgetSource::NvencDefault, Some(500.0), Some(1)),
+        });
+        let main_kick = plan_kick.groups.iter().find(|g| g.id == GROUP_MAIN).expect("GROUP_MAIN");
+        assert_eq!(
+            main_kick.cap_size,
+            Some((1920, 1080)),
+            "GROUP_MAIN sharing Kick 1080p limit at equal 1080p size must still report explicit cap_size"
+        );
 
         let plan_ignored = plan_encodes(&PlannerInput {
             main,
             vertical: None,
             vertical_cut: false,
-            destinations: vec![dest("twitch", "Twitch", Service::Twitch, Canvas::Main)],
+            destinations: vec![dest("kick", "Kick", Service::Kick, Canvas::Main)],
             ignore_service_limits: true,
             twitch_eb: None,
             whip_simulcast: false,
@@ -2737,5 +2770,6 @@ mod tests {
         });
         let main_ignored = plan_ignored.groups.iter().find(|g| g.id == GROUP_MAIN).expect("GROUP_MAIN");
         assert_eq!(main_ignored.cap_kbps, None, "ignoring limits clears explicit cap_kbps");
+        assert_eq!(main_ignored.cap_size, None, "ignoring limits clears explicit cap_size");
     }
 }

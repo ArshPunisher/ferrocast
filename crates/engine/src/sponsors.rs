@@ -1693,6 +1693,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         });
         engine.set_active_group_for_test(EncodeGroupSpec {
             id: GROUP_VERTICAL.into(),
@@ -1714,6 +1715,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         });
 
         engine.state_mut().viewers.insert(Platform::Youtube, 500);
@@ -1830,6 +1832,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         });
         let kick_tx = engine.replace_running_health_for_test("kick", &kick_gid, 3500, 10_000);
         let sending_groups = collect_sending_platforms(&engine);
@@ -1857,6 +1860,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         engine.set_active_group_for_test(main_spec);
         let prim_tx = engine.replace_running_health_for_test("c_prim", GROUP_MAIN, 6000, 10_000);

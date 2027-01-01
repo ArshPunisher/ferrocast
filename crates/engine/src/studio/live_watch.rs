@@ -1380,6 +1380,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: true,
             cap_kbps: None,
+            cap_size: None,
         });
         let _ = e.refresh_pc_budget().await;
 
@@ -1400,6 +1401,7 @@ mod tests {
             is_light: false,
             is_twitch_eb: true,
             cap_kbps: None,
+            cap_size: None,
         });
         host.group_calls.lock().unwrap().clear();
         tw_rx.send_modify(|h| h.dropped = 120);

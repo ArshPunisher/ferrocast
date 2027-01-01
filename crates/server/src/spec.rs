@@ -5189,6 +5189,7 @@ fn studio_stats_schemas() -> Map<String, Value> {
                 "disk_free_mb": { "type": "integer" },
                 "replay": { "type": ["object", "null"] },
                 "virtualcam": { "type": ["object", "null"] },
+                "virtualcam_available": { "type": "boolean" },
                 "ndi": { "type": ["object", "null"] },
                 "captures": {
                     "type": "array",
