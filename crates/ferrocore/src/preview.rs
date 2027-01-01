@@ -812,7 +812,7 @@ impl Compositor {
         }
         let (w, h) = shown.size();
         crate::compose::check_size(w, h)?;
-        let canvas = self.target(w, h, wgpu::TextureUsages::empty());
+        let canvas = self.pooled_target(w, h);
         match shown {
             Shown::Scene(scene) => {
                 self.validate(&scene.items)?;

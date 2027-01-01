@@ -8160,7 +8160,7 @@ fn frame(
             s.pending_since = 0;
         }
         if !seen.contains(id) || keep_frozen {
-            gpu.unpin_surface(*id);
+            let _ = gpu.unpin_surface_async(*id);
         }
         if !seen.contains(id) && !keep_frozen {
             unpin_stale_pending(s, now);
