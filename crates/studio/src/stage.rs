@@ -1152,23 +1152,24 @@ impl Stage {
                     o.insert("fps".into(), fps.into());
                 }
                 let css = set.get("css").and_then(Value::as_str).unwrap_or_default().to_string();
+                let reroute_audio = set.get("reroute_audio").and_then(Value::as_bool).unwrap_or(false);
                 let local = set.get("is_local_file").and_then(Value::as_bool) == Some(true);
                 let url = if local {
-                    let file = set.get("local_file").and_then(Value::as_str).unwrap_or_default();
-                    format!("file://{file}")
+                    let file = set.get("local_file").and_then(Value::as_str).unwrap_or_default().trim();
+                    if file.is_empty() { String::new() } else { crate::import::file_url(file) }
                 } else {
                     set.get("url").and_then(Value::as_str).unwrap_or_default().to_string()
                 };
                 match pages.get_mut(&name) {
                     Some((was, page)) => {
                         if *was != set {
-                            page.update(&url, w, h, &css, fps);
+                            page.update(&url, w, h, &css, fps, reroute_audio);
                             *was = set;
                         }
                         page.set_feed(feed);
                     }
                     None => {
-                        if let Some(page) = crate::ffi::web::FedPage::open(&url, w, h, &css, fps, feed) {
+                        if let Some(page) = crate::ffi::web::FedPage::open(&url, w, h, &css, fps, reroute_audio, feed) {
                             pages.insert(name, (set, page));
                         }
                     }

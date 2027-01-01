@@ -68,7 +68,15 @@ impl std::fmt::Debug for FedPage {
 impl FedPage {
     /// Opens `url` at `w`×`h` with `css`, at most `fps` pictures a second into `feed`. None when
     /// there's no Edge or Chrome to show it with.
-    pub(crate) fn open(url: &str, w: u32, h: u32, css: &str, fps: u32, feed: Feed) -> Option<Self> {
+    pub(crate) fn open(
+        url: &str,
+        w: u32,
+        h: u32,
+        css: &str,
+        fps: u32,
+        _reroute_audio: bool,
+        feed: Feed,
+    ) -> Option<Self> {
         let Some(browser) = browser() else {
             tracing::warn!("a web page source needs Microsoft Edge or Google Chrome, and neither was found");
             return None;
@@ -108,7 +116,7 @@ impl FedPage {
     }
 
     /// A new address, size or CSS (the source's settings changed).
-    pub(crate) fn update(&self, url: &str, w: u32, h: u32, css: &str, fps: u32) {
+    pub(crate) fn update(&self, url: &str, w: u32, h: u32, css: &str, fps: u32, _reroute_audio: bool) {
         let look = Look { url: file_url(url), w: w.max(1), h: h.max(1), css: css.to_string(), fps: fps.clamp(1, 60) };
         if let Some(tx) = &self.tx {
             let _ = tx.send(Cmd::Look(look));
@@ -760,7 +768,7 @@ mod tests {
         e.go("Main").unwrap_or_else(|x| panic!("{x}"));
         let feed = e.fed(1).unwrap_or_else(|| panic!("fed"));
         let html = "data:text/html,<body style='margin:0'><div style='width:160px;height:180px;background:rgb(255,0,0)'></div></body>";
-        let page = FedPage::open(html, 320, 180, "body { background: transparent }", 30, feed)
+        let page = FedPage::open(html, 320, 180, "body { background: transparent }", 30, false, feed)
             .unwrap_or_else(|| panic!("no page"));
         let at = |px: &[u8], x: usize, y: usize| px.get((y * 320 + x) * 4..(y * 320 + x) * 4 + 3).map(<[u8]>::to_vec);
         // Until the picture is what the page should look like: the red box AND clear where the page
@@ -911,7 +919,7 @@ mod tests {
         e.go("Main").ok()?;
         let feed = e.fed(1)?;
         let html = "data:text/html,<body style='margin:0'><script>let c=0;setInterval(()=>{document.body.style.background=(c++%2)?'rgb(255,0,0)':'rgb(0,255,0)'},300)</script></body>";
-        let page = FedPage::open(html, 320, 180, "", 30, feed)?;
+        let page = FedPage::open(html, 320, 180, "", 30, false, feed)?;
         Some((e, page))
     }
 

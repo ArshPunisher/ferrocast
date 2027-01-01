@@ -21,7 +21,7 @@ impl WebProbe {
     /// elsewhere), as the page itself.
     pub fn open(url: &str, w: u32, h: u32) -> Option<Self> {
         let feed = Feed::default();
-        let page = FedPage::open(url, w, h, "", 30, feed.clone())?;
+        let page = FedPage::open(url, w, h, "", 30, false, feed.clone())?;
         Some(Self { _page: page, feed })
     }
 
