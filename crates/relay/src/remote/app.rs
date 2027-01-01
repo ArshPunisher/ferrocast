@@ -179,7 +179,17 @@ pub(crate) async fn file(State(st): State<AppState>, h: HeaderMap, Path(path): P
     match tokio::fs::metadata(&full).await {
         Ok(m) if m.is_file() && m.len() <= MAX_FILE => match tokio::fs::read(&full).await {
             Ok(bytes) => {
-                let mut res = Response::new(Body::from(bytes));
+                // Inject the remote API config into standalone entry HTML pages too (`producer.html`)
+                // so they resolve the API host consistently with `index.html`.
+                let body = if path == "producer.html"
+                    && let Ok(html) = String::from_utf8(bytes.clone())
+                {
+                    let tag = format!("<script src=\"/app/{CONFIG_JS}\"></script>");
+                    Body::from(inject(&html, &tag))
+                } else {
+                    Body::from(bytes)
+                };
+                let mut res = Response::new(body);
                 if let Ok(v) = HeaderValue::from_str(mime(&path)) {
                     res.headers_mut().insert(header::CONTENT_TYPE, v);
                 }

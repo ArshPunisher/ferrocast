@@ -309,10 +309,10 @@ async fn speak(State(st): State<AppState>, headers: HeaderMap, RawBody(body): Ra
             Ok(a) => a,
             Err(e) => {
                 give_back_sub();
-                // Google refused before doing the work (its quota, the voice, the length): not
-                // billed, so the relay-wide count goes back too. A timeout or a 5xx may have
-                // been billed, so it stays counted (the safe side).
-                if matches!(e, TtsError::Quota | TtsError::BadVoice | TtsError::TooLong)
+                // Google refused before doing the work (its quota, auth/config, the voice, the
+                // length): not billed, so the relay-wide count goes back too. A timeout or a 5xx
+                // may have been billed, so it stays counted (the safe side).
+                if matches!(e, TtsError::Quota | TtsError::BadVoice | TtsError::TooLong | TtsError::Rejected(_))
                     && let Err(err) = st.db.tts_give_back_global(&month, n)
                 {
                     tracing::warn!(error = %err, "couldn't give back relay-wide TTS characters");
@@ -323,7 +323,9 @@ async fn speak(State(st): State<AppState>, headers: HeaderMap, RawBody(body): Ra
                         .header(header::RETRY_AFTER, "60".to_string()),
                     TtsError::BadVoice => voice_not_found(),
                     TtsError::TooLong => too_long(),
-                    TtsError::Unavailable(_) => unavailable("Ferrocast voices can't answer right now."),
+                    TtsError::Unavailable(_) | TtsError::Rejected(_) => {
+                        unavailable("Ferrocast voices can't answer right now.")
+                    }
                 });
             }
         };

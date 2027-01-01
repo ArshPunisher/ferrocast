@@ -145,7 +145,17 @@ async fn googles_errors_map_to_what_the_relay_can_do() {
         (
             403,
             json!({ "error": { "message": "API key not valid" } }),
-            TtsError::Unavailable("Google refused the API key".into()),
+            TtsError::Rejected("Google refused the API key".into()),
+        ),
+        (
+            401,
+            json!({ "error": { "message": "Unauthenticated" } }),
+            TtsError::Rejected("Google refused the API key".into()),
+        ),
+        (
+            400,
+            json!({ "error": { "message": "Invalid argument" } }),
+            TtsError::Rejected("Google refused the request".into()),
         ),
         (400, json!({ "error": { "message": "Voice 'x' does not exist." } }), TtsError::BadVoice),
         (400, json!({ "error": { "message": "Input is longer than the limit" } }), TtsError::TooLong),
@@ -492,6 +502,11 @@ async fn a_provider_failure_gives_the_characters_back() {
     assert_eq!(w.speak(&auth, "hello", HINDI).await.code(), "voice_not_found");
     w.fake.fail_with(Some(TtsError::TooLong));
     assert_eq!(w.speak(&auth, "hello", HINDI).await.code(), "too_long");
+    assert_eq!((w.used("sub_1"), w.global()), (0, 11));
+    // Auth/config refusal (401/403/400): nothing billed, so global cap is refunded too.
+    w.fake.fail_with(Some(TtsError::Rejected("Google refused the API key".into())));
+    let a = w.speak(&auth, "hello", HINDI).await;
+    assert_eq!((a.status, a.code().as_str()), (503, "tts_unavailable"));
     assert_eq!((w.used("sub_1"), w.global()), (0, 11));
     w.fake.fail_with(None);
     assert_eq!(w.speak(&auth, "hello", HINDI).await.status, 200);

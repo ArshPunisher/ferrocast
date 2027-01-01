@@ -35,9 +35,12 @@ pub enum TtsError {
     /// The provider's own quota or rate limit (Google 429): nothing was made or billed.
     #[error("the voice provider's quota is used up for now")]
     Quota,
-    /// Down, slow, misconfigured, or an answer we can't use. The text is never in here.
+    /// Down, slow, or an answer we can't use (may have been billed). The text is never in here.
     #[error("the voice provider is unavailable: {0}")]
     Unavailable(String),
+    /// Refused before synthesis (400/401/403 auth or request config): nothing was made or billed.
+    #[error("the voice provider rejected the request: {0}")]
+    Rejected(String),
     /// The provider doesn't know that voice (or the text in it).
     #[error("the voice provider doesn't have that voice")]
     BadVoice,
