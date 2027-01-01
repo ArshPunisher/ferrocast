@@ -5,6 +5,23 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 5.0.1
+
+A stability release fixing issues found while streaming live on 5.0.0.
+
+- **Smoother camera filters**: rounded corners, borders, sharpen, LUTs and chroma key no longer
+  flicker or show edge halos during live streams.
+- **Instant alert sounds**: overlays added to Studio route sound into the mixer automatically,
+  alert audio plays cleanly from the very first beat without overlapping, and the Alerts page
+  warns when no overlay has an alerts widget yet.
+- **Producer Seat**: fixed a 405 pairing error when a friend opens a hosted Producer link.
+- **Voices and audio**: macOS novelty voices are hidden from backup voice pickers, TTS fallback
+  notices stay clear and accurate, and hardware-gated mics or exempt scenes no longer spam
+  "No sound from Mic." notices.
+- **Studio & Moderation**: raising Stream quality while live stays within platform size caps,
+  browsers controlling a Mac hide Virtual Camera, the LIVE countdown stays in one row at 1280 px,
+  and Moderation now includes the "VIPs may post links" switch.
+
 ## 5.0.0
 
 Turn your stream into reels, take a mistake back, and let a friend run the show.
