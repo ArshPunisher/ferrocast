@@ -80,13 +80,13 @@ fn fs_rounded(i: Out) -> @location(0) vec4<f32> {
 @fragment
 fn fs_border(i: Out) -> @location(0) vec4<f32> {
     let p = src_px(i.uv);
-    let c = unpremultiplied(src_at(p));
+    let src = src_at(p);
     let h = f.size * 0.5;
     let d = rbox(p, h, min(f.p1, min(h.x, h.y)));
     let shape = saturate(0.5 - d);
-    let band = shape * saturate(d + f.p0 + 0.5);
-    let k = band * f.color.a;
-    return premultiplied(vec4<f32>(mix(c.rgb, f.color.rgb, k), mix(c.a, 1.0, k) * shape));
+    let ba = select(0.0, saturate(d + f.p0 + 0.5) * f.color.a, f.p0 > 0.0);
+    let out = vec4<f32>(f.color.rgb * ba + src.rgb * (1.0 - ba), ba + src.a * (1.0 - ba));
+    return out * shape;
 }
 
 // Shadow and glow: color, p0 blur, p1 x, p2 y.
@@ -234,7 +234,8 @@ fn fs_blur_area(i: Out) -> @location(0) vec4<f32> {
     }
     if f.p0 > 0.5 {
         let block = max(f.p1, 1.0);
-        return src_at((floor(p / block) + 0.5) * block);
+        let max_p = max(f.size - 1.0, vec2<f32>(0.0, 0.0));
+        return src_at(clamp((floor(p / block) + 0.5) * block, vec2<f32>(0.0, 0.0), max_p));
     }
     var acc = vec4<f32>(0.0);
     for (var n = 0; n < 64; n++) {
@@ -327,7 +328,7 @@ fn chroma_dist(rgb: vec3<f32>) -> f32 {
 }
 
 fn sample_nl(uv: vec2<f32>) -> vec3<f32> {
-    return nonlinear3(textureSampleLevel(image, pick, uv, 0.0).rgb);
+    return nonlinear3(unpremultiplied(textureSampleLevel(image, pick, uv, 0.0)).rgb);
 }
 
 // chroma_key_filter_v2.effect: q.xy key (Cb, Cr), q.zw pixel size; r similarity, smoothness,
@@ -419,21 +420,26 @@ fn fs_luma_key(i: Out) -> @location(0) vec4<f32> {
 fn fs_sharpen(i: Out) -> @location(0) vec4<f32> {
     let d = 1.0 / f.size;
     let at = i.uv;
-    let a = textureSampleLevel(image, pick, at + vec2<f32>(-d.x, -d.y), 0.0);
-    let b = textureSampleLevel(image, pick, at + vec2<f32>(0.0, -d.y), 0.0);
-    let c = textureSampleLevel(image, pick, at + vec2<f32>(d.x, -d.y), 0.0);
-    let dd = textureSampleLevel(image, pick, at + vec2<f32>(-d.x, 0.0), 0.0);
-    let e = textureSampleLevel(image, pick, at, 0.0);
-    let ff = textureSampleLevel(image, pick, at + vec2<f32>(d.x, 0.0), 0.0);
-    let g = textureSampleLevel(image, pick, at + vec2<f32>(-d.x, d.y), 0.0);
-    let h = textureSampleLevel(image, pick, at + vec2<f32>(0.0, d.y), 0.0);
-    let ii = textureSampleLevel(image, pick, at + vec2<f32>(d.x, d.y), 0.0);
+    let e_raw = textureSampleLevel(image, pick, at, 0.0);
+    if e_raw.a <= 0.0 {
+        return e_raw;
+    }
+    let a = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(-d.x, -d.y), 0.0)).rgb;
+    let b = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(0.0, -d.y), 0.0)).rgb;
+    let c = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(d.x, -d.y), 0.0)).rgb;
+    let dd = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(-d.x, 0.0), 0.0)).rgb;
+    let e = e_raw.rgb / e_raw.a;
+    let ff = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(d.x, 0.0), 0.0)).rgb;
+    let g = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(-d.x, d.y), 0.0)).rgb;
+    let h = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(0.0, d.y), 0.0)).rgb;
+    let ii = unpremultiplied(textureSampleLevel(image, pick, at + vec2<f32>(d.x, d.y), 0.0)).rgb;
     let color = 8.0 * e - a - b - c - dd - ff - g - h - ii;
     let edge = (distance(e, ff) != 0.0 && distance(e, dd) != 0.0) || (distance(e, b) != 0.0 && distance(e, h) != 0.0);
     if edge {
-        return saturate(e + color * f.p0);
+        let out_rgb = saturate(e + color * f.p0);
+        return vec4<f32>(out_rgb * e_raw.a, e_raw.a);
     }
-    return e;
+    return e_raw;
 }
 
 // crop_filter.effect: the output's pixels from the picture's, moved by the left and top crop
@@ -543,7 +549,7 @@ fn fs_lut(i: Out) -> @location(0) vec4<f32> {
                 c[ch] = mix(c[ch], v, amount);
             }
         }
-        return c;
+        return vec4<f32>(c.rgb * c.a, c.a);
     }
     let looked = textureSampleLevel(cube, pick, nl * f.q.xyz + f.r.xyz, 0.0).rgb;
     if k == 2u {

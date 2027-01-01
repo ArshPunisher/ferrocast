@@ -37,6 +37,9 @@ struct Shared {
     w: AtomicU32,
     h: AtomicU32,
     fps: AtomicU32,
+    /// Bumped whenever the feed, size, URL, or reload forces the next snapshot to be pushed
+    /// even if its pixels match the previous snapshot.
+    dirty: AtomicU64,
     /// Our engine's source the page's picture and sound go to.
     out: Mutex<Option<ferrocore::engine::Feed>>,
     /// The copier thread's inbox: snapshots are turned into pixels there, not on the main
@@ -67,6 +70,7 @@ struct Page {
     view: Retained<WKWebView>,
     css: String,
     url: String,
+    reroute_audio: bool,
     size: (u32, u32),
     /// On screen, to click and type in ("Interact"), with this title.
     interact: Option<String>,
@@ -109,7 +113,7 @@ h.postMessage(rate + ':' + btoa(s))
   function tap(ctx) {
 var t = taps.get(ctx)
 if (t) return t
-t = ctx.createScriptProcessor(2048, 2, 2)
+t = ctx.createScriptProcessor(512, 2, 2)
 var mute = ctx.createGain()
 mute.gain.value = 0
 connect.call(t, mute)
@@ -138,40 +142,98 @@ if (dest instanceof AudioDestinationNode) {
 }
 return disconnect.apply(this, arguments)
   }
-  var shared = null, routed = new WeakSet()
-  function route(el) {
-if (!(el instanceof HTMLMediaElement) || routed.has(el)) return
-routed.add(el)
+  var shared = null, mediaNodes = new WeakMap(), connectedNodes = new WeakSet()
+  function warmShared() {
 try {
-  shared = shared || new AC()
-  shared.createMediaElementSource(el).connect(shared.destination)
-  if (shared.state === 'suspended') shared.resume()
+  if (!shared) {
+    shared = new AC()
+    tap(shared)
+  }
+  if (shared.state === 'suspended') return shared.resume().catch(function () {})
 } catch (e) {}
+return Promise.resolve()
+  }
+  warmShared()
+  function route(el) {
+if (!(el instanceof HTMLMediaElement)) return Promise.resolve()
+var ready = warmShared()
+try {
+  if (!shared) return ready
+  var src = mediaNodes.get(el)
+  if (!src) {
+    src = shared.createMediaElementSource(el)
+    mediaNodes.set(el, src)
+    var detach = function () {
+      if (!connectedNodes.has(el)) return
+      connectedNodes.delete(el)
+      try { src.disconnect() } catch (e) {}
+    }
+    el.addEventListener('ended', detach)
+    el.addEventListener('error', detach)
+  }
+  if (!connectedNodes.has(el)) {
+    src.connect(shared.destination)
+    connectedNodes.add(el)
+  }
+} catch (e) {}
+return ready
   }
   var play = HTMLMediaElement.prototype.play
+  var pause = HTMLMediaElement.prototype.pause
+  var load = HTMLMediaElement.prototype.load
+  var playGen = new WeakMap()
+  function bumpPlay(el) {
+var g = (playGen.get(el) || 0) + 1
+playGen.set(el, g)
+return g
+  }
+  HTMLMediaElement.prototype.pause = function () {
+bumpPlay(this)
+return pause.apply(this, arguments)
+  }
+  HTMLMediaElement.prototype.load = function () {
+bumpPlay(this)
+return load.apply(this, arguments)
+  }
   HTMLMediaElement.prototype.play = function () {
-route(this)
-return play.apply(this, arguments)
+var self = this, args = arguments, g = bumpPlay(self)
+var ready = route(self)
+if (shared && shared.state === 'suspended') {
+  return ready.then(function () {
+    if (playGen.get(self) !== g) return
+    return play.apply(self, args)
+  })
+}
+return play.apply(self, args)
   }
   document.addEventListener('play', function (e) { route(e.target) }, true)
 })()"#;
 
+/// Parses one chunk from the page ("48000:<base64 of 16-bit stereo>") into `(rate, stereo_f32)`.
+fn parse_audio_chunk(msg: &str) -> Option<(u32, Vec<f32>)> {
+    let (rate, b64) = msg.split_once(':')?;
+    let rate = rate.parse::<u32>().ok()?;
+    if !(8_000..=192_000).contains(&rate) {
+        return None;
+    }
+    let pcm = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if pcm.len() < 4 {
+        return None;
+    }
+    let samples: Vec<f32> =
+        pcm.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+    Some((rate, samples))
+}
+
 /// One chunk from the page ("48000:<base64 of 16-bit stereo>") into the source's sound.
 fn feed(shared: &Shared, msg: &str) {
-    let Some((rate, b64)) = msg.split_once(':') else { return };
-    let Ok(rate) = rate.parse::<u32>() else { return };
-    if !(8_000..=192_000).contains(&rate) {
-        return;
-    }
-    let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64) else { return };
-    let frames = (pcm.len() / 4) as u32;
+    let Some((rate, samples)) = parse_audio_chunk(msg) else { return };
+    let frames = (samples.len() / 2) as u32;
     if frames == 0 {
         return;
     }
     // Into our engine: as floats, stamped when the chunk began.
     let Some(out) = shared.out.lock().ok().and_then(|o| o.clone()) else { return };
-    let samples: Vec<f32> =
-        pcm.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
     let span = u64::from(frames) * 1_000_000_000 / u64::from(rate);
     out.sound(samples, rate, ferrocore::engine::now_ns().saturating_sub(span));
 }
@@ -298,10 +360,11 @@ fn open(
     slot: &PageSlot,
     shared: &Arc<Shared>,
     url: &str,
-    w: u32,
-    h: u32,
+    size: (u32, u32),
     css: &str,
+    reroute_audio: bool,
 ) -> Option<Page> {
+    let (w, h) = size;
     let rect = NSRect::new(NSPoint::new(-20_000.0, -20_000.0), NSSize::new(f64::from(w), f64::from(h)));
     // SAFETY: AppKit window creation on the main thread (mtm) with valid arguments.
     let window = unsafe {
@@ -358,6 +421,7 @@ fn open(
         view,
         css: css.to_string(),
         url: String::new(),
+        reroute_audio,
         size: (w, h),
         interact: None,
         tap,
@@ -370,24 +434,27 @@ fn open(
             .userContentController()
             .addScriptMessageHandler_name(ProtocolObject::from_ref(&*page.tap), &NSString::from_str(AUDIO_HANDLER));
     }
-    load(&mut page, url, css);
+    load(&mut page, url, css, reroute_audio);
     Some(page)
 }
 
-/// The page's CSS, injected at the end of every document it loads (replaces the last).
-fn set_css(view: &WKWebView, css: &str) {
+/// The page's CSS (and audio reroute script when `reroute_audio` is on), injected into every
+/// document it loads (replaces the last).
+fn set_css(view: &WKWebView, css: &str, reroute_audio: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     // SAFETY: WebKit configuration calls on the live view, main thread.
     unsafe {
         let ucc = view.configuration().userContentController();
         ucc.removeAllUserScripts();
-        let audio = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-            WKUserScript::alloc(mtm),
-            &NSString::from_str(AUDIO_SCRIPT),
-            WKUserScriptInjectionTime::AtDocumentStart,
-            false,
-        );
-        ucc.addUserScript(&audio);
+        if reroute_audio {
+            let audio = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(AUDIO_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                false,
+            );
+            ucc.addUserScript(&audio);
+        }
         if !css.trim().is_empty() {
             let src = NSString::from_str(&css_script(css));
             let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
@@ -401,14 +468,18 @@ fn set_css(view: &WKWebView, css: &str) {
     }
 }
 
-fn load(page: &mut Page, url: &str, css: &str) {
-    if page.css != css || page.url.is_empty() {
-        set_css(&page.view, css);
+fn load(page: &mut Page, url: &str, css: &str, reroute_audio: bool) {
+    if page.css != css || page.reroute_audio != reroute_audio || page.url.is_empty() {
+        set_css(&page.view, css, reroute_audio);
     }
     page.css = css.to_string();
     page.url = url.to_string();
+    page.reroute_audio = reroute_audio;
     let url = if url.trim().is_empty() { "about:blank" } else { url.trim() };
-    let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else { return };
+    let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        tracing::warn!(url = %url, "browser source skipped an invalid URL");
+        return;
+    };
     let req = NSURLRequest::requestWithURL(&u);
     // SAFETY: a valid request on the live web view, main thread.
     unsafe {
@@ -455,6 +526,10 @@ fn copy(img: &NSImage, shared: &Shared) {
 /// gives it, and handed to the feed. Ends when the page goes.
 fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) {
     let mut said = false;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let mut prev_dims: (u32, u32) = (0, 0);
+    let mut prev_dirty: u64 = 0;
     while let Ok(snap) = rx.recv() {
         let Some(shared) = shared.upgrade() else { break };
         let copying = std::time::Instant::now();
@@ -462,7 +537,9 @@ fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) 
             break;
         }
         let (w, h) = (shared.w.load(Ordering::Relaxed), shared.h.load(Ordering::Relaxed));
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        buf.resize(len, 0);
+        buf.fill(0);
         // SAFETY: CoreGraphics C calls with a buffer of exactly w*h*4 bytes and stride w*4;
         // the CGImage is held by `snap` for the whole call.
         unsafe {
@@ -491,7 +568,13 @@ fn copier(rx: std::sync::mpsc::Receiver<Snap>, shared: std::sync::Weak<Shared>) 
         }
         drop(snap);
         if let Some(out) = shared.out.lock().ok().and_then(|o| o.clone()) {
-            out.picture(ferrocore::Picture { width: w, height: h, rgba: buf, premultiplied: true });
+            let dirty = shared.dirty.load(Ordering::Acquire);
+            if out.owes_picture() || prev_dims != (w, h) || prev_dirty != dirty || prev != buf {
+                prev_dims = (w, h);
+                prev_dirty = dirty;
+                prev.clone_from(&buf);
+                out.picture(ferrocore::Picture { width: w, height: h, rgba: buf.clone(), premultiplied: true });
+            }
         }
         ferrocore::frame_stages::sample(ferrocore::frame_stages::Stage::WebCopy, copying.elapsed());
     }
@@ -608,7 +691,15 @@ impl FedPage {
     }
 
     /// Opens `url` at `w`×`h` with `css`, snapshotted `fps` times a second into `feed`.
-    pub(crate) fn open(url: &str, w: u32, h: u32, css: &str, fps: u32, feed: ferrocore::engine::Feed) -> Option<Self> {
+    pub(crate) fn open(
+        url: &str,
+        w: u32,
+        h: u32,
+        css: &str,
+        fps: u32,
+        reroute_audio: bool,
+        feed: ferrocore::engine::Feed,
+    ) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
@@ -617,6 +708,7 @@ impl FedPage {
             w: AtomicU32::new(w.max(1)),
             h: AtomicU32::new(h.max(1)),
             fps: AtomicU32::new(fps.clamp(1, 60)),
+            dirty: AtomicU64::new(1),
             out: Mutex::new(Some(feed)),
             copier: Mutex::new(None),
         });
@@ -627,7 +719,7 @@ impl FedPage {
             *c = Some(tx);
         }
         let page: PageSlot = Arc::new(Mutex::new(None));
-        let p = open(mtm, &page, &shared, url, w.max(1), h.max(1), css)?;
+        let p = open(mtm, &page, &shared, url, (w.max(1), h.max(1)), css, reroute_audio)?;
         if let Ok(mut slot) = page.lock() {
             *slot = Some(OnMain(p));
         }
@@ -650,23 +742,25 @@ impl FedPage {
         if let Ok(mut o) = self.shared.out.lock() {
             *o = Some(feed);
         }
+        self.shared.dirty.fetch_add(1, Ordering::Release);
         // A resting loop looks at the new feed now.
         wake(self.page.clone(), self.shared.clone());
     }
 
-    /// A new address, size or CSS (the source's settings changed).
-    pub(crate) fn update(&self, url: &str, w: u32, h: u32, css: &str, fps: u32) {
+    /// A new address, size, CSS, or audio routing (the source's settings changed).
+    pub(crate) fn update(&self, url: &str, w: u32, h: u32, css: &str, fps: u32, reroute_audio: bool) {
         self.shared.w.store(w.max(1), Ordering::Relaxed);
         self.shared.h.store(h.max(1), Ordering::Relaxed);
         self.shared.fps.store(fps.clamp(1, 60), Ordering::Relaxed);
+        self.shared.dirty.fetch_add(1, Ordering::Release);
         if let Ok(mut p) = self.page.lock()
             && let Some(OnMain(p)) = p.as_mut()
         {
             if p.size != (w, h) {
                 resize(p, w.max(1), h.max(1));
             }
-            if p.url != url || p.css != css {
-                load(p, url, css);
+            if p.url != url || p.css != css || p.reroute_audio != reroute_audio {
+                load(p, url, css, reroute_audio);
             }
         }
         // A page nothing shows keeps a picture of its old size: one new picture, for the size
@@ -684,6 +778,7 @@ impl FedPage {
             Do::Interact(title) => place(p, Some(title)),
             Do::Stop => place(p, None),
             Do::Reload => {
+                self.shared.dirty.fetch_add(1, Ordering::Release);
                 // SAFETY: reload of the live view on the main thread.
                 unsafe {
                     let _ = p.view.reload();
@@ -757,5 +852,41 @@ mod cg {
         pub fn CGImageGetWidth(image: *mut c_void) -> usize;
         pub fn CGImageGetHeight(image: *mut c_void) -> usize;
         pub fn CGImageRelease(image: *mut c_void);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_script_uses_low_latency_buffer_eager_warm_and_clean_detach() {
+        assert!(AUDIO_SCRIPT.contains("createScriptProcessor(512, 2, 2)"));
+        assert!(AUDIO_SCRIPT.contains("warmShared()"));
+        assert!(AUDIO_SCRIPT.contains("if (playGen.get(self) !== g) return"));
+        assert!(AUDIO_SCRIPT.contains("el.addEventListener('ended', detach)"));
+        assert!(AUDIO_SCRIPT.contains("el.addEventListener('error', detach)"));
+    }
+
+    #[test]
+    fn parse_audio_chunk_validates_pcm_and_rejects_malformed_or_out_of_range_rates() {
+        // Negative: malformed frames, invalid base64, too-short payload (< 1 stereo frame), out-of-range sample rate.
+        for bad in ["", "48000", "abc:AAAA", "4000:AAAA", "384000:AAAA", "48000:!!!", "48000:", "48000:AA=="] {
+            assert!(parse_audio_chunk(bad).is_none(), "expected None for invalid chunk {bad:?}");
+        }
+
+        // Positive: 2 stereo frames (8 bytes) at 48 kHz.
+        let mut raw = Vec::new();
+        for s in [16384i16, -16384i16, 0i16, 32767i16] {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        let msg = format!("48000:{}", base64::engine::general_purpose::STANDARD.encode(&raw));
+        let (rate, samples) = parse_audio_chunk(&msg).expect("valid chunk must parse");
+        assert_eq!(rate, 48_000);
+        assert_eq!(samples.len(), 4);
+        assert!((samples[0] - 0.5).abs() < 1e-3);
+        assert!((samples[1] + 0.5).abs() < 1e-3);
+        assert_eq!(samples[2], 0.0);
+        assert!((samples[3] - 1.0).abs() < 1e-3);
     }
 }

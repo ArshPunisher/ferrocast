@@ -5777,6 +5777,7 @@ async fn r_f8b_ffenc_handover_session_exhausted_counts_unshared_recording_sessio
         is_light: false,
         is_twitch_eb: false,
         cap_kbps: None,
+        cap_size: None,
     });
     e.set_active_group_for_test(crate::studio_host::EncodeGroupSpec {
         id: "g_other".into(),
@@ -5798,6 +5799,7 @@ async fn r_f8b_ffenc_handover_session_exhausted_counts_unshared_recording_sessio
         is_light: false,
         is_twitch_eb: false,
         cap_kbps: None,
+        cap_size: None,
     });
     assert!(
         e.ffenc_handover_session_exhausted(),
@@ -10554,6 +10556,7 @@ async fn a_replan_while_live_keeps_the_running_twitch_enhanced_tracks() {
         is_light: false,
         is_twitch_eb: true,
         cap_kbps: None,
+        cap_size: None,
     });
     let input = e.golive_planner_input(PcBudget::unknown());
     assert_eq!(input.twitch_eb, Some(TwitchEbSpec::running(eb_key, vec![(1280, 720, 3_000)])));
@@ -10598,6 +10601,7 @@ fn live_transition_refuses_a_changed_twitch_track_set() {
         is_light: false,
         is_twitch_eb: true,
         cap_kbps: None,
+        cap_size: None,
     };
     let plan_with = |extra: Vec<(u32, u32, u32)>| EncodePlan {
         main: key.clone(),
@@ -10611,6 +10615,7 @@ fn live_transition_refuses_a_changed_twitch_track_set() {
             is_light: false,
             is_twitch_eb: true,
             cap_kbps: None,
+            cap_size: None,
         }],
         destinations: Default::default(),
         budget: BudgetCheck {
@@ -11464,6 +11469,7 @@ async fn golive_run_reconciles_when_studio_live_changes() {
         is_light: false,
         is_twitch_eb: false,
         cap_kbps: None,
+        cap_size: None,
     });
 
     // Flipping `studio_live` false -> true without changing any hub `Live::on` must trigger `reconcile`.

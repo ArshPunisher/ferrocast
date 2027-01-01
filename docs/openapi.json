@@ -4955,6 +4955,9 @@
               "object",
               "null"
             ]
+          },
+          "virtualcam_available": {
+            "type": "boolean"
           }
         },
         "required": [

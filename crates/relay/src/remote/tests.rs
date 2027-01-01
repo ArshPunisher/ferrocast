@@ -1447,9 +1447,11 @@ async fn producer_joins_gets_preview_and_works_without_account_when_login_is_req
     let code = link["code"].as_str().unwrap().to_string();
     let url = link["url"].as_str().unwrap().to_string();
 
-    // Preview GET on the invite URL returns the page without consuming the link.
+    // Preview GET on the invite URL returns the page (with remote config injected) without consuming the link.
     let preview = w.http.get(&url).send().await.unwrap();
     assert_eq!(preview.status().as_u16(), 200);
+    let preview_html = preview.text().await.unwrap();
+    assert!(preview_html.contains("/app/ferrocast-remote.js"), "producer.html missing config script: {preview_html}");
     assert_eq!(w.db.remote_totals("i1", now_ms()).unwrap(), (0, 1));
 
     // Pressing Join requires NO streamer account cookie even when RemoteLogin::Required is active,
@@ -1482,4 +1484,71 @@ async fn producer_joins_gets_preview_and_works_without_account_when_login_is_req
         .execute("UPDATE remote_devices SET expires_at = ?1 WHERE id = ?2", rusqlite::params![now_ms() - 1, did])
         .unwrap();
     assert_eq!(w.send(Method::GET, "/r/api/v1/producer/show", Some(tok), None).await.0, 401);
+}
+
+#[tokio::test]
+async fn producer_cross_origin_pairing_from_hosted_website_works_and_blocks_evil_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Db::open(&dir.path().join("relay.db")).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let web = "https://ferrocast.clearcraftlabs.com";
+    let cfg = crate::Config {
+        public_url: base.clone(),
+        tip_url: Some("https://tip.example".into()),
+        kick_client_id: None,
+        kick_client_secret: None,
+        kick_id_url: base.clone(),
+        kick_api_url: base.clone(),
+    };
+    let rc = RemoteConfig::new(Some(&base), Some(PEPPER), None).with_web(Some(web), &[]);
+    let state = AppState::new(cfg, db).with_remote(rc);
+    let w = World {
+        base: base.clone(),
+        db: state.db.clone(),
+        http: reqwest::Client::new(),
+        state: state.clone(),
+        _dir: dir,
+    };
+    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(l, app).await });
+
+    let pro = w.pro("i1", "sub_1");
+    let (s, link) = w.send(Method::POST, "/v1/pro/producer/seat", Some(&pro), Some(json!({ "name": "Sam" }))).await;
+    assert_eq!(s, 201, "{link}");
+    let code = link["code"].as_str().unwrap();
+    assert!(link["url"].as_str().unwrap().starts_with(&format!("{web}/app/producer.html#pair=")));
+
+    // Preflight from the hosted website succeeds with CORS headers.
+    let pre =
+        w.http.request(Method::OPTIONS, format!("{}/r/v1/pair", w.base)).header("origin", web).send().await.unwrap();
+    assert_eq!(pre.status().as_u16(), 204);
+    assert_eq!(pre.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()), Some(web));
+
+    // Negative: untrusted Origin is refused with 403 forbidden without consuming the code.
+    let bad = w
+        .http
+        .post(format!("{}/r/v1/pair", w.base))
+        .header("origin", "https://evil.example")
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 403);
+    assert!(bad.headers().get("access-control-allow-origin").is_none());
+
+    // Positive: hosted website Origin pairs cleanly over CORS.
+    let ok = w
+        .http
+        .post(format!("{}/r/v1/pair", w.base))
+        .header("origin", web)
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    assert_eq!(ok.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()), Some(web));
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["role"].as_str(), Some("producer"));
+    assert!(body["token"].as_str().unwrap().starts_with("fcr_"));
 }

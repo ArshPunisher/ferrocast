@@ -109,8 +109,8 @@ impl GoogleTts {
                 429 => TtsError::Quota,
                 400 if message.contains("longer than") || message.contains("too long") => TtsError::TooLong,
                 400 if message.contains("voice") => TtsError::BadVoice,
-                400 => TtsError::Unavailable("Google refused the request".into()),
-                401 | 403 => TtsError::Unavailable("Google refused the API key".into()),
+                400 => TtsError::Rejected("Google refused the request".into()),
+                401 | 403 => TtsError::Rejected("Google refused the API key".into()),
                 s if s >= 500 => TtsError::Unavailable(format!("Google answered {s}")),
                 s => TtsError::Unavailable(format!("Google answered {s}")),
             });

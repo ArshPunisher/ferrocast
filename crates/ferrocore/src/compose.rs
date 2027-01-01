@@ -445,9 +445,12 @@ pub(crate) struct Target {
     pub(crate) height: u32,
     /// The pool it goes back to when dropped (filter intermediates), if it came from one.
     home: Option<Arc<TexPool>>,
+    /// Whether the last filter pass that wrote this target rendered in linear light.
+    pub(crate) linear_out: bool,
 }
 
 type PooledTexture = (wgpu::Texture, wgpu::TextureView, wgpu::TextureView);
+type DeferredTarget = (Arc<TexPool>, (u32, u32), PooledTexture);
 
 /// Textures the filter chains draw into, kept between frames by size so each frame reuses
 /// them (a fresh texture for every filter of every item every frame was ~hundreds of
@@ -475,18 +478,40 @@ impl std::fmt::Debug for TexPool {
 const POOL_PER_SIZE: usize = 8;
 const POOL_TOTAL: usize = 48;
 
+fn return_to_pool(pool: &TexPool, size: (u32, u32), tex: PooledTexture) {
+    let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+    let total: usize = free.values().map(Vec::len).sum();
+    if total >= POOL_TOTAL {
+        return;
+    }
+    let list = free.entry(size).or_default();
+    if list.len() < POOL_PER_SIZE {
+        list.push(tex);
+    }
+}
+
 impl Drop for Target {
     fn drop(&mut self) {
         let Some(pool) = self.home.take() else { return };
-        let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
-        let total: usize = free.values().map(Vec::len).sum();
-        if total >= POOL_TOTAL {
-            return;
+        let size = (self.width, self.height);
+        let tex = (self.texture.clone(), self.linear.clone(), self.gamma.clone());
+        // While a command encoder is being recorded inside a `ChainScope`, hold recycled textures
+        // until the scope ends (after `submit`), so another thread can't pop and overwrite a
+        // texture that our unsubmitted command buffer still writes to or reads from.
+        if SCOPES.try_with(std::cell::Cell::get).unwrap_or(0) > 0 {
+            let deferred = DEFERRED_FREE.try_with(|d| {
+                if let Ok(mut list) = d.try_borrow_mut() {
+                    list.push((pool.clone(), size, tex.clone()));
+                    true
+                } else {
+                    false
+                }
+            });
+            if deferred == Ok(true) {
+                return;
+            }
         }
-        let list = free.entry((self.width, self.height)).or_default();
-        if list.len() < POOL_PER_SIZE {
-            list.push((self.texture.clone(), self.linear.clone(), self.gamma.clone()));
-        }
+        return_to_pool(&pool, size, tex);
     }
 }
 
@@ -560,6 +585,9 @@ const CHAINS_KEPT: usize = 24;
 
 thread_local! {
     static CHAINS: std::cell::RefCell<Vec<(ChainKey, Arc<Target>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled targets dropped while a command encoder is open on this thread; returned to their
+    /// pool only when the outermost `ChainScope` drops (after `submit`).
+    static DEFERRED_FREE: std::cell::RefCell<Vec<DeferredTarget>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Renders in progress on this thread (chains are kept only inside one, or they would go stale).
     static SCOPES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -569,16 +597,33 @@ pub(crate) struct ChainScope;
 
 impl ChainScope {
     pub(crate) fn new() -> Self {
-        CHAINS.with(|c| c.borrow_mut().clear());
-        SCOPES.with(|n| n.set(n.get() + 1));
+        let depth = SCOPES.with(|n| {
+            let d = n.get();
+            n.set(d + 1);
+            d
+        });
+        if depth == 0 {
+            CHAINS.with(|c| c.borrow_mut().clear());
+            DEFERRED_FREE.with(|d| d.borrow_mut().clear());
+        }
         Self
     }
 }
 
 impl Drop for ChainScope {
     fn drop(&mut self) {
-        SCOPES.with(|n| n.set(n.get().saturating_sub(1)));
-        CHAINS.with(|c| c.borrow_mut().clear());
+        let remaining = SCOPES.with(|n| {
+            let next = n.get().saturating_sub(1);
+            n.set(next);
+            next
+        });
+        if remaining == 0 {
+            CHAINS.with(|c| c.borrow_mut().clear());
+            let deferred = DEFERRED_FREE.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            for (pool, size, tex) in deferred {
+                return_to_pool(&pool, size, tex);
+            }
+        }
     }
 }
 
@@ -1126,7 +1171,7 @@ impl Compositor {
         // Each scene drawn on its own at the canvas's size (libobs's render_child; a scene of
         // another size is placed top left, as its default "shrink only" scaling leaves it).
         let draw = |enc: &mut wgpu::CommandEncoder, s: &Scene| -> Result<Target, AvError> {
-            let target = self.target(w, h, wgpu::TextureUsages::empty());
+            let target = self.pooled_target(w, h);
             self.clear(enc, &target);
             self.draw_items(enc, &target, &s.items, &Affine::IDENTITY)?;
             Ok(target)
@@ -1283,22 +1328,48 @@ impl Compositor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | extra,
             view_formats: &[LINEAR],
         });
-        Target { linear: view(&texture, LINEAR), gamma: view(&texture, GAMMA), texture, width, height, home: None }
+        Target {
+            linear: view(&texture, LINEAR),
+            gamma: view(&texture, GAMMA),
+            texture,
+            width,
+            height,
+            home: None,
+            linear_out: false,
+        }
     }
 
     /// A filter chain's texture: one kept from an earlier frame when there is one (not cleared:
     /// the chain clears it before drawing), else a new one that comes back to the pool when dropped.
-    fn pooled_target(&self, width: u32, height: u32) -> Target {
+    pub(crate) fn pooled_target(&self, width: u32, height: u32) -> Target {
         use std::sync::atomic::Ordering::Relaxed;
         if self.pool.pool_off.load(Relaxed) {
             self.pool.created.fetch_add(1, Relaxed);
             return self.target(width, height, wgpu::TextureUsages::empty());
         }
-        let got = self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(width, height)).and_then(Vec::pop);
+        // Safe intra-encoder reuse: targets dropped earlier in this thread's open `ChainScope`
+        // have finished their final read in this command buffer, so this same thread can reuse
+        // them without exposing them to other threads before `submit`.
+        let local = if SCOPES.try_with(std::cell::Cell::get).unwrap_or(0) > 0 {
+            DEFERRED_FREE
+                .try_with(|d| {
+                    let mut list = d.borrow_mut();
+                    list.iter()
+                        .rposition(|(p, sz, _)| *sz == (width, height) && Arc::ptr_eq(p, &self.pool))
+                        .map(|i| list.swap_remove(i).2)
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let got = local.or_else(|| {
+            self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(width, height)).and_then(Vec::pop)
+        });
         match got {
             Some((texture, linear, gamma)) => {
                 self.pool.reused.fetch_add(1, Relaxed);
-                Target { texture, linear, gamma, width, height, home: Some(self.pool.clone()) }
+                Target { texture, linear, gamma, width, height, home: Some(self.pool.clone()), linear_out: false }
             }
             None => {
                 self.pool.created.fetch_add(1, Relaxed);
@@ -1373,11 +1444,10 @@ impl Compositor {
                 Content::Group { width, height, items } => (Src::Items(items), *width, *height, true),
             }
         } else {
-            // Ferrocast's filters run in gamma space (they aren't sRGB-aware), OBS's own in linear
-            // light: the result mixes as the last one ran.
+            // Mix the chain's output in the same colour space that the last executed pass wrote
+            // into `t` (linear when Ferrocast/OBS filters ran in linear light, gamma otherwise).
             let t = self.chain_for(enc, item)?;
-            let (w, h) = (t.width, t.height);
-            let linear = item.effects.last().is_some_and(Effect::linear);
+            let (w, h, linear) = (t.width, t.height, t.linear_out);
             (Src::Tex(t), w, h, linear)
         };
         if w == 0 || h == 0 {
@@ -1414,7 +1484,7 @@ impl Compositor {
         }
 
         // Drawn into a texture of its cropped size first, moved up and left by the crop.
-        let tr = self.target(cw, ch, wgpu::TextureUsages::empty());
+        let tr = self.pooled_target(cw, ch);
         self.clear(enc, &tr);
         let shift = Affine::translate(-(p.crop[0] as f32), -(p.crop[1] as f32));
         self.draw_src(enc, &tr, &src, &shift, w, h, linear)?;
@@ -1589,7 +1659,12 @@ impl Compositor {
         // as linear came out darker on anything see-through, and the order of filters changed
         // the result (peer, 18 Nov).
         let in_linear = |e: &Effect| e.linear() || (item.linear && !matches!(e, Effect::Custom { .. }));
-        let first_linear = item.effects.first().is_some_and(in_linear);
+        let is_drawn = |e: &&Effect| !matches!(e, Effect::Freeze | Effect::Delay { .. });
+        let first_linear = item.effects.iter().find(is_drawn).map_or(item.linear, in_linear);
+        let mut cur_linear = match &item.content {
+            Content::Scene(_) | Content::Group { .. } => true,
+            _ => first_linear,
+        };
         let base = if first_linear { LINEAR } else { GAMMA };
         match &item.content {
             Content::Picture(p) => {
@@ -1888,7 +1963,9 @@ impl Compositor {
                 pass.draw(0..4, 0..1);
             }
             cur = next;
+            cur_linear = lin;
         }
+        cur.linear_out = cur_linear;
         Ok(cur)
     }
 
@@ -2391,12 +2468,12 @@ impl Compositor {
     }
 
     /// Copies a zero-copy external surface upload onto a GPU-owned texture and drops the
-    /// external surface reference so finite capture buffer pools (Continuity Camera) aren't
-    /// starved while hidden or frozen. No-op when `id` isn't uploaded or already GPU-owned.
-    pub fn unpin_surface(&self, id: u64) {
+    /// external surface reference without blocking for GPU completion. Callers in a render loop
+    /// that already polls the device non-blockingly should use this to avoid stalling inside locks.
+    pub fn unpin_surface_async(&self, id: u64) -> Option<wgpu::SubmissionIndex> {
         let (src_tex, w, h) = {
             let ups = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(u) = ups.get(&id).filter(|u| u.pinned) else { return };
+            let u = ups.get(&id).filter(|u| u.pinned)?;
             (u.texture.clone(), u.width, u.height)
         };
         let dst = self.target(w, h, wgpu::TextureUsages::COPY_DST);
@@ -2425,6 +2502,15 @@ impl Compositor {
         }
         drop(ups);
         drop(src_tex);
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        Some(done_at)
+    }
+
+    /// Copies a zero-copy external surface upload onto a GPU-owned texture and drops the
+    /// external surface reference so finite capture buffer pools (Continuity Camera) aren't
+    /// starved while hidden or frozen. No-op when `id` isn't uploaded or already GPU-owned.
+    pub fn unpin_surface(&self, id: u64) {
+        let Some(done_at) = self.unpin_surface_async(id) else { return };
         // Wait briefly for the copy submission so wgpu drops the external HAL texture and
         // releases the CVImageBuffer even when no output or preview is polling the GPU.
         let _ = self.device.poll(wgpu::PollType::Wait {
@@ -3505,6 +3591,43 @@ mod mask_tests {
     }
 
     #[test]
+    fn border_over_transparent_keeps_premultiplied_colour_and_zero_width_leaves_edge_clean() {
+        use crate::{Blend, Compositor, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        // Transparent canvas with a 50% white border: old code darkened premultiplied RGB to ~64 instead of ~128.
+        let clear = Picture { width: w, height: h, rgba: vec![0u8; (w * h * 4) as usize], premultiplied: true };
+        let render = |pic: Picture, effect: Effect| {
+            let item = Item {
+                content: Content::Picture(pic),
+                effects: vec![effect],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: false,
+                opacity: 1.0,
+            };
+            c.render(&Scene { width: w, height: h, items: vec![item] }).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let bordered = render(clear, Effect::Border { width: 4.0, rgba: [1.0, 1.0, 1.0, 0.5], radius: 0.0 });
+        // Pixel (1, 16) sits squarely inside the 4 px left border band over transparent source.
+        // Composited over an opaque black scene target: 50% white over black is ~128 (old double-premul gave ~64).
+        let at = ((16 * w + 1) * 4) as usize;
+        assert!(
+            bordered[at] >= 120 && bordered[at] <= 136,
+            "50% white border over transparent must not double-darken: {:?}",
+            &bordered[at..at + 4]
+        );
+        // Zero-width bright red border on an opaque blue picture must not tint the edge pixel.
+        let blue =
+            Picture { width: w, height: h, rgba: [0u8, 0, 220, 255].repeat((w * h) as usize), premultiplied: true };
+        let zero = render(blue, Effect::Border { width: 0.0, rgba: [1.0, 0.0, 0.0, 1.0], radius: 0.0 });
+        let edge = ((16 * w) * 4) as usize;
+        assert_eq!(zero[edge], 0, "width=0 border must not leak red into the edge pixel: {:?}", &zero[edge..edge + 4]);
+    }
+
+    #[test]
     fn a_mask_keeps_its_shape_centred() {
         assert_eq!(mask_mapping((200, 100), (50, 50), true), [1.0, 1.0, 0.0, 0.0]);
         // A square mask on a wide picture: as tall as it, centred across.
@@ -3916,6 +4039,271 @@ mod shared_drawing_tests {
         let res = c.render(&Scene { width: 32, height: 32, items: vec![item] });
         assert!(matches!(res, Err(AvError::BadSize(16_464, 96))), "expected BadSize, got {res:?}");
         assert_eq!(c.small_shadows.load(Ordering::Relaxed), 0, "shadow passes must not run for an out-of-range size");
+    }
+
+    #[test]
+    fn pooled_targets_wait_for_chain_scope_drop_before_reentering_pool() {
+        let Ok(c) = Compositor::new() else { return };
+        let size = (48, 32);
+        let free_count = || c.pool.free.lock().unwrap_or_else(|e| e.into_inner()).get(&size).map_or(0, Vec::len);
+
+        // Negative: outside a ChainScope, dropping returns to the pool immediately.
+        {
+            let _t = c.pooled_target(size.0, size.1);
+            assert_eq!(free_count(), 0);
+        }
+        assert_eq!(free_count(), 1);
+
+        // Positive: inside a ChainScope, dropping holds the target out of shared `TexPool.free`
+        // until the scope drops, while still allowing safe intra-scope reuse on the same thread.
+        let created_before = c.texture_stats().0;
+        {
+            let _scope = ChainScope::new();
+            let t = c.pooled_target(size.0, size.1);
+            assert_eq!(free_count(), 0);
+            drop(t);
+            assert_eq!(free_count(), 0, "must stay out of TexPool.free until submit/scope exit");
+            // Same thread in nested scope reuses the scope-local target without a new GPU allocation.
+            {
+                let _inner = ChainScope::new();
+                let t2 = c.pooled_target(size.0, size.1);
+                let t3 = c.pooled_target(size.0, size.1);
+                drop(t2);
+                drop(t3);
+                assert_eq!(free_count(), 0);
+            }
+            assert_eq!(free_count(), 0, "outer scope still active");
+        }
+        assert_eq!(c.texture_stats().0, created_before + 1, "only the second simultaneous target needed allocation");
+        assert_eq!(free_count(), 2, "both targets return once outermost ChainScope drops");
+    }
+
+    #[test]
+    fn concurrent_crop_and_rounded_corners_never_corrupt_corners_via_texpool() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        use std::sync::Arc;
+        let Ok(c) = Compositor::new() else { return };
+        let c = Arc::new(c);
+        let (w, h) = (80u32, 60u32);
+        // Solid bright red uploaded frame so a square corner is (255, 0, 0, 255) and a rounded corner is (0, 0, 0, 0).
+        let pic = Picture::solid(w, h, [255, 0, 0, 255]);
+        c.upload(7, &pic).unwrap_or_else(|e| panic!("{e}"));
+        let make_scene = move |radius: f32| Scene {
+            width: 64,
+            height: 48,
+            items: vec![Item {
+                content: Content::Uploaded { id: 7, width: w, height: h, premultiplied: true },
+                effects: vec![
+                    Effect::Crop { left: 8, top: 6, right: 8, bottom: 6, size: None },
+                    Effect::RoundedCorners { radius },
+                ],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: true,
+                opacity: 1.0,
+            }],
+        };
+        let c1 = Arc::clone(&c);
+        let c2 = Arc::clone(&c);
+        let t1 = std::thread::spawn(move || {
+            let scene = make_scene(20.0);
+            for i in 0..40 {
+                let px = c1.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(px[3], 0, "thread 1 iter {i}: top-left rounded corner corrupted to alpha {}", px[3]);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            let scene = make_scene(18.0);
+            for i in 0..40 {
+                let px = c2.render(&scene).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(px[3], 0, "thread 2 iter {i}: top-left rounded corner corrupted to alpha {}", px[3]);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn linear_filter_chain_blends_without_gamma_halo_over_bright_background() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        let bg = Item {
+            content: Content::Picture(Picture::solid(w, h, [255, 255, 255, 255])),
+            effects: Vec::new(),
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let fg_pic =
+            Picture { width: w, height: h, rgba: [200u8, 80, 40, 128].repeat((w * h) as usize), premultiplied: false };
+        let render_with = |linear: bool, effects: Vec<Effect>| {
+            let fg = Item {
+                content: Content::Picture(fg_pic.clone()),
+                effects,
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear,
+                opacity: 1.0,
+            };
+            let px = c.render(&Scene { width: w, height: h, items: vec![bg.clone(), fg] }).unwrap();
+            let at = ((h / 2 * w + w / 2) * 4) as usize;
+            [px[at], px[at + 1], px[at + 2], px[at + 3]]
+        };
+        let plain_lin = render_with(true, vec![]);
+        let rounded_lin = render_with(true, vec![Effect::RoundedCorners { radius: 0.0 }]);
+        let frozen_lin = render_with(
+            true,
+            vec![Effect::RoundedCorners { radius: 0.0 }, Effect::Freeze, Effect::Delay { ms: 0, audio: false }],
+        );
+        let broken_custom_lin = render_with(
+            true,
+            vec![
+                Effect::RoundedCorners { radius: 0.0 },
+                Effect::Custom { code: "not valid wgsl".into(), params: [0.0; 4], elapsed_ms: 0 },
+            ],
+        );
+        for (label, got) in [
+            ("rounded", rounded_lin),
+            ("trailing freeze/delay", frozen_lin),
+            ("skipped invalid custom", broken_custom_lin),
+        ] {
+            assert!(
+                got.iter().zip(&plain_lin).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "{label} diverged over bright background: got {got:?}, expected {plain_lin:?}"
+            );
+        }
+        // Negative: gamma item stays in gamma space and differs from linear blend.
+        let plain_gamma = render_with(false, vec![]);
+        let rounded_gamma = render_with(false, vec![Effect::RoundedCorners { radius: 0.0 }]);
+        assert!(
+            rounded_gamma.iter().zip(&plain_gamma).all(|(a, b)| a.abs_diff(*b) <= 2),
+            "gamma item must stay in gamma: got {rounded_gamma:?}, expected {plain_gamma:?}"
+        );
+        assert!(
+            plain_lin.iter().zip(&plain_gamma).any(|(a, b)| a.abs_diff(*b) > 8),
+            "test fixture must distinguish linear {plain_lin:?} from gamma {plain_gamma:?}"
+        );
+    }
+
+    #[test]
+    fn shader_edge_cases_pixelate_clamp_sharpen_and_1d_lut_premultiply() {
+        use crate::lut::{Lut, LutData};
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        use std::sync::Arc;
+        let Ok(c) = Compositor::new() else { return };
+
+        // 1. Pixelate on partial right/bottom edge block must not turn transparent black.
+        let (w, h) = (10u32, 10u32);
+        let item = Item {
+            content: Content::Picture(Picture::solid(w, h, [200, 100, 50, 255])),
+            effects: vec![Effect::BlurArea { pixelate: true, strength: 6.0, area: [0.0, 0.0, 100.0, 100.0] }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let px = c.render(&Scene { width: w, height: h, items: vec![item] }).unwrap();
+        let br = ((h - 1) * w + (w - 1)) as usize * 4;
+        assert_eq!(px[br + 3], 255, "bottom-right pixelate edge turned transparent: {:?}", &px[br..br + 4]);
+        assert!(px[br] > 180, "bottom-right pixelate edge lost colour: {:?}", &px[br..br + 4]);
+
+        // 2. Sharpen on semi-transparent edge must preserve alpha and premultiplied invariant (rgb <= a).
+        let mut rgba = vec![0u8; (16 * 16 * 4) as usize];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let i = ((y * 16 + x) * 4) as usize;
+                let bright = (x + y) % 2 == 0;
+                // Straight RGBA, alpha = 128 on right half, 0 on left half.
+                let a = if x >= 6 { 128 } else { 0 };
+                let color = if bright { [240, 220, 200, a] } else { [20, 30, 40, a] };
+                rgba[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        let sharpen_item = Item {
+            content: Content::Picture(Picture { width: 16, height: 16, rgba, premultiplied: false }),
+            effects: vec![Effect::Sharpen { sharpness: 1.0 }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let spx = c.render(&Scene { width: 16, height: 16, items: vec![sharpen_item] }).unwrap();
+        for p in spx.as_chunks::<4>().0 {
+            assert!(p[3] == 0 || p[3] == 128, "sharpen altered alpha: {p:?}");
+            let a = f32::from(p[3]) / 255.0;
+            for ch in &p[..3] {
+                let lin = srgb_to_linear(f32::from(*ch) / 255.0);
+                assert!(
+                    lin <= a + 0.01,
+                    "sharpen broke linear-premultiplied invariant (ch={} -> lin={lin:.3} > a={a:.3}): {p:?}",
+                    ch
+                );
+            }
+        }
+
+        // 3. 1D LUT on semi-transparent pixel must return premultiplied output (rgb <= a).
+        let half_data: Vec<u16> = [[0.0f32, 0.0, 0.0, 1.0], [1.0f32, 1.0, 1.0, 1.0]]
+            .iter()
+            .flat_map(|px| px.iter().map(|&v| f32_to_f16(v)))
+            .collect();
+        let lut = Arc::new(Lut {
+            size: 2,
+            one_d: true,
+            data: LutData::Half(half_data),
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        });
+        let lut_item = Item {
+            content: Content::Picture(Picture {
+                width: 8,
+                height: 8,
+                rgba: [255, 255, 255, 128].repeat(64),
+                premultiplied: false,
+            }),
+            effects: vec![Effect::Lut { lut, amount: 1.0, passthrough_alpha: false }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let lpx = c.render(&Scene { width: 8, height: 8, items: vec![lut_item] }).unwrap();
+        let mid = ((4 * 8 + 4) * 4) as usize;
+        let lut_lin = srgb_to_linear(f32::from(lpx[mid]) / 255.0);
+        let lut_a = f32::from(lpx[mid + 3]) / 255.0;
+        assert!(
+            lut_lin <= lut_a + 0.01 && lpx[mid + 3].abs_diff(128) <= 2,
+            "1D LUT returned unpremultiplied pixel (lin={lut_lin:.3}, a={lut_a:.3}): {:?}",
+            &lpx[mid..mid + 4]
+        );
+
+        // Negative: unpin_surface_async is a no-op for unknown or non-pinned uploads.
+        assert!(c.unpin_surface_async(999_999).is_none());
+        c.upload(77, &Picture::solid(4, 4, [10, 20, 30, 255])).unwrap();
+        assert!(c.unpin_surface_async(77).is_none());
+    }
+
+    fn f32_to_f16(v: f32) -> u16 {
+        if v == 0.0 {
+            0x0000
+        } else if (v - 1.0).abs() < 1e-6 {
+            0x3C00
+        } else {
+            unreachable!()
+        }
     }
 }
 

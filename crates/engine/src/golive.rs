@@ -3491,6 +3491,7 @@ impl Engine {
                     is_light: false,
                     is_twitch_eb: false,
                     cap_kbps: None,
+                    cap_size: None,
                 },
             );
         }
@@ -4449,6 +4450,7 @@ impl Engine {
                             is_light: target_group_id == GROUP_LIGHT,
                             is_twitch_eb: target_group_id == GROUP_TWITCH_EB,
                             cap_kbps: None,
+                            cap_size: None,
                         }
                     },
                 );
@@ -8105,6 +8107,7 @@ fn encode_group_spec_from(g: &crate::golive_plan::EncodeGroup) -> crate::studio_
         is_light: g.is_light,
         is_twitch_eb: g.is_twitch_eb,
         cap_kbps: g.cap_kbps,
+        cap_size: g.cap_size,
     }
 }
 

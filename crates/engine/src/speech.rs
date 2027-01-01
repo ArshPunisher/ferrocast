@@ -58,6 +58,30 @@ fn safe_voice(v: &str) -> Option<&str> {
     .then_some(v)
 }
 
+/// macOS ships novelty/singing `say` voices that stretch short text into huge multi-megabyte WAVs
+/// and are unusable for alert readouts; exclude them from the voice list.
+#[cfg(any(target_os = "macos", test))]
+fn is_novelty_macos_voice(name: &str) -> bool {
+    matches!(
+        name,
+        "Albert"
+            | "Bad News"
+            | "Bahh"
+            | "Bells"
+            | "Boing"
+            | "Bubbles"
+            | "Cellos"
+            | "Good News"
+            | "Jester"
+            | "Organ"
+            | "Superstar"
+            | "Trinoids"
+            | "Whisper"
+            | "Wobble"
+            | "Zarvox"
+    )
+}
+
 /// Lists installed voices.
 pub async fn voices() -> Vec<Voice> {
     #[cfg(target_os = "macos")]
@@ -70,7 +94,11 @@ pub async fn voices() -> Vec<Voice> {
                 let mut parts: Vec<&str> = head.split_whitespace().collect();
                 let lang = parts.pop()?.to_string();
                 let name = parts.join(" ");
-                (!name.is_empty()).then(|| Voice { id: name.clone(), name, language: lang })
+                (!name.is_empty() && !is_novelty_macos_voice(&name)).then(|| Voice {
+                    id: name.clone(),
+                    name,
+                    language: lang,
+                })
             })
             .collect()
     }
@@ -274,18 +302,39 @@ pub(crate) fn parse_wav_duration_ms(bytes: &[u8]) -> Option<u64> {
     Some(u64::from(data_bytes).saturating_mul(1_000).saturating_div(u64::from(byte_rate)))
 }
 
-async fn validate_wav_output(out: &Path) -> Result<(), SpeechError> {
+async fn validate_wav_output(out: &Path, voice: Option<&str>, text_chars: usize) -> Result<(), SpeechError> {
     let meta = tokio::fs::metadata(out).await.map_err(|e| SpeechError::Failed(e.to_string()))?;
     if meta.len() > MAX_WAV_BYTES {
+        tracing::warn!(
+            bytes = meta.len(),
+            max_bytes = MAX_WAV_BYTES,
+            voice = voice.unwrap_or("<default>"),
+            text_chars,
+            "local TTS WAV exceeded size limit"
+        );
         let _ = tokio::fs::remove_file(out).await;
         return Err(SpeechError::Failed("the voice output exceeded the size limit".into()));
     }
     let bytes = tokio::fs::read(out).await.map_err(|e| SpeechError::Failed(e.to_string()))?;
     let Some(duration_ms) = parse_wav_duration_ms(&bytes) else {
+        tracing::warn!(
+            bytes = bytes.len(),
+            voice = voice.unwrap_or("<default>"),
+            text_chars,
+            "local TTS did not produce a valid WAV file"
+        );
         let _ = tokio::fs::remove_file(out).await;
         return Err(SpeechError::Failed("the voice didn't produce a WAV file".into()));
     };
     if duration_ms > MAX_WAV_DURATION_MS {
+        tracing::warn!(
+            duration_ms,
+            max_duration_ms = MAX_WAV_DURATION_MS,
+            bytes = bytes.len(),
+            voice = voice.unwrap_or("<default>"),
+            text_chars,
+            "local TTS WAV exceeded duration limit"
+        );
         let _ = tokio::fs::remove_file(out).await;
         return Err(SpeechError::Failed("the voice output exceeded the duration limit".into()));
     }
@@ -300,10 +349,11 @@ async fn synthesize_inner(text: &str, voice: Option<&str>, work: &Path, out: &Pa
     tokio::fs::create_dir_all(work).await.map_err(|e| SpeechError::Failed(e.to_string()))?;
     let input: PathBuf = work.join(input_name());
     tokio::fs::write(&input, safe.as_bytes()).await.map_err(|e| SpeechError::Failed(e.to_string()))?;
-    let result = run(&input, voice.and_then(safe_voice), out).await;
+    let voice = voice.and_then(safe_voice);
+    let result = run(&input, voice, out).await;
     let _ = tokio::fs::remove_file(&input).await;
     result?;
-    validate_wav_output(out).await
+    validate_wav_output(out, voice, safe.chars().count()).await
 }
 
 fn rand_suffix() -> u32 {
@@ -491,15 +541,25 @@ mod tests {
         hdr.extend_from_slice(b"data");
         hdr.extend_from_slice(&4_321_800u32.to_le_bytes());
         std::fs::write(&over_dur, &hdr).unwrap();
-        let err = validate_wav_output(&over_dur).await.unwrap_err();
+        let err = validate_wav_output(&over_dur, Some("Samantha"), 42).await.unwrap_err();
         assert!(err.to_string().contains("duration limit"), "{err}");
         assert!(!over_dur.exists());
 
         // Oversized output (> MAX_WAV_BYTES) is rejected and deleted.
         let over_size = dir.path().join("big.wav");
         std::fs::write(&over_size, vec![0u8; usize::try_from(MAX_WAV_BYTES).unwrap() + 1]).unwrap();
-        let err = validate_wav_output(&over_size).await.unwrap_err();
+        let err = validate_wav_output(&over_size, Some("Cellos"), 55).await.unwrap_err();
         assert!(err.to_string().contains("size limit"), "{err}");
         assert!(!over_size.exists());
+    }
+
+    #[test]
+    fn novelty_macos_voices_are_filtered_while_normal_voices_stay() {
+        for novelty in ["Cellos", "Bells", "Organ", "Bubbles", "Boing", "Zarvox", "Bad News", "Good News"] {
+            assert!(is_novelty_macos_voice(novelty), "expected {novelty} to be filtered");
+        }
+        for normal in ["Samantha", "Lekha", "Daniel", "Rishi", "Karen", ""] {
+            assert!(!is_novelty_macos_voice(normal), "expected {normal} to be kept");
+        }
     }
 }

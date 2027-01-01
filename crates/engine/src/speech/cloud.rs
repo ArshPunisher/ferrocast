@@ -318,6 +318,15 @@ impl Engine {
     /// Ferrocast voice that can't answer falls back to the system voice (one notice). `None`
     /// when no voice can (the overlay then uses the browser's own).
     pub(crate) async fn speak_line(&self, text: &str, voice: Option<&str>) -> Option<Spoken> {
+        self.speak_line_result(text, None, voice).await.ok()
+    }
+
+    async fn speak_line_result(
+        &self,
+        text: &str,
+        fallback_text: Option<&str>,
+        voice: Option<&str>,
+    ) -> Result<Spoken, super::SpeechError> {
         let cloud = match voice {
             Some(v) => is_cloud(v).then(|| v.to_string()),
             None => self.cloud_choice().await,
@@ -339,7 +348,7 @@ impl Engine {
                         Some(m) => {
                             self.cloud_tts().noticed.store(false, Ordering::Relaxed);
                             *lock(&self.cloud_tts().last_fallback) = None;
-                            return Some(Spoken {
+                            return Ok(Spoken {
                                 url: format!("/api/v1/media/{}", m.id),
                                 media_id: m.id,
                                 voice: Some(cv.clone()),
@@ -356,38 +365,39 @@ impl Engine {
                 self.cloud_fell_back(why, system_voice.as_deref());
             }
         }
-        self.speak_local(text, system_voice, notice).await
+        let local_text = if notice.is_some() { fallback_text.unwrap_or(text) } else { text };
+        self.speak_local_result(local_text, system_voice, notice).await.map(|(s, _)| s)
     }
 
     /// Synthesizes `text` with the local computer voice only (never Pro Cloud TTS) and saves
     /// it to the media library. Returns `(media_id, estimated_duration_ms)`.
     pub(crate) async fn speak_local_to_media(&self, text: &str) -> (Option<String>, u64) {
         let system_voice = self.state().tts.voice.clone();
-        self.speak_local_measured(text, system_voice, None).await.map_or((None, 0), |(s, ms)| (Some(s.media_id), ms))
+        self.speak_local_result(text, system_voice, None).await.map_or((None, 0), |(s, ms)| (Some(s.media_id), ms))
     }
 
-    async fn speak_local(&self, text: &str, system_voice: Option<String>, notice: Option<String>) -> Option<Spoken> {
-        self.speak_local_measured(text, system_voice, notice).await.map(|(s, _)| s)
-    }
-
-    async fn speak_local_measured(
+    async fn speak_local_result(
         &self,
         text: &str,
         system_voice: Option<String>,
         notice: Option<String>,
-    ) -> Option<(Spoken, u64)> {
+    ) -> Result<(Spoken, u64), super::SpeechError> {
         let work = self.store().dir().join("tmp");
         let out = work.join(format!("tts-{}.wav", ferrocast_store::new_id()));
         if let Err(e) = super::synthesize(text, system_voice.as_deref(), &work, &out).await {
             tracing::warn!(error = %e, "text-to-speech failed; the overlay will use the browser voice");
-            return None;
+            return Err(e);
         }
-        let bytes = tokio::fs::read(&out).await.ok()?;
+        let bytes = tokio::fs::read(&out).await.map_err(|e| super::SpeechError::Failed(e.to_string()))?;
         let _ = tokio::fs::remove_file(&out).await;
         let duration_ms = wav_duration_ms(&bytes);
-        let saved =
-            self.db(move |s| Ok(repo::media::save_speech(s, "speech.wav", &bytes).ok())).await.ok().flatten()?;
-        Some((
+        let saved = self
+            .db(move |s| Ok(repo::media::save_speech(s, "speech.wav", &bytes).ok()))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| super::SpeechError::Failed("couldn't save the voice audio".into()))?;
+        Ok((
             Spoken {
                 url: format!("/api/v1/media/{}", saved.id),
                 media_id: saved.id,
@@ -448,12 +458,24 @@ impl Engine {
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        let spoken = self.speak_line(sample_line(&language), picked.as_deref()).await.ok_or_else(|| {
-            EngineError::Unavailable(
-                "This computer has no voice Ferrocast can use. On Linux, install espeak-ng from your package manager."
-                    .into(),
-            )
-        })?;
+        // If a Hindi Ferrocast voice falls back to a non-Hindi local backup voice (e.g. en_US),
+        // speak an English sample line instead of sending Devanagari to an English synthesizer.
+        let fallback_line = if picked.as_deref().is_some_and(is_cloud) && language.starts_with("hi") {
+            let backup_id = self.state().tts.voice.clone();
+            let backup_lang = match backup_id.as_deref() {
+                Some(id) => {
+                    super::voices().await.into_iter().find(|v| v.id == id).map(|v| v.language).unwrap_or_default()
+                }
+                None => String::new(),
+            };
+            Some(sample_line(&backup_lang))
+        } else {
+            None
+        };
+        let spoken = self
+            .speak_line_result(sample_line(&language), fallback_line, picked.as_deref())
+            .await
+            .map_err(preview_speech_error)?;
         if spoken.cloud
             && let Some(v) = &spoken.voice
         {
@@ -463,6 +485,43 @@ impl Engine {
     }
 }
 
+fn preview_speech_error(e: super::SpeechError) -> EngineError {
+    match e {
+        super::SpeechError::NoEngine(hint) => {
+            EngineError::Unavailable(format!("This computer has no voice Ferrocast can use{hint}."))
+        }
+        super::SpeechError::Failed(reason) => {
+            EngineError::Unavailable(format!("Couldn't generate the voice preview: {reason}."))
+        }
+    }
+}
+
 pub(crate) fn wav_duration_ms(bytes: &[u8]) -> u64 {
     super::parse_wav_duration_ms(bytes).unwrap_or(0).min(60_000)
+}
+
+#[cfg(test)]
+mod preview_error_tests {
+    use super::preview_speech_error;
+    use crate::EngineError;
+    use crate::speech::SpeechError;
+
+    #[test]
+    fn preview_speech_error_preserves_failure_reason_without_false_linux_hint() {
+        let err = preview_speech_error(SpeechError::Failed("the voice output exceeded the size limit".into()));
+        let msg = match err {
+            EngineError::Unavailable(m) => m,
+            other => panic!("expected Unavailable, got {other:?}"),
+        };
+        assert!(msg.contains("size limit"), "{msg}");
+        assert!(!msg.contains("espeak-ng"), "must not blame espeak-ng on synth failure: {msg}");
+
+        let no_eng = preview_speech_error(SpeechError::NoEngine(" (install espeak-ng from your package manager)"));
+        let EngineError::Unavailable(no_eng_msg) = no_eng else { panic!("expected Unavailable") };
+        assert!(no_eng_msg.contains("espeak-ng"), "{no_eng_msg}");
+
+        let no_eng_plain = preview_speech_error(SpeechError::NoEngine(""));
+        let EngineError::Unavailable(plain_msg) = no_eng_plain else { panic!("expected Unavailable") };
+        assert!(!plain_msg.contains("espeak-ng"), "{plain_msg}");
+    }
 }

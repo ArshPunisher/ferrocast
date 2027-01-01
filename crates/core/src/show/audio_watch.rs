@@ -33,6 +33,12 @@ pub const DEAD_S: i64 = 30;
 /// After a "you're muted" notice cleared by itself (the talking stopped), it isn't raised again
 /// for this long: a streamer who muted on purpose isn't told at every burst of talk.
 pub const MUTED_RERAISE_S: i64 = 600;
+/// Cooldown after a "no sound" notice cleared by itself (the mic came back on its own), so a
+/// hardware-gated USB mixer (Maonocaster, GoXLR, Wave Link) doesn't spam red errors every 30 s.
+pub const SILENT_RERAISE_S: i64 = 600;
+/// After this many automatic silence→audio recoveries in one stream, treat the device as having
+/// a hardware noise gate and stop raising repeated "no sound" notices until the next stream.
+pub const HARDWARE_GATE_RECOVERIES: u32 = 2;
 /// A fader this low or lower is a mute as far as viewers go.
 pub const FADER_DOWN_DB: f32 = -60.0;
 /// At least this many ticks the mic was open in the window before judging its level (a few
@@ -112,6 +118,10 @@ pub(super) struct MicTrack {
     dead_since: Option<i64>,
     /// Ticks in a row above `HEARS_DB`.
     heard_run: u32,
+    /// When its "no sound" notice last cleared on its own because the mic resumed sending audio.
+    silent_cleared_at: Option<i64>,
+    /// How many times "no sound" cleared automatically in this stream (hardware noise gate pattern).
+    silent_recoveries: u32,
     /// Samples while it was open, last `QUIET_WINDOW_S`.
     window: VecDeque<QuietSample>,
 }
@@ -226,8 +236,20 @@ impl LiveWatch {
                 t.cleared_at = None;
             }
             // A mic that sends nothing at all (for as long as the Show's setting says, at least
-            // 30 s), unless another mic is carrying the voice.
-            let dead_wrong = if live && cfg.mic_silent_s > 0 && !m.listed && !other {
+            // 30 s), unless another mic is carrying the voice, the scene is exempt (Starting/BRB/
+            // Ending), the streamer dismissed it, or the device has repeatedly recovered on its
+            // own (hardware DSP noise gate).
+            let was_silent_alert = self.raised.contains(&id_s);
+            let hardware_gated = t.silent_recoveries >= HARDWARE_GATE_RECOVERIES;
+            let silent_locked = t.silent_cleared_at.is_some_and(|at| s.at - at < SILENT_RERAISE_S * 1000);
+            let dead_wrong = if live
+                && cfg.mic_silent_s > 0
+                && !m.listed
+                && !other
+                && !s.scene_exempt
+                && !self.silenced.contains(&id_s)
+                && !hardware_gated
+            {
                 // Hysteresis: it starts at `DEAD_DB` or lower, and only `HEARS_TICKS` ticks in a
                 // row above `HEARS_DB` end it, so dither around -90 neither blocks nor flaps it.
                 t.heard_run = if m.input_db > HEARS_DB { t.heard_run + 1 } else { 0 };
@@ -238,18 +260,36 @@ impl LiveWatch {
                     t.dead_since = None;
                 }
                 let dead_s = i64::from(cfg.mic_silent_s).max(DEAD_S);
-                let raised = self.raised.contains(&id_s);
-                t.dead_since.filter(|since| raised || (s.at - since) / 1000 >= dead_s).map(|_| {
-                    LiveAlert::raised(&id_s, "error", format!("No sound from {name}.")).detail(
-                        "It sends nothing at all: unplugged, switched off on the device, or taken by another app?",
-                    )
-                })
+                t.dead_since
+                    .filter(|since| was_silent_alert || (!silent_locked && (s.at - since) / 1000 >= dead_s))
+                    .map(|_| {
+                        LiveAlert::raised(&id_s, "error", format!("No sound from {name}."))
+                            .detail(
+                                "It sends nothing at all: unplugged, hardware noise-gated, or switched off on the device?",
+                            )
+                            .dismissable("quiet_ok")
+                    })
             } else {
                 t.dead_since = None;
                 t.heard_run = 0;
                 None
             };
             self.flip(out, &id_s, dead_wrong, &format!("{name} hears you again."));
+            if was_silent_alert
+                && !self.raised.contains(&id_s)
+                && live
+                && !s.scene_exempt
+                && !self.silenced.contains(&id_s)
+                && t.heard_run >= HEARS_TICKS
+            {
+                t.silent_cleared_at = Some(s.at);
+                t.silent_recoveries = t.silent_recoveries.saturating_add(1);
+                if t.silent_recoveries >= HARDWARE_GATE_RECOVERIES {
+                    // Persist hardware-gate suppression across scene switches where this mic may
+                    // temporarily leave `s.levels` until the stream resets.
+                    self.silenced.insert(id_s);
+                }
+            }
             // A voice that stays too quiet.
             if live {
                 t.window.push_back(QuietSample { at: s.at, peak_db: m.peak_db, rms_db: m.rms_db, speech: m.speech });
@@ -740,5 +780,72 @@ mod tests {
         // Real loud speech clears it accurately.
         let loud = feed(&mut w, &mut t, 12, |_| vec![mic_speech(-14.0, -22.0, -14.0)]);
         assert_eq!(ids(&loud), [("mic:quiet:KREO".to_string(), true)]);
+    }
+
+    #[test]
+    fn silent_mic_respects_scene_exempt_dismiss_cooldown_and_hardware_gate_recoveries() {
+        let cfg = LiveWatchConfig { mic_silent_s: 30, ..Default::default() };
+
+        // 1. Exempt scenes (Starting/BRB/Ending) never fire mic:silent.
+        let (mut w, mut t) = (LiveWatch::default(), 0);
+        let mut exempt_alerts = Vec::new();
+        for _ in 0..30 {
+            let s = WatchSample {
+                at: t,
+                levels: vec![mic(-100.0, -100.0, false)],
+                scene_exempt: true,
+                ..Default::default()
+            };
+            exempt_alerts.extend(w.tick(&cfg, &s));
+            t += 2000;
+        }
+        assert!(exempt_alerts.is_empty(), "exempt scene must not raise mic:silent: {exempt_alerts:?}");
+
+        // 2. Dismissing silences mic:silent for the rest of the stream, and resets on new stream.
+        let (mut w, mut t) = (LiveWatch::default(), 0);
+        let raised = feed_cfg(&mut w, &cfg, &mut t, 36, |_| vec![mic(-100.0, -100.0, false)]);
+        assert_eq!(ids(&raised), [("mic:silent:KREO".to_string(), false)]);
+        assert_eq!(raised[0].dismiss, Some("quiet_ok"));
+        let cleared = w.silence("mic:silent:KREO").expect("silent alert was active");
+        assert!(cleared.cleared);
+        assert!(feed_cfg(&mut w, &cfg, &mut t, 90, |_| vec![mic(-100.0, -100.0, false)]).is_empty());
+        w.reset();
+        let after_reset = feed_cfg(&mut w, &cfg, &mut t, 36, |_| vec![mic(-100.0, -100.0, false)]);
+        assert_eq!(ids(&after_reset), [("mic:silent:KREO".to_string(), false)]);
+
+        // 3. Hardware-gated USB mixer (drops to -100 when idle, recovers when speaking):
+        //    first recovery starts a 10-minute cooldown; second recovery suppresses spam for stream.
+        let (mut w, mut t) = (LiveWatch::default(), 0);
+        let a1 = feed_cfg(&mut w, &cfg, &mut t, 36, |_| vec![mic(-100.0, -100.0, false)]);
+        assert_eq!(ids(&a1), [("mic:silent:KREO".to_string(), false)]);
+        let c1 = feed_cfg(&mut w, &cfg, &mut t, 8, |_| vec![mic_speech(-18.0, -24.0, -18.0)]);
+        assert_eq!(ids(&c1), [("mic:silent:KREO".to_string(), true)]);
+        // Within 10-min cooldown: silent idle stretches do not re-raise.
+        assert!(feed_cfg(&mut w, &cfg, &mut t, 120, |_| vec![mic(-100.0, -100.0, false)]).is_empty());
+        // After 10-min cooldown elapses: raises once more, then recovers (2nd recovery -> hardware gated).
+        let a2 = feed_cfg(&mut w, &cfg, &mut t, 520, |_| vec![mic(-100.0, -100.0, false)]);
+        assert_eq!(ids(&a2), [("mic:silent:KREO".to_string(), false)]);
+        let c2 = feed_cfg(&mut w, &cfg, &mut t, 8, |_| vec![mic_speech(-18.0, -24.0, -18.0)]);
+        assert_eq!(ids(&c2), [("mic:silent:KREO".to_string(), true)]);
+        // Even if the mic temporarily leaves `levels` during a scene switch and returns,
+        // hardware-gate suppression persists for the rest of the stream.
+        assert!(feed_cfg(&mut w, &cfg, &mut t, 6, |_| vec![]).is_empty());
+        assert!(feed_cfg(&mut w, &cfg, &mut t, 700, |_| vec![mic(-100.0, -100.0, false)]).is_empty());
+    }
+
+    fn feed_cfg(
+        w: &mut LiveWatch,
+        cfg: &LiveWatchConfig,
+        t: &mut i64,
+        secs: i64,
+        mut f: impl FnMut(i64) -> Vec<MicLevel>,
+    ) -> Vec<LiveAlert> {
+        let mut out = Vec::new();
+        for i in 0..(secs / 2) {
+            let s = WatchSample { at: *t, levels: f(i), ..Default::default() };
+            out.extend(w.tick(cfg, &s));
+            *t += 2000;
+        }
+        out
     }
 }

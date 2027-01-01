@@ -2029,6 +2029,7 @@ impl Capture {
         );
         let set = self.av.as_ref().map(|av| active_setting(&av.device));
         tracing::info!(
+            device_id = %self.shared.device_id,
             delivered_fps = format_args!("{fps:.1}"),
             fps_by_frame_times = format_args!("{:.1}", by_times.unwrap_or(0.0)),
             dropped_frames = dropped,

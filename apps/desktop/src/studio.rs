@@ -2152,6 +2152,12 @@ fn main_slot_cap_kbps(spec: &EncodeGroupSpec, slot_cap: Option<u32>, was_video_k
         .flatten()
 }
 
+fn clamp_size_to_cap(size: (u32, u32), cap: Option<(u32, u32)>) -> (u32, u32) {
+    cap.map_or(size, |(max_long, max_short)| {
+        ferrocast_golive::probe::fit_dimensions(size.0, size.1, max_long, max_short)
+    })
+}
+
 fn next_main_spec_for_settings(
     spec: &EncodeGroupSpec,
     s: &StudioSettings,
@@ -2161,8 +2167,8 @@ fn next_main_spec_for_settings(
     let mut next = spec.clone();
     // The size sent, not the canvas's: Stream quality can pick a smaller one.
     let sent = |o: &StudioSettings| o.scale.map_or((o.width, o.height), |[w, h]| (w, h));
-    if was.is_none_or(|o| (spec.key.width, spec.key.height) == sent(o)) {
-        (next.key.width, next.key.height) = sent(s);
+    if was.is_none_or(|o| (spec.key.width, spec.key.height) == clamp_size_to_cap(sent(o), spec.cap_size)) {
+        (next.key.width, next.key.height) = clamp_size_to_cap(sent(s), spec.cap_size);
     }
     if was.is_none_or(|o| spec.key.fps == o.fps && spec.key.fps_ntsc == o.fps_ntsc) || s.fps < spec.key.fps {
         next.key.fps = s.fps;
@@ -4615,18 +4621,29 @@ fn apply_settings_for_profile(
         let mut next_group_settings = stream_settings_for_group(&s, &next_spec);
         let live_kbps = at_pct(next_spec.key.kbps, slot.live_pct);
         next_group_settings.encode.video_kbps = live_kbps;
-        match slot.output.reshape(&next_group_settings.encode, s.fps) {
-            Ok(()) => {
-                if slot.cap_kbps.is_none() {
-                    slot.cap_kbps = inferred_cap;
-                }
-                slot.spec = next_spec;
-                slot.with = next_group_settings;
-                true
+        let group_shape_changed = shape_differs(&slot.with.encode, &next_group_settings.encode)
+            || slot.spec.key.fps != next_spec.key.fps
+            || slot.spec.key.fps_ntsc != next_spec.key.fps_ntsc;
+        if !group_shape_changed {
+            if slot.cap_kbps.is_none() {
+                slot.cap_kbps = inferred_cap;
             }
-            Err(e) => {
-                notes.push(format!("{e} The next stream uses the new settings."));
-                false
+            slot.spec = next_spec;
+            false
+        } else {
+            match slot.output.reshape(&next_group_settings.encode, next_spec.key.fps) {
+                Ok(()) => {
+                    if slot.cap_kbps.is_none() {
+                        slot.cap_kbps = inferred_cap;
+                    }
+                    slot.spec = next_spec;
+                    slot.with = next_group_settings;
+                    true
+                }
+                Err(e) => {
+                    notes.push(format!("{e} The next stream uses the new settings."));
+                    false
+                }
             }
         }
     } else if any_live && shape_changed {
@@ -5390,6 +5407,7 @@ impl StudioHost for DesktopStudio {
                     "every_app": c.every_app(),
                     "source": h.virtualcam_source,
                 })),
+                "virtualcam_available": !cfg!(target_os = "macos"),
                 "ndi": h.ndi.as_ref().filter(|n| n.active()).map(|n| json!({ "active": true, "name": n.name() })),
                 // Captures on air that show nothing (the black screen fixer).
                 "captures": h.collection.as_ref().map(|c| c.capture_problems()).unwrap_or_default(),
@@ -8087,6 +8105,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let t_out = stream_settings_for_group(&s, &twitch_spec);
         assert_eq!(t_out.encode.scale, Some((1920, 1080)));
@@ -8117,6 +8136,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let v_out = stream_settings_for_group(&s, &vert_spec);
         assert_eq!(v_out.encode.scale, Some((720, 1280)));
@@ -8411,6 +8431,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let gs = stream_settings_for_group(&s, &hevc_spec);
         // The VideoToolbox id only stays itself on a Mac (elsewhere it becomes the generic
@@ -8469,6 +8490,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         assert_eq!(
             record_encode_for_group_spec(&s, None, Some(&scaled_spec)),
@@ -8511,6 +8533,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let down = next_main_spec_for_settings(&spec(1920, 1080), &small, None, Some(&was));
         assert_eq!((down.key.width, down.key.height), (1280, 720));
@@ -8550,6 +8573,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let reshaped = next_main_spec_for_settings(&spec, &next, None, Some(&was));
         assert_eq!((reshaped.key.width, reshaped.key.height, reshaped.key.fps), (1280, 720, 30));
@@ -8583,6 +8607,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let cap = Some(6_000);
         let live_kbps = apply_main_slot_bitrate_on_spec(&mut spec, cap, Some(75), next.video_kbps);
@@ -8626,6 +8651,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: Some(6_000),
+            cap_size: Some((1920, 1080)),
         };
         let cap = main_slot_cap_kbps(&spec, None, Some(was.video_kbps));
         assert_eq!(cap, Some(6_000), "explicit cap_kbps on spec must persist even when start bitrate equals cap");
@@ -8635,6 +8661,56 @@ mod budget_tests {
         let reshaped = next_main_spec_for_settings(&spec, &raised, cap, Some(&was));
         assert_eq!(reshaped.key.kbps, 6_000, "reshaping after equal-bitrate start must keep cap_kbps");
         assert_eq!(reshaped.cap_kbps, Some(6_000));
+        assert_eq!(reshaped.cap_size, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn main_group_started_at_equal_capped_size_stays_clamped_when_raised_live() {
+        let at_1080 = StudioSettings {
+            width: 2560,
+            height: 1440,
+            scale: Some([1920, 1080]),
+            fps: 60,
+            video_kbps: 8_000,
+            ..StudioSettings::default()
+        };
+        let at_1440 = StudioSettings { scale: None, ..at_1080.clone() };
+        let at_720 = StudioSettings { scale: Some([1280, 720]), ..at_1080.clone() };
+        let capped = EncodeGroupSpec {
+            id: GROUP_MAIN.into(),
+            key: ferrocast_engine::studio_host::EncodeKey {
+                canvas: EncodeCanvas::Main,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                fps_ntsc: false,
+                kbps: 8_000,
+                codec: EncodeCodec::H264,
+                keyframe_s: 2,
+                strict_cbr: true,
+                no_bframes: false,
+                audio_kbps: 160,
+            },
+            extra_tracks: Vec::new(),
+            vod_track: false,
+            is_light: false,
+            is_twitch_eb: false,
+            cap_kbps: Some(8_000),
+            cap_size: Some((1920, 1080)),
+        };
+        // Raising from 1080p (equal to Kick's cap) to 1440p while live must stay clamped to 1920x1080.
+        let raised = next_main_spec_for_settings(&capped, &at_1440, Some(8_000), Some(&at_1080));
+        assert_eq!((raised.key.width, raised.key.height), (1920, 1080));
+        assert_eq!(raised.cap_size, Some((1920, 1080)));
+        // Lowering to 720p follows down, then raising to 1440p climbs back only to the 1080p cap.
+        let lowered = next_main_spec_for_settings(&raised, &at_720, Some(8_000), Some(&at_1440));
+        assert_eq!((lowered.key.width, lowered.key.height), (1280, 720));
+        let re_raised = next_main_spec_for_settings(&lowered, &at_1440, Some(8_000), Some(&at_720));
+        assert_eq!((re_raised.key.width, re_raised.key.height), (1920, 1080));
+        // Uncapped group (e.g. YouTube only or ignore_service_limits) is free to rise to 1440p.
+        let uncapped = EncodeGroupSpec { cap_size: None, ..capped };
+        let free_raise = next_main_spec_for_settings(&uncapped, &at_1440, None, Some(&at_1080));
+        assert_eq!((free_raise.key.width, free_raise.key.height), (2560, 1440));
     }
 
     #[test]
@@ -8663,6 +8739,7 @@ mod budget_tests {
             is_light: false,
             is_twitch_eb: false,
             cap_kbps: None,
+            cap_size: None,
         };
         let cap = main_slot_cap_kbps(&spec, None, Some(was.video_kbps));
         assert_eq!(cap, None);
