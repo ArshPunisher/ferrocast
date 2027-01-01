@@ -3591,6 +3591,43 @@ mod mask_tests {
     }
 
     #[test]
+    fn border_over_transparent_keeps_premultiplied_colour_and_zero_width_leaves_edge_clean() {
+        use crate::{Blend, Compositor, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        // Transparent canvas with a 50% white border: old code darkened premultiplied RGB to ~64 instead of ~128.
+        let clear = Picture { width: w, height: h, rgba: vec![0u8; (w * h * 4) as usize], premultiplied: true };
+        let render = |pic: Picture, effect: Effect| {
+            let item = Item {
+                content: Content::Picture(pic),
+                effects: vec![effect],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear: false,
+                opacity: 1.0,
+            };
+            c.render(&Scene { width: w, height: h, items: vec![item] }).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let bordered = render(clear, Effect::Border { width: 4.0, rgba: [1.0, 1.0, 1.0, 0.5], radius: 0.0 });
+        // Pixel (1, 16) sits squarely inside the 4 px left border band over transparent source.
+        // Composited over an opaque black scene target: 50% white over black is ~128 (old double-premul gave ~64).
+        let at = ((16 * w + 1) * 4) as usize;
+        assert!(
+            bordered[at] >= 120 && bordered[at] <= 136,
+            "50% white border over transparent must not double-darken: {:?}",
+            &bordered[at..at + 4]
+        );
+        // Zero-width bright red border on an opaque blue picture must not tint the edge pixel.
+        let blue =
+            Picture { width: w, height: h, rgba: [0u8, 0, 220, 255].repeat((w * h) as usize), premultiplied: true };
+        let zero = render(blue, Effect::Border { width: 0.0, rgba: [1.0, 0.0, 0.0, 1.0], radius: 0.0 });
+        let edge = ((16 * w) * 4) as usize;
+        assert_eq!(zero[edge], 0, "width=0 border must not leak red into the edge pixel: {:?}", &zero[edge..edge + 4]);
+    }
+
+    #[test]
     fn a_mask_keeps_its_shape_centred() {
         assert_eq!(mask_mapping((200, 100), (50, 50), true), [1.0, 1.0, 0.0, 0.0]);
         // A square mask on a wide picture: as tall as it, centred across.

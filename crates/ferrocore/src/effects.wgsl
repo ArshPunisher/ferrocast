@@ -80,13 +80,13 @@ fn fs_rounded(i: Out) -> @location(0) vec4<f32> {
 @fragment
 fn fs_border(i: Out) -> @location(0) vec4<f32> {
     let p = src_px(i.uv);
-    let c = unpremultiplied(src_at(p));
+    let src = src_at(p);
     let h = f.size * 0.5;
     let d = rbox(p, h, min(f.p1, min(h.x, h.y)));
     let shape = saturate(0.5 - d);
-    let band = shape * saturate(d + f.p0 + 0.5);
-    let k = band * f.color.a;
-    return premultiplied(vec4<f32>(mix(c.rgb, f.color.rgb, k), mix(c.a, 1.0, k) * shape));
+    let ba = select(0.0, saturate(d + f.p0 + 0.5) * f.color.a, f.p0 > 0.0);
+    let out = vec4<f32>(f.color.rgb * ba + src.rgb * (1.0 - ba), ba + src.a * (1.0 - ba));
+    return out * shape;
 }
 
 // Shadow and glow: color, p0 blur, p1 x, p2 y.
