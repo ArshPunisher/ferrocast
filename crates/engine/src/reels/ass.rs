@@ -11,8 +11,8 @@ use super::doc::{
     Align, CaptionMode, Captions, FontKind, FontRef, LineMark, Ms, Plate, ReelDoc, TextAnim, TextItem, TextStyle, Word,
 };
 
-/// Maximum pause (ms) between consecutive words in the same caption line.
-const CAPTION_PAUSE_BREAK_MS: Ms = 700;
+/// Maximum prosodic pause (ms) between consecutive words in the same caption line.
+const CAPTION_PAUSE_BREAK_MS: Ms = 180;
 
 /// Word joiner (invisible, zero-width under HarfBuzz) inserted after literal backslashes so
 /// `\N`, `\n`, `\h`, `\{`, or a trailing `\` before an ASS override tag cannot trigger ASS
@@ -173,28 +173,38 @@ pub fn format_time(ms: Ms) -> String {
 /// The most words one caption line holds, whatever its words ask for.
 const MAX_LINE_WORDS: usize = 8;
 
-/// Groups caption words into display lines by `max_words`, pauses strictly over 700 ms and each
-/// word's own line mark. The editor groups the same way (`groupCaptionLines` in `core/time.ts`).
+fn ends_sentence_punct(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{FEFF}' | '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '»')
+    });
+    matches!(trimmed.chars().last(), Some('.' | '!' | '?' | '।' | '॥'))
+}
+
+/// Groups caption words into display lines by `max_words`, pauses strictly over 180 ms, trailing
+/// sentence punctuation (`.`, `!`, `?`, `।`, `॥`), and each word's own line mark. The editor
+/// groups the same way (`groupCaptionLines` in `core/time.ts`).
 pub fn group_caption_words(words: &[Word], max_words: u8) -> Vec<Vec<&Word>> {
     let cap = usize::from(max_words.clamp(1, 8));
     let mut lines: Vec<Vec<&Word>> = Vec::new();
     let mut cur: Vec<&Word> = Vec::new();
-    let mut prev_end: Option<Ms> = None;
     let mut starts_line = false;
 
     for w in words {
         starts_line |= w.line == Some(LineMark::New);
-        if w.text.trim().is_empty() || w.end <= w.at {
+        let empty_word = w.text.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}').is_empty();
+        if empty_word || w.end <= w.at {
             continue;
         }
-        let pause_break = prev_end.is_some_and(|pe| w.at.saturating_sub(pe) > CAPTION_PAUSE_BREAK_MS);
-        let breaks = starts_line || (w.line != Some(LineMark::Same) && (cur.len() >= cap || pause_break));
+        let prev = cur.last().copied();
+        let pause_break = prev.is_some_and(|p| w.at.saturating_sub(p.end) > CAPTION_PAUSE_BREAK_MS);
+        let punct_break = prev.is_some_and(|p| ends_sentence_punct(&p.text));
+        let breaks =
+            starts_line || (w.line != Some(LineMark::Same) && (cur.len() >= cap || pause_break || punct_break));
         if !cur.is_empty() && (breaks || cur.len() >= MAX_LINE_WORDS) {
             lines.push(std::mem::take(&mut cur));
         }
         starts_line = false;
         cur.push(w);
-        prev_end = Some(w.end);
     }
     if !cur.is_empty() {
         lines.push(cur);
@@ -1020,13 +1030,18 @@ fn emit_caption_events(out: &mut String, cap: &Captions) {
             let mut plate_line = format!("{{{pos_tag}\\1a&HFF&}}");
 
             for (i, w) in group.iter().enumerate() {
+                let is_active = i == active_idx;
+                let hidden_future = cap.mode == CaptionMode::Build && i > active_idx;
                 if i > 0 {
                     // The space takes nothing from the lit word before it: not its size or its box.
                     text_line.push_str(r"{\fscx100\fscy100} ");
-                    let _ = write!(plate_line, r"{{\fscx100\fscy100\3c{line_plate_bgr}\3a&H{line_plate_alpha:02X}&}} ");
+                    if hidden_future {
+                        plate_line.push_str(r"{\fscx100\fscy100\3a&HFF&} ");
+                    } else {
+                        let _ =
+                            write!(plate_line, r"{{\fscx100\fscy100\3c{line_plate_bgr}\3a&H{line_plate_alpha:02X}&}} ");
+                    }
                 }
-                let is_active = i == active_idx;
-                let hidden_future = cap.mode == CaptionMode::Build && i > active_idx;
 
                 if hidden_future {
                     let _ = write!(text_line, r"{{\1a&HFF&\3a&HFF&\4a&HFF&}}{}", prepared[i]);
@@ -1054,10 +1069,20 @@ fn emit_caption_events(out: &mut String, cap: &Captions) {
                     }
                 };
 
-                if cap.mode == CaptionMode::Pop && is_active {
+                let active_pop_pct: Option<u32> = if is_active {
+                    match cap.mode {
+                        CaptionMode::Pop => Some(115),
+                        CaptionMode::Plate => Some(106),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(pop_pct) = active_pop_pct {
                     let _ = write!(
                         text_line,
-                        r"{{\1a&H00&\3a&H00&\4a&H00&\1c{text_col}\fscx115\fscy115\t(0,{settle},\fscx100\fscy100)}}{}",
+                        r"{{\1a&H00&\3a&H00&\4a&H00&\1c{text_col}\fscx{pop_pct}\fscy{pop_pct}\t(0,{settle},\fscx100\fscy100)}}{}",
                         prepared[i]
                     );
                 } else {
@@ -1067,8 +1092,8 @@ fn emit_caption_events(out: &mut String, cap: &Captions) {
 
                 if has_plate_layer {
                     // The box grows with the popped word, or the two drift apart.
-                    if cap.mode == CaptionMode::Pop && is_active {
-                        let _ = write!(plate_line, r"{{\fscx115\fscy115\t(0,{settle},\fscx100\fscy100)}}");
+                    if let Some(pop_pct) = active_pop_pct {
+                        let _ = write!(plate_line, r"{{\fscx{pop_pct}\fscy{pop_pct}\t(0,{settle},\fscx100\fscy100)}}");
                     }
                     if cap.mode == CaptionMode::Plate && is_active {
                         let _ = write!(plate_line, r"{{\3c{active_bgr}\3a&H00&}}{}", prepared[i]);

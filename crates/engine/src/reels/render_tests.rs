@@ -215,23 +215,47 @@ fn caption_lines_follow_the_marks_made_by_hand() {
 }
 
 #[test]
+fn caption_lines_break_on_prosodic_pauses_and_punctuation_unless_joined() {
+    let w = |at, end, text: &str, line| Word { at, end, text: text.into(), key: false, line };
+    let words = vec![
+        w(0, 200, "Wait!", None),
+        w(250, 450, "really?", None),
+        w(500, 700, "हाँ।", None),
+        w(750, 950, "ठीक॥", None),
+        // 180 ms gap stays together, 181 ms gap splits
+        w(1130, 1300, "now", None),
+        w(1480, 1600, "kept", None),
+        w(1781, 1950, "next.", None),
+        // LineMark::Same overrides both sentence punctuation and > 180 ms gap
+        w(2400, 2600, "together", Some(LineMark::Same)),
+    ];
+    let grouped: Vec<Vec<&str>> =
+        group_caption_words(&words, 5).into_iter().map(|g| g.into_iter().map(|x| x.text.as_str()).collect()).collect();
+    assert_eq!(
+        grouped,
+        vec![vec!["Wait!"], vec!["really?"], vec!["हाँ।"], vec!["ठीक॥"], vec!["now", "kept"], vec!["next.", "together"]]
+    );
+}
+
+#[test]
 fn ass_caption_grouping_modes_and_playres() {
     let words = vec![
         Word { at: 0, end: 300, text: "one".into(), key: false, line: None },
-        Word { at: 500, end: 800, text: "two".into(), key: false, line: None },
-        // 700 ms pause stays in same line
-        Word { at: 1500, end: 1800, text: "three".into(), key: false, line: None },
-        // 701 ms pause forces a new line even below max_words
-        Word { at: 2501, end: 2900, text: "four".into(), key: false, line: None },
-        Word { at: 2900, end: 3200, text: "five".into(), key: false, line: None },
-        Word { at: 3200, end: 3500, text: "six".into(), key: false, line: None },
-        Word { at: 3500, end: 3800, text: "seven".into(), key: false, line: None },
+        Word { at: 480, end: 800, text: "two".into(), key: false, line: None },
+        // 181 ms pause forces a new line even below max_words
+        Word { at: 981, end: 1300, text: "three.".into(), key: false, line: None },
+        // Sentence punctuation starts a new line on the next word
+        Word { at: 1350, end: 1650, text: "four".into(), key: false, line: None },
+        Word { at: 1700, end: 2000, text: "five".into(), key: false, line: None },
+        Word { at: 2050, end: 2350, text: "six".into(), key: false, line: None },
+        Word { at: 2400, end: 2700, text: "seven".into(), key: false, line: None },
     ];
     let groups = group_caption_words(&words, 3);
-    assert_eq!(groups.len(), 3);
-    assert_eq!(groups[0].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
-    assert_eq!(groups[1].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["four", "five", "six"]);
-    assert_eq!(groups[2].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["seven"]);
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+    assert_eq!(groups[1].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["three."]);
+    assert_eq!(groups[2].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["four", "five", "six"]);
+    assert_eq!(groups[3].iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["seven"]);
 
     let doc_base = full_doc();
     let mut fonts = ResolvedFonts::new();
@@ -260,7 +284,9 @@ fn ass_caption_grouping_modes_and_playres() {
             CaptionMode::Plate => {
                 assert_eq!(cap_text_events.len(), 4);
                 assert_eq!(cap_plate_events.len(), 4);
+                assert!(cap_plate_events[0].contains(r"\fscx106\fscy106\t("));
                 assert!(cap_plate_events[0].contains(r"\3c&H24A4FF&\3a&H00&"));
+                assert!(cap_text_events[0].contains(r"\fscx106\fscy106\t("));
             }
             CaptionMode::Build => {
                 assert_eq!(cap_text_events.len(), 4);
@@ -1612,6 +1638,53 @@ fn captions_keep_their_times_and_the_space_stays_plain() {
     let lit_plate = ass.lines().find(|l| l.starts_with("Dialogue: 100,")).unwrap();
     assert!(lit_plate.contains(r"\fscx115\fscy115\t("), "{lit_plate}");
     assert!(lit_plate.contains(r"{\fscx100\fscy100\3c"), "the space wears the word's plate: {lit_plate}");
+}
+
+#[test]
+fn build_mode_with_plate_hides_future_spaces_and_trailing_quotes_break_lines() {
+    let mut doc = minimal_doc();
+    let word = |at, end, text: &str| Word { at, end, text: text.into(), key: false, line: None };
+    let mut style = base_style(FontRef { kind: FontKind::Builtin, name: "Mukta".into() });
+    style.plate = Some(Plate { colour: "#112233".into(), opacity: 100.0, pad: 8.0 });
+    doc.captions = Some(Captions {
+        on: true,
+        style,
+        mode: CaptionMode::Build,
+        active: "#ffa424".into(),
+        key: "#33d4ff".into(),
+        x: 180.0,
+        y: 500.0,
+        max_words: 5,
+        words: vec![
+            word(0, 200, "\"Clutch!\""),
+            word(250, 450, "(really?)"),
+            word(500, 700, "“नमस्ते।”\u{FEFF}"),
+            word(750, 950, "alpha"),
+            word(1000, 1200, "beta"),
+            word(1250, 1450, "gamma"),
+        ],
+    });
+    assert!(doc.validate().is_ok());
+
+    let groups = group_caption_words(&doc.captions.as_ref().unwrap().words, 5);
+    let grouped: Vec<Vec<&str>> = groups.iter().map(|g| g.iter().map(|w| w.text.as_str()).collect()).collect();
+    assert_eq!(
+        grouped,
+        vec![vec!["\"Clutch!\""], vec!["(really?)"], vec!["“नमस्ते।”\u{FEFF}"], vec!["alpha", "beta", "gamma"]]
+    );
+
+    let ass = render_ass(&doc, &ResolvedFonts::new());
+    let plates: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue: 100,")).collect();
+    // On the 3-word line at step 0 ("alpha" active, "beta" and "gamma" hidden), spaces before hidden
+    // words must carry \3a&HFF& so no detached mid-air plate box is drawn!
+    let step0 = plates.iter().find(|l| l.contains("alpha") && l.contains("beta")).expect("3-word plate event");
+    assert!(step0.contains(r"{\fscx100\fscy100\3a&HFF&} {\3a&HFF&}beta"), "{step0}");
+    assert!(!step0.contains(r"\3c&H332211&\3a&H00&} {\3a&HFF&}beta"), "{step0}");
+
+    // U+FEFF-only caption word fails validation consistently with JS validate.ts.
+    let mut bad = doc.clone();
+    bad.captions.as_mut().unwrap().words = vec![word(0, 200, "\u{FEFF}")];
+    assert!(bad.validate().is_err());
 }
 
 /// Loudness is measured at 192 kHz; the file still comes out at 48.

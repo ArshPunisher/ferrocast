@@ -834,7 +834,10 @@ impl ReelDoc {
             check(c.words.len() <= MAX_WORDS, "There are too many caption words.")?;
             for w in &c.words {
                 text(&w.text, 80, "Caption word")?;
-                check(!w.text.trim().is_empty() && w.end > w.at, "A caption word has no text or no time.")?;
+                check(
+                    !w.text.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}').is_empty() && w.end > w.at,
+                    "A caption word has no text or no time.",
+                )?;
                 check(w.end <= MAX_SOURCE, "A caption word is outside the reel.")?;
             }
             check(c.words.windows(2).all(|w| w[0].at <= w[1].at), "Caption words are out of order.")?;
