@@ -5,6 +5,16 @@ the text of its GitHub release. Write it for streamers: what changed for them, i
 words. The Release workflow reads the section whose heading is the version being released
 (`packaging/release-notes.sh`).
 
+## 5.1.0
+
+Broadcast loudness, VOD-safe music routing, Auto-Frame 2.0, viral reel captions, and Pro local neural voices.
+
+- **Live broadcast loudness & 1-click VOD-safe music**: Track 1 now shows a live BS.1770 LUFS and true-peak meter right inside the Audio mixer, with a 1-click **Broadcast level** toggle (`-14 LUFS`, `-1 dBTP` ceiling) and a 1-click **Keep out of VOD** switch that routes music off your Twitch VOD track.
+- **Auto-Frame 2.0**: built-in cross-platform face tracking now works on macOS, Windows, and Linux with no extra setup, smoothly framing two people on a couch when they fit inside a 9:16 crop and keeping live Smart Vertical cameras centered on the speaker.
+- **Reels viral captions & pause cutting**: captions group into natural phrases at 180 ms pauses, highlight the active word with a gentle pop, and offer 1-click keyword highlighting for English, Hindi, and Hinglish. Reels also gains neural pause cutting and aspect-aware 1080p/720p exports.
+- **Pro local neural voices**: optional offline Kokoro-82M voices run locally on CPU with seamless fallback so Pro streamers keep natural alert voices even when cloud quota runs out.
+- **Audio, alerts, Store & mobile fixes**: a 30 ms lookahead Voice Gate stops clipped consonants, Smart Duck only gates when sidechained, alert sounds unlock immediately on browser interaction, macOS Vision camera effects run faster without PNG round-trips, and the mobile bottom tab bar highlights the active section accurately.
+
 ## 5.0.1
 
 A stability release fixing issues found while streaming live on 5.0.0.
