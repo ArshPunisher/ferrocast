@@ -42,14 +42,15 @@ pub(crate) fn kind() -> Kind {
 pub(crate) fn defaults() -> Value {
     let d = AutoFrameConfig::default();
     json!({
-        "zoom": d.zoom,
-        "speed": d.speed,
-        "headroom": d.headroom,
-        "deadzone": d.deadzone,
+        "zoom": 1.35_f64,
+        "speed": 0.25_f64,
+        "headroom": 0.08_f64,
+        "deadzone": 0.04_f64,
+        "multi_person": d.multi_person,
     })
 }
 
-/// Form options for `ferrocast_auto_frame` (`Zoom`, `Tracking speed`, `Headroom`, `Deadzone`).
+/// Form options for `ferrocast_auto_frame` (`Zoom`, `Tracking speed`, `Headroom`, `Deadzone`, `Frame two people`).
 #[must_use]
 pub(crate) fn options() -> Vec<OptionInfo> {
     let opt =
@@ -78,19 +79,33 @@ pub(crate) fn options() -> Vec<OptionInfo> {
         };
     let d = AutoFrameConfig::default();
     vec![
-        opt("zoom", "Zoom", 1.0, 2.0, 0.05, "x", f64::from(d.zoom), "How tightly the frame zooms in on your face."),
-        opt("speed", "Tracking speed", 0.05, 1.0, 0.05, "", f64::from(d.speed), "How quickly the camera follows you."),
-        opt("headroom", "Headroom", -0.2, 0.2, 0.01, "", f64::from(d.headroom), "Space kept above your head."),
-        opt(
-            "deadzone",
-            "Deadzone",
-            0.0,
-            0.25,
-            0.01,
-            "",
-            f64::from(d.deadzone),
-            "Small head movements ignored to keep the shot steady.",
-        ),
+        opt("zoom", "Zoom", 1.0, 2.0, 0.05, "x", 1.35, "How tightly the frame zooms in on your face."),
+        opt("speed", "Tracking speed", 0.05, 1.0, 0.05, "", 0.25, "How quickly the camera follows you."),
+        opt("headroom", "Headroom", -0.2, 0.2, 0.01, "", 0.08, "Space kept above your head."),
+        opt("deadzone", "Deadzone", 0.0, 0.25, 0.01, "", 0.04, "Small head movements ignored to keep the shot steady."),
+        OptionInfo {
+            key: "multi_person".into(),
+            label: "Frame two people".into(),
+            kind: "bool",
+            help: "Widen smoothly when a second person joins the shot.".into(),
+            visible: true,
+            enabled: true,
+            min: None,
+            max: None,
+            step: None,
+            slider: false,
+            suffix: String::new(),
+            choices: Vec::new(),
+            values: Vec::new(),
+            group: Vec::new(),
+            checkable: false,
+            path: "",
+            filter: String::new(),
+            text_type: "",
+            monospace: false,
+            shown_when: None,
+            default: Some(json!(d.multi_person)),
+        },
     ]
 }
 
@@ -106,6 +121,7 @@ pub(crate) fn config_from(settings: &Value) -> AutoFrameConfig {
         speed: get("speed", d.speed),
         headroom: get("headroom", d.headroom),
         deadzone: get("deadzone", d.deadzone),
+        multi_person: settings.get("multi_person").and_then(Value::as_bool).unwrap_or(d.multi_person),
     }
     .sanitized()
 }
@@ -420,10 +436,32 @@ mod tests {
     #[test]
     fn options_and_defaults_stay_within_expected_ranges() {
         let opts = options();
-        assert_eq!(opts.len(), 4);
+        assert_eq!(opts.len(), 5);
+        let multi = opts.iter().find(|o| o.key == "multi_person").expect("multi_person option");
+        assert_eq!(multi.label, "Frame two people");
+        assert_eq!(multi.kind, "bool");
+        assert_eq!(multi.help, "Widen smoothly when a second person joins the shot.");
+        assert_eq!(multi.default, Some(json!(true)));
         let d = defaults();
+        assert_eq!(d["zoom"].to_string(), "1.35");
+        assert_eq!(d["speed"].to_string(), "0.25");
+        assert_eq!(d["headroom"].to_string(), "0.08");
+        assert_eq!(d["deadzone"].to_string(), "0.04");
+        for o in &opts {
+            if let Some(def) = &o.default
+                && def.is_f64()
+            {
+                assert!(
+                    def.to_string().len() <= 6,
+                    "expected exact decimal literal without f32 widening noise for {}: {def}",
+                    o.key
+                );
+            }
+        }
         let cfg = config_from(&d);
         assert_eq!(cfg, AutoFrameConfig::default());
+        assert!(!config_from(&json!({ "multi_person": false })).multi_person);
+        assert!(config_from(&json!({ "multi_person": "bad" })).multi_person);
         assert_eq!(kind().id, "ferrocast_auto_frame");
     }
 }

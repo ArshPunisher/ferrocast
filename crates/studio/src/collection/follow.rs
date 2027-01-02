@@ -1,7 +1,8 @@
 //! Smart vertical (plan item 8, 29 Oct): an item in a vertical scene (a camera, or the whole
 //! wide picture as a nested scene) slides sideways so the face in it stays in the middle. The
 //! item is made to fill the picture's height, and is never moved so far that an edge shows.
-//! Finding the face is Apple's Vision on a Mac (`ffi::vision`); the rest works anywhere.
+//! Finding the face uses Apple's Vision on a Mac (`ffi::vision`) and embedded YuNet elsewhere
+//! (`face_track::FaceDetector`); the rest works anywhere.
 //! The stage moves the item (`stage::Stage::start_follow`).
 
 use serde::Serialize;
@@ -28,7 +29,14 @@ pub struct Face {
     pub h: f64,
 }
 
-/// Faces in an RGBA picture (rows top first), biggest first; none where Vision isn't.
+#[cfg(not(target_os = "macos"))]
+fn detector() -> &'static std::sync::Mutex<crate::face_track::FaceDetector> {
+    static DETECTOR: std::sync::OnceLock<std::sync::Mutex<crate::face_track::FaceDetector>> =
+        std::sync::OnceLock::new();
+    DETECTOR.get_or_init(|| std::sync::Mutex::new(crate::face_track::FaceDetector::new()))
+}
+
+/// Faces in an RGBA picture (rows top first), biggest first.
 pub fn find_faces(rgba: &[u8], w: u32, h: u32) -> Vec<Face> {
     #[cfg(target_os = "macos")]
     {
@@ -36,8 +44,23 @@ pub fn find_faces(rgba: &[u8], w: u32, h: u32) -> Vec<Face> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (rgba, w, h);
-        Vec::new()
+        if w == 0 || h == 0 || rgba.len() != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+            return Vec::new();
+        }
+        let model = {
+            let mut guard = detector().lock().unwrap_or_else(|e| e.into_inner());
+            guard.prepare()
+        };
+        let Some(model) = model else {
+            return Vec::new();
+        };
+        let mut out: Vec<Face> = model
+            .detect(rgba, w, h)
+            .into_iter()
+            .map(|f| Face { x: f64::from(f.x), y: f64::from(f.y), w: f64::from(f.w), h: f64::from(f.h) })
+            .collect();
+        out.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
+        out
     }
 }
 
@@ -59,15 +82,74 @@ pub fn find_busy(rgba: &[u8], w: u32, h: u32) -> Vec<Face> {
 /// a smaller one is a facecam in a corner, and the action is followed instead.
 const BIG_FACE: f64 = 0.12;
 
+/// Minimum secondary-to-primary face area ratio for 2-person framing in a 9:16 vertical crop.
+const TWO_PERSON_MIN_RATIO: f64 = 0.35;
+
+/// Maximum combined horizontal span (`max_right - min_left`) that fits comfortably in 9:16 (~0.3164 of 16:9).
+const TWO_PERSON_MAX_SPAN: f64 = 0.34;
+
+fn clip_prominent_face(f: &Face) -> Option<Face> {
+    if !f.x.is_finite() || !f.y.is_finite() || !f.w.is_finite() || !f.h.is_finite() {
+        return None;
+    }
+    if f.x >= 0.0 && f.y >= 0.0 && f.w >= BIG_FACE && f.h > 0.0 && f.x + f.w <= 1.0 && f.y + f.h <= 1.0 {
+        return Some(*f);
+    }
+    let x0 = f.x.clamp(0.0, 1.0);
+    let y0 = f.y.clamp(0.0, 1.0);
+    let x1 = (f.x + f.w).clamp(0.0, 1.0);
+    let y1 = (f.y + f.h).clamp(0.0, 1.0);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w >= BIG_FACE && h > 0.0).then_some(Face { x: x0, y: y0, w, h })
+}
+
+/// Picks the target [`Face`] for 9:16 Smart Vertical tracking from detected faces:
+/// - Filters out tiny/non-prominent faces (`w < BIG_FACE`).
+/// - When two prominent faces (`second.area >= first.area * 0.35`) fit inside the 9:16 crop window
+///   (`max_right - min_left <= 0.34`), returns their combined bounding box so both stay in frame.
+/// - Otherwise returns the largest prominent face so 9:16 never frames empty wall between two wide speakers.
+pub fn pick_follow_face(faces: &[Face]) -> Option<Face> {
+    let mut prominent: Vec<Face> = faces.iter().filter_map(clip_prominent_face).collect();
+    if prominent.is_empty() {
+        return None;
+    }
+    prominent.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
+    match prominent.as_slice() {
+        [first, second, ..] => {
+            let area1 = first.w * first.h;
+            let area2 = second.w * second.h;
+            let min_left = first.x.min(second.x);
+            let max_right = (first.x + first.w).max(second.x + second.w);
+            let fits_vertical = (max_right - min_left) <= TWO_PERSON_MAX_SPAN;
+            if area2 >= area1 * TWO_PERSON_MIN_RATIO && fits_vertical {
+                let min_top = first.y.min(second.y);
+                let max_bottom = (first.y + first.h).max(second.y + second.h);
+                Some(Face { x: min_left, y: min_top, w: max_right - min_left, h: max_bottom - min_top })
+            } else {
+                Some(*first)
+            }
+        }
+        [first] => Some(*first),
+        [] => None,
+    }
+}
+
+/// Picks the horizontal focus (`0.0..=1.0`) from detected faces for 9:16 framing.
+pub(crate) fn focus_x_from_faces(faces: &[Face]) -> Option<f32> {
+    pick_follow_face(faces).map(|f| (f.x + f.w * 0.5).clamp(0.0, 1.0) as f32)
+}
+
 /// Where to keep the eye in an RGBA picture, across (0 to 1): a face big enough to be the
-/// subject, else what stands out; None when nothing does.
+/// subject (or midpoint of 2 close prominent faces), else what stands out; None when nothing does.
 pub fn focus_x(rgba: &[u8], w: u32, h: u32) -> Option<f32> {
-    let pick = |f: &Face| (f.x + f.w / 2.0) as f32;
-    find_faces(rgba, w, h)
-        .iter()
-        .find(|f| f.w >= BIG_FACE)
-        .map(pick)
-        .or_else(|| find_busy(rgba, w, h).first().map(pick))
+    let faces = find_faces(rgba, w, h);
+    focus_x_from_faces(&faces).or_else(|| {
+        find_busy(rgba, w, h)
+            .first()
+            .filter(|f| f.x.is_finite() && f.w.is_finite())
+            .map(|f| (f.x + f.w * 0.5).clamp(0.0, 1.0) as f32)
+    })
 }
 
 /// A small picture of what an item shows, to look for faces in.
@@ -169,5 +251,44 @@ mod tests {
         // A face in the cropped-off part pins to the edge, and nothing divides by zero.
         assert_eq!(shown_mid(&Face { x: 0.0, y: 0.0, w: 0.01, h: 0.01 }, 1920.0, 960.0, 0.0), 0.0);
         assert!(shown_mid(&face, 100.0, 60.0, 60.0).is_finite());
+    }
+
+    #[test]
+    fn focus_x_centers_on_close_two_person_pair_and_falls_back_to_primary_when_wide_or_small() {
+        // Two close prominent faces fitting inside the 9:16 window -> midpoint of combined span.
+        let close_left = Face { x: 0.30, y: 0.30, w: 0.14, h: 0.22 }; // center 0.37
+        let close_right = Face { x: 0.48, y: 0.30, w: 0.14, h: 0.22 }; // center 0.55, span 0.32 <= 0.34
+        let mid = focus_x_from_faces(&[close_left, close_right]).expect("midpoint for close two faces");
+        assert!((mid - 0.46).abs() < 1e-5, "expected midpoint 0.46, got {mid}");
+        let picked = pick_follow_face(&[close_left, close_right]).expect("combined face box");
+        assert!((picked.x - 0.30).abs() < 1e-6 && (picked.w - 0.32).abs() < 1e-6, "{picked:?}");
+
+        // Wide apart speakers (> 0.34 span and > 0.22 center distance): MUST pick primary, NOT empty wall!
+        let wide_left = Face { x: 0.15, y: 0.30, w: 0.15, h: 0.24 }; // primary (larger), center 0.225
+        let wide_right = Face { x: 0.65, y: 0.30, w: 0.14, h: 0.22 }; // center 0.72, dist 0.495
+        let primary_only = focus_x_from_faces(&[wide_right, wide_left]).expect("primary face only");
+        assert!((primary_only - 0.225).abs() < 1e-5, "expected primary center 0.225, got {primary_only}");
+        assert_eq!(pick_follow_face(&[wide_right, wide_left]), Some(wide_left));
+
+        // Close second face with area < 35% of primary (e.g. wide/short background face): picks primary only.
+        let big = Face { x: 0.30, y: 0.20, w: 0.18, h: 0.40 }; // area = 0.072, center 0.39
+        let small_close = Face { x: 0.50, y: 0.35, w: 0.12, h: 0.15 }; // area = 0.018 (< 0.0252)
+        let big_only = focus_x_from_faces(&[big, small_close]).expect("primary when 2nd < 35% area");
+        assert!((big_only - 0.39).abs() < 1e-5, "expected 0.39, got {big_only}");
+
+        // Overlapping wide faces with small center distance (0.20) but span 0.50 > 0.34 MUST pick primary only.
+        let wide_overlap_a = Face { x: 0.20, y: 0.30, w: 0.30, h: 0.30 }; // center 0.35
+        let wide_overlap_b = Face { x: 0.40, y: 0.30, w: 0.30, h: 0.30 }; // center 0.55, span 0.50
+        let overlap_pick = pick_follow_face(&[wide_overlap_a, wide_overlap_b]).expect("primary only on wide span");
+        assert_eq!(overlap_pick, wide_overlap_a);
+
+        // Tiny background/facecam face (< BIG_FACE = 0.12) does not pull focus away.
+        let tiny = Face { x: 0.35, y: 0.10, w: 0.05, h: 0.08 };
+        let single = focus_x_from_faces(&[wide_left, tiny]).expect("single prominent face");
+        assert!((single - 0.225).abs() < 1e-5, "expected 0.225, got {single}");
+
+        // Only tiny or NaN faces -> None so caller can fall back to saliency.
+        assert_eq!(focus_x_from_faces(&[tiny]), None);
+        assert_eq!(pick_follow_face(&[Face { x: f64::NAN, y: 0.1, w: 0.2, h: 0.2 }]), None);
     }
 }

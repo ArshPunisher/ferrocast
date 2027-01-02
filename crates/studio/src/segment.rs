@@ -105,11 +105,28 @@ pub(crate) fn vision_detect_faces(rgba: &[u8], w: u32, h: u32) -> Vec<crate::fac
             .filter_map(|o| {
                 // SAFETY: getters on a live VNFaceObservation inside autoreleasepool.
                 let (b, score) = unsafe { (o.boundingBox(), o.confidence()) };
+                let raw_x = b.origin.x as f32;
+                let raw_y = 1.0 - b.origin.y as f32 - b.size.height as f32;
+                let raw_w = b.size.width as f32;
+                let raw_h = b.size.height as f32;
+                if !(raw_x.is_finite()
+                    && raw_y.is_finite()
+                    && raw_w.is_finite()
+                    && raw_h.is_finite()
+                    && raw_w > 0.0
+                    && raw_h > 0.0)
+                {
+                    return None;
+                }
+                let x0 = raw_x.clamp(0.0, 1.0);
+                let y0 = raw_y.clamp(0.0, 1.0);
+                let x1 = (raw_x + raw_w).clamp(0.0, 1.0);
+                let y1 = (raw_y + raw_h).clamp(0.0, 1.0);
                 let box_ = crate::face_track::FaceBox {
-                    x: (b.origin.x as f32).clamp(0.0, 1.0),
-                    y: (1.0 - b.origin.y as f32 - b.size.height as f32).clamp(0.0, 1.0),
-                    w: (b.size.width as f32).clamp(0.0, 1.0),
-                    h: (b.size.height as f32).clamp(0.0, 1.0),
+                    x: x0,
+                    y: y0,
+                    w: (x1 - x0).max(0.0),
+                    h: (y1 - y0).max(0.0),
                     score: if score.is_finite() { score.clamp(0.0, 1.0) } else { 0.5 },
                 };
                 box_.is_valid().then_some(box_)

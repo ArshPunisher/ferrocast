@@ -58,6 +58,7 @@ pub use collection::{
     ItemInfo, LevelInfo, MediaAct, MediaInfo, MissingFile, Monitor, NamedTransition, ResolvedTransition, SceneInfo,
     SoundTap, SourceUse, StudioOptions, TBarState, TapReader, Transform, TransitionInfo, TransitionMatrixRule,
     VERTICAL_SIZE, VerticalInfo, WebAct, ask_captions_access, captions_access, find_busy, find_faces, focus_x,
+    pick_follow_face,
 };
 pub use collection::{jpeg_data_url, png_data_url};
 pub use projector::{MultiviewLayout, MultiviewLook, ProjectorOf, Screen};
@@ -917,6 +918,26 @@ pub struct RestartedSource {
     pub count: u32,
 }
 
+/// Live Track 1 broadcast loudness and true-peak meter reading paired with Auto-Master state.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LoudnessInfo {
+    pub short_term_lufs: Option<f32>,
+    pub true_peak_db: Option<f32>,
+    pub target_lufs: Option<f32>,
+    pub gain_db: f32,
+}
+
+impl From<ferrocore::LoudnessReading> for LoudnessInfo {
+    fn from(r: ferrocore::LoudnessReading) -> Self {
+        Self {
+            short_term_lufs: r.short_term_lufs,
+            true_peak_db: r.true_peak_db,
+            target_lufs: r.target_lufs,
+            gain_db: r.gain_db,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EngineStats {
     /// Ferrocast's CPU use, % of one machine.
@@ -967,6 +988,9 @@ pub struct EngineStats {
     /// Missed and skipped frames in the last 60 s, by cause (Stats' Frame rate panel colours and
     /// explains itself from these; the totals above count since the engine started).
     pub missed_recent: MissedRecent,
+    /// Live Track 1 broadcast loudness (short-term LUFS), true peak (dBTP), target LUFS, and applied gain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<LoudnessInfo>,
 }
 
 /// The last minute of missed frames, by cause: what Stats' Frame rate panel shows first.

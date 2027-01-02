@@ -3497,6 +3497,7 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
         A::Look { names } => v(to_json!(c.look(&names)?)),
         A::AudioCare => v(Ok(c.audio_care())),
         A::SetAudioCare { care } => done(c.set_audio_care(&care)),
+        A::SetAudioLoudness { target_lufs } => done(c.set_audio_loudness(target_lufs)),
         A::Privacy => v(Ok(c.privacy())),
         A::SetPrivacy { privacy } => done(c.set_privacy(&privacy)),
         A::Filters { name, item } => match item {
@@ -4339,8 +4340,15 @@ impl DesktopStudio {
             };
             let (look, action) = look;
             let face = tokio::task::spawn_blocking(move || {
-                let find = if action { ferrocast_studio::find_busy } else { ferrocast_studio::find_faces };
-                find(&look.rgba, look.width, look.height).first().copied()
+                if action {
+                    ferrocast_studio::find_busy(&look.rgba, look.width, look.height).first().copied()
+                } else {
+                    ferrocast_studio::pick_follow_face(&ferrocast_studio::find_faces(
+                        &look.rgba,
+                        look.width,
+                        look.height,
+                    ))
+                }
             })
             .await
             .ok()
@@ -4654,6 +4662,9 @@ fn apply_settings_for_profile(
     };
     if live && was.as_ref().is_some_and(|o| o.audio_kbps != s.audio_kbps) {
         notes.push("The new sound bitrate starts with the next stream.".into());
+    }
+    if any_live && was.as_ref().is_some_and(|o| o.twitch_vod_track != s.twitch_vod_track) {
+        notes.push("The Twitch VOD sound track changes on your next stream.".into());
     }
     let was_kbps = was.as_ref().map(|o| o.video_kbps);
     if was_kbps.is_some_and(|k| k != s.video_kbps) {
