@@ -29,6 +29,8 @@ struct F {
 @group(0) @binding(3) var second: texture_2d<f32>;
 // A LUT's cube (Apply LUT's).
 @group(0) @binding(4) var cube: texture_3d<f32>;
+// Optional third texture (downsampled Portrait Bokeh background over full-res foreground).
+@group(0) @binding(5) var third: texture_2d<f32>;
 
 struct Out {
     @builtin(position) pos: vec4<f32>,
@@ -472,7 +474,8 @@ fn fs_mask(i: Out) -> @location(0) vec4<f32> {
 }
 
 // Remove background (ffi/cutout.rs's shader): `second` is the person mask (red), stretched over
-// the picture; p0 mode (0 remove, 1 blur), p1 soft edge (0 to 0.4), p2 blur radius (pixels).
+// the picture; p0 mode (0 remove, 1 blur + composite, 2 blur background only), p1 soft edge
+// (0 to 0.4), p2 blur radius (pixels).
 @fragment
 fn fs_cutout(i: Out) -> @location(0) vec4<f32> {
     let p = src_px(i.uv);
@@ -492,7 +495,7 @@ fn fs_cutout(i: Out) -> @location(0) vec4<f32> {
         let ang = f32(n) * 2.39996323;
         let q = clamp(p + vec2<f32>(cos(ang), sin(ang)) * (sqrt(t) * f.p2), vec2<f32>(0.0, 0.0), f.size - 1.0);
         let m_q = textureSampleLevel(second, pick, q / f.size, 0.0).r;
-        let bg_w = 1.0 - smoothstep(0.15, 0.5 + e, m_q);
+        let bg_w = select(1.0 - smoothstep(0.15, 0.5 + e, m_q), step(0.01, src_at(q).a), f.p0 > 1.5);
         let s = src_at(q);
         let disc_w = mix(1.0, 0.35, smoothstep(0.65, 1.0, t));
         let luma = dot(s.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -506,6 +509,74 @@ fn fs_cutout(i: Out) -> @location(0) vec4<f32> {
     if weight > 0.001 {
         back = acc / weight;
     }
+    if f.p0 > 1.5 {
+        return back;
+    }
+    return mix(back, c, k);
+}
+
+// Background-masked 2x2 downsample for wide Portrait Bokeh:
+// - p0 < 0.5 (first reduction): weights each texel by full-res mask `second` so bright foreground
+//   silhouettes never bleed into coarse mips, outputting alpha=1 on valid background and 0 on pure foreground.
+// - p0 >= 0.5 (later reductions): averages only valid background texels (`s.a > 0.01`), preserving
+//   background coverage even across narrow alternating foreground/background regions.
+@fragment
+fn fs_cutout_half(i: Out) -> @location(0) vec4<f32> {
+    let e = max(f.p1, 0.01);
+    let d = vec2<f32>(0.5, 0.5) / f.size;
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-d.x, -d.y),
+        vec2<f32>(d.x, -d.y),
+        vec2<f32>(-d.x, d.y),
+        vec2<f32>(d.x, d.y),
+    );
+    var acc = vec4<f32>(0.0);
+    for (var n = 0; n < 4; n++) {
+        let uv = clamp(i.uv + offsets[n], vec2<f32>(0.0), vec2<f32>(1.0));
+        let s = textureSampleLevel(image, pick, uv, 0.0);
+        var bg_w: f32;
+        if f.p0 < 0.5 {
+            let m = textureSampleLevel(second, pick, uv, 0.0).r;
+            bg_w = 1.0 - smoothstep(0.15, 0.5 + e, m);
+        } else {
+            bg_w = step(0.01, s.a);
+        }
+        acc += s * bg_w;
+    }
+    // `s` is premultiplied `(rgb * a, a)` on pass 0 and `(rgb, 1.0)` on later passes, so
+    // `acc.a` equals the alpha-weighted background sum: transparent shape/rounded-corner
+    // pixels (`s.a == 0`) never manufacture opaque black or darken the blurred edge.
+    if acc.a > 0.001 {
+        return vec4<f32>(acc.rgb / acc.a, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+
+// Conservative max-pooled 2x2 mask downsample kept registered for pipeline table stability.
+@fragment
+fn fs_mask_half(i: Out) -> @location(0) vec4<f32> {
+    let d = vec2<f32>(0.5, 0.5) / f.size;
+    let m0 = textureSampleLevel(image, pick, clamp(i.uv + vec2<f32>(-d.x, -d.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let m1 = textureSampleLevel(image, pick, clamp(i.uv + vec2<f32>(d.x, -d.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let m2 = textureSampleLevel(image, pick, clamp(i.uv + vec2<f32>(-d.x, d.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let m3 = textureSampleLevel(image, pick, clamp(i.uv + vec2<f32>(d.x, d.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let m = max(max(m0, m1), max(m2, m3));
+    return vec4<f32>(m, m, m, 1.0);
+}
+
+// Full-res composite of crisp foreground `image` over reduced-res bokeh background `third`
+// guided by full-res person mask `second`. Any foreground-occluded alpha gap in `third` falls
+// back to `c` so interior mask confidence dips stay 100% opaque with zero dark holes.
+@fragment
+fn fs_cutout_over(i: Out) -> @location(0) vec4<f32> {
+    let p = src_px(i.uv);
+    let c = src_at(p);
+    let uv = p / f.size;
+    let m = textureSampleLevel(second, pick, uv, 0.0).r;
+    let e = max(f.p1, 0.01);
+    let k = smoothstep(0.5 - e, 0.5 + e, m);
+    let raw_back = textureSampleLevel(third, pick, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    let back = raw_back * c.a + c * saturate(1.0 - raw_back.a);
     return mix(back, c, k);
 }
 

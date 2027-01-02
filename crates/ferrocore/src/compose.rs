@@ -80,7 +80,7 @@ const TRANSITION_PIPELINES: [(&str, bool); 5] =
     [("fs_fade", false), ("fs_fade_to_color", false), ("fs_slide", true), ("fs_swipe", true), ("fs_luma", true)];
 
 /// Every filter's fragment entry in `effects.wgsl`.
-const EFFECT_ENTRIES: [&str; 23] = [
+const EFFECT_ENTRIES: [&str; 26] = [
     "fs_rounded",
     "fs_border",
     "fs_shadow",
@@ -100,6 +100,9 @@ const EFFECT_ENTRIES: [&str; 23] = [
     "fs_crop",
     "fs_mask",
     "fs_cutout",
+    "fs_cutout_half",
+    "fs_mask_half",
+    "fs_cutout_over",
     "fs_auto_frame",
     "fs_lut",
     "fs_scroll",
@@ -638,6 +641,17 @@ fn blur_halvings(strength: f32) -> u8 {
     }
 }
 
+/// How many times Portrait Bokeh downsamples the background before the 48-tap disc blur,
+/// eliminating 199M full-res texture fetches/frame at 1080p and ring stippling at wide radii.
+fn bokeh_halvings(blur_px: f32) -> u8 {
+    match blur_px {
+        s if s >= 64.0 => 3,
+        s if s >= 32.0 => 2,
+        s if s >= 16.0 => 1,
+        _ => 0,
+    }
+}
+
 /// How a picture drawn `sx` by `sy` times its size is sampled (libobs's render_item_texture).
 fn scale_shader(filter: Filter, sx: f32, sy: f32) -> Shader {
     let scaled = (sx - 1.0).abs() > EPSILON || (sy - 1.0).abs() > EPSILON;
@@ -928,6 +942,7 @@ impl Compositor {
                         multisampled: false,
                     },
                 ),
+                tex(5),
             ],
         });
         let effect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1746,6 +1761,7 @@ impl Compositor {
             let (mut q, mut r, mut m) = ([0f32; 4], [0f32; 4], [0f32; 16]);
             let mut second: Option<wgpu::Texture> = None;
             let mut cube: Option<wgpu::Texture> = None;
+            let mut third_target: Option<Target> = None;
             let (entry, p, color) = match e {
                 Effect::Custom { params, elapsed_ms, .. } => {
                     q = *params;
@@ -1854,8 +1870,16 @@ impl Compositor {
                     ("fs_scroll", [if *looping { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0; 4])
                 }
                 Effect::Cutout { mask, blur, blur_px, soft } => {
-                    second = Some(self.uploaded(*mask)?);
-                    ("fs_cutout", [if *blur { 1.0 } else { 0.0 }, *soft, *blur_px, 0.0, 0.0, 0.0], [0.0; 4])
+                    let mask_tex = self.uploaded(*mask)?;
+                    if *blur && bokeh_halvings(*blur_px) > 0 && cur.width >= 8 && cur.height >= 8 {
+                        let bokeh_bg = self.cutout_bokeh_small(enc, &cur, &mask_tex, *soft, *blur_px, lin);
+                        second = Some(mask_tex);
+                        third_target = Some(bokeh_bg);
+                        ("fs_cutout_over", [1.0, *soft, *blur_px, 0.0, 0.0, 0.0], [0.0; 4])
+                    } else {
+                        second = Some(mask_tex);
+                        ("fs_cutout", [if *blur { 1.0 } else { 0.0 }, *soft, *blur_px, 0.0, 0.0, 0.0], [0.0; 4])
+                    }
                 }
                 Effect::AutoFrame { rect } => {
                     q = sanitize_auto_frame_rect(*rect);
@@ -1934,6 +1958,17 @@ impl Compositor {
                 }),
                 None => self.blank_cube.create_view(&Default::default()),
             };
+            let blank_third = view(&self.blank, if lin { LINEAR } else { GAMMA });
+            let third = match &third_target {
+                Some(t) => {
+                    if lin {
+                        &t.linear
+                    } else {
+                        &t.gamma
+                    }
+                }
+                None => &blank_third,
+            };
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("effect"),
                 layout: &self.effect_layout,
@@ -1946,6 +1981,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&second) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cube) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(third) },
                 ],
             });
             let pipeline = match custom {
@@ -2032,6 +2068,96 @@ impl Compositor {
         false
     }
 
+    /// Downsampled Portrait Bokeh background pass for wide `blur_px >= 16`: background-masked
+    /// first downsample isolates pure background (`alpha=1`) from foreground (`alpha=0`), later
+    /// reductions preserve valid background coverage without max-pooled mask erosion, and the
+    /// 48-tap bokeh kernel runs at reduced resolution (4x–64x fewer pixels shaded).
+    fn cutout_bokeh_small(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        from: &Target,
+        mask: &wgpu::Texture,
+        soft: f32,
+        blur_px: f32,
+        lin: bool,
+    ) -> Target {
+        let n = bokeh_halvings(blur_px).max(1);
+        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(lut_view_format(mask.format(), lin)),
+            ..Default::default()
+        });
+        let (hw, hh) = (from.width.div_ceil(2), from.height.div_ceil(2));
+        let mut cur_bg = self.pooled_target(hw, hh);
+        self.clear(enc, &cur_bg);
+        self.two_tex_effect(
+            enc,
+            "fs_cutout_half",
+            lin,
+            if lin { &from.linear } else { &from.gamma },
+            (from.width, from.height),
+            &mask_view,
+            &cur_bg,
+            [0.0, soft, 0.0, 0.0, 0.0, 0.0],
+        );
+        for _ in 1..n {
+            let (nw, nh) = (cur_bg.width.div_ceil(2).max(1), cur_bg.height.div_ceil(2).max(1));
+            let next_bg = self.pooled_target(nw, nh);
+            self.clear(enc, &next_bg);
+            self.plain_effect(enc, "fs_cutout_half", lin, &cur_bg, &next_bg, [1.0, soft, 0.0, 0.0, 0.0, 0.0]);
+            cur_bg = next_bg;
+        }
+        let out = self.pooled_target(cur_bg.width, cur_bg.height);
+        self.clear(enc, &out);
+        let small_radius = blur_px / f32::from(1u8 << n);
+        self.plain_effect(enc, "fs_cutout", lin, &cur_bg, &out, [2.0, soft, small_radius, 0.0, 0.0, 0.0]);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn two_tex_effect(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        entry: &'static str,
+        lin: bool,
+        first_view: &wgpu::TextureView,
+        first_size: (u32, u32),
+        second_view: &wgpu::TextureView,
+        to: &Target,
+        p: [f32; 6],
+    ) {
+        let mut u = vec![first_size.0 as f32, first_size.1 as f32, to.width as f32, to.height as f32, 0.0];
+        u.extend(p);
+        u.resize(40, 0.0);
+        let ubuf = self.buffer(&floats(&u), wgpu::BufferUsages::UNIFORM);
+        let blank = view(&self.blank, if lin { LINEAR } else { GAMMA });
+        let cube = self.blank_cube.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("effect"),
+            layout: &self.effect_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(first_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(second_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cube) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&blank) },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("effect"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: if lin { &to.linear } else { &to.gamma },
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.effect_pipeline(entry, lin));
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
     /// One pass of a filter that needs nothing but its picture and six numbers.
     fn plain_effect(
         &self,
@@ -2060,6 +2186,7 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.bilinear) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&blank) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cube) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&blank) },
             ],
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4436,6 +4563,88 @@ mod shared_drawing_tests {
         assert!(out[near_person] < 40, "person bled into background: {:?}", &out[near_person..near_person + 4]);
         let near_dot = ((16 * w + 26) * 4) as usize;
         assert!(out[near_dot] > 40, "bokeh highlight spread softly: {:?}", &out[near_dot..near_dot + 4]);
+
+        // Wide bokeh radius (36 px -> downsampled prepass) with pure white foreground person next
+        // to pure dark background must produce zero white person halo near the silhouette edge.
+        let mut pure_split = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let px = if x < w / 2 { [255, 255, 255, 255] } else { [20, 20, 25, 255] };
+                pure_split[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        c.upload(504, &Picture { width: w, height: h, rgba: pure_split, premultiplied: false }).unwrap();
+        let wide_item = Item {
+            content: Content::Uploaded { id: 504, width: w, height: h, premultiplied: false },
+            effects: vec![Effect::Cutout { mask: 502, blur: true, blur_px: 36.0, soft: 0.05 }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let wide_out = c.render(&Scene { width: w, height: h, items: vec![wide_item] }).unwrap();
+        let px = &wide_out[near_person..near_person + 4];
+        assert_eq!(px[3], 255, "wide downsampled bokeh must remain opaque: {px:?}");
+        for (ch, expected) in px[..3].iter().zip([20u8, 20, 25]) {
+            assert!(ch.abs_diff(expected) <= 4, "wide downsampled bokeh shifted/bled halo: {px:?}");
+        }
+
+        // Alternating foreground/background mask columns at radius 36 must preserve valid
+        // background pixels across multiple pyramid reductions and stay 100% opaque.
+        let mut alt_mask = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if x % 2 == 0 { 255 } else { 0 };
+                alt_mask[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        c.upload(505, &Picture { width: w, height: h, rgba: alt_mask, premultiplied: false }).unwrap();
+        let alt_item = Item {
+            content: Content::Uploaded { id: 501, width: w, height: h, premultiplied: false },
+            effects: vec![Effect::Cutout { mask: 505, blur: true, blur_px: 36.0, soft: 0.05 }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let alt_out = c.render(&Scene { width: w, height: h, items: vec![alt_item] }).unwrap();
+        let alt_bg = ((16 * w + 17) * 4) as usize;
+        assert_eq!(
+            alt_out[alt_bg + 3],
+            255,
+            "alternating mask background became transparent: {:?}",
+            &alt_out[alt_bg..alt_bg + 4]
+        );
+
+        // RoundedCorners above wide Cutout bokeh must preserve transparent corners (alpha == 0)
+        // instead of manufacturing opaque black corners in `fs_cutout_half` / `fs_cutout_over`.
+        let rounded_bokeh_item = Item {
+            content: Content::Uploaded { id: 504, width: w, height: h, premultiplied: false },
+            effects: vec![
+                Effect::RoundedCorners { radius: 8.0 },
+                Effect::Cutout { mask: 502, blur: true, blur_px: 36.0, soft: 0.05 },
+            ],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let rounded_out = c.render(&Scene { width: w, height: h, items: vec![rounded_bokeh_item] }).unwrap();
+        let top_right_corner = ((w - 1) * 4) as usize;
+        assert_eq!(
+            &rounded_out[top_right_corner..top_right_corner + 4],
+            &[0, 0, 0, 0],
+            "wide bokeh manufactured opaque color in transparent rounded corner: {:?}",
+            &rounded_out[top_right_corner..top_right_corner + 4]
+        );
     }
 
     fn f32_to_f16(v: f32) -> u16 {

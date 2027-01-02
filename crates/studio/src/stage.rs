@@ -3683,7 +3683,7 @@ impl Stage {
         };
         if let Some(f) = attached.into_iter().find(|f| {
             let k = kind_of(f);
-            k != "ferrocast_auto_frame" && !can_filter.iter().any(|x| x.id == k) && !have_filter(k)
+            !can_filter.iter().any(|x| x.id == k) && !have_filter(k)
         }) {
             return Err(fail(format!(
                 "The filter \"{}\" is a {} filter, which this computer can't run (it was copied on another system).",
@@ -3869,11 +3869,7 @@ impl Stage {
         clip: &FilterClip,
     ) -> Result<Vec<String>, StudioError> {
         let can = crate::kinds::kinds().filters;
-        if let Some(f) = clip
-            .filters
-            .iter()
-            .find(|f| kind_of(f) != "ferrocast_auto_frame" && !can.iter().any(|k| k.id == kind_of(f)))
-        {
+        if let Some(f) = clip.filters.iter().find(|f| !can.iter().any(|k| k.id == kind_of(f))) {
             return Err(fail(format!(
                 "The filter \"{}\" is a {} filter, which this computer can't run.",
                 name_of(f),

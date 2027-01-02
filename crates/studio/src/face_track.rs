@@ -6,6 +6,7 @@
 //!   missing-face recentering (>3.0 s), and strict `[0.0, 1.0]` aspect-preserving clamping.
 
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 /// A detected face bounding box in normalized `[0.0, 1.0]` coordinates (top-left origin).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,7 +31,7 @@ impl FaceBox {
         if self.is_valid() { self.w * self.h } else { 0.0 }
     }
 
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.x.is_finite()
             && self.y.is_finite()
             && self.w.is_finite()
@@ -222,56 +223,88 @@ fn clamp_rect_around(center: [f32; 2], zoom: f32) -> [f32; 4] {
     [x, y, span, span]
 }
 
-/// Resolves the optional YuNet ONNX model path (`FERROCAST_FACE_MODEL` or
-/// `<data_dir>/models/face_yunet.onnx`). Returns `None` when absent.
+static FACE_MODEL_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Registers the optional YuNet ONNX face-detection model path on non-macOS systems (matching
+/// `use_matte_model`). Returns `true` when `path` exists as a regular file.
+pub fn use_face_model(path: &Path) -> bool {
+    if let Ok(mut slot) = FACE_MODEL_PATH.write() {
+        *slot = Some(path.to_path_buf());
+    }
+    path.is_file()
+}
+
+/// Whether Auto-frame face detection has a live backend/model ready on this computer.
+/// Always `true` on macOS (built-in Apple Vision); on Windows/Linux requires `face_yunet.onnx`.
+#[must_use]
+pub fn is_detector_available() -> bool {
+    cfg!(target_os = "macos") || yunet_model_path().is_some()
+}
+
+/// Resolves the optional YuNet ONNX model path (`FERROCAST_FACE_MODEL`, registered via
+/// [`use_face_model`], or `<data_dir>/models/face_yunet.onnx`). Returns `None` when absent.
 #[must_use]
 pub fn yunet_model_path() -> Option<PathBuf> {
     if let Some(env_path) = std::env::var_os("FERROCAST_FACE_MODEL").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-        return None;
+        return p.is_file().then_some(p);
+    }
+    if let Ok(slot) = FACE_MODEL_PATH.read()
+        && let Some(p) = slot.as_ref()
+        && p.is_file()
+    {
+        return Some(p.clone());
     }
     default_data_dir().map(|d| d.join("models").join("face_yunet.onnx")).filter(|p| p.is_file())
 }
 
 fn default_data_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("FERROCAST_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
     if let Some(d) = std::env::var_os("FERROCAST_DATA_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/ferrocast"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Ferrocast"))
     }
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|d| PathBuf::from(d).join("ferrocast"))
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(|d| PathBuf::from(d).join("Ferrocast"))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .map(|d| d.join("ferrocast"))
+            .map(|d| d.join("Ferrocast"))
     }
 }
 
-/// Reusable face detector (Apple Vision on macOS; optional `tract-onnx` YuNet elsewhere).
+/// Reusable face detector (Apple Vision on macOS; `tract-onnx` YuNet elsewhere when installed).
 #[derive(Debug, Default)]
 pub struct FaceDetector {
-    #[cfg(any(windows, feature = "onnx-matte"))]
+    #[cfg(any(not(target_os = "macos"), feature = "onnx-matte"))]
     yunet: Option<onnx::YuNet>,
-    #[cfg(any(windows, feature = "onnx-matte"))]
-    yunet_checked: bool,
+    #[cfg(any(not(target_os = "macos"), feature = "onnx-matte"))]
+    loaded_path: Option<PathBuf>,
+    #[cfg(any(not(target_os = "macos"), feature = "onnx-matte"))]
+    failed_path: Option<PathBuf>,
 }
 
 impl FaceDetector {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether a face-detection backend is available right now.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        is_detector_available()
     }
 
     /// Detects faces in an RGBA8 frame (`w`×`h`, top-left origin). Returns empty when no face is
@@ -283,20 +316,30 @@ impl FaceDetector {
         #[cfg(target_os = "macos")]
         {
             let _ = self;
-            vision_detect_faces(rgba, w, h)
+            crate::segment::vision_detect_faces(rgba, w, h)
         }
-        #[cfg(all(not(target_os = "macos"), any(windows, feature = "onnx-matte")))]
+        #[cfg(not(target_os = "macos"))]
         {
-            if !self.yunet_checked {
-                self.yunet_checked = true;
-                self.yunet = yunet_model_path().and_then(|p| onnx::YuNet::load(&p));
+            if let Some(path) = yunet_model_path() {
+                if self.loaded_path.as_ref() != Some(&path) && self.failed_path.as_ref() != Some(&path) {
+                    match onnx::YuNet::load(&path) {
+                        Some(model) => {
+                            self.yunet = Some(model);
+                            self.loaded_path = Some(path);
+                            self.failed_path = None;
+                        }
+                        None => {
+                            self.yunet = None;
+                            self.loaded_path = None;
+                            self.failed_path = Some(path);
+                        }
+                    }
+                }
+            } else {
+                self.yunet = None;
+                self.loaded_path = None;
             }
             self.yunet.as_ref().and_then(|y| y.detect(rgba, w, h)).unwrap_or_default()
-        }
-        #[cfg(not(any(target_os = "macos", windows, feature = "onnx-matte")))]
-        {
-            let _ = (rgba, w, h);
-            Vec::new()
         }
     }
 }
@@ -307,62 +350,8 @@ pub fn detect_faces(rgba: &[u8], w: u32, h: u32) -> Vec<FaceBox> {
     FaceDetector::new().detect(rgba, w, h)
 }
 
-#[cfg(target_os = "macos")]
-fn vision_detect_faces(rgba: &[u8], w: u32, h: u32) -> Vec<FaceBox> {
-    use objc2::AnyThread;
-    use objc2_foundation::{NSArray, NSData, NSDictionary};
-    use objc2_vision::{VNDetectFaceRectanglesRequest, VNImageRequestHandler, VNRequest};
-
-    objc2::rc::autoreleasepool(|_| {
-        let mut png_bytes = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut png_bytes, w, h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let Ok(mut writer) = enc.write_header() else {
-                return Vec::new();
-            };
-            if writer.write_image_data(rgba).is_err() {
-                return Vec::new();
-            }
-        }
-        let data = NSData::with_bytes(&png_bytes);
-        let options = NSDictionary::new();
-        let handler = VNImageRequestHandler::initWithData_options(VNImageRequestHandler::alloc(), &data, &options);
-        // SAFETY: plain newly allocated Vision request with no completion handler.
-        let request = unsafe { VNDetectFaceRectanglesRequest::new() };
-        let as_request: &VNRequest = &request;
-        let list = NSArray::from_slice(&[as_request]);
-        if handler.performRequests_error(&list).is_err() {
-            return Vec::new();
-        }
-        // SAFETY: results of a request that just ran on this thread inside autoreleasepool.
-        let Some(found) = (unsafe { request.results() }) else {
-            return Vec::new();
-        };
-        let mut out: Vec<FaceBox> = found
-            .iter()
-            .filter_map(|o| {
-                // SAFETY: getters on a live VNFaceObservation inside autoreleasepool.
-                let (b, score) = unsafe { (o.boundingBox(), o.confidence()) };
-                // Vision uses a normalized bottom-left origin; convert to top-left origin.
-                let box_ = FaceBox {
-                    x: (b.origin.x as f32).clamp(0.0, 1.0),
-                    y: (1.0 - b.origin.y as f32 - b.size.height as f32).clamp(0.0, 1.0),
-                    w: (b.size.width as f32).clamp(0.0, 1.0),
-                    h: (b.size.height as f32).clamp(0.0, 1.0),
-                    score: if score.is_finite() { score.clamp(0.0, 1.0) } else { 0.5 },
-                };
-                box_.is_valid().then_some(box_)
-            })
-            .collect();
-        out.sort_by(|a, b| b.area().total_cmp(&a.area()));
-        out
-    })
-}
-
 /// Optional `tract-onnx` YuNet loader for cross-platform face detection.
-#[cfg(any(windows, feature = "onnx-matte"))]
+#[cfg(any(not(target_os = "macos"), feature = "onnx-matte"))]
 mod onnx {
     use super::*;
     use tract_onnx::prelude::*;

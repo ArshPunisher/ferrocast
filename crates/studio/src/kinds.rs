@@ -242,7 +242,9 @@ pub fn kinds() -> Kinds {
                 .then(|| kind("ferrocast_remove_background", "Remove Background")),
         )
         // Auto-frame: tracks the face and smoothly zooms/pans to keep it centred.
-        .chain(std::iter::once(crate::ffi::auto_frame::kind()))
+        // Only advertised when a face detector is actually available (Apple Vision on macOS, or
+        // `face_yunet.onnx` on Windows/Linux) so unsupported machines never get a static center crop.
+        .chain(crate::face_track::is_detector_available().then(crate::ffi::auto_frame::kind))
         // Strong noise removal (DeepFilterNet), in builds that have it.
         .chain(cfg!(feature = "deepfilter").then(|| kind("ferrocast_deepfilter", "Strong Noise Removal")))
         // A VST3 sound plugin, run in its own locked-down helper (Mac first; docs/plan/VST.md).

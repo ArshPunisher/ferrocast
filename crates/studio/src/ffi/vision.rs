@@ -3,7 +3,7 @@
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_foundation::{NSArray, NSData, NSDictionary};
+use objc2_foundation::{NSArray, NSDictionary};
 use objc2_vision::{
     VNDetectFaceRectanglesRequest, VNGenerateAttentionBasedSaliencyImageRequest, VNImageRequestHandler, VNRequest,
 };
@@ -82,22 +82,14 @@ pub fn busy(rgba: &[u8], w: u32, h: u32) -> Vec<Face> {
 }
 
 /// A Vision handler for an RGBA picture `w`×`h` (rows top first), or None when it can't be
-/// read. Vision reads encoded images: a PNG of a small snapshot is cheap.
+/// read. Passes a direct BGRA `CVPixelBuffer` (zero PNG encode/decode overhead).
 fn handler(rgba: &[u8], w: u32, h: u32) -> Option<Retained<VNImageRequestHandler>> {
-    if w == 0 || h == 0 || rgba.len() != w as usize * h as usize * 4 {
-        return None;
-    }
-    let mut png_bytes = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png_bytes, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(rgba).ok()?;
-    }
-    let data = NSData::with_bytes(&png_bytes);
+    let buf = crate::segment::rgba_pixel_buffer(rgba, w, h)?;
     let options = NSDictionary::new();
-    Some(VNImageRequestHandler::initWithData_options(VNImageRequestHandler::alloc(), &data, &options))
+    // SAFETY: `buf` is a live, unlocked owned BGRA CVPixelBuffer and `options` is an empty dict.
+    Some(unsafe {
+        VNImageRequestHandler::initWithCVPixelBuffer_options(VNImageRequestHandler::alloc(), &buf, &options)
+    })
 }
 
 #[cfg(test)]

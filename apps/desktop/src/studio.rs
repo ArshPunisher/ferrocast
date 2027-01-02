@@ -4700,6 +4700,10 @@ impl StudioHost for DesktopStudio {
         let _shelf_lock = self.shelf_lock.lock().await;
         #[cfg(windows)]
         fetch_matte(self.data.clone());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ferrocast_studio::use_face_model(&self.data.join("models").join("face_yunet.onnx"));
+        }
         let config = self.data.join("studio");
         let data = self.data.clone();
         let app = self.app.clone();

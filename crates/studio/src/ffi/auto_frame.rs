@@ -297,39 +297,51 @@ fn run(engine: &Weak<Shared>, source: &str, targets: &Mutex<Vec<AutoFrameTarget>
         if !current_targets.is_empty()
             && let Some((src_id, size)) = e.source_named(source)
         {
-            let mut pushed = false;
-            if let Some((w, h)) = size {
-                let (sw, sh) = ask_size(w, h);
-                if let Some(rgba) = e.snapshot_source_at(src_id, (sw, sh)) {
-                    let faces = detector.detect(&rgba, sw, sh);
+            if !detector.is_available() {
+                // No face detector available on this machine (e.g. imported collection without
+                // YuNet weights): pass through uncropped instead of freezing a static zoom.
+                for t in &current_targets {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    let dt_s = last_tick.map_or(EVERY.as_secs_f32(), |t| t.elapsed().as_secs_f32());
-                    last_tick = Some(Instant::now());
+                    let item_ref = t.scene_item.as_ref().map(|(s, id)| (s.as_str(), *id));
+                    e.set_auto_frame(src_id, item_ref, t.filter_index, [0.0, 0.0, 1.0, 1.0]);
+                }
+            } else {
+                let mut pushed = false;
+                if let Some((w, h)) = size {
+                    let (sw, sh) = ask_size(w, h);
+                    if let Some(rgba) = e.snapshot_source_at(src_id, (sw, sh)) {
+                        let faces = detector.detect(&rgba, sw, sh);
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let dt_s = last_tick.map_or(EVERY.as_secs_f32(), |t| t.elapsed().as_secs_f32());
+                        last_tick = Some(Instant::now());
+                        for t in &current_targets {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let key = (t.scene_item.clone(), t.filter_index, t.filter_name.clone());
+                            if let Some(tr) = trackers.get_mut(&key) {
+                                let rect = tr.update(&faces, dt_s);
+                                let item_ref = t.scene_item.as_ref().map(|(s, id)| (s.as_str(), *id));
+                                e.set_auto_frame(src_id, item_ref, t.filter_index, rect);
+                            }
+                        }
+                        pushed = true;
+                    }
+                }
+                if !pushed && config_changed && !stop.load(Ordering::Acquire) {
                     for t in &current_targets {
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
                         let key = (t.scene_item.clone(), t.filter_index, t.filter_name.clone());
-                        if let Some(tr) = trackers.get_mut(&key) {
-                            let rect = tr.update(&faces, dt_s);
+                        if let Some(tr) = trackers.get(&key) {
                             let item_ref = t.scene_item.as_ref().map(|(s, id)| (s.as_str(), *id));
-                            e.set_auto_frame(src_id, item_ref, t.filter_index, rect);
+                            e.set_auto_frame(src_id, item_ref, t.filter_index, tr.current_rect());
                         }
-                    }
-                    pushed = true;
-                }
-            }
-            if !pushed && config_changed && !stop.load(Ordering::Acquire) {
-                for t in &current_targets {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let key = (t.scene_item.clone(), t.filter_index, t.filter_name.clone());
-                    if let Some(tr) = trackers.get(&key) {
-                        let item_ref = t.scene_item.as_ref().map(|(s, id)| (s.as_str(), *id));
-                        e.set_auto_frame(src_id, item_ref, t.filter_index, tr.current_rect());
                     }
                 }
             }
