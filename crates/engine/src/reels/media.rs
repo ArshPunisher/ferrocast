@@ -430,6 +430,126 @@ impl JobCtx {
     }
 }
 
+/// Request body for `POST /reels/{id}/cut-silence`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CutSilenceReq {
+    /// Optional unsaved editor document so pending trims are respected before save debounce.
+    #[serde(default)]
+    pub doc: Option<ReelDoc>,
+    #[serde(default)]
+    pub min_pause_ms: Option<Ms>,
+    #[serde(default)]
+    pub pad_ms: Option<Ms>,
+}
+
+/// Response from `POST /reels/{id}/cut-silence`: edited document (for undoable editor apply)
+/// plus cut statistics.
+#[derive(Debug, Clone, Serialize)]
+pub struct CutSilenceResult {
+    pub doc: ReelDoc,
+    pub summary: super::silence::CutSummary,
+}
+
+/// Max PCM decode cap per segment (10 minutes @ 48 kHz mono f32 = ~115 MB).
+const MAX_VAD_PCM_BYTES: usize = 48_000 * 4 * 600;
+
+async fn decode_pcm_f32_48k(mut cmd: tokio::process::Command, timeout: Duration) -> Result<Vec<f32>, EngineError> {
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| io_refuse("Couldn't run ffmpeg to read audio", &e))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| EngineError::Internal("no ffmpeg stdout".into()))?;
+    let read_fut = async {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut hit_cap = false;
+        loop {
+            let n = stdout.read(&mut buf).await.map_err(|e| io_refuse("Couldn't read decoded audio", &e))?;
+            if n == 0 {
+                break;
+            }
+            let room = MAX_VAD_PCM_BYTES.saturating_sub(raw.len());
+            if room == 0 {
+                hit_cap = true;
+                break;
+            }
+            raw.extend_from_slice(&buf[..n.min(room)]);
+            if raw.len() >= MAX_VAD_PCM_BYTES {
+                hit_cap = true;
+                break;
+            }
+        }
+        // Close stdout before waiting so ffmpeg never blocks on a full pipe if capped.
+        drop(stdout);
+        if hit_cap {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        } else {
+            let status = child.wait().await.map_err(|e| io_refuse("Couldn't finish reading audio", &e))?;
+            if !status.success() {
+                return Err(EngineError::Internal(format!("ffmpeg audio analysis exited with {status}")));
+            }
+        }
+        Ok::<Vec<u8>, EngineError>(raw)
+    };
+    let raw = tokio::time::timeout(timeout, read_fut)
+        .await
+        .map_err(|_| EngineError::Internal("Timed out while analyzing reel audio.".into()))??;
+    let mut samples = Vec::with_capacity(raw.len() / 4);
+    for &chunk in raw.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(chunk));
+    }
+    Ok(samples)
+}
+
+/// Subtracts active-speech / non-silent intervals from candidate silence cuts so a pause in one
+/// segment can never cut audible speech in an overlapping transition segment.
+fn subtract_active_from_cuts(
+    cuts: &[super::silence::SilenceSpan],
+    active: &[(Ms, Ms)],
+) -> Vec<super::silence::SilenceSpan> {
+    if cuts.is_empty() || active.is_empty() {
+        return cuts.to_vec();
+    }
+    let mut merged_active = active.to_vec();
+    merged_active.sort_by_key(|&(a, b)| (a, b));
+    let mut clean_active: Vec<(Ms, Ms)> = Vec::with_capacity(merged_active.len());
+    for (a, b) in merged_active {
+        if b <= a {
+            continue;
+        }
+        if let Some(last) = clean_active.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            clean_active.push((a, b));
+        }
+    }
+    let mut out = Vec::with_capacity(cuts.len());
+    for &cut in cuts {
+        let mut cursor = cut.start_ms;
+        for &(aa, ab) in &clean_active {
+            if ab <= cursor {
+                continue;
+            }
+            if aa >= cut.end_ms {
+                break;
+            }
+            if aa > cursor {
+                out.push(super::silence::SilenceSpan { start_ms: cursor, end_ms: aa });
+            }
+            cursor = cursor.max(ab);
+            if cursor >= cut.end_ms {
+                break;
+            }
+        }
+        if cursor < cut.end_ms {
+            out.push(super::silence::SilenceSpan { start_ms: cursor, end_ms: cut.end_ms });
+        }
+    }
+    out
+}
+
 impl Engine {
     pub(super) fn reels_dir(&self, part: &str) -> PathBuf {
         self.data_dir().join("reels").join(part)
@@ -602,8 +722,12 @@ impl Engine {
 
     /// Makes the finished video, a normal clip → the job.
     pub async fn export_reel(&self, id: &str, req: ExportReq) -> Result<JobView, EngineError> {
-        if req.height.is_some_and(|h| !matches!(h, 1280 | 1920)) || req.fps.is_some_and(|f| !matches!(f, 30 | 60)) {
-            return Err(EngineError::Invalid("An export is 1280 or 1920 high, at 30 or 60 frames a second.".into()));
+        if req.height.is_some_and(|h| !(360..=2160).contains(&h) || !h.is_multiple_of(2))
+            || req.fps.is_some_and(|f| !matches!(f, 30 | 60))
+        {
+            return Err(EngineError::Invalid(
+                "An export height must be an even number between 360 and 2160, at 30 or 60 frames a second.".into(),
+            ));
         }
         let reel = self.reel(id).await?;
         let ffmpeg = self.clips_ffmpeg()?;
@@ -676,6 +800,107 @@ impl Engine {
         }
         // `reel_proxy` checked the id.
         Ok(self.reels_dir("proxy").join(id).join(proxy_name(media)))
+    }
+
+    /// Analyzes each segment's audio with local neural VAD (`reels::silence`) and returns an
+    /// edited `ReelDoc` with long spoken pauses removed while keeping captions, overlays, linked
+    /// audio, and transitions synced. Does not write to disk so the editor can apply it onto its
+    /// undo stack cleanly.
+    pub async fn cut_reel_silence(&self, id: &str, req: CutSilenceReq) -> Result<CutSilenceResult, EngineError> {
+        let reel = self.reel(id).await?;
+        let doc = match req.doc {
+            Some(d) => {
+                d.validate().map_err(EngineError::Invalid)?;
+                d
+            }
+            None => reel.doc,
+        };
+        let ffmpeg = self.clips_ffmpeg()?;
+        let base_cfg = super::silence::SilenceConfig {
+            min_pause_ms: req.min_pause_ms.unwrap_or(400).clamp(150, 5_000),
+            pad_ms: req.pad_ms.unwrap_or(120).clamp(0, 500),
+            ..super::silence::SilenceConfig::default()
+        };
+        let (orig_starts, _) = doc.layout_main();
+        let mut candidate_cuts: Vec<super::silence::SilenceSpan> = Vec::new();
+        let mut active_ranges: Vec<(Ms, Ms)> = Vec::new();
+        for (idx, seg) in doc.main.iter().enumerate() {
+            let seg_origin = orig_starts[idx];
+            let seg_len = seg.len_ms();
+            let seg_end_tl = seg_origin.saturating_add(seg_len);
+            if seg.detached || seg.volume <= 0.0 || seg.end <= seg.start {
+                active_ranges.push((seg_origin, seg_end_tl));
+                continue;
+            }
+            let Some(m) = doc.media.get(&seg.media) else {
+                active_ranges.push((seg_origin, seg_end_tl));
+                continue;
+            };
+            let path = self.reel_file(m).await?;
+            let Some(format) = InputFormat::from_path(&path) else {
+                active_ranges.push((seg_origin, seg_end_tl));
+                continue;
+            };
+            let probe = if format == InputFormat::Video {
+                probe_file(&ffmpeg, &path).await?
+            } else {
+                probe_as(&ffmpeg, &path, format).await?
+            };
+            if !probe.has_audio {
+                active_ranges.push((seg_origin, seg_end_tl));
+                continue;
+            }
+            let mut cmd = hidden(&ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                .args(strict_input_args(&path, format, &["-ss", &secs(seg.start)]))
+                .args([
+                    "-t",
+                    &secs(seg.end - seg.start),
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "48000",
+                    "-f",
+                    "f32le",
+                    "-",
+                ]);
+            let pcm = decode_pcm_f32_48k(cmd, LIMIT).await?;
+            if pcm.is_empty() {
+                active_ranges.push((seg_origin, seg_end_tl));
+                continue;
+            }
+            let speed = if seg.speed.is_finite() && seg.speed > 0.0 { seg.speed } else { 1.0 };
+            let seg_cfg = super::silence::SilenceConfig {
+                min_pause_ms: ((base_cfg.min_pause_ms as f64) * speed).round().max(100.0) as Ms,
+                pad_ms: ((base_cfg.pad_ms as f64) * speed).round() as Ms,
+                ..base_cfg
+            };
+            let local_spans = tokio::task::spawn_blocking(move || super::silence::find_silences_pcm(&pcm, &seg_cfg))
+                .await
+                .map_err(|e| EngineError::Internal(e.to_string()))?;
+            let mut seg_cursor = seg_origin;
+            for sp in local_spans {
+                let a = seg_origin.saturating_add(((sp.start_ms as f64) / speed).round() as Ms).min(seg_end_tl);
+                let b = seg_origin.saturating_add((((sp.end_ms as f64) / speed).round() as Ms).min(seg_len));
+                if a > seg_cursor {
+                    active_ranges.push((seg_cursor, a));
+                }
+                if b > a {
+                    candidate_cuts.push(super::silence::SilenceSpan { start_ms: a, end_ms: b });
+                    seg_cursor = seg_cursor.max(b);
+                }
+            }
+            if seg_cursor < seg_end_tl {
+                active_ranges.push((seg_cursor, seg_end_tl));
+            }
+        }
+        // Only cut intervals where NO overlapping transition segment has active speech/content.
+        let timeline_spans = subtract_active_from_cuts(&candidate_cuts, &active_ranges);
+        let (cut_doc, summary) = super::silence::cut_silence_from_doc(&doc, &timeline_spans);
+        Ok(CutSilenceResult { doc: cut_doc, summary })
     }
 
     /// The waveform of one of a reel's files: the stretch of a recording the reel uses, or the first

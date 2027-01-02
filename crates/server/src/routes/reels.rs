@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use ferrocast_engine::reels::doc::ReelDoc;
-use ferrocast_engine::reels::media::{ExportReq, MAX_IMPORT};
+use ferrocast_engine::reels::media::{CutSilenceReq, ExportReq, MAX_IMPORT};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -34,6 +34,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/reels/{id}/thumbnail", get(thumbnail))
         .route("/reels/{id}/frame", post(frame))
         .route("/reels/{id}/export", post(export))
+        .route("/reels/{id}/cut-silence", post(cut_silence))
         .route("/reels/{id}/words", get(words).post(make_words))
         .route("/reels/{id}/proxy", get(proxy).post(make_proxy))
         .route("/reels/{id}/proxy/{media}", get(proxy_file))
@@ -181,6 +182,15 @@ async fn export(
 ) -> ApiResult<impl IntoResponse> {
     let job = app.engine.export_reel(&id, b).await?;
     Ok((StatusCode::ACCEPTED, Json(json!(job))))
+}
+
+/// `POST /reels/{id}/cut-silence` `{ doc?, min_pause_ms?, pad_ms? }` → `{ doc, summary }`.
+async fn cut_silence(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    OptionalBody(b): OptionalBody<CutSilenceReq>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(app.engine.cut_reel_silence(&id, b).await?)))
 }
 
 async fn make_words(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {

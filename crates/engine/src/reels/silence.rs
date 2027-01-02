@@ -67,6 +67,10 @@ pub struct CutSummary {
     pub spans_cut: usize,
     pub segments_before: usize,
     pub segments_after: usize,
+    /// True when cutting all pauses would exceed the reel segment/item limit and the edit was
+    /// skipped to avoid dropping trailing clips.
+    #[serde(default)]
+    pub hit_segment_cap: bool,
 }
 
 /// Analyzes 48 kHz mono PCM samples (`-1.0..=1.0`) with neural VAD + RMS energy floor and returns
@@ -296,7 +300,7 @@ fn clamp_pair(a: Ms, b: Ms, total: Ms) -> (Ms, Ms) {
 pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc, CutSummary) {
     let (orig_starts, original_ms) = doc.layout_main();
     let segments_before = doc.main.len();
-    let no_op = || {
+    let no_op = |hit_segment_cap: bool| {
         (
             doc.clone(),
             CutSummary {
@@ -306,21 +310,22 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
                 spans_cut: 0,
                 segments_before,
                 segments_after: segments_before,
+                hit_segment_cap,
             },
         )
     };
 
     if doc.main.is_empty() || original_ms == 0 || silences.is_empty() {
-        return no_op();
+        return no_op(false);
     }
 
     let req_cuts = merge_spans(silences, original_ms);
     if req_cuts.is_empty() {
-        return no_op();
+        return no_op(false);
     }
     let kept = complement_intervals(original_ms, &req_cuts);
     if kept.is_empty() {
-        return no_op();
+        return no_op(false);
     }
 
     let mut used_ids: HashSet<String> = HashSet::new();
@@ -372,7 +377,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
             }
             // Refuse to silently drop trailing timeline content when splitting exceeds the document cap.
             if new_main.len() >= MAX_SEGMENTS {
-                return no_op();
+                return no_op(true);
             }
 
             let id = if piece_idx == 0 {
@@ -406,7 +411,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
     }
 
     if new_main.is_empty() {
-        return no_op();
+        return no_op(false);
     }
 
     // Sanitize transitions so validate() holds even after segment trims.
@@ -453,7 +458,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
     out.main = new_main;
     let (new_starts, new_total) = out.layout_main();
     if new_total > MAX_REEL {
-        return no_op();
+        return no_op(false);
     }
 
     // Build exact piecewise `(orig_start, orig_end, new_start)` anchors from the final
@@ -578,7 +583,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
                     continue;
                 }
                 if base_items + new_audio.len() >= MAX_ITEMS {
-                    return no_op();
+                    return no_op(true);
                 }
                 let id = if p_idx == 0 {
                     a.id.clone()
@@ -615,7 +620,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
                 continue;
             }
             if base_items + new_audio.len() >= MAX_ITEMS {
-                return no_op();
+                return no_op(true);
             }
             let dur = (nb - na).min(MAX_REEL);
             let (fade_in, fade_out) = clamp_pair(a.fade_in, a.fade_out, dur);
@@ -653,7 +658,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
         .collect();
 
     if out.validate().is_err() {
-        return no_op();
+        return no_op(false);
     }
 
     let cut_ms = original_ms.saturating_sub(new_total);
@@ -664,6 +669,7 @@ pub fn cut_silence_from_doc(doc: &ReelDoc, silences: &[SilenceSpan]) -> (ReelDoc
         spans_cut: effective_cuts.len(),
         segments_before,
         segments_after: out.main.len(),
+        hit_segment_cap: false,
     };
     (out, summary)
 }
@@ -881,6 +887,7 @@ mod tests {
             .collect();
         let (unchanged, sum) = cut_silence_from_doc(&long_doc, &many_cuts);
         assert_eq!(sum.cut_ms, 0);
+        assert!(sum.hit_segment_cap, "overflow must report hit_segment_cap=true");
         assert_eq!(unchanged, long_doc);
     }
 }
