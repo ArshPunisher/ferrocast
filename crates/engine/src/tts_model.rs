@@ -153,7 +153,11 @@ pub struct TtsLocalModelStatus {
     pub id: &'static str,
     pub label: &'static str,
     pub mb: u64,
+    /// True only when both model files exist on disk and a local neural runtime is ready.
     pub installed: bool,
+    /// True when the voice pack can actually be downloaded/used on this build (published SHA-256
+    /// checksums + runtime ready, or already installed and ready).
+    pub available: bool,
     #[serde(flatten)]
     pub state: TtsLocalModelState,
 }
@@ -299,7 +303,7 @@ struct DownloadTarget {
     sha256: String,
 }
 
-/// Creates valid dummy model files on disk under `<data_dir>/models/tts/<id>/` for tests.
+/// Creates valid dummy model files (and runner marker) under `<data_dir>/models/tts/<id>/` for tests.
 #[cfg(test)]
 pub(crate) fn fake_tts_model_for_test(e: &Engine) {
     let dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
@@ -307,6 +311,8 @@ pub(crate) fn fake_tts_model_for_test(e: &Engine) {
     for f in KOKORO_SPEC.files {
         std::fs::write(dir.join(f.name), b"kokoro-test-weights").unwrap();
     }
+    let runner = if cfg!(windows) { "ferrocast-tts-runner.exe" } else { "ferrocast-tts-runner" };
+    std::fs::write(dir.join(runner), b"test-runner").unwrap();
 }
 
 impl Engine {
@@ -319,22 +325,41 @@ impl Engine {
         *lock(&self.tts_model_runtime().test_sources) = files;
     }
 
-    /// Returns the on-disk model directory when all required files are present and valid.
+    /// Returns the on-disk model directory when all required files are present and the local
+    /// neural synthesis runtime is ready.
     pub fn tts_local_model_dir(&self) -> Option<PathBuf> {
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
-        is_model_installed_at(&dir, &KOKORO_SPEC).then_some(dir)
+        (is_model_installed_at(&dir, &KOKORO_SPEC) && self.local_neural_runtime_ready(&dir)).then_some(dir)
+    }
+
+    fn has_published_tts_pack(&self) -> bool {
+        #[cfg(test)]
+        if let Some(custom) = lock(&self.tts_model_runtime().test_sources).as_ref() {
+            return !custom.is_empty()
+                && custom.iter().all(|f| f.sha256.len() == 64 && !f.sha256.eq_ignore_ascii_case(EMPTY_SHA256));
+        }
+        KOKORO_SPEC.files.iter().all(|f| f.sha256.len() == 64 && !f.sha256.eq_ignore_ascii_case(EMPTY_SHA256))
     }
 
     /// Checks `<data_dir>/models/tts/<id>/` on disk and combines with any active download/error
-    /// state. Automatically detects pre-existing valid model files as `Ready`.
+    /// state. Automatically detects pre-existing valid model files as `Ready` when runtime is ready.
     pub fn tts_local_model_status(&self) -> TtsLocalModelStatus {
+        let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
         let installed = self.tts_local_model_dir().is_some();
+        let available = installed || (self.has_published_tts_pack() && self.local_neural_runtime_ready(&dir));
         let state = if installed {
             TtsLocalModelState::Ready
         } else {
             lock(&self.tts_model_runtime().fetch_state).clone().unwrap_or(TtsLocalModelState::Missing)
         };
-        TtsLocalModelStatus { id: KOKORO_SPEC.id, label: KOKORO_SPEC.label, mb: KOKORO_SPEC.mb, installed, state }
+        TtsLocalModelStatus {
+            id: KOKORO_SPEC.id,
+            label: KOKORO_SPEC.label,
+            mb: KOKORO_SPEC.mb,
+            installed,
+            available,
+            state,
+        }
     }
 
     /// Starts downloading and installing the local neural TTS model (Pro-only via `still_pro`).
@@ -346,12 +371,12 @@ impl Engine {
                 status: 402,
                 code: "pro_required",
                 message: "Local neural voices are part of Ferrocast Pro.".into(),
-                hint: "See Settings › Pro. The voices on this computer stay free.".into(),
+                hint: "See Settings › Account and Pro. The voices on this computer stay free.".into(),
                 retry_after: None,
             });
         }
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
-        if is_model_installed_at(&dir, &KOKORO_SPEC) {
+        if self.tts_local_model_dir().is_some() {
             *lock(&self.tts_model_runtime().fetch_state) = None;
             return Ok(self.tts_local_model_status());
         }
@@ -537,13 +562,24 @@ mod tests {
 
         let st = e.tts_local_model_status();
         assert!(!st.installed);
+        assert!(!st.available);
         assert_eq!(st.state, TtsLocalModelState::Missing);
         assert_eq!(st.id, "kokoro-v1-q8");
 
-        // Pre-existing valid files on disk are auto-detected immediately as Ready.
+        // Raw weights on disk WITHOUT a local neural runtime must NOT report installed/ready.
+        let model_dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for f in KOKORO_SPEC.files {
+            std::fs::write(model_dir.join(f.name), b"kokoro-test-weights").unwrap();
+        }
+        let no_runner = e.tts_local_model_status();
+        assert!(!no_runner.installed, "raw weights without runtime must not claim Ready");
+
+        // Pre-existing valid files + runtime on disk are auto-detected immediately as Ready.
         fake_tts_model_for_test(&e);
         let st = e.tts_local_model_status();
         assert!(st.installed);
+        assert!(st.available);
         assert_eq!(st.state, TtsLocalModelState::Ready);
 
         // Removing deletes files and resets status to Missing.
@@ -601,6 +637,12 @@ mod tests {
                 sha256: sha256_hex(&voices_bytes),
             },
         ]));
+
+        // Pre-place the runtime helper so the downloaded pack becomes Ready on completion.
+        let model_dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let runner = if cfg!(windows) { "ferrocast-tts-runner.exe" } else { "ferrocast-tts-runner" };
+        std::fs::write(model_dir.join(runner), b"test-runner").unwrap();
 
         // Concurrent calls only trigger one download.
         let s1 = e.install_tts_local_model().await.unwrap();

@@ -74,8 +74,11 @@ pub(crate) struct CloudTts {
     usage: Mutex<Option<CloudUsage>>,
     /// The fallback notice is up: it isn't sent again until a Ferrocast voice works again.
     noticed: AtomicBool,
-    /// Why the last line was read with the system voice.
+    /// Why the last line was read with a fallback voice.
     last_fallback: Mutex<Option<String>>,
+    /// Which tier handled the last fallback (`"local"` for installed Pro local voice, `"system"`
+    /// for OS voice).
+    last_fallback_tier: Mutex<Option<&'static str>>,
     /// Preview audio per Ferrocast voice this run, so a preview never spends characters twice.
     previews: Mutex<HashMap<String, String>>,
 }
@@ -103,6 +106,9 @@ pub struct CloudView {
     pub usage: Option<CloudUsage>,
     /// Why the last line used a fallback voice, until a Ferrocast cloud voice works again.
     pub fallback: Option<String>,
+    /// Which tier handled the fallback (`"local"` or `"system"`), when `fallback` is present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_tier: Option<&'static str>,
     pub max_chars: usize,
     pub voices: Vec<CloudVoice>,
     /// Optional on-disk local neural TTS model status (Pro unlimited voices).
@@ -235,6 +241,7 @@ impl Engine {
             resting,
             usage,
             fallback: lock(&self.cloud_tts().last_fallback).clone(),
+            fallback_tier: *lock(&self.cloud_tts().last_fallback_tier),
             max_chars: CLOUD_MAX_CHARS,
             voices,
             local_model: self.tts_local_model_status(),
@@ -252,7 +259,7 @@ impl Engine {
                         402,
                         "pro_required",
                         "Local neural voices are part of Ferrocast Pro.",
-                        "See Settings › Pro. The voices on this computer stay free.",
+                        "See Settings › Account and Pro. The voices on this computer stay free.",
                     ));
                 }
                 if local_voice(v).is_none() {
@@ -268,7 +275,7 @@ impl Engine {
                         409,
                         "model_not_installed",
                         "Local neural voices aren't installed yet.",
-                        "Install the local voice pack first in Settings › Text-to-speech.",
+                        "Install the local voice pack first in Settings › Voices and TTS.",
                     ));
                 }
             } else {
@@ -376,7 +383,12 @@ impl Engine {
         }
     }
 
-    fn matching_local_voice(&self, cloud_voice_id: &str) -> &'static LocalNeuralVoice {
+    #[cfg(test)]
+    pub(super) fn clear_cached_cloud_voices_for_test(&self) {
+        *lock(&self.cloud_tts().voices) = None;
+    }
+
+    pub(super) fn matching_local_voice(&self, cloud_voice_id: &str) -> &'static LocalNeuralVoice {
         let cached = lock(&self.cloud_tts().voices).clone();
         let found = cached
             .as_ref()
@@ -387,10 +399,14 @@ impl Engine {
             None => {
                 let rest = cloud_voice_id.strip_prefix(CLOUD_PREFIX).unwrap_or(cloud_voice_id);
                 let inferred_lang = if rest.starts_with("hi") { "hi-IN".to_string() } else { "en-US".to_string() };
-                let inferred_gender = if rest.ends_with("-B") || rest.ends_with("-C") || rest.ends_with("-D") {
-                    Some("male".to_string())
-                } else {
-                    None
+                // Google's `hi-IN-Wavenet-D` and `en-IN-Wavenet-D` are female voices, whereas
+                // `en-US-Neural2-D` and `-B`/`-C` voices are male (relay/src/tts/google.rs).
+                let inferred_gender = match rest {
+                    "hi-IN-Wavenet-D" | "en-IN-Wavenet-D" => Some("female".to_string()),
+                    _ if rest.ends_with("-B") || rest.ends_with("-C") || rest.ends_with("-D") => {
+                        Some("male".to_string())
+                    }
+                    _ => None,
                 };
                 (inferred_lang, inferred_gender)
             }
@@ -425,6 +441,7 @@ impl Engine {
     /// Tier 2 took over from cloud: remember why, and tell the dashboard once.
     fn cloud_fell_back_to_local(&self, msg: &str) {
         *lock(&self.cloud_tts().last_fallback) = Some(msg.to_string());
+        *lock(&self.cloud_tts().last_fallback_tier) = Some("local");
         tracing::info!(why = msg, "a Ferrocast cloud voice couldn't read; using installed local Pro voice");
         if self.cloud_tts().noticed.swap(true, Ordering::Relaxed) {
             return;
@@ -441,6 +458,7 @@ impl Engine {
     /// The system voice reads instead: remember why, and tell the dashboard once.
     fn cloud_fell_back(&self, why: &str, system_voice: Option<&str>) {
         *lock(&self.cloud_tts().last_fallback) = Some(why.to_string());
+        *lock(&self.cloud_tts().last_fallback_tier) = Some("system");
         tracing::info!(why, "a Ferrocast voice couldn't read; using the system voice");
         if self.cloud_tts().noticed.swap(true, Ordering::Relaxed) {
             return;
@@ -496,6 +514,7 @@ impl Engine {
                     Ok(spoken) => {
                         self.cloud_tts().noticed.store(false, Ordering::Relaxed);
                         *lock(&self.cloud_tts().last_fallback) = None;
+                        *lock(&self.cloud_tts().last_fallback_tier) = None;
                         return Ok(spoken);
                     }
                     Err(why) => {
@@ -521,6 +540,7 @@ impl Engine {
                         Some(m) => {
                             self.cloud_tts().noticed.store(false, Ordering::Relaxed);
                             *lock(&self.cloud_tts().last_fallback) = None;
+                            *lock(&self.cloud_tts().last_fallback_tier) = None;
                             return Ok(Spoken {
                                 url: format!("/api/v1/media/{}", m.id),
                                 media_id: m.id,
@@ -535,17 +555,20 @@ impl Engine {
                 }
                 Err(failure) => {
                     // Tier 2: Auto-fallback to installed local Pro neural voice on quota,
-                    // unreachable relay, or 8 s timeout while Pro is active.
-                    if matches!(failure.kind, CloudFailKind::Quota | CloudFailKind::Unreachable)
-                        && self.is_pro().await
+                    // unreachable relay, 8 s timeout, or >300-char line while Pro is active.
+                    if matches!(
+                        failure.kind,
+                        CloudFailKind::Quota | CloudFailKind::Unreachable | CloudFailKind::TooLong
+                    ) && self.is_pro().await
                         && let Some(model_dir) = self.tts_local_model_dir()
                     {
                         let target = self.matching_local_voice(cv);
                         let local_msg = match failure.kind {
                             CloudFailKind::Quota => {
-                                "Monthly cloud limit reached — using your installed local Pro voice."
+                                "Monthly cloud limit reached. Using your installed local Pro voice."
                             }
-                            _ => "Cloud voices unreachable — using your installed local Pro voice.",
+                            CloudFailKind::TooLong => "Long message. Using your installed local Pro voice.",
+                            _ => "Cloud voices unreachable. Using your installed local Pro voice.",
                         };
                         match self
                             .speak_local_neural_to_spoken(target.id, text, &model_dir, Some(local_msg.to_string()))

@@ -31,6 +31,11 @@ const MAX_KOKORO_TOKENS: usize = 510;
 pub trait LocalNeuralBackend: Send + Sync + std::fmt::Debug {
     fn synthesize(&self, voice_id: &str, text: &str, model_dir: &Path) -> Result<Vec<u8>, String>;
 
+    /// Whether the underlying synthesis runtime (e.g. ONNX helper or test fake) is ready.
+    fn is_runtime_ready(&self, _model_dir: &Path) -> bool {
+        true
+    }
+
     /// Cancellable, deadline-bounded synthesis entry point. Backends spawning external processes
     /// override this to kill and reap children when `cancel` becomes `true` or `deadline` passes.
     fn synthesize_with_cancel(
@@ -124,6 +129,10 @@ fn find_runner_binary(model_dir: &Path) -> Option<PathBuf> {
 }
 
 impl LocalNeuralBackend for DefaultLocalNeuralBackend {
+    fn is_runtime_ready(&self, model_dir: &Path) -> bool {
+        find_runner_binary(model_dir).is_some()
+    }
+
     fn synthesize(&self, voice_id: &str, text: &str, model_dir: &Path) -> Result<Vec<u8>, String> {
         let cancel = AtomicBool::new(false);
         self.synthesize_with_cancel(voice_id, text, model_dir, &cancel, Instant::now() + super::SYNTH_TIMEOUT)
@@ -147,10 +156,7 @@ impl LocalNeuralBackend for DefaultLocalNeuralBackend {
             return Err("Nothing to speak.".into());
         }
         let Some(runner) = find_runner_binary(model_dir) else {
-            return Err(
-                "Local neural TTS runtime helper is not installed yet (set FERROCAST_TTS_RUNNER to enable ONNX inference)."
-                    .into(),
-            );
+            return Err("Local neural voice runtime isn't available on this computer yet.".into());
         };
 
         let work_out = std::env::temp_dir().join(format!(
@@ -237,6 +243,11 @@ impl Drop for CancelOnDrop {
 impl Engine {
     pub(crate) fn local_neural(&self) -> &LocalNeuralRuntime {
         &self.inner.local_neural
+    }
+
+    pub(crate) fn local_neural_runtime_ready(&self, model_dir: &Path) -> bool {
+        let backend = self.local_neural().backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        backend.is_runtime_ready(model_dir)
     }
 
     /// Replaces the local neural synthesis backend for tests.
@@ -328,14 +339,47 @@ pub fn phonemize(text: &str, lang: &str) -> String {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            out.push_str(&phonemize_english_word(&word));
-        } else if c.is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
+            if prefer_hi {
+                out.push_str(&phonemize_hinglish_word(&word));
+            } else {
+                out.push_str(&phonemize_english_word(&word));
             }
-            let digits: String = chars[start..i].iter().collect();
-            out.push_str(&phonemize_digits(&digits, prefer_hi));
+        } else if matches!(c, '₹' | '$' | '€' | '£') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+            let sym = c;
+            i += 1;
+            let (whole, next_i) = scan_grouped_digits(&chars, i);
+            i = next_i;
+            // Parse optional fractional cents/paise before appending currency unit (e.g. "$12.50").
+            let frac = if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                i += 1;
+                let f_start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                Some(chars[f_start..i].iter().collect::<String>())
+            } else {
+                None
+            };
+            out.push_str(&phonemize_number(&whole, prefer_hi));
+            out.push(' ');
+            out.push_str(match (sym, prefer_hi) {
+                ('₹', true) => "ɾʊpəjeː",
+                ('₹', false) => "ɹuːpiːz",
+                ('$', _) => "dɑːlɚz",
+                ('€', _) => "jʊɹoʊz",
+                ('£', _) => "paʊndz",
+                _ => "",
+            });
+            if let Some(f) = frac
+                && f.bytes().any(|b| b != b'0')
+            {
+                out.push(' ');
+                out.push_str(&phonemize_number(&f, prefer_hi));
+            }
+        } else if c.is_ascii_digit() {
+            let (digits, next_i) = scan_grouped_digits(&chars, i);
+            i = next_i;
+            out.push_str(&phonemize_number(&digits, prefer_hi));
         } else if c == '।' || c == '॥' {
             out.push('.');
             i += 1;
@@ -430,10 +474,10 @@ fn devanagari_consonant(c: char, nukta: bool) -> Option<&'static str> {
         'ग' => Some("ɡ"),
         'घ' => Some("ɡʰ"),
         'ङ' => Some("ŋ"),
-        'च' => Some("tʃ"),
-        'छ' => Some("tʃʰ"),
-        'ज' => Some("dʒ"),
-        'झ' => Some("dʒʰ"),
+        'च' => Some("ʧ"),
+        'छ' => Some("ʧʰ"),
+        'ज' => Some("ʤ"),
+        'झ' => Some("ʤʰ"),
         'ञ' => Some("ɲ"),
         'ट' => Some("ʈ"),
         'ठ' => Some("ʈʰ"),
@@ -494,6 +538,23 @@ fn phonemize_devanagari_word(word: &str) -> String {
             continue;
         }
 
+        // Standard Hindi conjunct ज्ञ (ज + ् + ञ) is pronounced /ɡj/ (e.g. ज्ञान -> ɡjaːn).
+        if c == 'ज' && chars.get(i + 1) == Some(&'\u{094D}') && chars.get(i + 2) == Some(&'ञ') {
+            out.push_str("ɡj");
+            i += 3;
+            if i < chars.len() && chars[i] == '\u{094D}' {
+                i += 1;
+            } else if i < chars.len()
+                && let Some(m) = devanagari_matra(chars[i])
+            {
+                out.push_str(m);
+                i += 1;
+            } else if i < chars.len() {
+                out.push('ə');
+            }
+            continue;
+        }
+
         // Check optional combining nukta right after base consonant.
         let has_nukta = chars.get(i + 1) == Some(&'\u{093C}');
         if let Some(cons) = devanagari_consonant(c, has_nukta) {
@@ -522,7 +583,18 @@ fn phonemize_devanagari_word(word: &str) -> String {
         }
 
         match c {
-            '\u{0902}' => out.push('̃'),  // Anusvara (nasalization)
+            // Homorganic nasal for Anusvara before Devanagari stops (हिंदी -> hɪnd̪iː, मुंबई -> mʊmbəiː).
+            '\u{0902}' => {
+                let nasal = match chars.get(i + 1).copied() {
+                    Some('क' | 'ख' | 'ग' | 'घ' | 'ङ') => 'ŋ',
+                    Some('च' | 'छ' | 'ज' | 'झ' | 'ञ') => 'ɲ',
+                    Some('ट' | 'ठ' | 'ड' | 'ढ' | 'ण') => 'ɳ',
+                    Some('त' | 'थ' | 'द' | 'ध' | 'न') => 'n',
+                    Some('प' | 'फ' | 'ब' | 'भ' | 'म') => 'm',
+                    _ => '̃',
+                };
+                out.push(nasal);
+            }
             '\u{0901}' => out.push('̃'),  // Chandrabindu
             '\u{0903}' => out.push('h'), // Visarga
             _ => {}
@@ -533,29 +605,50 @@ fn phonemize_devanagari_word(word: &str) -> String {
     out
 }
 
-/// English permissive mini-lexicon for frequent streaming & TTS preview words.
+/// English permissive mini-lexicon for frequent streaming, function, & TTS preview words.
 fn english_lexicon(lower: &str) -> Option<&'static str> {
     Some(match lower {
         "a" => "ə",
+        "about" => "əbaʊt",
+        "all" => "ɔːl",
+        "amazing" => "əmeɪzɪŋ",
         "an" => "æn",
         "and" => "ænd",
         "are" => "ɑːɹ",
         "asha" => "ɑːʃɑː",
+        "awesome" => "ɔːsəm",
         "be" => "biː",
+        "been" => "bɪn",
         "bits" => "bɪts",
-        "chat" => "tʃæt",
-        "cheers" => "tʃɪɹz",
+        "bro" => "bɹoʊ",
+        "but" => "bʌt",
+        "by" => "baɪ",
+        "channel" => "ʧænəl",
+        "chat" => "ʧæt",
+        "cheers" => "ʧɪɹz",
+        "come" => "kʌm",
+        "do" => "duː",
+        "does" => "dʌz",
         "donated" => "doʊneɪtɪd",
         "donation" => "doʊneɪʃən",
+        "done" => "dʌn",
+        "dude" => "duːd",
+        "every" => "ɛvɹi",
         "ferrocast" => "fɛɹoʊkæst",
         "follow" => "fɑːloʊ",
         "followed" => "fɑːloʊd",
         "for" => "fɔːɹ",
         "from" => "fɹʌm",
-        "gg" => "dʒiː dʒiː",
+        "game" => "ɡeɪm",
+        "gg" => "ʤiː ʤiː",
+        "give" => "ɡɪv",
+        "go" => "ɡoʊ",
         "good" => "ɡʊd",
         "great" => "ɡɹeɪt",
+        "has" => "hæz",
+        "have" => "hæv",
         "hello" => "həloʊ",
+        "here" => "hɪɹ",
         "hey" => "heɪ",
         "hi" => "haɪ",
         "how" => "haʊ",
@@ -563,37 +656,214 @@ fn english_lexicon(lower: &str) -> Option<&'static str> {
         "in" => "ɪn",
         "is" => "ɪz",
         "it" => "ɪt",
+        "let" => "lɛt",
+        "lets" => "lɛts",
         "live" => "laɪv",
         "love" => "lʌv",
-        "message" => "mɛsɪdʒ",
-        "messages" => "mɛsɪdʒɪz",
+        "message" => "mɛsɪʤ",
+        "messages" => "mɛsɪʤɪz",
+        "money" => "mʌni",
+        "my" => "maɪ",
         "new" => "njuː",
         "nice" => "naɪs",
+        "no" => "noʊ",
+        "not" => "nɑːt",
+        "now" => "naʊ",
         "of" => "ʌv",
         "ok" | "okay" => "oʊkeɪ",
         "on" => "ɑːn",
+        "one" => "wʌn",
+        "our" => "aʊɚ",
+        "out" => "aʊt",
+        "people" => "piːpəl",
+        "play" => "pleɪ",
+        "please" => "pliːz",
         "raid" => "ɹeɪd",
         "raided" => "ɹeɪdɪd",
+        "said" => "sɛd",
+        "so" => "soʊ",
+        "some" => "sʌm",
+        "sorry" => "sɑːɹi",
         "sound" => "saʊnd",
         "stream" => "stɹiːm",
         "sub" => "sʌb",
+        "subscribe" => "səbskɹaɪb",
         "subscribed" => "səbskɹaɪbd",
         "super" => "suːpɚ",
         "thank" => "θæŋk",
         "thanks" => "θæŋks",
         "that" => "ðæt",
         "the" => "ðə",
+        "their" => "ðɛɹ",
+        "them" => "ðɛm",
+        "then" => "ðɛn",
+        "there" => "ðɛɹ",
+        "these" => "ðiːz",
+        "they" => "ðeɪ",
         "this" => "ðɪs",
+        "those" => "ðoʊz",
         "tip" => "tɪp",
         "tipped" => "tɪpt",
         "to" => "tuː",
+        "two" => "tuː",
+        "very" => "vɛɹi",
+        "viewer" => "vjuːɚ",
+        "was" => "wʌz",
+        "we" => "wiː",
         "welcome" => "wɛlkəm",
+        "were" => "wɜːɹ",
+        "what" => "wʌt",
+        "when" => "wɛn",
+        "where" => "wɛɹ",
+        "who" => "huː",
+        "why" => "waɪ",
         "will" => "wɪl",
         "with" => "wɪð",
+        "world" => "wɜːɹld",
+        "yes" => "jɛs",
         "you" => "juː",
-        "your" => "jʊɹ",
+        "your" | "youre" => "jʊɹ",
         _ => return None,
     })
+}
+
+/// Roman-Hinglish lexicon for everyday Indian streaming chat when speaking with a Hindi voice.
+fn hinglish_lexicon(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "aaj" => "aːʤ",
+        "aap" => "aːp",
+        "abhi" => "əbʰiː",
+        "accha" | "acha" => "əʧʰaː",
+        "arey" | "arre" => "əɾeː",
+        "badiya" | "badhiya" => "bəɽʰɪjaː",
+        "bahut" | "bohot" => "bəhʊt̪",
+        "bhai" => "bʰaːiː",
+        "bhaiyo" => "bʰaːɪjoː",
+        "chalo" => "ʧəloː",
+        "dekho" => "d̪eːkʰoː",
+        "dhanyawad" | "dhanyavaad" => "d̪ʰənjəʋaːd̪",
+        "dost" => "d̪oːst̪",
+        "ghar" => "ɡʰəɾ",
+        "haan" | "ha" => "haː̃",
+        "hai" => "hɛː",
+        "hain" => "hɛː̃",
+        "hum" => "həm",
+        "jeeta" => "ʤiːt̪aː",
+        "kab" => "kəb",
+        "kahan" => "kəhaː̃",
+        "kaisa" => "kɛːsaː",
+        "kaise" => "kɛːseː",
+        "kal" => "kəl",
+        "kar" => "kəɾ",
+        "karo" => "kəɾoː",
+        "khel" => "kʰeːl",
+        "kya" => "kjaː",
+        "kyun" | "kyu" => "kjuː̃",
+        "mast" => "məst̪",
+        "mein" | "main" => "mɛː̃",
+        "mera" => "meːɾaː",
+        "meri" => "meːɾiː",
+        "naam" => "naːm",
+        "nahi" | "nahin" => "nəhiː̃",
+        "namaste" => "nəməst̪eː",
+        "op" => "oʊpiː",
+        "paisa" => "pɛːsaː",
+        "rupaye" | "rupees" => "ɾʊpəjeː",
+        "sab" => "səb",
+        "shukriya" => "ʃʊkɾɪjaː",
+        "suno" => "sʊnoː",
+        "tha" => "t̪ʰaː",
+        "the" => "t̪ʰeː",
+        "thi" => "t̪ʰiː",
+        "tum" => "t̪ʊm",
+        "woh" | "wo" => "ʋoː",
+        "yaar" => "jaːɾ",
+        "yeh" | "ye" => "jeː",
+        _ => return None,
+    })
+}
+
+/// Converts Roman-script words when speaking Hindi: checks Roman-Hinglish chat words first,
+/// then falls back to English lexicon/rules for code-switched English words.
+fn phonemize_hinglish_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase().replace('\'', "");
+    if let Some(hi) = hinglish_lexicon(&lower) {
+        return hi.to_string();
+    }
+    if let Some(en) = english_lexicon(&lower) {
+        return en.to_string();
+    }
+    if lower.contains("bh")
+        || lower.contains("dh")
+        || lower.contains("gh")
+        || lower.contains("kh")
+        || lower.contains("jh")
+    {
+        let bytes = lower.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let rest = &lower[i..];
+            let pair = if rest.starts_with("kh") {
+                Some("kʰ")
+            } else if rest.starts_with("gh") {
+                Some("ɡʰ")
+            } else if rest.starts_with("bh") {
+                Some("bʰ")
+            } else if rest.starts_with("dh") {
+                Some("d̪ʰ")
+            } else if rest.starts_with("th") {
+                Some("t̪ʰ")
+            } else if rest.starts_with("ph") {
+                Some("pʰ")
+            } else if rest.starts_with("ch") {
+                Some("ʧ")
+            } else if rest.starts_with("jh") {
+                Some("ʤʰ")
+            } else if rest.starts_with("sh") {
+                Some("ʃ")
+            } else if rest.starts_with("aa") {
+                Some("aː")
+            } else if rest.starts_with("ee") {
+                Some("iː")
+            } else if rest.starts_with("oo") {
+                Some("uː")
+            } else if rest.starts_with("ai") {
+                Some("ɛː")
+            } else if rest.starts_with("au") {
+                Some("ɔː")
+            } else {
+                None
+            };
+            if let Some(ph) = pair {
+                out.push_str(ph);
+                i += 2;
+                continue;
+            }
+            let ch = match bytes[i] {
+                b'a' => "ə",
+                b'e' => "eː",
+                b'i' => "ɪ",
+                b'o' => "oː",
+                b'u' => "ʊ",
+                b'g' => "ɡ",
+                b'j' => "ʤ",
+                b'r' => "ɾ",
+                b'v' | b'w' => "ʋ",
+                b'y' => "j",
+                other if other.is_ascii_alphabetic() => {
+                    out.push(other as char);
+                    i += 1;
+                    continue;
+                }
+                _ => "",
+            };
+            out.push_str(ch);
+            i += 1;
+        }
+        return out;
+    }
+    phonemize_english_word(word)
 }
 
 /// Rule-based English word → IPA fallback when not in [`english_lexicon`].
@@ -634,7 +904,7 @@ fn phonemize_english_word(word: &str) -> String {
             continue;
         }
         if rest.starts_with("ch") {
-            out.push_str("tʃ");
+            out.push('ʧ');
             i += 2;
             continue;
         }
@@ -721,43 +991,181 @@ fn phonemize_english_word(word: &str) -> String {
             i += 1;
             continue;
         }
-        let ph = match b {
-            b'a' => "æ",
-            b'b' => "b",
-            b'c' if matches!(next, Some(b'e' | b'i' | b'y')) => "s",
-            b'c' => "k",
-            b'd' => "d",
-            b'e' => "ɛ",
-            b'f' => "f",
-            b'g' if matches!(next, Some(b'e' | b'i' | b'y')) => "dʒ",
-            b'g' => "ɡ",
-            b'h' => "h",
-            b'i' => "ɪ",
-            b'j' => "dʒ",
-            b'k' => "k",
-            b'l' => "l",
-            b'm' => "m",
-            b'n' => "n",
-            b'o' => "ɑː",
-            b'p' => "p",
-            b'q' => "k",
-            b'r' => "ɹ",
-            b's' => "s",
-            b't' => "t",
-            b'u' => "ʌ",
-            b'v' => "v",
-            b'w' => "w",
-            b'x' => "ks",
-            b'y' if i == 0 => "j",
-            b'y' => "i",
-            b'z' => "z",
-            _ => "",
+        // CVCe silent-e lengthening (e.g. "like" -> laɪk, "time" -> taɪm, "make" -> meɪk,
+        // "cute" -> kjuːt, "home" -> hoʊm).
+        let is_cvce = bytes.len() >= 3
+            && i + 2 == bytes.len() - 1
+            && bytes[bytes.len() - 1] == b'e'
+            && matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+            && next.is_some_and(|c| c.is_ascii_alphabetic() && !matches!(c, b'a' | b'e' | b'i' | b'o' | b'u' | b'r'));
+        let ph = if is_cvce {
+            match b {
+                b'a' => "eɪ",
+                b'e' => "iː",
+                b'i' => "aɪ",
+                b'o' => "oʊ",
+                b'u' => "juː",
+                _ => "",
+            }
+        } else {
+            match b {
+                b'a' => "æ",
+                b'b' => "b",
+                b'c' if matches!(next, Some(b'e' | b'i' | b'y')) => "s",
+                b'c' => "k",
+                b'd' => "d",
+                b'e' => "ɛ",
+                b'f' => "f",
+                b'g' if matches!(next, Some(b'e' | b'i' | b'y')) => "ʤ",
+                b'g' => "ɡ",
+                b'h' => "h",
+                b'i' => "ɪ",
+                b'j' => "ʤ",
+                b'k' => "k",
+                b'l' => "l",
+                b'm' => "m",
+                b'n' => "n",
+                b'o' => "ɑː",
+                b'p' => "p",
+                b'q' => "k",
+                b'r' => "ɹ",
+                b's' => "s",
+                b't' => "t",
+                b'u' => "ʌ",
+                b'v' => "v",
+                b'w' => "w",
+                b'x' => "ks",
+                b'y' if i == 0 => "j",
+                b'y' => "i",
+                b'z' => "z",
+                _ => "",
+            }
         };
         out.push_str(ph);
         i += 1;
     }
 
     out
+}
+
+/// Scans a digit sequence starting at `start`, consuming commas ONLY when they form valid
+/// thousands/Indian grouping (`,ddd` followed by non-digit/end, or `,dd,` for Indian lakhs) so
+/// comma-separated lists like `"1,2,3"` and trailing sentence commas like `"₹500, Asha!"` stay intact.
+fn scan_grouped_digits(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start;
+    let mut digits = String::new();
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        digits.push(chars[i]);
+        i += 1;
+    }
+    loop {
+        if chars.get(i) != Some(&',') {
+            break;
+        }
+        let mut g = i + 1;
+        while g < chars.len() && chars[g].is_ascii_digit() {
+            g += 1;
+        }
+        let group_len = g - (i + 1);
+        let valid_group = group_len == 3 || (group_len == 2 && chars.get(g) == Some(&','));
+        if !valid_group {
+            break;
+        }
+        for &ch in &chars[i + 1..g] {
+            digits.push(ch);
+        }
+        i = g;
+    }
+    (digits, i)
+}
+
+/// Verbalizes cardinal numbers up to 999,999 cleanly (e.g. `500` -> "five hundred" instead of
+/// "five zero zero"), falling back to digit-by-digit for longer strings or leading zeros.
+fn phonemize_number(digits: &str, prefer_hi: bool) -> String {
+    if digits.len() > 1 && digits.starts_with('0') {
+        return phonemize_digits(digits, prefer_hi);
+    }
+    if let Ok(n) = digits.parse::<u64>()
+        && n <= 999_999
+    {
+        return if prefer_hi { cardinal_hi_ipa(n) } else { cardinal_en_ipa(n) };
+    }
+    phonemize_digits(digits, prefer_hi)
+}
+
+fn cardinal_en_ipa(n: u64) -> String {
+    const ONES: &[&str] = &[
+        "zɪɹoʊ",
+        "wʌn",
+        "tuː",
+        "θɹiː",
+        "fɔːɹ",
+        "faɪv",
+        "sɪks",
+        "sɛvən",
+        "eɪt",
+        "naɪn",
+        "tɛn",
+        "ɪlɛvən",
+        "twɛlv",
+        "θɜːɹtiːn",
+        "fɔːɹtiːn",
+        "fɪftiːn",
+        "sɪkstiːn",
+        "sɛvəntiːn",
+        "eɪtiːn",
+        "naɪntiːn",
+    ];
+    const TENS: &[&str] = &["", "", "twɛnti", "θɜːɹti", "fɔːɹti", "fɪfti", "sɪksti", "sɛvənti", "eɪti", "naɪnti"];
+    if n < 20 {
+        return ONES[n as usize].to_string();
+    }
+    let mut parts = Vec::new();
+    let thousands = n / 1000;
+    let rem = n % 1000;
+    if thousands > 0 {
+        parts.push(cardinal_en_ipa(thousands));
+        parts.push("θaʊzənd".to_string());
+    }
+    let hundreds = rem / 100;
+    let below_100 = rem % 100;
+    if hundreds > 0 {
+        parts.push(ONES[hundreds as usize].to_string());
+        parts.push("hʌndɹəd".to_string());
+    }
+    if below_100 >= 20 {
+        parts.push(TENS[(below_100 / 10) as usize].to_string());
+        if !below_100.is_multiple_of(10) {
+            parts.push(ONES[(below_100 % 10) as usize].to_string());
+        }
+    } else if below_100 > 0 {
+        parts.push(ONES[below_100 as usize].to_string());
+    }
+    parts.join(" ")
+}
+
+fn cardinal_hi_ipa(n: u64) -> String {
+    const SMALL: &[&str] = &["ʃuːnjə", "eːk", "d̪oː", "t̪iːn", "ʧaːɾ", "paː̃ʧ", "ʧʰɛh", "saːt̪", "aːʈʰ", "nɔː", "d̪əs"];
+    if n <= 10 {
+        return SMALL[n as usize].to_string();
+    }
+    let mut parts = Vec::new();
+    let thousands = n / 1000;
+    let rem = n % 1000;
+    if thousands > 0 {
+        parts.push(if thousands <= 10 { SMALL[thousands as usize].to_string() } else { cardinal_en_ipa(thousands) });
+        parts.push("həzaːɾ".to_string());
+    }
+    let hundreds = rem / 100;
+    let below_100 = rem % 100;
+    if hundreds > 0 {
+        parts.push(SMALL[hundreds as usize].to_string());
+        parts.push("sɔː".to_string());
+    }
+    if below_100 > 0 {
+        parts.push(if below_100 <= 10 { SMALL[below_100 as usize].to_string() } else { cardinal_en_ipa(below_100) });
+    }
+    parts.join(" ")
 }
 
 fn phonemize_digits(digits: &str, prefer_hi: bool) -> String {
@@ -769,9 +1177,9 @@ fn phonemize_digits(digits: &str, prefer_hi: bool) -> String {
                 '1' => "eːk",
                 '2' => "d̪oː",
                 '3' => "t̪iːn",
-                '4' => "tʃaːɾ",
-                '5' => "paː̃tʃ",
-                '6' => "tʃʰɛh",
+                '4' => "ʧaːɾ",
+                '5' => "paː̃ʧ",
+                '6' => "ʧʰɛh",
                 '7' => "saːt̪",
                 '8' => "aːʈʰ",
                 '9' => "nɔː",
@@ -962,9 +1370,17 @@ mod tests {
         let phone = phonemize("फ़ोन", "hi-IN");
         assert_eq!(phone, "foːn");
 
-        // ज़िंदगी: nukta ज -> z, anusvara -> ̃
+        // ज़िंदगी: nukta ज -> z, homorganic anusvara before dental द -> n
         let zindagi = phonemize("ज़िंदगी", "hi-IN");
-        assert!(zindagi.starts_with("zɪ̃"), "got: {zindagi}");
+        assert!(zindagi.starts_with("zɪnd̪"), "got: {zindagi}");
+
+        // Homorganic nasals (हिंदी -> hɪnd̪iː, मुंबई -> mʊmbəiː) and conjunct ज्ञ -> ɡj.
+        assert_eq!(phonemize("हिंदी", "hi-IN"), "hɪnd̪iː");
+        assert_eq!(phonemize("मुंबई", "hi-IN"), "mʊmbəiː");
+        assert_eq!(phonemize("ज्ञान", "hi-IN"), "ɡjaːn");
+
+        // Roman-Hinglish words in Hindi mode must not be mangled by English rules.
+        assert_eq!(phonemize("bhai kya tha", "hi-IN"), "bʰaːiː kjaː t̪ʰaː");
 
         // Devanagari dandas (।, ॥) must act as sentence boundaries ('.'), not be swallowed by word runs.
         assert_eq!(phonemize("नमस्ते।नमस्ते", "hi-IN"), "nəməst̪eː.nəməst̪eː");
@@ -977,9 +1393,19 @@ mod tests {
         assert!(ipa.contains("θæŋks"), "got: {ipa}");
         assert!(ipa.contains("tɪp"), "got: {ipa}");
 
+        // CVCe silent-e lengthening, currency decimals, grouped numbers, and comma list preservation.
+        assert_eq!(phonemize("like time make cute", "en-US"), "laɪk taɪm meɪk kjuːt");
+        assert_eq!(phonemize("they there one who", "en-US"), "ðeɪ ðɛɹ wʌn huː");
+        assert_eq!(phonemize("₹500, Asha!", "en-US"), "faɪv hʌndɹəd ɹuːpiːz, ɑːʃɑː!");
+        assert_eq!(phonemize("$12.50", "en-US"), "twɛlv dɑːlɚz fɪfti");
+        assert_eq!(phonemize("1,200", "en-US"), "wʌn θaʊzənd tuː hʌndɹəd");
+        assert_eq!(phonemize("1,2,3", "en-US"), "wʌn,tuː,θɹiː");
+
         // Exact Kokoro v1.0 vocabulary IDs:
         // "thanks" -> θ(119) æ(72) ŋ(112) k(53) s(61)
         assert_eq!(text_to_tokens("thanks", "en-US"), vec![0, 119, 72, 112, 53, 61, 0]);
+        // "chat" -> ʧ(133) æ(72) t(62)
+        assert_eq!(text_to_tokens("chat", "en-US"), vec![0, 133, 72, 62, 0]);
         // "from" -> f(48) ɹ(123) ʌ(138) m(55)
         assert_eq!(text_to_tokens("from", "en-US"), vec![0, 48, 123, 138, 55, 0]);
         // "ख" (aspiration ʰ=162 + ə=83) -> k(53) ʰ(162) ə(83)

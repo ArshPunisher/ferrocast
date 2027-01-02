@@ -134,10 +134,13 @@ mod tests {
         std::fs::create_dir_all(&model_dir).unwrap();
         std::fs::write(model_dir.join("kokoro-v1.0.int8.onnx"), b"weights").unwrap();
         std::fs::write(model_dir.join("voices-v1.0.bin"), b"voices").unwrap();
+        let runner = if cfg!(windows) { "ferrocast-tts-runner.exe" } else { "ferrocast-tts-runner" };
+        std::fs::write(model_dir.join(runner), b"runner").unwrap();
 
         let (st, v) = call(&app, &token, Method::GET, "/api/v1/tts/local-model").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["installed"], true);
+        assert_eq!(v["available"], true);
         assert_eq!(v["state"], "ready");
 
         let (st, v) = call(&app, &token, Method::POST, "/api/v1/tts/local-model/install").await;

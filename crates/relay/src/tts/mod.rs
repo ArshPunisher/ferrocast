@@ -172,12 +172,12 @@ fn too_long() -> ApiError {
         "too_long",
         format!("Ferrocast voices read up to {MAX_CHARS} characters at a time."),
     )
-    .hint("Lower “Longest message” in Settings › Text-to-speech, or let this PC's voice read longer ones.")
+    .hint("Lower “Longest message” in Settings › Voices and TTS, or let this PC's voice read longer ones.")
 }
 
 fn voice_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "voice_not_found", "That Ferrocast voice doesn't exist.")
-        .hint("Pick a voice again in Settings › Text-to-speech.")
+        .hint("Pick a voice again in Settings › Voices and TTS.")
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {

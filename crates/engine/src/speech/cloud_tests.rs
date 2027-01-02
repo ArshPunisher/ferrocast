@@ -431,11 +431,13 @@ async fn three_tier_fallback_shifts_cloud_to_matching_local_pro_then_system() {
     let s2 = w.e.speak_line("second quota line", None).await.unwrap();
     assert!(!s1.cloud && s1.local);
     assert_eq!(s1.voice.as_deref(), Some("local:kokoro:am_michael"));
-    assert_eq!(s1.notice.as_deref(), Some("Monthly cloud limit reached — using your installed local Pro voice."));
+    assert_eq!(s1.notice.as_deref(), Some("Monthly cloud limit reached. Using your installed local Pro voice."));
     assert!(s2.local);
+    let view = w.e.tts_cloud().await;
+    assert_eq!(view.fallback_tier, Some("local"));
     let n = notices(&mut live);
     assert_eq!(n.len(), 1, "one notice, not one per line: {n:?}");
-    assert_eq!(n[0]["detail"], "Monthly cloud limit reached — using your installed local Pro voice.");
+    assert_eq!(n[0]["detail"], "Monthly cloud limit reached. Using your installed local Pro voice.");
 
     // 2. Restore quota, switch to Hindi female cloud voice, and make relay return 503 Unavailable -> shifts to `local:kokoro:hf_alpha`.
     w.relay_db.give_back("sub_1", "tts_chars", ferrocast_relay::quota::Period::Month, 20_000).unwrap();
@@ -444,10 +446,24 @@ async fn three_tier_fallback_shifts_cloud_to_matching_local_pro_then_system() {
     let s3 = w.e.speak_line("नमस्ते", None).await.unwrap();
     assert!(!s3.cloud && s3.local);
     assert_eq!(s3.voice.as_deref(), Some("local:kokoro:hf_alpha"));
-    assert_eq!(s3.notice.as_deref(), Some("Cloud voices unreachable — using your installed local Pro voice."));
+    assert_eq!(s3.notice.as_deref(), Some("Cloud voices unreachable. Using your installed local Pro voice."));
     assert_eq!(notices(&mut live).len(), 1);
 
-    // 3. If Tier 2 local neural synthesis also fails, fall back cleanly to Tier 3 free System voice.
+    // 2b. Messages over cloud's 300-char cap also shift to Tier 2 Local Pro voice instead of system.
+    w.fake.fail_with(None);
+    let long_msg = "hello ".repeat(60);
+    let s_long = w.e.speak_line(&long_msg, None).await.unwrap();
+    assert!(!s_long.cloud && s_long.local, "long message must use installed local Pro voice");
+    assert_eq!(s_long.notice.as_deref(), Some("Long message. Using your installed local Pro voice."));
+
+    // 2c. Offline gender inference for hi-IN-Wavenet-D & en-IN-Wavenet-D stays female.
+    w.e.clear_cached_cloud_voices_for_test();
+    assert_eq!(w.e.matching_local_voice("google:hi-IN-Wavenet-D").id, "local:kokoro:hf_alpha");
+    assert_eq!(w.e.matching_local_voice("google:en-IN-Wavenet-D").id, "local:kokoro:af_heart");
+    assert_eq!(w.e.matching_local_voice("google:en-US-Neural2-D").id, "local:kokoro:am_michael");
+
+    // 3. If Tier 2 local neural synthesis also fails while cloud is unavailable, fall back cleanly to Tier 3 free System voice.
+    w.fake.fail_with(Some(TtsError::Unavailable("down".into())));
     backend.fail_with(Some("onnx runner failed"));
     let s4 = w.e.speak_line("final tier", None).await;
     assert_eq!(notices(&mut live).len(), 0, "notice still suppressed after switch to tier 3");
