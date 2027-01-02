@@ -3,11 +3,12 @@
 //! Zero GPL dependencies (`espeak-ng` is never linked). Provides:
 //! - Rule-based Devanagari → IPA phonemizer for Hindi (vowels, matras, consonants, halant,
 //!   anusvara, nukta, and basic schwa deletion).
-//! - Clean English lexicon + grapheme-to-IPA phonemizer.
-//! - Kokoro vocabulary token-ID encoder (`text_to_tokens`).
-//! - `LocalNeuralBackend` trait + CPU-friendly runtime adapter (single-slot concurrency gate,
-//!   lazy-load + 15-min idle unload tracking, WAV bounds validation, external ONNX runner
-//!   support via `FERROCAST_TTS_RUNNER`, and test-injectable backend hook).
+//! - Clean English + Roman-Hinglish lexicon + grapheme-to-IPA phonemizer.
+//! - Kokoro vocabulary token-ID encoder (`text_to_tokens`) with sentence-aware chunking.
+//! - In-process ONNX Runtime inference via `ort` (`load-dynamic`) pinned to 2 CPU threads so
+//!   synthesis steals 0% GPU from games or `wgpu`, with pure-Rust NPZ/NPY voice embedding
+//!   loading, single-slot concurrency gate, lazy-load + real 15-min idle session unload, WAV
+//!   bounds validation, and optional external runner override (`FERROCAST_TTS_RUNNER`).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -19,25 +20,45 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::Engine;
-use crate::tts_model::{KOKORO_SPEC, is_model_installed_at, local_voice};
+use crate::tts_model::{KOKORO_SPEC, LOCAL_VOICES, ORT_RUNTIME_FILE, is_model_installed_at, local_voice};
 
-/// Unload in-memory ONNX session metadata after 15 minutes without alerts.
+/// Unload in-memory ONNX session after 15 minutes without alerts.
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(900);
 
 /// Maximum Kokoro token context length (excluding BOS/EOS pad tokens).
 const MAX_KOKORO_TOKENS: usize = 510;
 
+/// Kokoro-82M v1.0 native audio output sample rate (Hz, mono).
+const KOKORO_SAMPLE_RATE: u32 = 24_000;
+
+/// Kokoro speaker style embedding dimension (`shape = (510, 1, 256)`).
+const KOKORO_STYLE_DIM: usize = 256;
+
+/// Process-wide dynamically loaded ONNX Runtime environment (`ort::init_from` binds once).
+static ORT_ENV: Mutex<Option<Arc<ort::environment::Environment>>> = Mutex::new(None);
+
 /// Backend abstraction for local neural TTS synthesis returning valid PCM WAV bytes.
 pub trait LocalNeuralBackend: Send + Sync + std::fmt::Debug {
     fn synthesize(&self, voice_id: &str, text: &str, model_dir: &Path) -> Result<Vec<u8>, String>;
 
-    /// Whether the underlying synthesis runtime (e.g. ONNX helper or test fake) is ready.
+    /// Whether this build/platform can run the local neural voice pack once downloaded.
+    fn is_runtime_supported(&self) -> bool {
+        true
+    }
+
+    /// Whether the underlying synthesis runtime (e.g. ONNX dylib, external helper, or test fake)
+    /// is present and ready to synthesize right now.
     fn is_runtime_ready(&self, _model_dir: &Path) -> bool {
         true
     }
 
+    /// Frees any cached in-memory ONNX session / voice embeddings when idle or when the model
+    /// pack is removed.
+    fn unload_idle(&self) {}
+
     /// Cancellable, deadline-bounded synthesis entry point. Backends spawning external processes
-    /// override this to kill and reap children when `cancel` becomes `true` or `deadline` passes.
+    /// or running multi-chunk inference override this to stop cleanly when `cancel` becomes
+    /// `true` or `deadline` passes.
     fn synthesize_with_cancel(
         &self,
         voice_id: &str,
@@ -53,12 +74,13 @@ pub trait LocalNeuralBackend: Send + Sync + std::fmt::Debug {
 /// Per-engine runtime state for local neural synthesis:
 /// - `gate`: `Semaphore(1)` so synthesis never spawns concurrent CPU spikes while gaming.
 /// - `last_used` / `loaded_model_dir`: lazy-load + 15-min idle unload tracking.
-/// - `backend`: replaceable backend (default ONNX runner adapter or test fake).
+/// - `backend`: replaceable backend (default in-process ONNX runner or test fake).
 #[derive(Debug)]
 pub(crate) struct LocalNeuralRuntime {
     gate: Arc<tokio::sync::Semaphore>,
     loaded_model_dir: Mutex<Option<PathBuf>>,
     last_used: Mutex<Option<Instant>>,
+    idle_timer: Mutex<Option<tokio::task::AbortHandle>>,
     backend: Mutex<Arc<dyn LocalNeuralBackend>>,
 }
 
@@ -68,29 +90,66 @@ impl Default for LocalNeuralRuntime {
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
             loaded_model_dir: Mutex::new(None),
             last_used: Mutex::new(None),
-            backend: Mutex::new(Arc::new(DefaultLocalNeuralBackend)),
+            idle_timer: Mutex::new(None),
+            backend: Mutex::new(Arc::new(DefaultLocalNeuralBackend::default())),
         }
     }
 }
 
 impl LocalNeuralRuntime {
-    /// Checks if the idle threshold has elapsed and unloads cached session metadata if so.
+    /// Checks if the idle threshold has elapsed and unloads cached session state if so.
     pub(crate) fn maybe_unload_if_idle(&self, now: Instant) -> bool {
-        let mut last = self.last_used.lock().unwrap_or_else(|p| p.into_inner());
-        let mut loaded = self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = *last
-            && now.saturating_duration_since(prev) >= IDLE_UNLOAD
-        {
-            *loaded = None;
-            *last = None;
-            return true;
+        let should_unload = {
+            let mut last = self.last_used.lock().unwrap_or_else(|p| p.into_inner());
+            let mut loaded = self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = *last
+                && now.saturating_duration_since(prev) >= IDLE_UNLOAD
+            {
+                *loaded = None;
+                *last = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_unload {
+            if let Some(handle) = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                handle.abort();
+            }
+            let backend = self.backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            backend.unload_idle();
         }
-        false
+        should_unload
+    }
+
+    /// Immediately unloads any cached session (called when the user removes the local model pack).
+    pub(crate) fn unload_now(&self) {
+        if let Some(handle) = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            handle.abort();
+        }
+        *self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let backend = self.backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        backend.unload_idle();
     }
 
     pub(crate) fn mark_loaded(&self, dir: &Path, now: Instant) {
         *self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.to_path_buf());
         *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+
+    pub(crate) fn schedule_idle_unload(&self, engine: Engine) {
+        let mut slot = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = slot.take() {
+            prev.abort();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn(async move {
+                tokio::time::sleep(IDLE_UNLOAD).await;
+                engine.local_neural().maybe_unload_if_idle(Instant::now());
+            });
+            *slot = Some(task.abort_handle());
+        }
     }
 
     #[cfg(test)]
@@ -99,11 +158,54 @@ impl LocalNeuralRuntime {
     }
 }
 
-/// Default CPU-friendly runtime adapter. Checks model readiness, encodes text to Kokoro tokens,
-/// and delegates inference to an external ONNX helper binary (`FERROCAST_TTS_RUNNER` or bundled
-/// `ferrocast-tts-runner`) with 2 CPU threads and lowered concurrency.
+struct LoadedKokoroSession {
+    model_dir: PathBuf,
+    session: ort::session::Session,
+    tokens_input_name: String,
+    voices: HashMap<String, Vec<f32>>,
+}
+
+impl std::fmt::Debug for LoadedKokoroSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedKokoroSession")
+            .field("model_dir", &self.model_dir)
+            .field("tokens_input_name", &self.tokens_input_name)
+            .field("voices_count", &self.voices.len())
+            .finish()
+    }
+}
+
+/// Default CPU-friendly in-process ONNX Runtime backend (`ort` with `load-dynamic`), pinned to
+/// 2 intra-op CPU threads so local TTS steals 0% GPU from games or the Studio compositor.
+/// Also honours an explicit `FERROCAST_TTS_RUNNER` override when configured.
 #[derive(Debug, Default)]
-pub struct DefaultLocalNeuralBackend;
+pub struct DefaultLocalNeuralBackend {
+    loaded: Mutex<Option<LoadedKokoroSession>>,
+}
+
+fn find_ort_dylib(model_dir: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        let pb = PathBuf::from(p.trim());
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(rt) = ORT_RUNTIME_FILE {
+        let in_model = model_dir.join(rt.name);
+        if in_model.is_file() {
+            return Some(in_model);
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            let beside = parent.join(rt.name);
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    None
+}
 
 fn find_runner_binary(model_dir: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FERROCAST_TTS_RUNNER") {
@@ -128,37 +230,308 @@ fn find_runner_binary(model_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-impl LocalNeuralBackend for DefaultLocalNeuralBackend {
-    fn is_runtime_ready(&self, model_dir: &Path) -> bool {
-        find_runner_binary(model_dir).is_some()
+fn ensure_ort_environment(dylib_path: &Path) -> Result<Arc<ort::environment::Environment>, String> {
+    let mut guard = ORT_ENV.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
     }
+    let builder = ort::init_from(dylib_path)
+        .map_err(|e| format!("couldn't load ONNX Runtime library ({}): {e}", dylib_path.display()))?;
+    let env = Arc::new(
+        builder
+            .with_name("ferrocast_tts")
+            .with_telemetry(false)
+            .build()
+            .map_err(|e| format!("couldn't start ONNX Runtime environment: {e}"))?,
+    );
+    *guard = Some(env.clone());
+    Ok(env)
+}
 
-    fn synthesize(&self, voice_id: &str, text: &str, model_dir: &Path) -> Result<Vec<u8>, String> {
-        let cancel = AtomicBool::new(false);
-        self.synthesize_with_cancel(voice_id, text, model_dir, &cancel, Instant::now() + super::SYNTH_TIMEOUT)
+/// Parses a NumPy `.npy` v1.0 / v2.0 little-endian `<f4` C-order style tensor of shape
+/// `(N, 1, 256)` or `(N, 256)` into a flat `Vec<f32>` of `N * 256` floats.
+fn parse_npy_f32_style_table(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
+        return Err("invalid NPY magic in voice embedding".into());
     }
+    let major = bytes[6];
+    let (hdr_start, hdr_len) = match major {
+        1 => (10usize, u16::from_le_bytes([bytes[8], bytes[9]]) as usize),
+        2 | 3 => {
+            if bytes.len() < 12 {
+                return Err("truncated NPY v2 header".into());
+            }
+            (12usize, u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize)
+        }
+        other => return Err(format!("unsupported NPY version {other}")),
+    };
+    let data_start = hdr_start.checked_add(hdr_len).ok_or("NPY header length overflow")?;
+    if data_start > bytes.len() {
+        return Err("truncated NPY header".into());
+    }
+    let header = std::str::from_utf8(&bytes[hdr_start..data_start]).map_err(|_| "non-UTF8 NPY header")?;
+    if !header.contains("'<f4'") && !header.contains("\"<f4\"") && !header.contains("'f4'") {
+        return Err(format!("unsupported NPY dtype in voice embedding: {}", header.trim()));
+    }
+    if header.contains("fortran_order': True") || header.contains("fortran_order\": True") {
+        return Err("Fortran-order NPY voice embeddings are not supported".into());
+    }
+    let data = &bytes[data_start..];
+    if !data.len().is_multiple_of(4) {
+        return Err("voice embedding data is not 4-byte aligned".into());
+    }
+    let floats: Vec<f32> = data.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
+    if floats.len() < KOKORO_STYLE_DIM || !floats.len().is_multiple_of(KOKORO_STYLE_DIM) {
+        return Err(format!("unexpected voice embedding float count: {}", floats.len()));
+    }
+    Ok(floats)
+}
 
-    fn synthesize_with_cancel(
+/// Loads our required Kokoro speaker style tables from the `voices-v1.0.bin` NPZ archive.
+fn load_voices_npz(voices_path: &Path) -> Result<HashMap<String, Vec<f32>>, String> {
+    let file = std::fs::File::open(voices_path)
+        .map_err(|e| format!("couldn't open local voice pack ({}): {e}", voices_path.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("local voice embeddings archive is corrupted: {e}"))?;
+    let mut voices = HashMap::with_capacity(LOCAL_VOICES.len());
+    for v in LOCAL_VOICES {
+        let entry_name = format!("{}.npy", v.speaker_id);
+        let mut entry = archive
+            .by_name(&entry_name)
+            .map_err(|e| format!("voice '{}' missing from voice pack: {e}", v.speaker_id))?;
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut buf).map_err(|e| format!("couldn't read voice '{}': {e}", v.speaker_id))?;
+        let table = parse_npy_f32_style_table(&buf)?;
+        voices.insert(v.speaker_id.to_string(), table);
+    }
+    Ok(voices)
+}
+
+/// Splits raw IPA token IDs (without BOS/EOS 0 pads) into sentence/clause-aware chunks of at most
+/// `MAX_KOKORO_TOKENS` tokens so long alerts speak completely without hitting Kokoro's 512 limit.
+fn split_token_chunks(raw_tokens: &[i64]) -> Vec<Vec<i64>> {
+    if raw_tokens.is_empty() {
+        return Vec::new();
+    }
+    if raw_tokens.len() <= MAX_KOKORO_TOKENS {
+        return vec![raw_tokens.to_vec()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < raw_tokens.len() {
+        let remaining = raw_tokens.len() - start;
+        if remaining <= MAX_KOKORO_TOKENS {
+            chunks.push(raw_tokens[start..].to_vec());
+            break;
+        }
+        let window = &raw_tokens[start..start + MAX_KOKORO_TOKENS];
+        // Prefer breaking after sentence punctuation (., !, ?, ;), then comma/colon, then space.
+        let split_at = window
+            .iter()
+            .rposition(|&t| matches!(t, 4 | 5 | 6 | 1))
+            .map(|p| p + 1)
+            .filter(|&p| p >= MAX_KOKORO_TOKENS / 4)
+            .or_else(|| {
+                window.iter().rposition(|&t| matches!(t, 3 | 2)).map(|p| p + 1).filter(|&p| p >= MAX_KOKORO_TOKENS / 4)
+            })
+            .or_else(|| window.iter().rposition(|&t| t == 16).map(|p| p + 1).filter(|&p| p > 0))
+            .unwrap_or(MAX_KOKORO_TOKENS);
+        let chunk = raw_tokens[start..start + split_at].to_vec();
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        start += split_at;
+        while start < raw_tokens.len() && raw_tokens[start] == 16 {
+            start += 1;
+        }
+    }
+    chunks
+}
+
+/// Encodes mono 24 kHz float samples (`[-1.0, 1.0]`) into a standard 44-byte RIFF/WAVE 16-bit
+/// signed PCM WAV buffer, sanitizing non-finite values and applying a 5 ms edge de-click fade.
+fn encode_pcm16_wav_24k(samples: &[f32]) -> Result<Vec<u8>, String> {
+    if samples.is_empty() {
+        return Err("local neural TTS produced empty audio".into());
+    }
+    let data_bytes = u32::try_from(samples.len().saturating_mul(2))
+        .map_err(|_| "local neural TTS output too large for WAV".to_string())?;
+    let fade_len = (KOKORO_SAMPLE_RATE as usize / 200).min(samples.len() / 4); // 5 ms
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&KOKORO_SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(KOKORO_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let n = samples.len();
+    for (idx, &raw) in samples.iter().enumerate() {
+        let mut s = if raw.is_finite() { raw.clamp(-0.99, 0.99) } else { 0.0 };
+        if fade_len > 0 {
+            if idx < fade_len {
+                s *= idx as f32 / fade_len as f32;
+            } else if idx >= n - fade_len {
+                s *= (n - 1 - idx) as f32 / fade_len as f32;
+            }
+        }
+        let pcm = (s * i16::MAX as f32).round() as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+    Ok(out)
+}
+
+impl DefaultLocalNeuralBackend {
+    fn synthesize_in_process(
         &self,
-        voice_id: &str,
-        text: &str,
+        speaker_id: &str,
+        raw_tokens: &[i64],
+        model_dir: &Path,
+        dylib_path: &Path,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        let chunks = split_token_chunks(raw_tokens);
+        if chunks.is_empty() {
+            return Err("Nothing to speak.".into());
+        }
+
+        let mut guard = self.loaded.lock().unwrap_or_else(|p| p.into_inner());
+        let needs_load = guard.as_ref().is_none_or(|s| s.model_dir != model_dir);
+        if needs_load {
+            let env = ensure_ort_environment(dylib_path)?;
+            let model_path = model_dir.join(KOKORO_SPEC.files[0].name);
+            let voices_path = model_dir.join(KOKORO_SPEC.files[1].name);
+            let session = ort::session::Session::builder(&env)
+                .map_err(|e| format!("couldn't create ONNX session builder: {e}"))?
+                .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+                .map_err(|e| format!("couldn't set ONNX optimization level: {e}"))?
+                .with_intra_threads(2)
+                .map_err(|e| format!("couldn't set ONNX CPU threads: {e}"))?
+                .with_inter_threads(1)
+                .map_err(|e| format!("couldn't set ONNX inter threads: {e}"))?
+                .with_parallel_execution(false)
+                .map_err(|e| format!("couldn't configure ONNX execution mode: {e}"))?
+                .commit_from_file(&model_path)
+                .map_err(|e| format!("couldn't load Kokoro ONNX model: {e}"))?;
+            let tokens_input_name = session
+                .inputs()
+                .iter()
+                .map(|o| o.name())
+                .find(|&n| n == "tokens" || n == "input_ids")
+                .unwrap_or("tokens")
+                .to_string();
+            let voices = load_voices_npz(&voices_path)?;
+            *guard =
+                Some(LoadedKokoroSession { model_dir: model_dir.to_path_buf(), session, tokens_input_name, voices });
+        }
+
+        let loaded = guard.as_mut().ok_or("local TTS session wasn't initialized")?;
+        let voice_table = loaded
+            .voices
+            .get(speaker_id)
+            .ok_or_else(|| format!("voice '{speaker_id}' isn't available in the local voice pack"))?
+            .clone();
+        let max_style_rows = voice_table.len() / KOKORO_STYLE_DIM;
+        if max_style_rows == 0 {
+            return Err(format!("voice '{speaker_id}' style table is empty"));
+        }
+
+        let mut all_samples: Vec<f32> = Vec::new();
+        let pause_samples = (KOKORO_SAMPLE_RATE as usize) * 80 / 1000; // 80 ms between chunks
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err("local neural TTS timed out".into());
+            }
+            // Kokoro indexes style vectors zero-based by unpadded phoneme count (`n - 1`).
+            let style_row = chunk.len().saturating_sub(1).min(max_style_rows - 1);
+            let style_start = style_row * KOKORO_STYLE_DIM;
+            let style_vec = voice_table[style_start..style_start + KOKORO_STYLE_DIM].to_vec();
+
+            let mut padded = Vec::with_capacity(chunk.len() + 2);
+            padded.push(0i64);
+            padded.extend_from_slice(chunk);
+            padded.push(0i64);
+            let seq_len = padded.len();
+
+            let tokens_tensor = ort::value::Tensor::from_array(([1usize, seq_len], padded))
+                .map_err(|e| format!("couldn't build token tensor: {e}"))?;
+            let style_tensor = ort::value::Tensor::from_array(([1usize, KOKORO_STYLE_DIM], style_vec))
+                .map_err(|e| format!("couldn't build style tensor: {e}"))?;
+            let speed_tensor = ort::value::Tensor::from_array(([1usize], vec![1.0f32]))
+                .map_err(|e| format!("couldn't build speed tensor: {e}"))?;
+
+            let run_options = Arc::new(
+                ort::session::RunOptions::new().map_err(|e| format!("couldn't create ONNX run options: {e}"))?,
+            );
+            let finished = (Mutex::new(false), std::sync::Condvar::new());
+            let tokens_key = loaded.tokens_input_name.as_str();
+            let outputs = std::thread::scope(|s| {
+                let ro = Arc::clone(&run_options);
+                let fin = &finished;
+                s.spawn(move || {
+                    let mut done = fin.0.lock().unwrap_or_else(|p| p.into_inner());
+                    while !*done {
+                        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                            let _ = ro.terminate();
+                            break;
+                        }
+                        let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
+                        let (guard, _) = fin.1.wait_timeout(done, wait).unwrap_or_else(|p| p.into_inner());
+                        done = guard;
+                    }
+                });
+                let res = loaded.session.run_with_options(
+                    ort::inputs![
+                        tokens_key => tokens_tensor,
+                        "style" => style_tensor,
+                        "speed" => speed_tensor,
+                    ],
+                    &*run_options,
+                );
+                {
+                    let mut done = finished.0.lock().unwrap_or_else(|p| p.into_inner());
+                    *done = true;
+                    finished.1.notify_all();
+                }
+                res
+            })
+            .map_err(|e| {
+                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    "local neural TTS timed out".to_string()
+                } else {
+                    format!("Kokoro inference failed: {e}")
+                }
+            })?;
+            let (_shape, audio_slice) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("couldn't extract Kokoro audio output: {e}"))?;
+
+            if chunk_idx > 0 && !all_samples.is_empty() {
+                all_samples.resize(all_samples.len() + pause_samples, 0.0);
+            }
+            all_samples.extend_from_slice(audio_slice);
+        }
+
+        encode_pcm16_wav_24k(&all_samples)
+    }
+
+    fn synthesize_via_external_runner(
+        runner: &Path,
+        voice: &crate::tts_model::LocalNeuralVoice,
+        phonemes: &str,
+        tokens: &[i64],
         model_dir: &Path,
         cancel: &AtomicBool,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        if !is_model_installed_at(model_dir, &KOKORO_SPEC) {
-            return Err("Local neural TTS model files are missing.".into());
-        }
-        let voice = local_voice(voice_id).ok_or_else(|| format!("Unknown local neural voice: {voice_id}"))?;
-        let phonemes = phonemize(text, voice.language);
-        let tokens = text_to_tokens(text, voice.language);
-        if tokens.len() <= 2 {
-            return Err("Nothing to speak.".into());
-        }
-        let Some(runner) = find_runner_binary(model_dir) else {
-            return Err("Local neural voice runtime isn't available on this computer yet.".into());
-        };
-
         let work_out = std::env::temp_dir().join(format!(
             "ferrocast-kokoro-{}-{}.wav",
             std::process::id(),
@@ -175,7 +548,7 @@ impl LocalNeuralBackend for DefaultLocalNeuralBackend {
             "intra_threads": 2,
         });
 
-        let mut child = std::process::Command::new(&runner)
+        let mut child = std::process::Command::new(runner)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -232,6 +605,77 @@ impl LocalNeuralBackend for DefaultLocalNeuralBackend {
     }
 }
 
+impl LocalNeuralBackend for DefaultLocalNeuralBackend {
+    fn is_runtime_supported(&self) -> bool {
+        ORT_RUNTIME_FILE.is_some()
+            || std::env::var_os("ORT_DYLIB_PATH").is_some()
+            || std::env::var_os("FERROCAST_TTS_RUNNER").is_some()
+    }
+
+    fn is_runtime_ready(&self, model_dir: &Path) -> bool {
+        find_ort_dylib(model_dir).is_some() || find_runner_binary(model_dir).is_some()
+    }
+
+    fn unload_idle(&self) {
+        *self.loaded.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn synthesize(&self, voice_id: &str, text: &str, model_dir: &Path) -> Result<Vec<u8>, String> {
+        let cancel = AtomicBool::new(false);
+        self.synthesize_with_cancel(voice_id, text, model_dir, &cancel, Instant::now() + super::SYNTH_TIMEOUT)
+    }
+
+    fn synthesize_with_cancel(
+        &self,
+        voice_id: &str,
+        text: &str,
+        model_dir: &Path,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        if !is_model_installed_at(model_dir, &KOKORO_SPEC) {
+            return Err("Local neural TTS model files are missing.".into());
+        }
+        let voice = local_voice(voice_id).ok_or_else(|| format!("Unknown local neural voice: {voice_id}"))?;
+        let phonemes = phonemize(text, voice.language);
+        let vocab = kokoro_vocab();
+        let raw_tokens: Vec<i64> = phonemes.chars().filter_map(|ch| vocab.get(&ch).copied()).collect();
+        if raw_tokens.is_empty() {
+            return Err("Nothing to speak.".into());
+        }
+
+        // Explicit external runner override takes precedence when configured.
+        if let Ok(env_runner) = std::env::var("FERROCAST_TTS_RUNNER") {
+            let pb = PathBuf::from(env_runner.trim());
+            if pb.is_file() {
+                let mut padded = Vec::with_capacity(raw_tokens.len().min(MAX_KOKORO_TOKENS) + 2);
+                padded.push(0);
+                padded.extend_from_slice(&raw_tokens[..raw_tokens.len().min(MAX_KOKORO_TOKENS)]);
+                padded.push(0);
+                return Self::synthesize_via_external_runner(
+                    &pb, voice, &phonemes, &padded, model_dir, cancel, deadline,
+                );
+            }
+        }
+
+        if let Some(dylib_path) = find_ort_dylib(model_dir) {
+            return self.synthesize_in_process(voice.speaker_id, &raw_tokens, model_dir, &dylib_path, cancel, deadline);
+        }
+
+        if let Some(runner) = find_runner_binary(model_dir) {
+            let mut padded = Vec::with_capacity(raw_tokens.len().min(MAX_KOKORO_TOKENS) + 2);
+            padded.push(0);
+            padded.extend_from_slice(&raw_tokens[..raw_tokens.len().min(MAX_KOKORO_TOKENS)]);
+            padded.push(0);
+            return Self::synthesize_via_external_runner(
+                &runner, voice, &phonemes, &padded, model_dir, cancel, deadline,
+            );
+        }
+
+        Err("Local neural voice runtime isn't available on this computer yet.".into())
+    }
+}
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -243,6 +687,11 @@ impl Drop for CancelOnDrop {
 impl Engine {
     pub(crate) fn local_neural(&self) -> &LocalNeuralRuntime {
         &self.inner.local_neural
+    }
+
+    pub(crate) fn local_neural_runtime_supported(&self) -> bool {
+        let backend = self.local_neural().backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        backend.is_runtime_supported()
     }
 
     pub(crate) fn local_neural_runtime_ready(&self, model_dir: &Path) -> bool {
@@ -286,17 +735,25 @@ impl Engine {
             let _permit = permit;
             backend.synthesize_with_cancel(&voice_owned, &safe, &dir_owned, &cancel, deadline)
         });
-        let wav = match tokio::time::timeout(super::SYNTH_TIMEOUT, synth_fut).await {
-            Ok(Ok(Ok(bytes))) => bytes,
-            Ok(Ok(Err(e))) => return Err(e),
-            Ok(Err(e)) => return Err(format!("local TTS task failed: {e}")),
+        let wav_res = match tokio::time::timeout(super::SYNTH_TIMEOUT, synth_fut).await {
+            Ok(Ok(Ok(bytes))) => Ok(bytes),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(e)) => Err(format!("local TTS task failed: {e}")),
             Err(_) => {
                 drop(cancel_guard);
+                // Track activity even on timeout so any session loaded before the timeout still
+                // gets unloaded automatically after `IDLE_UNLOAD`.
+                rt.mark_loaded(model_dir, Instant::now());
+                rt.schedule_idle_unload(self.clone());
                 return Err("local neural TTS timed out".into());
             }
         };
         drop(cancel_guard);
+        // Track session residency on both success and failure paths and arm the 15-min idle timer.
+        rt.mark_loaded(model_dir, Instant::now());
+        rt.schedule_idle_unload(self.clone());
 
+        let wav = wav_res?;
         if wav.len() as u64 > super::MAX_WAV_BYTES {
             return Err("the local neural voice output exceeded the size limit".into());
         }
@@ -307,7 +764,6 @@ impl Engine {
             return Err("the local neural voice output exceeded the duration limit".into());
         }
 
-        rt.mark_loaded(model_dir, Instant::now());
         Ok(wav)
     }
 }
@@ -1463,5 +1919,115 @@ mod tests {
         let future = Instant::now() + IDLE_UNLOAD + Duration::from_secs(1);
         assert!(e.local_neural().maybe_unload_if_idle(future));
         assert!(!e.local_neural().is_loaded());
+    }
+
+    #[test]
+    fn npy_parser_and_token_chunker_and_wav_encoder_validate_edge_cases() {
+        // Valid NPY v1.0 header with 2 rows of 256 little-endian f32s.
+        let hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 1, 256), }";
+        let mut npy = Vec::new();
+        npy.extend_from_slice(b"\x93NUMPY\x01\x00");
+        npy.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        npy.extend_from_slice(hdr.as_bytes());
+        for i in 0..(2 * KOKORO_STYLE_DIM) {
+            npy.extend_from_slice(&(i as f32 * 0.01).to_le_bytes());
+        }
+        let table = parse_npy_f32_style_table(&npy).unwrap();
+        assert_eq!(table.len(), 2 * KOKORO_STYLE_DIM);
+        assert!((table[10] - 0.1).abs() < 1e-6);
+
+        // Reject bad magic and Fortran-order tensors.
+        assert!(parse_npy_f32_style_table(b"not-numpy").is_err());
+        let bad_hdr = "{'descr': '<f4', 'fortran_order': True, 'shape': (1, 256), }";
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"\x93NUMPY\x01\x00");
+        bad.extend_from_slice(&(bad_hdr.len() as u16).to_le_bytes());
+        bad.extend_from_slice(bad_hdr.as_bytes());
+        bad.resize(bad.len() + KOKORO_STYLE_DIM * 4, 0);
+        assert!(parse_npy_f32_style_table(&bad).is_err());
+
+        // Long token stream splits on sentence boundary (token 4 = '.') within MAX_KOKORO_TOKENS.
+        let mut tokens = vec![50i64; 300];
+        tokens.push(4); // '.'
+        tokens.push(16); // ' '
+        tokens.extend(std::iter::repeat_n(51i64, 300));
+        let chunks = split_token_chunks(&tokens);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 301);
+        assert_eq!(chunks[1].len(), 300);
+
+        // WAV encoder produces a valid 24 kHz PCM16 RIFF header and sanitizes NaN/Inf.
+        let wav = encode_pcm16_wav_24k(&[0.0, f32::NAN, f32::INFINITY, -2.5, 0.5, 0.25]).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 6 * 2);
+    }
+
+    /// Real end-to-end Kokoro-82M synthesis smoke test (runs when `FERROCAST_TEST_KOKORO_DIR`
+    /// points to a directory holding `kokoro-v1.0.int8.onnx`, `voices-v1.0.bin`, and the platform
+    /// `libonnxruntime.*` dylib).
+    #[test]
+    fn real_in_process_kokoro_synthesis_when_pack_present() {
+        let Ok(dir) = std::env::var("FERROCAST_TEST_KOKORO_DIR") else { return };
+        let model_dir = PathBuf::from(dir);
+        let dylib_path = find_ort_dylib(&model_dir).expect("expected ORT dylib in model dir");
+        let backend = DefaultLocalNeuralBackend::default();
+        let cancel = AtomicBool::new(false);
+        let vocab = kokoro_vocab();
+
+        let cases = [
+            ("local:kokoro:af_heart", "Welcome to the stream! Thanks for the ₹500 tip, Asha!"),
+            ("local:kokoro:hf_alpha", "नमस्ते दोस्तों, आपका स्वागत है!"),
+            ("local:kokoro:hm_omega", "Bhai kya clutch shot tha yaar!"),
+        ];
+        for (voice_id, text) in cases {
+            let voice = local_voice(voice_id).unwrap();
+            let raw_tokens: Vec<i64> =
+                phonemize(text, voice.language).chars().filter_map(|ch| vocab.get(&ch).copied()).collect();
+            let t0 = Instant::now();
+            let wav = backend
+                .synthesize_in_process(
+                    voice.speaker_id,
+                    &raw_tokens,
+                    &model_dir,
+                    &dylib_path,
+                    &cancel,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap_or_else(|e| panic!("{voice_id}: {e}"));
+            let elapsed = t0.elapsed();
+            let dur_ms = crate::speech::parse_wav_duration_ms(&wav).expect("valid WAV duration");
+            assert!(dur_ms >= 400, "{voice_id} too short: {dur_ms}ms");
+            let samples = &wav[44..];
+            let sq_sum: f64 = samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| {
+                    let s = f64::from(i16::from_le_bytes(*b)) / 32768.0;
+                    s * s
+                })
+                .sum();
+            let rms = (sq_sum / (samples.len() / 2) as f64).sqrt();
+            assert!(rms > 0.01, "{voice_id} audio appears silent: rms={rms:.5}");
+            eprintln!("kokoro ok: {voice_id} -> {dur_ms}ms audio ({} bytes, rms={rms:.3}) in {:?}", wav.len(), elapsed);
+        }
+
+        // Idle unload drops the loaded session cleanly and subsequent synthesis reloads seamlessly.
+        backend.unload_idle();
+        let voice = local_voice("local:kokoro:am_michael").unwrap();
+        let raw_tokens: Vec<i64> =
+            phonemize("Stream audio check.", voice.language).chars().filter_map(|ch| vocab.get(&ch).copied()).collect();
+        let wav2 = backend
+            .synthesize_in_process(
+                voice.speaker_id,
+                &raw_tokens,
+                &model_dir,
+                &dylib_path,
+                &cancel,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        assert!(crate::speech::parse_wav_duration_ms(&wav2).unwrap() >= 300);
     }
 }

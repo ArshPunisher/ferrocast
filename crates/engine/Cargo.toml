@@ -50,6 +50,9 @@ flate2 = "1"
 base64 = "0.23"
 # Logic plugins: WebAssembly run in a sandbox with a time (fuel) and memory budget (plugins.rs).
 wasmi = { version = "2.0.0", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
+# In-process Kokoro-82M local neural TTS via dynamic ONNX Runtime (loaded on demand when Pro
+# installs the voice pack; zero C++ link bloat in the desktop installer).
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 
 [features]
 # Lets tests in other crates point the Store and plugin catalogs at a local fixture and key.

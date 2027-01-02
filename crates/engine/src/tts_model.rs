@@ -109,31 +109,77 @@ pub struct TtsModelSpec {
 /// SHA-256 of an empty payload; rejected as an invalid/placeholder model digest.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-// Release checksums stay empty until `tts-kokoro-v1` assets are uploaded to
-// `ArshPunisher/ferrocast-store`; `install_tts_local_model` refuses unpublished packs cleanly
-// instead of downloading against an invalid checksum.
+/// Platform-specific official Microsoft ONNX Runtime v1.23.2 CPU shared library (MIT licensed),
+/// downloaded on demand alongside the Kokoro weights so the desktop installer carries zero C++
+/// bloat and loads ONNX Runtime in-process via `ort::init_from`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = Some(TtsModelFile {
+    name: "libonnxruntime.dylib",
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/libonnxruntime-osx-arm64.dylib",
+    bytes: 35_138_784,
+    sha256: "d306d2bc768540766c7ed8a1e0ff05d2870c77a934ebeee4a7bafa1b732ef299",
+});
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = Some(TtsModelFile {
+    name: "libonnxruntime.dylib",
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/libonnxruntime-osx-x86_64.dylib",
+    bytes: 39_742_608,
+    sha256: "8c9c78de65ea3786f987c0d980e9c1b13a3a5fbc6b3e2965ba05b450e6e4c054",
+});
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = Some(TtsModelFile {
+    name: "onnxruntime.dll",
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/onnxruntime-win-x64.dll",
+    bytes: 14_186_016,
+    sha256: "dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea",
+});
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = Some(TtsModelFile {
+    name: "libonnxruntime.so",
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/libonnxruntime-linux-x64.so",
+    bytes: 22_326_072,
+    sha256: "13ab8084954fa4a47c777880180b90810d6020f021441395712b48a75b74c68b",
+});
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = Some(TtsModelFile {
+    name: "libonnxruntime.so",
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/libonnxruntime-linux-aarch64.so",
+    bytes: 18_693_384,
+    sha256: "648ffa64fbe027ae27139109410900cf776a030dec2dbbac51053318cc44c286",
+});
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+)))]
+pub const ORT_RUNTIME_FILE: Option<TtsModelFile> = None;
+
+/// Signed Kokoro-82M v1.0 INT8 ONNX weights and NPZ speaker style embeddings (`Apache-2.0`),
+/// published under `ArshPunisher/ferrocast-store` release `tts-kokoro-v1`.
 const KOKORO_FILES: &[TtsModelFile] = &[
     TtsModelFile {
         name: "kokoro-v1.0.int8.onnx",
         from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/kokoro-v1.0.int8.onnx",
-        bytes: 92_274_688,
-        sha256: "",
+        bytes: 92_361_271,
+        sha256: "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
     },
     TtsModelFile {
         name: "voices-v1.0.bin",
         from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/voices-v1.0.bin",
-        bytes: 20_971_520,
-        sha256: "",
+        bytes: 28_214_398,
+        sha256: "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
     },
 ];
 
-/// Default quantized Kokoro-82M pack (~110 MB total).
+/// Default quantized Kokoro-82M pack (weights + platform ONNX Runtime CPU library, ~130–150 MB).
 pub const KOKORO_SPEC: TtsModelSpec = TtsModelSpec {
     id: "kokoro-v1-q8",
     label: "Ferrocast Local Voices (Kokoro)",
-    mb: 110,
+    mb: if cfg!(target_os = "macos") { 148 } else { 135 },
     from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/kokoro-v1.0.int8.onnx",
-    sha256: "",
+    sha256: "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
     files: KOKORO_FILES,
 };
 
@@ -295,12 +341,66 @@ async fn download_file_verified_gen(
     Ok(())
 }
 
+/// Returns true when `dest` already exists with the exact expected byte length and SHA-256.
+/// Avoids re-downloading intact files after partial drops and lets re-install succeed cleanly on
+/// Windows even if an already-loaded `onnxruntime.dll` remains mapped in the current process.
+async fn existing_file_matches(dest: &Path, expected_bytes: u64, expected_sha256: &str) -> bool {
+    let path = dest.to_path_buf();
+    let expected = expected_sha256.to_string();
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() != expected_bytes {
+            return false;
+        }
+        let Ok(mut f) = std::fs::File::open(&path) else { return false };
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match std::io::Read::read(&mut f, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => hash.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        sum.eq_ignore_ascii_case(&expected)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 struct DownloadTarget {
     name: String,
     from: String,
     bytes: u64,
     sha256: String,
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.eq_ignore_ascii_case(EMPTY_SHA256)
+}
+
+fn production_targets() -> Vec<DownloadTarget> {
+    let mut out: Vec<DownloadTarget> = KOKORO_SPEC
+        .files
+        .iter()
+        .map(|f| DownloadTarget {
+            name: f.name.to_string(),
+            from: f.from.to_string(),
+            bytes: f.bytes,
+            sha256: f.sha256.to_string(),
+        })
+        .collect();
+    if let Some(rt) = ORT_RUNTIME_FILE {
+        out.push(DownloadTarget {
+            name: rt.name.to_string(),
+            from: rt.from.to_string(),
+            bytes: rt.bytes,
+            sha256: rt.sha256.to_string(),
+        });
+    }
+    out
 }
 
 /// Creates valid dummy model files (and runner marker) under `<data_dir>/models/tts/<id>/` for tests.
@@ -335,10 +435,10 @@ impl Engine {
     fn has_published_tts_pack(&self) -> bool {
         #[cfg(test)]
         if let Some(custom) = lock(&self.tts_model_runtime().test_sources).as_ref() {
-            return !custom.is_empty()
-                && custom.iter().all(|f| f.sha256.len() == 64 && !f.sha256.eq_ignore_ascii_case(EMPTY_SHA256));
+            return !custom.is_empty() && custom.iter().all(|f| valid_sha256(&f.sha256));
         }
-        KOKORO_SPEC.files.iter().all(|f| f.sha256.len() == 64 && !f.sha256.eq_ignore_ascii_case(EMPTY_SHA256))
+        let targets = production_targets();
+        !targets.is_empty() && targets.iter().all(|f| valid_sha256(&f.sha256))
     }
 
     /// Checks `<data_dir>/models/tts/<id>/` on disk and combines with any active download/error
@@ -346,7 +446,8 @@ impl Engine {
     pub fn tts_local_model_status(&self) -> TtsLocalModelStatus {
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
         let installed = self.tts_local_model_dir().is_some();
-        let available = installed || (self.has_published_tts_pack() && self.local_neural_runtime_ready(&dir));
+        let runtime_ok = self.local_neural_runtime_supported() || self.local_neural_runtime_ready(&dir);
+        let available = installed || (self.has_published_tts_pack() && runtime_ok);
         let state = if installed {
             TtsLocalModelState::Ready
         } else {
@@ -393,20 +494,14 @@ impl Engine {
                     .into_iter()
                     .map(|f| DownloadTarget { name: f.name, from: f.from, bytes: f.bytes, sha256: f.sha256 })
                     .collect(),
-                _ => KOKORO_SPEC
-                    .files
-                    .iter()
-                    .map(|f| DownloadTarget {
-                        name: f.name.to_string(),
-                        from: f.from.to_string(),
-                        bytes: f.bytes,
-                        sha256: f.sha256.to_string(),
-                    })
-                    .collect(),
+                _ => production_targets(),
             }
         };
 
-        if targets.iter().any(|t| t.sha256.len() != 64 || t.sha256.eq_ignore_ascii_case(EMPTY_SHA256)) {
+        if !(self.local_neural_runtime_supported() || self.local_neural_runtime_ready(&dir))
+            || targets.is_empty()
+            || targets.iter().any(|t| !valid_sha256(&t.sha256))
+        {
             return Err(EngineError::Refused {
                 status: 503,
                 code: "tts_model_unavailable",
@@ -442,6 +537,15 @@ impl Engine {
 
             for target in &targets {
                 let dest = dir.join(&target.name);
+                if existing_file_matches(&dest, target.bytes, &target.sha256).await {
+                    completed_bytes += target.bytes;
+                    if gen_counter.load(Ordering::Acquire) == gen_id {
+                        let pct = ((completed_bytes * 100) / total_bytes).min(99) as u8;
+                        *lock(&engine.tts_model_runtime().fetch_state) =
+                            Some(TtsLocalModelState::Downloading { percent: pct });
+                    }
+                    continue;
+                }
                 let base_bytes = completed_bytes;
                 let eng_ref = &engine;
                 let gen_ref = gen_counter.clone();
@@ -495,17 +599,24 @@ impl Engine {
         Ok(self.tts_local_model_status())
     }
 
-    /// Removes the local neural TTS model directory cleanly to reclaim disk space, cancels any
-    /// in-progress download or stale error state, and returns the updated status.
+    /// Removes the local neural TTS model directory cleanly to reclaim disk space, unloads any
+    /// cached ONNX session, cancels any in-progress download or stale error state, and returns
+    /// the updated status.
     pub fn remove_tts_local_model(&self) -> TtsLocalModelStatus {
         self.tts_model_runtime().generation.fetch_add(1, Ordering::AcqRel);
         if let Some(handle) = lock(&self.tts_model_runtime().download_task).take() {
             handle.abort();
         }
         *lock(&self.tts_model_runtime().fetch_state) = None;
+        self.local_neural().unload_now();
         let _fs_guard = lock(&self.tts_model_runtime().fs_lock);
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
         if dir.exists() {
+            // Remove model weights explicitly first so `is_model_installed_at` flips false
+            // immediately even on Windows if an already-loaded `onnxruntime.dll` stays mapped.
+            for f in KOKORO_SPEC.files {
+                let _ = std::fs::remove_file(dir.join(f.name));
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
         drop(_fs_guard);
@@ -562,7 +673,7 @@ mod tests {
 
         let st = e.tts_local_model_status();
         assert!(!st.installed);
-        assert!(!st.available);
+        assert_eq!(st.available, ORT_RUNTIME_FILE.is_some());
         assert_eq!(st.state, TtsLocalModelState::Missing);
         assert_eq!(st.id, "kokoro-v1-q8");
 
@@ -712,10 +823,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unpublished_production_checksums_fail_fast_with_503() {
+    async fn unpublished_or_placeholder_checksums_fail_fast_with_503_and_published_pack_is_valid() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
         remember_pro(&e, true).await;
+
+        // Every published file in KOKORO_SPEC + ORT_RUNTIME_FILE must carry a real 64-hex SHA-256.
+        let prod = production_targets();
+        assert!(prod.iter().all(|t| valid_sha256(&t.sha256)), "published pack checksums must be valid: {prod:?}");
+        if ORT_RUNTIME_FILE.is_some() {
+            assert!(e.tts_local_model_status().available);
+        }
+
+        // Empty/placeholder checksums must still fail fast with 503 tts_model_unavailable.
+        e.set_tts_model_download_sources_for_test(Some(vec![TestDownloadFile {
+            name: KOKORO_FILES[0].name.into(),
+            from: "http://127.0.0.1:1/unpublished.onnx".into(),
+            bytes: 1024,
+            sha256: String::new(),
+        }]));
+        assert!(!e.tts_local_model_status().available);
         let err = e.install_tts_local_model().await.unwrap_err();
         match err {
             EngineError::Refused { status, code, .. } => {
