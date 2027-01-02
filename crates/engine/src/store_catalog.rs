@@ -1632,6 +1632,10 @@ pub(crate) fn clear_cache() {
     *STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+fn catalog_is_stale(source: StoreCatalogSource, fetched_at: i64, now_ms: i64) -> bool {
+    source == StoreCatalogSource::Cache && fetched_at > 0 && now_ms.saturating_sub(fetched_at) > STALE_AFTER_MS
+}
+
 impl Engine {
     async fn floor_and_revoked(&self, src: &Source) -> Result<(CatalogFloor, Vec<String>), EngineError> {
         if is_debug_override(src) {
@@ -2084,7 +2088,9 @@ impl Engine {
             .iter()
             .map(|r| installed_view(r, Some(&verified.items), &verified.pulled, last_undo.as_ref()))
             .collect();
-        let stale = now().0.saturating_sub(verified.generated_at) > STALE_AFTER_MS;
+        // Only an offline/cached snapshot that hasn't been synced in >7 days is stale; an
+        // unchanged live catalog freshly fetched from the Store is current.
+        let stale = catalog_is_stale(source, fetched_at, now().0);
         Ok(StoreCatalogView {
             version: 1,
             generated_at: verified.generated_at,
@@ -4393,6 +4399,7 @@ mod tests {
         clear_cache();
         let cloud_cat = engine.store_catalog(false).await.unwrap();
         assert_eq!(cloud_cat.source, StoreCatalogSource::Cloud);
+        assert!(!cloud_cat.stale, "freshly fetched live catalog must not show stale banner");
         assert!(cloud_cat.refresh_error.is_none());
         let cache_file = disk_cache_path(&engine.store());
         assert!(cache_file.exists(), "signed catalog must be cached at {}", cache_file.display());
@@ -5149,5 +5156,17 @@ mod tests {
         );
 
         clear_source();
+    }
+
+    #[test]
+    fn catalog_is_stale_only_for_old_cached_snapshots() {
+        let now_ms = 1_800_000_000_000i64;
+        let old = now_ms - STALE_AFTER_MS - 1;
+        let recent = now_ms - 60_000;
+        assert!(!catalog_is_stale(StoreCatalogSource::Cloud, old, now_ms), "live cloud catalog is never stale");
+        assert!(!catalog_is_stale(StoreCatalogSource::Bundled, old, now_ms), "bundled fallback is never stale");
+        assert!(!catalog_is_stale(StoreCatalogSource::Cache, recent, now_ms), "recently synced cache is not stale");
+        assert!(!catalog_is_stale(StoreCatalogSource::Cache, 0, now_ms), "missing fetched_at does not false-positive");
+        assert!(catalog_is_stale(StoreCatalogSource::Cache, old, now_ms), "cache older than 7 days is stale");
     }
 }
