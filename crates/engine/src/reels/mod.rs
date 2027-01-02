@@ -12,4 +12,5 @@ pub mod media;
 pub mod packs;
 #[cfg(test)]
 mod render_tests;
+pub mod silence;
 pub mod store;
