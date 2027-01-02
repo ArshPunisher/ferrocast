@@ -14,3 +14,4 @@ pub mod packs;
 mod render_tests;
 pub mod silence;
 pub mod store;
+pub mod thumbs;

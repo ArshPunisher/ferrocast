@@ -32,6 +32,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/reels/{id}", get(open).put(save).delete(remove))
         .route("/reels/{id}/decision", post(decide))
         .route("/reels/{id}/thumbnail", get(thumbnail))
+        .route("/reels/{id}/hook-frames", post(hook_frames))
+        .route("/reels/{id}/thumbnail-export", post(thumbnail_export))
         .route("/reels/{id}/frame", post(frame))
         .route("/reels/{id}/export", post(export))
         .route("/reels/{id}/cut-silence", post(cut_silence))
@@ -158,6 +160,26 @@ async fn decide(
 
 async fn thumbnail(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({ "image": app.engine.reel_thumbnail(&id).await? })))
+}
+
+async fn hook_frames(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({ "frames": app.engine.reel_hook_frames(&id).await? })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThumbExportBody {
+    at_ms: u64,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn thumbnail_export(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Body(b): Body<ThumbExportBody>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(app.engine.reel_export_thumbnail(&id, b.at_ms, b.name.as_deref()).await?)))
 }
 
 #[derive(Deserialize)]

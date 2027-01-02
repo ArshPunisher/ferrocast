@@ -672,6 +672,67 @@ impl Engine {
         Ok(data_url("image/png", &self.draw_reel(reel.doc, at, 1280, false).await?))
     }
 
+    /// Evaluates up to 6 candidate timestamps locally and returns the top 3 cover-frame candidates.
+    pub async fn reel_hook_frames(&self, id: &str) -> Result<Vec<super::thumbs::HookFrame>, EngineError> {
+        let reel = self.reel(id).await?;
+        let slots = super::thumbs::pick_candidate_slots(&reel.doc, 6);
+        if slots.is_empty() {
+            return Err(EngineError::Invalid("This reel has no video segments yet.".into()));
+        }
+        let mut scored = Vec::with_capacity(slots.len());
+        for (at_ms, is_kw) in slots {
+            let png = self.draw_reel(reel.doc.clone(), at_ms, 640, true).await?;
+            let (sc, _, _) = tokio::task::spawn_blocking({
+                let png = png.clone();
+                move || super::thumbs::score_png_bytes(&png)
+            })
+            .await
+            .map_err(|e| EngineError::Internal(e.to_string()))??;
+            scored.push((at_ms, is_kw, sc, data_url("image/png", &png)));
+        }
+        Ok(super::thumbs::select_top_frames(scored))
+    }
+
+    /// Renders a full-resolution PNG cover frame at `at_ms` and saves it atomically in the clips folder.
+    pub async fn reel_export_thumbnail(
+        &self,
+        id: &str,
+        at_ms: Ms,
+        name: Option<&str>,
+    ) -> Result<super::thumbs::SavedThumbnail, EngineError> {
+        let reel = self.reel(id).await?;
+        let (_, total) = reel.doc.layout_main();
+        if total == 0 {
+            return Err(EngineError::Invalid("This reel has no video segments yet.".into()));
+        }
+        if at_ms > total {
+            return Err(EngineError::Invalid("That timestamp is past the end of the reel.".into()));
+        }
+        let root = self.clips_folder().await?;
+        let raw_stem = super::thumbs::sanitize_thumb_stem(name, &reel.summary.title);
+        let target_h = (reel.doc.canvas.h.clamp(360, 2160)) & !1;
+        let png = self.draw_reel(reel.doc, at_ms, target_h, false).await?;
+        let (w, h) = tokio::task::spawn_blocking({
+            let png = png.clone();
+            move || super::thumbs::png_dimensions(&png)
+        })
+        .await
+        .map_err(|e| EngineError::Internal(e.to_string()))??;
+        let bytes = png.len() as u64;
+        let file = tokio::task::spawn_blocking(move || -> Result<String, EngineError> {
+            static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            std::fs::create_dir_all(&root).map_err(|e| EngineError::Internal(e.to_string()))?;
+            let stem = free_stem(&root, &raw_stem, "png");
+            let filename = format!("{stem}.png");
+            write_new_then_rename(&root.join(&filename), &png).map_err(|e| EngineError::Internal(e.to_string()))?;
+            Ok(filename)
+        })
+        .await
+        .map_err(|e| EngineError::Internal(e.to_string()))??;
+        Ok(super::thumbs::SavedThumbnail { file, width: w, height: h, bytes })
+    }
+
     /// `without_text`: leave the text out when this FFmpeg can't draw it, rather than refuse.
     async fn draw_reel(
         &self,

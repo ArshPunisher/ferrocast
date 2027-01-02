@@ -439,6 +439,22 @@ const CLIPS_ROUTES: &[RouteDoc] = &[
     doc("DELETE", "/reels/{id}", "Reels", "Move a reel to the Trash.", None, None),
     doc("POST", "/reels/{id}/decision", "Reels", "Keep or skip a reel.", None, None),
     doc("GET", "/reels/{id}/thumbnail", "Reels", "A small picture of a reel.", None, None),
+    doc(
+        "POST",
+        "/reels/{id}/hook-frames",
+        "Reels",
+        "Rank and return top 3 cover frame candidates for a reel.",
+        None,
+        None,
+    ),
+    doc(
+        "POST",
+        "/reels/{id}/thumbnail-export",
+        "Reels",
+        "Save a full-resolution PNG cover frame to Clips.",
+        None,
+        None,
+    ),
     doc("POST", "/reels/{id}/frame", "Reels", "One frame of a reel as the export draws it.", None, None),
     doc("POST", "/reels/{id}/export", "Reels", "Make the finished video, a new clip (a job).", None, None),
     doc(
@@ -1292,6 +1308,14 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
         "Studio Engine",
         "Move and size several scene items at once.",
         None,
+        None,
+    ),
+    doc(
+        "POST",
+        "/studio/engine/scenes/{scene}/bento",
+        "Studio Engine",
+        "Arrange 1 to 6 scene items into a bento grid and show them.",
+        Some("StudioBentoArrange"),
         None,
     ),
     doc(
@@ -5168,6 +5192,23 @@ fn studio_stats_schemas() -> Map<String, Value> {
                 "true_peak_db": { "type": ["number", "null"], "description": "4x oversampled true-peak in dBTP on Track 1, or null during extended silence." },
                 "target_lufs": { "type": ["number", "null"], "description": "Active Auto-Master target loudness in LUFS (-14.0 typical), or null when passive only." },
                 "gain_db": { "type": "number", "description": "Applied Auto-Master gain adjustment in dB (0.0 when passive)." }
+            }
+        }),
+    );
+    m.insert(
+        "StudioBentoArrange".into(),
+        json!({
+            "type": "object",
+            "description": "Arrange 1 to 6 unique scene item IDs into a balanced bento grid.",
+            "required": ["ids"],
+            "additionalProperties": false,
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "items": { "type": "integer" }
+                }
             }
         }),
     );

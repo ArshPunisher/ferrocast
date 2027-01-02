@@ -48,6 +48,7 @@ subtle = "2"
 minisign-verify = "0.3"
 flate2 = "1"
 base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png"] }
 # Logic plugins: WebAssembly run in a sandbox with a time (fuel) and memory budget (plugins.rs).
 wasmi = { version = "2.0.0", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 # In-process Kokoro-82M local neural TTS via dynamic ONNX Runtime (loaded on demand when Pro
