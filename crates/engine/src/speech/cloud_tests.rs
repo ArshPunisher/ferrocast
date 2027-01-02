@@ -311,3 +311,148 @@ async fn a_preview_goes_the_same_way_and_is_made_once() {
     let err = w.e.tts_preview(Some("google:xx-XX-Nope".into())).await.unwrap_err();
     assert!(matches!(err, EngineError::Refused { status: 404, .. }), "{err:?}");
 }
+
+fn test_wav_bytes() -> Vec<u8> {
+    let data_bytes = 24_000u32 * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24_000u32.to_le_bytes());
+    out.extend_from_slice(&48_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
+}
+
+#[derive(Debug)]
+struct FakeLocalBackend {
+    calls: std::sync::Mutex<Vec<(String, String)>>,
+    fail: std::sync::Mutex<Option<String>>,
+}
+
+impl FakeLocalBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { calls: std::sync::Mutex::new(Vec::new()), fail: std::sync::Mutex::new(None) })
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn fail_with(&self, err: Option<&str>) {
+        *self.fail.lock().unwrap() = err.map(str::to_string);
+    }
+}
+
+impl crate::speech::local_neural::LocalNeuralBackend for FakeLocalBackend {
+    fn synthesize(&self, voice_id: &str, text: &str, _model_dir: &std::path::Path) -> Result<Vec<u8>, String> {
+        self.calls.lock().unwrap().push((voice_id.to_string(), text.to_string()));
+        if let Some(err) = self.fail.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(test_wav_bytes())
+    }
+}
+
+#[tokio::test]
+async fn direct_local_neural_voice_is_unlimited_and_pro_gated_without_deleting_files() {
+    let w = world().await;
+    let backend = FakeLocalBackend::new();
+    w.e.set_local_neural_backend_for_test(backend.clone());
+
+    // Cannot pick local voice before model is installed.
+    let err = w.e.set_tts_cloud(Some("local:kokoro:hf_alpha".into())).await.unwrap_err();
+    assert!(matches!(err, EngineError::Refused { status: 409, code: "model_not_installed", .. }), "{err:?}");
+
+    // Install model on disk; now listed with pro/local/unlimited flags.
+    crate::tts_model::fake_tts_model_for_test(&w.e);
+    let voices = w.e.tts_voices().await;
+    let local_voices: Vec<&Value> = voices.iter().filter(|v| v["local"] == true).collect();
+    assert_eq!(local_voices.len(), 4);
+    assert!(local_voices.iter().all(|v| v["pro"] == true && v["unlimited"] == true));
+
+    let view = w.e.set_tts_cloud(Some("local:kokoro:hf_alpha".into())).await.unwrap();
+    assert_eq!(view.voice.as_deref(), Some("local:kokoro:hf_alpha"));
+    assert!(view.local_model.installed);
+
+    // Speaks lines well over CLOUD_MAX_CHARS with zero relay calls or cloud quota spent.
+    let long_line = "नमस्ते ".repeat(80);
+    let spoken = w.e.speak_line(&long_line, None).await.unwrap();
+    assert!(!spoken.cloud && spoken.local);
+    assert_eq!(spoken.voice.as_deref(), Some("local:kokoro:hf_alpha"));
+    assert!(spoken.notice.is_none());
+    assert!(w.fake.calls().is_empty(), "never hits relay");
+    assert_eq!(backend.calls().len(), 1);
+    assert_eq!(w.relay_db.quota_used("sub_1", "tts_chars", ferrocast_relay::quota::Period::Month).unwrap(), 0);
+
+    // If Pro lapses: model files stay on disk, local voice is unlisted, TTS falls back to system voice.
+    remember(&w.e, false, true).await;
+    assert!(w.e.tts_local_model_status().installed, "files stay on disk");
+    assert!(w.e.tts_voices().await.iter().all(|v| v["pro"] == false));
+    let mut live = w.e.subscribe_live();
+    let lapsed = w.e.speak_line("hello", None).await;
+    assert_eq!(backend.calls().len(), 1, "local neural not called when Pro lapsed");
+    if cfg!(target_os = "macos") {
+        let s = lapsed.unwrap();
+        assert!(!s.cloud && !s.local && s.notice.is_some());
+    }
+    assert_eq!(notices(&mut live).len(), 1);
+
+    // Renewing Pro immediately restores local voices without re-downloading.
+    remember(&w.e, true, true).await;
+    assert!(w.e.tts_voices().await.iter().any(|v| v["local"] == true));
+    let restored = w.e.speak_line("back online", None).await.unwrap();
+    assert!(restored.local && !restored.cloud);
+    assert_eq!(backend.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn three_tier_fallback_shifts_cloud_to_matching_local_pro_then_system() {
+    let w = world().await;
+    crate::tts_model::fake_tts_model_for_test(&w.e);
+    let backend = FakeLocalBackend::new();
+    w.e.set_local_neural_backend_for_test(backend.clone());
+
+    // Ensure cloud voice list is populated for gender matching.
+    w.e.set_tts_cloud(Some("google:en-IN-Neural2-B".into())).await.unwrap();
+
+    // 1. Quota exhausted -> shifts to matching English male local voice (`local:kokoro:am_michael`) with one notice.
+    w.relay_db.try_take("sub_1", "tts_chars", ferrocast_relay::quota::Period::Month, 20_000, 20_000).unwrap();
+    let mut live = w.e.subscribe_live();
+    let s1 = w.e.speak_line("first quota line", None).await.unwrap();
+    let s2 = w.e.speak_line("second quota line", None).await.unwrap();
+    assert!(!s1.cloud && s1.local);
+    assert_eq!(s1.voice.as_deref(), Some("local:kokoro:am_michael"));
+    assert_eq!(s1.notice.as_deref(), Some("Monthly cloud limit reached — using your installed local Pro voice."));
+    assert!(s2.local);
+    let n = notices(&mut live);
+    assert_eq!(n.len(), 1, "one notice, not one per line: {n:?}");
+    assert_eq!(n[0]["detail"], "Monthly cloud limit reached — using your installed local Pro voice.");
+
+    // 2. Restore quota, switch to Hindi female cloud voice, and make relay return 503 Unavailable -> shifts to `local:kokoro:hf_alpha`.
+    w.relay_db.give_back("sub_1", "tts_chars", ferrocast_relay::quota::Period::Month, 20_000).unwrap();
+    w.e.set_tts_cloud(Some(HINDI.into())).await.unwrap();
+    w.fake.fail_with(Some(TtsError::Unavailable("down".into())));
+    let s3 = w.e.speak_line("नमस्ते", None).await.unwrap();
+    assert!(!s3.cloud && s3.local);
+    assert_eq!(s3.voice.as_deref(), Some("local:kokoro:hf_alpha"));
+    assert_eq!(s3.notice.as_deref(), Some("Cloud voices unreachable — using your installed local Pro voice."));
+    assert_eq!(notices(&mut live).len(), 1);
+
+    // 3. If Tier 2 local neural synthesis also fails, fall back cleanly to Tier 3 free System voice.
+    backend.fail_with(Some("onnx runner failed"));
+    let s4 = w.e.speak_line("final tier", None).await;
+    assert_eq!(notices(&mut live).len(), 0, "notice still suppressed after switch to tier 3");
+    if cfg!(target_os = "macos") {
+        let s4 = s4.unwrap();
+        assert!(!s4.cloud && !s4.local && s4.notice.is_some());
+    }
+}

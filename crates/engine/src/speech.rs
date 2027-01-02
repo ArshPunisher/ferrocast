@@ -22,11 +22,13 @@ fn hidden_powershell() -> Command {
 mod cloud;
 #[cfg(test)]
 mod cloud_tests;
+pub mod local_neural;
 pub(crate) use cloud::CloudTts;
 pub use cloud::{
     CLOUD_MAX_CHARS, CLOUD_PREFIX, CLOUD_TIMEOUT, CloudUsage, CloudView, CloudVoice, NOTICE_KEY, Spoken, is_cloud,
     sample_line,
 };
+pub(crate) use local_neural::LocalNeuralRuntime;
 
 /// The longest a synthesis may take before we give up and the overlay falls back to the
 /// browser's own voice.

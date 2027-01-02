@@ -59,6 +59,7 @@ mod polls;
 mod pro;
 pub mod producer;
 pub mod speech_model;
+pub mod tts_model;
 pub use pro::{ProStatus, ProView};
 pub mod obsws;
 mod recap;
@@ -240,6 +241,10 @@ struct Inner {
     cloud_backup: cloud_backup::Cloud,
     /// Pro voices: the relay's voice list, usage, the fallback notice and previews.
     cloud_tts: speech::CloudTts,
+    /// On-demand local neural TTS model download/install status (Pro).
+    tts_model: tts_model::LocalTtsModelRuntime,
+    /// Local neural TTS synthesizer concurrency gate and lazy-load state.
+    local_neural: speech::LocalNeuralRuntime,
     /// Pro dashboard from anywhere: the tunnel to the relay and the server's handler.
     remote: remote::Remote,
     /// Producer Seat runtime state (run-scoped IDs, P7 conflict tracker, watch & seat state).
@@ -447,6 +452,8 @@ impl Engine {
                 history_category: Mutex::new(None),
                 cloud_backup: Default::default(),
                 cloud_tts: Default::default(),
+                tts_model: Default::default(),
+                local_neural: Default::default(),
                 remote: Default::default(),
                 producer: Default::default(),
                 obsws: Default::default(),

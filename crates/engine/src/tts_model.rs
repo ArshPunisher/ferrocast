@@ -1,0 +1,687 @@
+//! On-demand Local Neural TTS model manager (`kokoro-v1-q8`): Pro-only, auto-detected on
+//! disk under `<data_dir>/models/tts/<id>/`, downloaded with SHA-256 verification via `.part`
+//! atomic rename, and removable anytime to reclaim disk space.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::{Engine, EngineError};
+
+/// Local neural voice IDs start with this prefix (`local:kokoro:hf_alpha`).
+pub const LOCAL_PREFIX: &str = "local:";
+
+/// Returns true if `voice` names a local neural voice.
+pub fn is_local(voice: &str) -> bool {
+    voice.starts_with(LOCAL_PREFIX)
+}
+
+/// A local neural voice offered once the model pack is installed (Pro-only, unlimited chars).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LocalNeuralVoice {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub language: &'static str,
+    pub gender: &'static str,
+    pub family: &'static str,
+    #[serde(skip)]
+    pub speaker_id: &'static str,
+}
+
+pub const LOCAL_VOICES: [LocalNeuralVoice; 4] = [
+    LocalNeuralVoice {
+        id: "local:kokoro:hf_alpha",
+        name: "Hindi, female (Local Neural)",
+        language: "hi-IN",
+        gender: "female",
+        family: "Kokoro",
+        speaker_id: "hf_alpha",
+    },
+    LocalNeuralVoice {
+        id: "local:kokoro:hm_omega",
+        name: "Hindi, male (Local Neural)",
+        language: "hi-IN",
+        gender: "male",
+        family: "Kokoro",
+        speaker_id: "hm_omega",
+    },
+    LocalNeuralVoice {
+        id: "local:kokoro:af_heart",
+        name: "English, female (Local Neural)",
+        language: "en-US",
+        gender: "female",
+        family: "Kokoro",
+        speaker_id: "af_heart",
+    },
+    LocalNeuralVoice {
+        id: "local:kokoro:am_michael",
+        name: "English, male (Local Neural)",
+        language: "en-US",
+        gender: "male",
+        family: "Kokoro",
+        speaker_id: "am_michael",
+    },
+];
+
+/// Looks up a local neural voice by its full ID (`local:kokoro:...`).
+pub fn local_voice(id: &str) -> Option<&'static LocalNeuralVoice> {
+    LOCAL_VOICES.iter().find(|v| v.id == id)
+}
+
+/// Matches a cloud voice's language and optional gender to the closest local neural voice.
+/// Hindi (`hi` / `hi-*`) maps to `hf_alpha` / `hm_omega`; all other languages map to English
+/// (`af_heart` / `am_michael`).
+pub fn match_local_voice(language: &str, gender: Option<&str>) -> &'static LocalNeuralVoice {
+    let want_hi = language.to_ascii_lowercase().starts_with("hi");
+    let want_male = gender.is_some_and(|g| g.eq_ignore_ascii_case("male"));
+    match (want_hi, want_male) {
+        (true, false) => &LOCAL_VOICES[0],
+        (true, true) => &LOCAL_VOICES[1],
+        (false, false) => &LOCAL_VOICES[2],
+        (false, true) => &LOCAL_VOICES[3],
+    }
+}
+
+/// One file inside a local TTS model pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsModelFile {
+    pub name: &'static str,
+    pub from: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// Metadata for an installable local neural TTS model pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsModelSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub mb: u64,
+    pub from: &'static str,
+    pub sha256: &'static str,
+    pub files: &'static [TtsModelFile],
+}
+
+/// SHA-256 of an empty payload; rejected as an invalid/placeholder model digest.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+// Release checksums stay empty until `tts-kokoro-v1` assets are uploaded to
+// `ArshPunisher/ferrocast-store`; `install_tts_local_model` refuses unpublished packs cleanly
+// instead of downloading against an invalid checksum.
+const KOKORO_FILES: &[TtsModelFile] = &[
+    TtsModelFile {
+        name: "kokoro-v1.0.int8.onnx",
+        from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/kokoro-v1.0.int8.onnx",
+        bytes: 92_274_688,
+        sha256: "",
+    },
+    TtsModelFile {
+        name: "voices-v1.0.bin",
+        from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/voices-v1.0.bin",
+        bytes: 20_971_520,
+        sha256: "",
+    },
+];
+
+/// Default quantized Kokoro-82M pack (~110 MB total).
+pub const KOKORO_SPEC: TtsModelSpec = TtsModelSpec {
+    id: "kokoro-v1-q8",
+    label: "Ferrocast Local Voices (Kokoro)",
+    mb: 110,
+    from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/kokoro-v1.0.int8.onnx",
+    sha256: "",
+    files: KOKORO_FILES,
+};
+
+/// Download/install state of the local neural TTS model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TtsLocalModelState {
+    Ready,
+    Missing,
+    Downloading { percent: u8 },
+    Failed { reason: String },
+}
+
+/// Public status view returned by `GET /api/v1/tts/local-model` and inside `CloudView`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TtsLocalModelStatus {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub mb: u64,
+    pub installed: bool,
+    #[serde(flatten)]
+    pub state: TtsLocalModelState,
+}
+
+/// Test-only override for model file sources (points at a local mock HTTP server).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TestDownloadFile {
+    pub name: String,
+    pub from: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Per-engine runtime state for the local TTS model download and status.
+#[derive(Debug, Default)]
+pub(crate) struct LocalTtsModelRuntime {
+    fetch_state: Mutex<Option<TtsLocalModelState>>,
+    download_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Monotonic generation bumped on every install/remove so stale blocking renames never touch
+    /// a newer install or re-create files after removal.
+    generation: Arc<AtomicU64>,
+    /// Serializes final rename against directory removal.
+    fs_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    test_sources: Mutex<Option<Vec<TestDownloadFile>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Root directory `<data_dir>/models/tts`.
+pub fn tts_models_root(data: &Path) -> PathBuf {
+    data.join("models").join("tts")
+}
+
+/// Pack directory `<data_dir>/models/tts/<id>`.
+pub fn tts_model_dir(data: &Path, spec: &TtsModelSpec) -> PathBuf {
+    tts_models_root(data).join(spec.id)
+}
+
+/// Returns true when every required model file exists on disk and is non-empty.
+pub fn is_model_installed_at(dir: &Path, spec: &TtsModelSpec) -> bool {
+    spec.files.iter().all(|f| {
+        let p = dir.join(f.name);
+        p.is_file() && std::fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+    })
+}
+
+/// Streams a single model file into a temporary `.part` path, verifies byte length and SHA-256,
+/// and atomically renames into `dest`. Removes `.part` on any failure.
+pub async fn download_file_verified(
+    url: &str,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    dest: &Path,
+    progress: impl Fn(u64) + Send,
+) -> Result<(), String> {
+    download_file_verified_gen(url, expected_bytes, expected_sha256, dest, None, progress).await
+}
+
+async fn download_file_verified_gen(
+    url: &str,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    dest: &Path,
+    guard: Option<(u64, Arc<AtomicU64>, Arc<Mutex<()>>)>,
+    progress: impl Fn(u64) + Send,
+) -> Result<(), String> {
+    let http =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(1800)).build().map_err(|e| e.to_string())?;
+    let mut res = http.get(url).send().await.map_err(|e| format!("the download didn't start ({e})"))?;
+    if !res.status().is_success() {
+        return Err(format!("the download answered {}", res.status().as_u16()));
+    }
+    let dir = dest.parent().ok_or("no folder for the model")?;
+    tokio::fs::create_dir_all(dir).await.map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+    let part = match &guard {
+        Some((gen_id, _, _)) => {
+            let mut p = dest.as_os_str().to_os_string();
+            p.push(format!(".{gen_id}.part"));
+            PathBuf::from(p)
+        }
+        None => dest.with_extension("part"),
+    };
+    let mut file = tokio::fs::File::create(&part).await.map_err(|e| format!("couldn't save the model: {e}"))?;
+    let (mut got, mut hash) = (0u64, Sha256::new());
+    let result: Result<(), String> = async {
+        while let Some(chunk) = res.chunk().await.map_err(|e| format!("the download stopped ({e})"))? {
+            if let Some((gen_id, current, _)) = &guard
+                && current.load(Ordering::Acquire) != *gen_id
+            {
+                return Err("download cancelled".into());
+            }
+            got += chunk.len() as u64;
+            if got > expected_bytes {
+                return Err("the download is bigger than the model should be".into());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).await.map_err(|e| format!("couldn't save the model: {e}"))?;
+            progress(got);
+        }
+        file.flush().await.map_err(|e| format!("couldn't save the model: {e}"))?;
+        let sum = hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if got != expected_bytes || sum != expected_sha256 {
+            return Err("the downloaded file isn't the expected one (its checksum differs), so it wasn't used".into());
+        }
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e);
+    }
+    let dest_buf = dest.to_path_buf();
+    let part_buf = part.clone();
+    tokio::task::spawn_blocking(move || {
+        let _fs_guard = guard.as_ref().map(|(_, _, m)| lock(m));
+        if let Some((gen_id, current, _)) = &guard
+            && current.load(Ordering::Acquire) != *gen_id
+        {
+            let _ = ferrocast_store::durable::remove_patiently(&part_buf);
+            return Err("download cancelled".into());
+        }
+        if let Err(e) = ferrocast_store::durable::rename_patiently(&part_buf, &dest_buf) {
+            let _ = ferrocast_store::durable::remove_patiently(&part_buf);
+            return Err(format!("couldn't save the model: {e}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("couldn't save the model: {e}"))??;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DownloadTarget {
+    name: String,
+    from: String,
+    bytes: u64,
+    sha256: String,
+}
+
+/// Creates valid dummy model files on disk under `<data_dir>/models/tts/<id>/` for tests.
+#[cfg(test)]
+pub(crate) fn fake_tts_model_for_test(e: &Engine) {
+    let dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in KOKORO_SPEC.files {
+        std::fs::write(dir.join(f.name), b"kokoro-test-weights").unwrap();
+    }
+}
+
+impl Engine {
+    fn tts_model_runtime(&self) -> &LocalTtsModelRuntime {
+        &self.inner.tts_model
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tts_model_download_sources_for_test(&self, files: Option<Vec<TestDownloadFile>>) {
+        *lock(&self.tts_model_runtime().test_sources) = files;
+    }
+
+    /// Returns the on-disk model directory when all required files are present and valid.
+    pub fn tts_local_model_dir(&self) -> Option<PathBuf> {
+        let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
+        is_model_installed_at(&dir, &KOKORO_SPEC).then_some(dir)
+    }
+
+    /// Checks `<data_dir>/models/tts/<id>/` on disk and combines with any active download/error
+    /// state. Automatically detects pre-existing valid model files as `Ready`.
+    pub fn tts_local_model_status(&self) -> TtsLocalModelStatus {
+        let installed = self.tts_local_model_dir().is_some();
+        let state = if installed {
+            TtsLocalModelState::Ready
+        } else {
+            lock(&self.tts_model_runtime().fetch_state).clone().unwrap_or(TtsLocalModelState::Missing)
+        };
+        TtsLocalModelStatus { id: KOKORO_SPEC.id, label: KOKORO_SPEC.label, mb: KOKORO_SPEC.mb, installed, state }
+    }
+
+    /// Starts downloading and installing the local neural TTS model (Pro-only via `still_pro`).
+    /// Prevents concurrent duplicate downloads; streams to `.part`, verifies SHA-256, and
+    /// atomically renames into place.
+    pub async fn install_tts_local_model(&self) -> Result<TtsLocalModelStatus, EngineError> {
+        if !self.is_pro().await {
+            return Err(EngineError::Refused {
+                status: 402,
+                code: "pro_required",
+                message: "Local neural voices are part of Ferrocast Pro.".into(),
+                hint: "See Settings › Pro. The voices on this computer stay free.".into(),
+                retry_after: None,
+            });
+        }
+        let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
+        if is_model_installed_at(&dir, &KOKORO_SPEC) {
+            *lock(&self.tts_model_runtime().fetch_state) = None;
+            return Ok(self.tts_local_model_status());
+        }
+
+        let targets: Vec<DownloadTarget> = {
+            #[cfg(test)]
+            let custom = lock(&self.tts_model_runtime().test_sources).clone();
+            #[cfg(not(test))]
+            let custom: Option<Vec<()>> = None;
+
+            match custom {
+                #[cfg(test)]
+                Some(list) => list
+                    .into_iter()
+                    .map(|f| DownloadTarget { name: f.name, from: f.from, bytes: f.bytes, sha256: f.sha256 })
+                    .collect(),
+                _ => KOKORO_SPEC
+                    .files
+                    .iter()
+                    .map(|f| DownloadTarget {
+                        name: f.name.to_string(),
+                        from: f.from.to_string(),
+                        bytes: f.bytes,
+                        sha256: f.sha256.to_string(),
+                    })
+                    .collect(),
+            }
+        };
+
+        if targets.iter().any(|t| t.sha256.len() != 64 || t.sha256.eq_ignore_ascii_case(EMPTY_SHA256)) {
+            return Err(EngineError::Refused {
+                status: 503,
+                code: "tts_model_unavailable",
+                message: "Local neural voice pack isn't published for download yet.".into(),
+                hint: "Ferrocast cloud voices and system voices keep working in the meantime.".into(),
+                retry_after: None,
+            });
+        }
+
+        // Claim the download atomically so double clicks never spawn two concurrent downloads.
+        let claimed = {
+            let mut st = lock(&self.tts_model_runtime().fetch_state);
+            if matches!(*st, Some(TtsLocalModelState::Downloading { .. })) {
+                false
+            } else {
+                *st = Some(TtsLocalModelState::Downloading { percent: 0 });
+                true
+            }
+        };
+        if !claimed {
+            return Ok(self.tts_local_model_status());
+        }
+
+        let gen_id = self.tts_model_runtime().generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen_counter = self.tts_model_runtime().generation.clone();
+        let fs_lock = self.tts_model_runtime().fs_lock.clone();
+
+        let engine = self.clone();
+        let handle = tokio::spawn(async move {
+            let total_bytes: u64 = targets.iter().map(|t| t.bytes).sum::<u64>().max(1);
+            let mut completed_bytes = 0u64;
+            let mut outcome: Result<(), String> = Ok(());
+
+            for target in &targets {
+                let dest = dir.join(&target.name);
+                let base_bytes = completed_bytes;
+                let eng_ref = &engine;
+                let gen_ref = gen_counter.clone();
+                match download_file_verified_gen(
+                    &target.from,
+                    target.bytes,
+                    &target.sha256,
+                    &dest,
+                    Some((gen_id, gen_counter.clone(), fs_lock.clone())),
+                    move |got| {
+                        if gen_ref.load(Ordering::Acquire) == gen_id {
+                            let pct = (((base_bytes + got) * 100) / total_bytes).min(99) as u8;
+                            *lock(&eng_ref.tts_model_runtime().fetch_state) =
+                                Some(TtsLocalModelState::Downloading { percent: pct });
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(()) => {
+                        completed_bytes += target.bytes;
+                    }
+                    Err(reason) => {
+                        outcome = Err(reason);
+                        break;
+                    }
+                }
+            }
+
+            if gen_counter.load(Ordering::Acquire) == gen_id {
+                match outcome {
+                    Ok(()) => {
+                        tracing::info!(model = KOKORO_SPEC.id, "local neural TTS model downloaded");
+                        *lock(&engine.tts_model_runtime().fetch_state) = None;
+                    }
+                    Err(reason) => {
+                        tracing::warn!(model = KOKORO_SPEC.id, %reason, "local neural TTS model didn't download");
+                        for target in &targets {
+                            let mut part = dir.join(&target.name).into_os_string();
+                            part.push(format!(".{gen_id}.part"));
+                            let _ = tokio::fs::remove_file(PathBuf::from(part)).await;
+                        }
+                        *lock(&engine.tts_model_runtime().fetch_state) = Some(TtsLocalModelState::Failed { reason });
+                    }
+                }
+                *lock(&engine.tts_model_runtime().download_task) = None;
+            }
+        });
+
+        *lock(&self.tts_model_runtime().download_task) = Some(handle.abort_handle());
+        Ok(self.tts_local_model_status())
+    }
+
+    /// Removes the local neural TTS model directory cleanly to reclaim disk space, cancels any
+    /// in-progress download or stale error state, and returns the updated status.
+    pub fn remove_tts_local_model(&self) -> TtsLocalModelStatus {
+        self.tts_model_runtime().generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = lock(&self.tts_model_runtime().download_task).take() {
+            handle.abort();
+        }
+        *lock(&self.tts_model_runtime().fetch_state) = None;
+        let _fs_guard = lock(&self.tts_model_runtime().fs_lock);
+        let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        drop(_fs_guard);
+        self.tts_local_model_status()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, now};
+    use axum::{Router, routing::get};
+    use ferrocast_store::repo;
+    use serde_json::json;
+
+    async fn remember_pro(e: &Engine, pro: bool) {
+        let n = now().0;
+        let status = json!({
+            "pro": pro,
+            "status": if pro { "active" } else { "halted" },
+            "plan": "monthly",
+            "subscription_id": "sub_1",
+            "current_end": n + 30 * 86_400_000,
+            "access_until": n + 33 * 86_400_000,
+            "checked_at": n,
+            "features": { "tts": true },
+            "quotas": {}
+        });
+        e.db(move |s| repo::settings::set(s, "pro_status", &status)).await.unwrap();
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn voice_catalog_and_matching_cover_hindi_and_english_genders() {
+        assert!(is_local("local:kokoro:hf_alpha"));
+        assert!(!is_local("google:hi-IN-Neural2-A"));
+        assert!(local_voice("local:kokoro:hf_alpha").is_some());
+        assert!(local_voice("local:kokoro:unknown").is_none());
+
+        assert_eq!(match_local_voice("hi-IN", Some("female")).id, "local:kokoro:hf_alpha");
+        assert_eq!(match_local_voice("hi-IN", Some("male")).id, "local:kokoro:hm_omega");
+        assert_eq!(match_local_voice("en-IN", Some("female")).id, "local:kokoro:af_heart");
+        assert_eq!(match_local_voice("en-US", Some("male")).id, "local:kokoro:am_michael");
+        assert_eq!(match_local_voice("en-IN", None).id, "local:kokoro:af_heart");
+    }
+
+    #[tokio::test]
+    async fn auto_detects_installed_model_on_disk_and_cleans_up_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+
+        let st = e.tts_local_model_status();
+        assert!(!st.installed);
+        assert_eq!(st.state, TtsLocalModelState::Missing);
+        assert_eq!(st.id, "kokoro-v1-q8");
+
+        // Pre-existing valid files on disk are auto-detected immediately as Ready.
+        fake_tts_model_for_test(&e);
+        let st = e.tts_local_model_status();
+        assert!(st.installed);
+        assert_eq!(st.state, TtsLocalModelState::Ready);
+
+        // Removing deletes files and resets status to Missing.
+        let removed = e.remove_tts_local_model();
+        assert!(!removed.installed);
+        assert_eq!(removed.state, TtsLocalModelState::Missing);
+        assert!(!tts_model_dir(e.data_dir(), &KOKORO_SPEC).exists());
+    }
+
+    #[tokio::test]
+    async fn install_requires_pro_and_streams_verifies_sha256_and_renames_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+
+        // Free user gets 402 pro_required.
+        let err = e.install_tts_local_model().await.unwrap_err();
+        assert!(matches!(err, EngineError::Refused { status: 402, code: "pro_required", .. }), "{err:?}");
+
+        // Grant Pro and serve real bytes over local HTTP.
+        remember_pro(&e, true).await;
+        let model_bytes = b"fake-onnx-model-bytes-for-kokoro".to_vec();
+        let voices_bytes = b"fake-voices-embedding-bytes".to_vec();
+        let m_clone = model_bytes.clone();
+        let v_clone = voices_bytes.clone();
+        let app = Router::new()
+            .route(
+                "/model.onnx",
+                get(move || {
+                    let b = m_clone.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/voices.bin",
+                get(move || {
+                    let b = v_clone.clone();
+                    async move { b }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        e.set_tts_model_download_sources_for_test(Some(vec![
+            TestDownloadFile {
+                name: KOKORO_FILES[0].name.into(),
+                from: format!("{base}/model.onnx"),
+                bytes: model_bytes.len() as u64,
+                sha256: sha256_hex(&model_bytes),
+            },
+            TestDownloadFile {
+                name: KOKORO_FILES[1].name.into(),
+                from: format!("{base}/voices.bin"),
+                bytes: voices_bytes.len() as u64,
+                sha256: sha256_hex(&voices_bytes),
+            },
+        ]));
+
+        // Concurrent calls only trigger one download.
+        let s1 = e.install_tts_local_model().await.unwrap();
+        let s2 = e.install_tts_local_model().await.unwrap();
+        assert!(matches!(s1.state, TtsLocalModelState::Downloading { .. } | TtsLocalModelState::Ready));
+        assert!(matches!(s2.state, TtsLocalModelState::Downloading { .. } | TtsLocalModelState::Ready));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cur = e.tts_local_model_status();
+            if cur.installed {
+                assert_eq!(cur.state, TtsLocalModelState::Ready);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "download did not finish: {cur:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let model_dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+        assert_eq!(std::fs::read(model_dir.join(KOKORO_FILES[0].name)).unwrap(), model_bytes);
+        assert!(!model_dir.join(KOKORO_FILES[0].name).with_extension("part").exists());
+    }
+
+    #[tokio::test]
+    async fn bad_checksum_fails_and_leaves_no_partial_or_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+        remember_pro(&e, true).await;
+
+        let payload = b"corrupted-bytes".to_vec();
+        let app = Router::new().route(
+            "/bad.onnx",
+            get(move || {
+                let b = payload.clone();
+                async move { b }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        e.set_tts_model_download_sources_for_test(Some(vec![TestDownloadFile {
+            name: KOKORO_FILES[0].name.into(),
+            from: format!("{base}/bad.onnx"),
+            bytes: 15,
+            sha256: "0".repeat(64),
+        }]));
+
+        e.install_tts_local_model().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cur = e.tts_local_model_status();
+            if let TtsLocalModelState::Failed { reason } = cur.state {
+                assert!(reason.contains("checksum"), "{reason}");
+                assert!(!cur.installed);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "expected failure: {cur:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let model_dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+        assert!(!model_dir.join(KOKORO_FILES[0].name).exists());
+        assert!(!model_dir.join(KOKORO_FILES[0].name).with_extension("part").exists());
+
+        // Remove clears stale Failed state back to Missing.
+        let cleared = e.remove_tts_local_model();
+        assert_eq!(cleared.state, TtsLocalModelState::Missing);
+    }
+
+    #[tokio::test]
+    async fn unpublished_production_checksums_fail_fast_with_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+        remember_pro(&e, true).await;
+        let err = e.install_tts_local_model().await.unwrap_err();
+        match err {
+            EngineError::Refused { status, code, .. } => {
+                assert_eq!(status, 503);
+                assert_eq!(code, "tts_model_unavailable");
+            }
+            other => panic!("expected 503 Refused, got {other:?}"),
+        }
+        assert_eq!(e.tts_local_model_status().state, TtsLocalModelState::Missing);
+    }
+}

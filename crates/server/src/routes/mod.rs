@@ -144,6 +144,8 @@ pub(crate) fn api() -> Router<AppState> {
         .route("/tts/voices", get(tts::voices))
         .route("/tts/cloud", get(tts::cloud).put(tts::set_cloud))
         .route("/tts/preview", post(tts::preview))
+        .route("/tts/local-model", get(tts::local_model).delete(tts::remove_local_model))
+        .route("/tts/local-model/install", post(tts::install_local_model))
         .route("/tts/{id}/approve", post(bot::tts_approve))
         .route("/tts/{id}/reject", post(bot::tts_reject))
         // media list/delete (upload is in `uploads` with its own size limit)

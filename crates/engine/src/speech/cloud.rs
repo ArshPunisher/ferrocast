@@ -10,6 +10,7 @@
 //! never waits for any of this: the audio is attached when it's ready.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::frames::{LiveFrame, Notice, NoticeLevel};
+use crate::tts_model::{LOCAL_VOICES, LocalNeuralVoice, TtsLocalModelStatus, is_local, local_voice, match_local_voice};
 use crate::{Engine, EngineError, now};
 
 /// Ferrocast voice ids start with their provider: `google:hi-IN-Neural2-A`.
@@ -99,10 +101,12 @@ pub struct CloudView {
     /// The relay's monthly cap for everyone is reached: back on the 1st.
     pub resting: bool,
     pub usage: Option<CloudUsage>,
-    /// Why the last line used the system voice, until a Ferrocast voice works again.
+    /// Why the last line used a fallback voice, until a Ferrocast cloud voice works again.
     pub fallback: Option<String>,
     pub max_chars: usize,
     pub voices: Vec<CloudVoice>,
+    /// Optional on-disk local neural TTS model status (Pro unlimited voices).
+    pub local_model: TtsLocalModelStatus,
 }
 
 /// A line spoken into the media library.
@@ -113,9 +117,12 @@ pub struct Spoken {
     pub url: String,
     /// The voice that read it (`null`: the computer's default voice).
     pub voice: Option<String>,
-    /// A Ferrocast voice read it.
+    /// A Ferrocast cloud voice read it.
     pub cloud: bool,
-    /// Why a Ferrocast voice didn't, when one was asked for.
+    /// An installed local neural Pro voice read it.
+    #[serde(default)]
+    pub local: bool,
+    /// Why a Ferrocast cloud/local voice didn't, or why it shifted to local Pro.
     pub notice: Option<String>,
 }
 
@@ -178,8 +185,9 @@ impl Engine {
         }
     }
 
-    /// `GET /api/v1/tts/voices`: the computer's voices (free), then Ferrocast voices
-    /// (`pro: true`) when Pro is active and the relay has them.
+    /// `GET /api/v1/tts/voices`: the computer's voices (free), then Ferrocast cloud voices
+    /// (`pro: true`) when Pro is active and the relay has them, plus installed local neural
+    /// voices (`pro: true, local: true, unlimited: true`) when Pro is active.
     pub async fn tts_voices(&self) -> Vec<Value> {
         let mut list: Vec<Value> = super::voices()
             .await
@@ -188,12 +196,35 @@ impl Engine {
             .collect();
         let (cloud, _) = self.cloud_voices(false).await;
         list.extend(cloud.into_iter().map(|v| {
-            json!({ "id": v.id, "name": v.name, "language": v.language, "pro": true, "gender": v.gender, "family": v.family })
+            json!({
+                "id": v.id,
+                "name": v.name,
+                "language": v.language,
+                "pro": true,
+                "local": false,
+                "unlimited": false,
+                "gender": v.gender,
+                "family": v.family
+            })
         }));
+        if self.is_pro().await && self.tts_local_model_dir().is_some() {
+            list.extend(LOCAL_VOICES.iter().map(|v| {
+                json!({
+                    "id": v.id,
+                    "name": v.name,
+                    "language": v.language,
+                    "pro": true,
+                    "local": true,
+                    "unlimited": true,
+                    "gender": v.gender,
+                    "family": v.family
+                })
+            }));
+        }
         list
     }
 
-    /// `GET /api/v1/tts/cloud`: the picked voice, this month's usage and the voices.
+    /// `GET /api/v1/tts/cloud`: the picked voice, this month's usage, cloud voices, and local model status.
     pub async fn tts_cloud(&self) -> CloudView {
         let available = self.pro_has(|f| f.tts).await;
         let (voices, resting) = if available { self.cloud_voices(true).await } else { (Vec::new(), false) };
@@ -206,30 +237,58 @@ impl Engine {
             fallback: lock(&self.cloud_tts().last_fallback).clone(),
             max_chars: CLOUD_MAX_CHARS,
             voices,
+            local_model: self.tts_local_model_status(),
         }
     }
 
-    /// `PUT /api/v1/tts/cloud {voice}`: picks a Ferrocast voice (needs Pro and a voice the
-    /// relay lists), or `null` to read with the system voice again (always allowed).
+    /// `PUT /api/v1/tts/cloud {voice}`: picks a Ferrocast cloud or local neural voice (needs
+    /// Pro and a listed voice), or `null` to read with the system voice again (always allowed).
     pub async fn set_tts_cloud(&self, voice: Option<String>) -> Result<CloudView, EngineError> {
         let voice = voice.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         if let Some(v) = &voice {
-            if !self.pro_has(|f| f.tts).await {
-                return Err(refused(
-                    402,
-                    "pro_required",
-                    "This runs on Ferrocast's servers and is part of Pro.",
-                    "See Settings › Pro. The voices on this computer stay free.",
-                ));
-            }
-            let (voices, _) = self.cloud_voices(false).await;
-            if !voices.iter().any(|x| x.id == *v) {
-                return Err(refused(
-                    404,
-                    "voice_not_found",
-                    "That Ferrocast voice doesn't exist.",
-                    "Pick one from the list again.",
-                ));
+            if is_local(v) {
+                if !self.is_pro().await {
+                    return Err(refused(
+                        402,
+                        "pro_required",
+                        "Local neural voices are part of Ferrocast Pro.",
+                        "See Settings › Pro. The voices on this computer stay free.",
+                    ));
+                }
+                if local_voice(v).is_none() {
+                    return Err(refused(
+                        404,
+                        "voice_not_found",
+                        "That Ferrocast local voice doesn't exist.",
+                        "Pick one from the list again.",
+                    ));
+                }
+                if self.tts_local_model_dir().is_none() {
+                    return Err(refused(
+                        409,
+                        "model_not_installed",
+                        "Local neural voices aren't installed yet.",
+                        "Install the local voice pack first in Settings › Text-to-speech.",
+                    ));
+                }
+            } else {
+                if !self.pro_has(|f| f.tts).await {
+                    return Err(refused(
+                        402,
+                        "pro_required",
+                        "This runs on Ferrocast's servers and is part of Pro.",
+                        "See Settings › Pro. The voices on this computer stay free.",
+                    ));
+                }
+                let (voices, _) = self.cloud_voices(false).await;
+                if !voices.iter().any(|x| x.id == *v) {
+                    return Err(refused(
+                        404,
+                        "voice_not_found",
+                        "That Ferrocast voice doesn't exist.",
+                        "Pick one from the list again.",
+                    ));
+                }
             }
         }
         let saved = CloudChoice { voice };
@@ -239,19 +298,30 @@ impl Engine {
         Ok(self.tts_cloud().await)
     }
 
-    /// Asks the relay to read `text` in `voice`: the Ogg bytes, or why not (in words).
-    async fn cloud_speak(&self, text: &str, voice: &str) -> Result<Vec<u8>, String> {
+    /// Asks the relay to read `text` in `voice`: the Ogg bytes, or a classified failure.
+    async fn cloud_speak(&self, text: &str, voice: &str) -> Result<Vec<u8>, CloudFailure> {
         if !self.pro_has(|f| f.tts).await {
-            return Err("Ferrocast voices are part of Pro, and Pro isn't active on this PC.".into());
+            return Err(CloudFailure {
+                kind: CloudFailKind::NotPro,
+                message: "Ferrocast voices are part of Pro, and Pro isn't active on this PC.".into(),
+            });
         }
         if text.chars().count() > CLOUD_MAX_CHARS {
-            return Err(format!(
-                "Ferrocast voices read up to {CLOUD_MAX_CHARS} characters, and this message is longer."
-            ));
+            return Err(CloudFailure {
+                kind: CloudFailKind::TooLong,
+                message: format!(
+                    "Ferrocast voices read up to {CLOUD_MAX_CHARS} characters, and this message is longer."
+                ),
+            });
         }
         let call = async {
-            let url = self.relay_url().map_err(|e| e.to_string())?;
-            let auth = self.relay_auth().await.map_err(|_| "Couldn't reach Ferrocast voices.".to_string())?;
+            let url = self
+                .relay_url()
+                .map_err(|e| CloudFailure { kind: CloudFailKind::Unreachable, message: e.to_string() })?;
+            let auth = self.relay_auth().await.map_err(|_| CloudFailure {
+                kind: CloudFailKind::Unreachable,
+                message: "Couldn't reach Ferrocast voices.".to_string(),
+            })?;
             let res = self
                 .relay_http()
                 .post(format!("{url}/v1/pro/tts"))
@@ -260,13 +330,14 @@ impl Engine {
                 .json(&json!({ "text": text, "voice": voice }))
                 .send()
                 .await
-                .map_err(|e| {
-                    if e.is_timeout() {
+                .map_err(|e| CloudFailure {
+                    kind: CloudFailKind::Unreachable,
+                    message: if e.is_timeout() {
                         "Ferrocast voices didn't answer in time."
                     } else {
                         "Couldn't reach Ferrocast voices."
                     }
-                    .to_string()
+                    .to_string(),
                 })?;
             if res.status() == reqwest::StatusCode::UNAUTHORIZED
                 && let Err(e) = self.inner.secrets.delete(crate::relay::INSTALL)
@@ -274,7 +345,9 @@ impl Engine {
                 tracing::warn!(error = %e, "couldn't forget the relay install");
             }
             if !res.status().is_success() {
-                return Err(crate::pro::relay_error(res).await.to_string());
+                let err = crate::pro::relay_error(res).await;
+                let kind = classify_relay_error(&err);
+                return Err(CloudFailure { kind, message: err.to_string() });
             }
             let h = |k: &str| res.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
             if let (Some(used), Some(limit), Some(reset_at)) =
@@ -282,16 +355,87 @@ impl Engine {
             {
                 self.note_usage(CloudUsage { used, limit, reset_at });
             }
-            let bytes = res.bytes().await.map_err(|_| "Ferrocast voices stopped halfway.".to_string())?;
+            let bytes = res.bytes().await.map_err(|_| CloudFailure {
+                kind: CloudFailKind::Unreachable,
+                message: "Ferrocast voices stopped halfway.".to_string(),
+            })?;
             if !bytes.starts_with(b"OggS") {
-                return Err("Ferrocast voices sent audio Ferrocast can't play.".into());
+                return Err(CloudFailure {
+                    kind: CloudFailKind::Other,
+                    message: "Ferrocast voices sent audio Ferrocast can't play.".into(),
+                });
             }
             Ok(bytes.to_vec())
         };
         match tokio::time::timeout(CLOUD_TIMEOUT, call).await {
             Ok(r) => r,
-            Err(_) => Err("Ferrocast voices didn't answer in time.".into()),
+            Err(_) => Err(CloudFailure {
+                kind: CloudFailKind::Unreachable,
+                message: "Ferrocast voices didn't answer in time.".into(),
+            }),
         }
+    }
+
+    fn matching_local_voice(&self, cloud_voice_id: &str) -> &'static LocalNeuralVoice {
+        let cached = lock(&self.cloud_tts().voices).clone();
+        let found = cached
+            .as_ref()
+            .and_then(|(_, list, _)| list.iter().find(|v| v.id == cloud_voice_id))
+            .map(|v| (v.language.clone(), (!v.gender.is_empty()).then(|| v.gender.clone())));
+        let (lang, gender) = match found {
+            Some((l, g)) => (l, g),
+            None => {
+                let rest = cloud_voice_id.strip_prefix(CLOUD_PREFIX).unwrap_or(cloud_voice_id);
+                let inferred_lang = if rest.starts_with("hi") { "hi-IN".to_string() } else { "en-US".to_string() };
+                let inferred_gender = if rest.ends_with("-B") || rest.ends_with("-C") || rest.ends_with("-D") {
+                    Some("male".to_string())
+                } else {
+                    None
+                };
+                (inferred_lang, inferred_gender)
+            }
+        };
+        match_local_voice(&lang, gender.as_deref())
+    }
+
+    async fn speak_local_neural_to_spoken(
+        &self,
+        voice_id: &str,
+        text: &str,
+        model_dir: &Path,
+        notice: Option<String>,
+    ) -> Result<Spoken, String> {
+        let wav = self.synthesize_local_neural(voice_id, text, model_dir).await?;
+        let saved = self
+            .db(move |s| Ok(repo::media::save_speech(s, "speech.wav", &wav).ok()))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| "Couldn't save the local voice's audio.".to_string())?;
+        Ok(Spoken {
+            url: format!("/api/v1/media/{}", saved.id),
+            media_id: saved.id,
+            voice: Some(voice_id.to_string()),
+            cloud: false,
+            local: true,
+            notice,
+        })
+    }
+
+    /// Tier 2 took over from cloud: remember why, and tell the dashboard once.
+    fn cloud_fell_back_to_local(&self, msg: &str) {
+        *lock(&self.cloud_tts().last_fallback) = Some(msg.to_string());
+        tracing::info!(why = msg, "a Ferrocast cloud voice couldn't read; using installed local Pro voice");
+        if self.cloud_tts().noticed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.send_live(LiveFrame::new(
+            "notice",
+            &Notice::new(NoticeLevel::Warn, "Using your local Pro voice for now")
+                .key(NOTICE_KEY)
+                .detail(msg.to_string())
+                .action("Voice settings", "#/settings/tts"),
+        ));
     }
 
     /// The system voice reads instead: remember why, and tell the dashboard once.
@@ -314,9 +458,9 @@ impl Engine {
     }
 
     /// Speaks an approved line into the media library. `voice` picks one for a preview;
-    /// `None` is what alerts use: the picked Ferrocast voice, else the system voice. A
-    /// Ferrocast voice that can't answer falls back to the system voice (one notice). `None`
-    /// when no voice can (the overlay then uses the browser's own).
+    /// `None` is what alerts use: the picked Ferrocast voice (cloud or local neural), else the
+    /// system voice. A cloud voice that hits quota, timeout, or relay outage automatically falls
+    /// back to the installed local Pro voice when available, and otherwise to the system voice.
     pub(crate) async fn speak_line(&self, text: &str, voice: Option<&str>) -> Option<Spoken> {
         self.speak_line_result(text, None, voice).await.ok()
     }
@@ -327,16 +471,45 @@ impl Engine {
         fallback_text: Option<&str>,
         voice: Option<&str>,
     ) -> Result<Spoken, super::SpeechError> {
-        let cloud = match voice {
-            Some(v) => is_cloud(v).then(|| v.to_string()),
+        let picked = match voice {
+            Some(v) => Some(v.to_string()),
             None => self.cloud_choice().await,
         };
         let system_voice = match voice {
-            Some(v) if !is_cloud(v) => Some(v.to_string()),
+            Some(v) if !is_cloud(v) && !is_local(v) => Some(v.to_string()),
             _ => self.state().tts.voice.clone(),
         };
         let mut notice = None;
-        if let Some(cv) = &cloud {
+
+        // Direct local neural selection (`local:kokoro:*`): unlimited, zero relay calls, Pro-gated.
+        if let Some(lv) = picked.as_deref().filter(|v| is_local(v)) {
+            if !self.is_pro().await {
+                let why = "Ferrocast local voices are part of Pro, and Pro isn't active on this PC.".to_string();
+                self.cloud_fell_back(&why, system_voice.as_deref());
+                notice = Some(why);
+            } else if local_voice(lv).is_none() {
+                let why = "That Ferrocast local voice doesn't exist.".to_string();
+                self.cloud_fell_back(&why, system_voice.as_deref());
+                notice = Some(why);
+            } else if let Some(model_dir) = self.tts_local_model_dir() {
+                match self.speak_local_neural_to_spoken(lv, text, &model_dir, None).await {
+                    Ok(spoken) => {
+                        self.cloud_tts().noticed.store(false, Ordering::Relaxed);
+                        *lock(&self.cloud_tts().last_fallback) = None;
+                        return Ok(spoken);
+                    }
+                    Err(why) => {
+                        self.cloud_fell_back(&why, system_voice.as_deref());
+                        notice = Some(why);
+                    }
+                }
+            } else {
+                let why = "Local neural voice model isn't installed.".to_string();
+                self.cloud_fell_back(&why, system_voice.as_deref());
+                notice = Some(why);
+            }
+        } else if let Some(cv) = picked.as_deref().filter(|v| is_cloud(v)) {
+            // Tier 1: Google Cloud voice via relay.
             match self.cloud_speak(text, cv).await {
                 Ok(bytes) => {
                     match self
@@ -351,20 +524,52 @@ impl Engine {
                             return Ok(Spoken {
                                 url: format!("/api/v1/media/{}", m.id),
                                 media_id: m.id,
-                                voice: Some(cv.clone()),
+                                voice: Some(cv.to_string()),
                                 cloud: true,
+                                local: false,
                                 notice: None,
                             });
                         }
                         None => notice = Some("Couldn't save the Ferrocast voice's audio.".to_string()),
                     }
                 }
-                Err(why) => notice = Some(why),
+                Err(failure) => {
+                    // Tier 2: Auto-fallback to installed local Pro neural voice on quota,
+                    // unreachable relay, or 8 s timeout while Pro is active.
+                    if matches!(failure.kind, CloudFailKind::Quota | CloudFailKind::Unreachable)
+                        && self.is_pro().await
+                        && let Some(model_dir) = self.tts_local_model_dir()
+                    {
+                        let target = self.matching_local_voice(cv);
+                        let local_msg = match failure.kind {
+                            CloudFailKind::Quota => {
+                                "Monthly cloud limit reached — using your installed local Pro voice."
+                            }
+                            _ => "Cloud voices unreachable — using your installed local Pro voice.",
+                        };
+                        match self
+                            .speak_local_neural_to_spoken(target.id, text, &model_dir, Some(local_msg.to_string()))
+                            .await
+                        {
+                            Ok(spoken) => {
+                                self.cloud_fell_back_to_local(local_msg);
+                                return Ok(spoken);
+                            }
+                            Err(local_err) => {
+                                notice = Some(format!("{} ({local_err})", failure.message));
+                            }
+                        }
+                    } else {
+                        notice = Some(failure.message);
+                    }
+                }
             }
             if let Some(why) = &notice {
                 self.cloud_fell_back(why, system_voice.as_deref());
             }
         }
+
+        // Tier 3: Free System voice.
         let local_text = if notice.is_some() { fallback_text.unwrap_or(text) } else { text };
         self.speak_local_result(local_text, system_voice, notice).await.map(|(s, _)| s)
     }
@@ -403,6 +608,7 @@ impl Engine {
                 media_id: saved.id,
                 voice: system_voice,
                 cloud: false,
+                local: false,
                 notice,
             },
             duration_ms,
@@ -418,6 +624,17 @@ impl Engine {
             Some(v) => Some(v),
             None => self.cloud_choice().await.or_else(|| self.state().tts.voice.clone()),
         };
+        if let Some(v) = &picked
+            && is_local(v)
+            && local_voice(v).is_none()
+        {
+            return Err(refused(
+                404,
+                "voice_not_found",
+                "That Ferrocast local voice doesn't exist.",
+                "Pick one from the list again.",
+            ));
+        }
         if let Some(v) = &picked
             && is_cloud(v)
         {
@@ -446,12 +663,14 @@ impl Engine {
                         media_id: id,
                         voice: Some(v.clone()),
                         cloud: true,
+                        local: false,
                         notice: None,
                     });
                 }
             }
         }
         let language = match &picked {
+            Some(v) if is_local(v) => local_voice(v).map(|x| x.language.to_string()).unwrap_or_default(),
             Some(v) if is_cloud(v) => lock(&self.cloud_tts().voices)
                 .as_ref()
                 .and_then(|(_, list, _)| list.iter().find(|x| x.id == *v).map(|x| x.language.clone()))
@@ -460,18 +679,19 @@ impl Engine {
         };
         // If a Hindi Ferrocast voice falls back to a non-Hindi local backup voice (e.g. en_US),
         // speak an English sample line instead of sending Devanagari to an English synthesizer.
-        let fallback_line = if picked.as_deref().is_some_and(is_cloud) && language.starts_with("hi") {
-            let backup_id = self.state().tts.voice.clone();
-            let backup_lang = match backup_id.as_deref() {
-                Some(id) => {
-                    super::voices().await.into_iter().find(|v| v.id == id).map(|v| v.language).unwrap_or_default()
-                }
-                None => String::new(),
+        let fallback_line =
+            if picked.as_deref().is_some_and(|v| is_cloud(v) || is_local(v)) && language.starts_with("hi") {
+                let backup_id = self.state().tts.voice.clone();
+                let backup_lang = match backup_id.as_deref() {
+                    Some(id) => {
+                        super::voices().await.into_iter().find(|v| v.id == id).map(|v| v.language).unwrap_or_default()
+                    }
+                    None => String::new(),
+                };
+                Some(sample_line(&backup_lang))
+            } else {
+                None
             };
-            Some(sample_line(&backup_lang))
-        } else {
-            None
-        };
         let spoken = self
             .speak_line_result(sample_line(&language), fallback_line, picked.as_deref())
             .await
@@ -482,6 +702,41 @@ impl Engine {
             lock(&self.cloud_tts().previews).insert(v.clone(), spoken.media_id.clone());
         }
         Ok(spoken)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudFailKind {
+    Quota,
+    Unreachable,
+    NotPro,
+    TooLong,
+    Other,
+}
+
+struct CloudFailure {
+    kind: CloudFailKind,
+    message: String,
+}
+
+fn classify_relay_error(err: &EngineError) -> CloudFailKind {
+    match err {
+        EngineError::Refused { status, code, .. } => {
+            if *status == 429 || matches!(*code, "tts_quota" | "tts_resting" | "quota_exceeded") {
+                CloudFailKind::Quota
+            } else if *status == 402 || *code == "pro_required" {
+                CloudFailKind::NotPro
+            } else if *code == "too_long" {
+                CloudFailKind::TooLong
+            } else if matches!(*status, 502..=504)
+                || matches!(*code, "tts_unavailable" | "tts_busy" | "relay_unreachable" | "relay_unrecognised")
+            {
+                CloudFailKind::Unreachable
+            } else {
+                CloudFailKind::Other
+            }
+        }
+        _ => CloudFailKind::Unreachable,
     }
 }
 
