@@ -46,6 +46,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/studio/engine/scenes/{scene}/items/{id}/edit", post(engine_edit_item))
         .route("/studio/engine/scenes/{scene}/items/{id}/box", put(engine_item_box))
         .route("/studio/engine/scenes/{scene}/items/boxes", put(engine_item_boxes))
+        .route("/studio/engine/scenes/{scene}/bento", post(engine_arrange_bento))
         .route("/studio/engine/scenes/{scene}/items/{id}/crop", put(engine_item_crop))
         .route("/studio/engine/scenes/{scene}/thumbnail", get(engine_scene_thumbnail))
         .route(
@@ -761,6 +762,21 @@ async fn engine_item_boxes(
     Body(b): Body<BoxesBody>,
 ) -> ApiResult<Json<Value>> {
     act(&app, StudioAct::SetItemBoxes { scene, items: b.items, save: b.save, reason: b.reason }).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BentoBody {
+    ids: Vec<i64>,
+}
+
+/// `POST …/scenes/{scene}/bento` `{ ids }`: arranges 1..=6 items in a bento grid and shows them.
+async fn engine_arrange_bento(
+    State(app): State<AppState>,
+    Path(scene): Path<String>,
+    Body(b): Body<BentoBody>,
+) -> ApiResult<Json<Value>> {
+    act(&app, StudioAct::ArrangeBento { scene, ids: b.ids }).await
 }
 
 #[derive(Deserialize)]

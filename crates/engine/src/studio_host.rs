@@ -2131,6 +2131,11 @@ pub enum StudioAct {
         #[serde(default)]
         reason: BoxReason,
     },
+    /// Arranges 1 to 6 scene items into a balanced bento grid (landscape or vertical) and shows them.
+    ArrangeBento {
+        scene: String,
+        ids: Vec<i64>,
+    },
     /// Crops an item from the preview (Alt-drag on a handle): left, top, right, bottom in the
     /// source's own pixels, keeping what's left where it is on screen → the item. `save` at the
     /// end of a drag.
@@ -2605,6 +2610,18 @@ impl StudioAct {
                 check_source_name(scene)?;
                 if crop.iter().any(|c| !(0..=100_000).contains(c)) {
                     return Err(EngineError::Invalid("crop: left, top, right, bottom, 0 to 100000 pixels.".into()));
+                }
+                Ok(())
+            }
+            A::ArrangeBento { scene, ids } => {
+                check_source_name(scene)?;
+                if ids.is_empty() || ids.len() > 6 {
+                    return Err(EngineError::Invalid("ids: pick 1 to 6 items to arrange in a bento grid.".into()));
+                }
+                for (n, id) in ids.iter().enumerate() {
+                    if ids[..n].contains(id) {
+                        return Err(EngineError::Invalid(format!("ids: item {id} appears more than once.")));
+                    }
                 }
                 Ok(())
             }

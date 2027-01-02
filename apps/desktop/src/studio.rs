@@ -3542,6 +3542,7 @@ fn run(c: &Collection, act: StudioAct) -> Result<Value, ferrocast_studio::Studio
             let boxes: Vec<_> = items.iter().map(|b| (b.id, b.x, b.y, b.w, b.h)).collect();
             v(to_json!(c.set_item_boxes(&scene, &boxes)?))
         }
+        A::ArrangeBento { scene, ids } => v(to_json!(c.arrange_bento(&scene, &ids)?)),
         A::SetItemCrop { scene, id, crop, .. } => v(to_json!(c.set_item_crop(&scene, id, crop)?)),
         A::Transform { scene, id } => v(to_json!(c.transform(&scene, id)?)),
         A::TransitionSettings { kind } => Ok(c.transition_settings(&kind)),

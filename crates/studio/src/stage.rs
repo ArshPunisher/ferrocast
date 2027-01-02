@@ -2186,6 +2186,108 @@ impl Stage {
     /// Moves and sizes several items at once, each as `set_item_box` does → the items, in the
     /// order given. All of them or none: an id that isn't there is refused before any moves, and
     /// a failure part way puts the collection back as it was.
+    /// Computes balanced bento grid tile rectangles `(x, y, w, h)` for `1..=6` items inside a canvas.
+    /// Landscape layouts use wider rows (`2x1`, `2+1`, `2x2`, `3+2`, `3x2`); vertical layouts stack
+    /// into taller grids (`1x2`, `1x3`, `2x2`, `2+2+1`, `2x3`). Last partial rows are centered.
+    pub fn bento_layout_boxes(count: usize, canvas_w: f32, canvas_h: f32, gap: f32) -> Vec<(f32, f32, f32, f32)> {
+        if count == 0 || !canvas_w.is_finite() || !canvas_h.is_finite() || canvas_w <= 0.0 || canvas_h <= 0.0 {
+            return Vec::new();
+        }
+        let g = gap.max(0.0);
+        let rows: Vec<usize> = if canvas_h > canvas_w {
+            match count {
+                1 => vec![1],
+                2 => vec![1, 1],
+                3 => vec![1, 1, 1],
+                4 => vec![2, 2],
+                5 => vec![2, 2, 1],
+                _ => vec![2, 2, 2],
+            }
+        } else {
+            match count {
+                1 => vec![1],
+                2 => vec![2],
+                3 => vec![2, 1],
+                4 => vec![2, 2],
+                5 => vec![3, 2],
+                _ => vec![3, 3],
+            }
+        };
+        let n_rows = rows.len() as f32;
+        let max_cols = *rows.iter().max().unwrap_or(&1) as f32;
+        let tile_h = ((canvas_h - g * (n_rows + 1.0)) / n_rows).max(1.0);
+        let full_tile_w = ((canvas_w - g * (max_cols + 1.0)) / max_cols).max(1.0);
+        let mut out = Vec::with_capacity(count);
+        for (ri, &cols) in rows.iter().enumerate() {
+            let take = cols.min(count.saturating_sub(out.len()));
+            if take == 0 {
+                break;
+            }
+            let row_w = take as f32 * full_tile_w + (take.saturating_sub(1)) as f32 * g;
+            let start_x = ((canvas_w - row_w) * 0.5).max(g);
+            let y = g + ri as f32 * (tile_h + g);
+            for ci in 0..take {
+                let x = start_x + ci as f32 * (full_tile_w + g);
+                out.push((x.round(), y.round(), full_tile_w.round(), tile_h.round()));
+            }
+        }
+        out
+    }
+
+    /// Arranges 1 to 6 scene items into a clean bento grid (landscape or vertical) and makes each
+    /// visible in one atomic step. Refuses duplicates, missing items, or a group paired with its child.
+    pub fn arrange_bento(&self, scene: &str, ids: &[i64]) -> Result<Vec<ItemInfo>, StudioError> {
+        if ids.is_empty() || ids.len() > 6 {
+            return Err(fail("pick 1 to 6 items to arrange in a bento grid.".to_string()));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id) {
+                return Err(fail(format!("item {id} appears more than once.")));
+            }
+            self.item(scene, id)?;
+        }
+        if self.items(scene)?.iter().any(|g| seen.contains(&g.id) && g.children.iter().any(|c| seen.contains(&c.id))) {
+            return Err(fail("a group and a source inside it can't be moved together.".to_string()));
+        }
+        let (cw, ch) = self.canvas_of(scene);
+        let (cw, ch) = (cw as f32, ch as f32);
+        let gap = (cw.min(ch) * 0.022).round().clamp(8.0, 28.0);
+        let boxes = Self::bento_layout_boxes(ids.len(), cw, ch, gap);
+        let before = self.snapshot();
+        for (&id, &(x, y, w, h)) in ids.iter().zip(boxes.iter()) {
+            let apply = || -> Result<ItemInfo, StudioError> {
+                self.with_item(scene, id, |i| i["visible"] = json!(true))?;
+                let mut t = self.transform(scene, id)?;
+                let mut changed = false;
+                if t.rotation != 0.0 {
+                    t.rotation = 0.0;
+                    changed = true;
+                }
+                if t.bounds == "none" && (t.width == 0 || t.height == 0) {
+                    t.bounds = "stretch".into();
+                    t.bounds_alignment = 0;
+                    t.bounds_width = w;
+                    t.bounds_height = h;
+                    changed = true;
+                }
+                if changed {
+                    self.set_transform(scene, id, &t)?;
+                }
+                self.set_item_box(scene, id, x, y, w, h)
+            };
+            if let Err(e) = apply() {
+                self.restore_all(&before);
+                return Err(e);
+            }
+        }
+        let list = self.items(scene)?;
+        let found = |id: i64| {
+            list.iter().flat_map(|i| std::iter::once(i).chain(i.children.iter())).find(|i| i.id == id).cloned()
+        };
+        ids.iter().map(|&id| found(id).ok_or_else(|| fail(format!("\"{scene}\" has no item {id}.")))).collect()
+    }
+
     pub fn set_item_boxes(
         &self,
         scene: &str,
@@ -13325,5 +13427,64 @@ mod tests {
         let mic_row = ok(s.audio("Main")).into_iter().find(|a| a.name == "Mic");
         assert!(mic_row.is_some(), "audio source with tracks=[] must stay listed for recovery");
         assert_eq!(mic_row.map(|a| a.tracks), Some(Vec::new()));
+    }
+
+    #[test]
+    fn bento_layout_boxes_cover_1_to_6_landscape_and_vertical() {
+        for (cw, ch) in [(1920.0_f32, 1080.0_f32), (1080.0_f32, 1920.0_f32)] {
+            let gap = (cw.min(ch) * 0.022).round().clamp(8.0, 28.0);
+            for n in 1..=6 {
+                let boxes = Stage::bento_layout_boxes(n, cw, ch, gap);
+                assert_eq!(boxes.len(), n);
+                for &(x, y, w, h) in &boxes {
+                    assert!(x >= gap - 1.0 && y >= gap - 1.0, "margins {x},{y}");
+                    assert!(w > 100.0 && h > 100.0, "dims {w}x{h}");
+                    assert!(x + w <= cw - gap + 1.0 && y + h <= ch - gap + 1.0, "bounds {x}+{w} vs {cw}");
+                }
+            }
+        }
+        assert!(Stage::bento_layout_boxes(0, 1920.0, 1080.0, 24.0).is_empty());
+        // 3 landscape tiles: bottom tile centered horizontally.
+        let l3 = Stage::bento_layout_boxes(3, 1920.0, 1080.0, 24.0);
+        assert!(((l3[2].0 + l3[2].2 * 0.5) - 960.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn arrange_bento_shows_hidden_items_and_rejects_bad_inputs() {
+        let s = stage();
+        let a = ok(s.add_source("Main", "color_source_v3", "Cam A", &json!({}), false));
+        let b = ok(s.add_source("Main", "color_source_v3", "Guest 1", &json!({}), false));
+        let c = ok(s.add_source("Main", "color_source_v3", "Guest 2", &json!({}), false));
+        ok(s.edit_item("Main", b.id, ItemEdit::Hide));
+        assert_eq!(ok(s.item("Main", b.id))["visible"], json!(false));
+
+        // Negative cases.
+        assert!(s.arrange_bento("Main", &[]).is_err());
+        assert!(s.arrange_bento("Main", &[a.id, a.id]).is_err());
+        assert!(s.arrange_bento("Main", &[1, 2, 3, 4, 5, 6, 7]).is_err());
+        assert!(s.arrange_bento("Main", &[a.id, 99999]).is_err());
+        assert!(s.arrange_bento("NoScene", &[a.id]).is_err());
+
+        let moved = ok(s.arrange_bento("Main", &[a.id, b.id, c.id]));
+        assert_eq!(moved.len(), 3);
+        assert!(moved.iter().all(|i| i.visible));
+        assert_ne!(moved[0].frame[4], moved[1].frame[4]);
+
+        // Rotated item is normalized to 0 deg so it stays inside its axis-aligned tile.
+        let mut t = ok(s.transform("Main", a.id));
+        t.rotation = 90.0;
+        ok(s.set_transform("Main", a.id, &t));
+        ok(s.arrange_bento("Main", &[a.id, b.id]));
+        assert_eq!(ok(s.transform("Main", a.id)).rotation, 0.0);
+
+        // Zero-size source with default "none" bounds receives explicit stretch tile bounds.
+        let cam = ok(s.add_source("Main", "av_capture_input_v2", "LateCam", &json!({}), false));
+        let mut ct = ok(s.transform("Main", cam.id));
+        ct.bounds = "none".into();
+        ok(s.set_transform("Main", cam.id, &ct));
+        ok(s.arrange_bento("Main", &[cam.id, b.id]));
+        let after_cam = ok(s.transform("Main", cam.id));
+        assert_eq!(after_cam.bounds, "stretch");
+        assert!(after_cam.bounds_width > 100.0 && after_cam.bounds_height > 100.0);
     }
 }

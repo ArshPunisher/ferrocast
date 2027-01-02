@@ -602,6 +602,7 @@ pub const STUDIO_CONTROL_ALLOWED: &[Rule] = &[
     ("PUT", "/studio/engine/scenes/*/items/*/box"),
     ("PUT", "/studio/engine/scenes/*/items/*/crop"),
     ("PUT", "/studio/engine/scenes/*/items/*/order"),
+    ("POST", "/studio/engine/scenes/*/bento"),
     ("PUT", "/studio/engine/sources/*/audio"),
     ("POST", "/studio/engine/sources/*/media"),
     ("POST", "/studio/engine/black"),
