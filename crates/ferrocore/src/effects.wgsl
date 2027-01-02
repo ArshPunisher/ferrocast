@@ -483,16 +483,23 @@ fn fs_cutout(i: Out) -> @location(0) vec4<f32> {
     if f.p0 < 0.5 {
         return c * k;
     }
-    // Blur behind the person: the background's own pixels only, softly (each sample weighed by
-    // how much it's background, so the person doesn't bleed into a glow round them).
+    // Blur behind the person: the background's own pixels only, softly with optical bokeh
+    // weighting (smooth aperture disc roll-off + gentle bright-highlight boost for speculars).
     var acc = vec4<f32>(0.0);
     var weight = 0.0;
     for (var n = 0; n < 48; n++) {
         let t = (f32(n) + 0.5) / 48.0;
         let ang = f32(n) * 2.39996323;
         let q = clamp(p + vec2<f32>(cos(ang), sin(ang)) * (sqrt(t) * f.p2), vec2<f32>(0.0, 0.0), f.size - 1.0);
-        let w = 1.0 - smoothstep(0.5 - e, 0.5 + e, textureSampleLevel(second, pick, q / f.size, 0.0).r);
-        acc += src_at(q) * w;
+        let m_q = textureSampleLevel(second, pick, q / f.size, 0.0).r;
+        let bg_w = 1.0 - smoothstep(0.15, 0.5 + e, m_q);
+        let s = src_at(q);
+        let disc_w = mix(1.0, 0.35, smoothstep(0.65, 1.0, t));
+        let luma = dot(s.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let hl = smoothstep(0.55, 0.95, luma);
+        let bokeh_w = 1.0 + 1.8 * hl * hl;
+        let w = bg_w * disc_w * bokeh_w;
+        acc += s * w;
         weight += w;
     }
     var back = c;
@@ -500,6 +507,16 @@ fn fs_cutout(i: Out) -> @location(0) vec4<f32> {
         back = acc / weight;
     }
     return mix(back, c, k);
+}
+
+// Auto-frame ("Center Stage"): crops and zooms bilinearly into normalized `q = [x, y, w, h]`
+// (top-left origin, clamped in [0, 1]), preserving premultiplied alpha.
+@fragment
+fn fs_auto_frame(i: Out) -> @location(0) vec4<f32> {
+    let rect_pos = clamp(f.q.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let rect_size = clamp(f.q.zw, vec2<f32>(0.0001), vec2<f32>(1.0) - rect_pos);
+    let uv = rect_pos + i.uv * rect_size;
+    return src_at(uv * f.size);
 }
 
 fn srgb_nonlinear(u: f32) -> f32 {

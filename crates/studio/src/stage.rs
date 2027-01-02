@@ -193,6 +193,8 @@ pub struct Stage {
     /// Remove background at work: one worker for each source that has it, by the source's name.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     cutouts: RefCell<std::collections::HashMap<String, crate::cutout::Cutout>>,
+    /// Auto-frame at work: one face-tracking worker for each source that has it, by source name.
+    auto_frames: RefCell<std::collections::HashMap<String, crate::ffi::auto_frame::AutoFrameWorker>>,
     /// The frame rate as last worked out: when, the engine's frames and skipped count then,
     /// and the rate over the second before (`stats`).
     fps_seen: std::cell::Cell<Option<(std::time::Instant, u64, u64, f64)>>,
@@ -297,7 +299,11 @@ fn name_of(s: &Value) -> &str {
 /// saves only what differs from the defaults, so an imported crop with no "relative" is a
 /// relative one, and its form should say so (9 Nov).
 fn with_defaults(it: &Value) -> Value {
-    let mut out = crate::kinds::defaults(kind_of(it)).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let kind = kind_of(it);
+    let mut out = crate::kinds::defaults(kind)
+        .or_else(|| (kind == "ferrocast_auto_frame").then(crate::ffi::auto_frame::defaults))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     if let (Some(all), Some(own)) = (out.as_object_mut(), it.get("settings").and_then(Value::as_object)) {
         for (k, v) in own {
             all.insert(k.clone(), v.clone());
@@ -857,6 +863,7 @@ impl Stage {
             ndi_failed: RefCell::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             cutouts: RefCell::default(),
+            auto_frames: RefCell::default(),
             fps_seen: std::cell::Cell::new(None),
             dropped_base: ferrocore::video::dropped_frames(),
         };
@@ -892,6 +899,7 @@ impl Stage {
             ndi_failed: RefCell::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             cutouts: RefCell::default(),
+            auto_frames: RefCell::default(),
             fps_seen: std::cell::Cell::new(None),
             dropped_base: ferrocore::video::dropped_frames(),
         };
@@ -1051,6 +1059,27 @@ impl Stage {
         }
     }
 
+    /// Starts, updates or stops Auto-frame face-tracking workers for each active `ferrocast_auto_frame`.
+    fn sync_auto_frames(&self, e: &Arc<own::Shared>) {
+        let want = self.live(|d| {
+            let sources = d.get("sources").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            crate::ffi::auto_frame::auto_frame_plan(sources, d)
+        });
+        let mut workers = self.auto_frames.borrow_mut();
+        workers.retain(|source, w| w.serves(e) && want.contains_key(source));
+        for (source, targets) in want {
+            match workers.get(&source) {
+                Some(w) => w.set_targets(targets),
+                None => {
+                    workers.insert(
+                        source.clone(),
+                        crate::ffi::auto_frame::AutoFrameWorker::start(Arc::downgrade(e), source, targets),
+                    );
+                }
+            }
+        }
+    }
+
     /// Starts, restarts or stops reading the network media sources (a guest's camera…), and
     /// hands each its source's feed.
     fn sync_ndis(&self, e: &own::Shared) {
@@ -1123,6 +1152,7 @@ impl Stage {
     fn sync_pages(&self) {
         if let Some(e) = self.engine.borrow().clone() {
             self.sync_ndis(&e);
+            self.sync_auto_frames(&e);
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         if let Some(e) = self.engine.borrow().clone() {
@@ -1301,8 +1331,9 @@ impl Stage {
 
     /// Opens the scenes again in the engine as they are (a plugin's effect came or went).
     pub fn refresh(&self) {
-        if let Some(e) = self.engine.borrow().as_ref() {
+        if let Some(e) = self.engine.borrow().as_ref().cloned() {
             self.live(|d| e.reopen_with(d, true));
+            self.sync_auto_frames(&e);
         }
     }
 
@@ -2040,7 +2071,9 @@ impl Stage {
         }
         self.name_free(name)?;
         // The kind's defaults, under what was given.
-        let mut set = crate::kinds::defaults(kind).unwrap_or_else(|| json!({}));
+        let mut set = crate::kinds::defaults(kind)
+            .or_else(|| (kind == "ferrocast_auto_frame").then(crate::ffi::auto_frame::defaults))
+            .unwrap_or_else(|| json!({}));
         if let (Some(base), Some(given)) = (set.as_object_mut(), settings.as_object()) {
             for (k, v) in given {
                 base.insert(k.clone(), v.clone());
@@ -3169,7 +3202,9 @@ impl Stage {
         if taken_in_store || self.target_filters(target)?.iter().any(|f| f.name == filter) {
             return Err(fail(format!("\"{owner}\" already has a filter called \"{filter}\".")));
         }
-        let mut set = crate::kinds::defaults(kind).unwrap_or_else(|| json!({}));
+        let mut set = crate::kinds::defaults(kind)
+            .or_else(|| (kind == "ferrocast_auto_frame").then(crate::ffi::auto_frame::defaults))
+            .unwrap_or_else(|| json!({}));
         // A new shadow spills past the box and the picture keeps its size. Not a default: an
         // older one (without the key) keeps fitting into its box, as it always has.
         if kind == "ferrocast_shadow" {
@@ -3294,6 +3329,7 @@ impl Stage {
         let f = self.target_filter_value(target, filter)?;
         let kind = kind_of(&f);
         let mut opts = crate::kinds::options(kind)
+            .or_else(|| (kind == "ferrocast_auto_frame").then(crate::ffi::auto_frame::options))
             .ok_or_else(|| fail(format!("Ferrocast's own engine doesn't run \"{filter}\" yet.")))?;
         if kind == "compressor_filter"
             && let Some(o) = opts.iter_mut().find(|o| o.key == "sidechain_source")
@@ -3645,9 +3681,10 @@ impl Stage {
                     })
             })
         };
-        if let Some(f) =
-            attached.into_iter().find(|f| !can_filter.iter().any(|k| k.id == kind_of(f)) && !have_filter(kind_of(f)))
-        {
+        if let Some(f) = attached.into_iter().find(|f| {
+            let k = kind_of(f);
+            k != "ferrocast_auto_frame" && !can_filter.iter().any(|x| x.id == k) && !have_filter(k)
+        }) {
             return Err(fail(format!(
                 "The filter \"{}\" is a {} filter, which this computer can't run (it was copied on another system).",
                 name_of(f),
@@ -3832,7 +3869,11 @@ impl Stage {
         clip: &FilterClip,
     ) -> Result<Vec<String>, StudioError> {
         let can = crate::kinds::kinds().filters;
-        if let Some(f) = clip.filters.iter().find(|f| !can.iter().any(|k| k.id == kind_of(f))) {
+        if let Some(f) = clip
+            .filters
+            .iter()
+            .find(|f| kind_of(f) != "ferrocast_auto_frame" && !can.iter().any(|k| k.id == kind_of(f)))
+        {
             return Err(fail(format!(
                 "The filter \"{}\" is a {} filter, which this computer can't run.",
                 name_of(f),
@@ -4707,6 +4748,7 @@ impl Stage {
         // only outputs count (and started again if the size can't change).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.cutouts.borrow_mut().clear();
+        self.auto_frames.borrow_mut().clear();
         // A picture being drawn for the Scenes grid or the drawer holds the engine a moment
         // (off the window's thread): waited for, briefly.
         let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
@@ -5026,7 +5068,9 @@ impl Stage {
                 if !taken {
                     self.name_free(name)?;
                 }
-                let mut set = crate::kinds::defaults(kind).unwrap_or_else(|| json!({}));
+                let mut set = crate::kinds::defaults(kind)
+                    .or_else(|| (kind == "ferrocast_auto_frame").then(crate::ffi::auto_frame::defaults))
+                    .unwrap_or_else(|| json!({}));
                 if let (Some(base), Some(given)) = (set.as_object_mut(), settings.as_object()) {
                     for (k, v) in given {
                         base.insert(k.clone(), v.clone());

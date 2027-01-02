@@ -241,6 +241,8 @@ pub fn kinds() -> Kinds {
             cfg!(any(target_os = "macos", target_os = "windows"))
                 .then(|| kind("ferrocast_remove_background", "Remove Background")),
         )
+        // Auto-frame: tracks the face and smoothly zooms/pans to keep it centred.
+        .chain(std::iter::once(crate::ffi::auto_frame::kind()))
         // Strong noise removal (DeepFilterNet), in builds that have it.
         .chain(cfg!(feature = "deepfilter").then(|| kind("ferrocast_deepfilter", "Strong Noise Removal")))
         // A VST3 sound plugin, run in its own locked-down helper (Mac first; docs/plan/VST.md).
@@ -986,6 +988,7 @@ fn form(kind: &str) -> Option<Vec<OptionInfo>> {
         "noise_gate_filter" => vec![
             opt("close_threshold", "Close below", "float").range(-96.0, 0.0, 0.1).slider().unit(" dB"),
             opt("open_threshold", "Open above", "float").range(-96.0, 0.0, 0.1).slider().unit(" dB"),
+            opt("voice_only", "Voice only", "bool").hint("Open on speech only, ignoring keyboard clicks and bumps."),
             opt("attack_time", "Attack", "int").range(0.0, 10000.0, 1.0).unit(" ms"),
             opt("hold_time", "Hold", "int").range(0.0, 10000.0, 1.0).unit(" ms"),
             opt("release_time", "Release", "int").range(0.0, 10000.0, 1.0).unit(" ms"),
@@ -999,6 +1002,7 @@ fn form(kind: &str) -> Option<Vec<OptionInfo>> {
             opt("sidechain_source", "Duck under", "list")
                 .choices(&[("None", json!("none"))])
                 .hint("Lower this sound while another source plays, like your mic."),
+            opt("voice_only", "Voice only", "bool").hint("Duck only on speech, ignoring keyboard clicks and bumps."),
         ],
         "limiter_filter" => vec![
             opt("threshold", "Threshold", "float").range(-60.0, 0.0, 0.1).slider().unit(" dB"),
@@ -1032,6 +1036,7 @@ fn form(kind: &str) -> Option<Vec<OptionInfo>> {
             opt("soft", "Soft edge", "int").range(0.0, 40.0, 1.0).slider().unit("%"),
             opt("blur", "Blur", "int").range(2.0, 100.0, 1.0).slider().unit(" px").when("mode", &[json!(1)]),
         ],
+        "ferrocast_auto_frame" => crate::ffi::auto_frame::options(),
         "ferrocast_deepfilter" => vec![opt("strength", "Strength", "int").range(1.0, 100.0, 1.0).slider()],
         // Picked from the plugins found (`GET …/vst/plugins`); its state is the plugin's own.
         "ferrocast_vst" => Vec::new(),
@@ -1201,8 +1206,9 @@ pub fn defaults(kind: &str) -> Option<Value> {
         "ferrocast_vst" => json!({ "path": "", "cid": "", "name": "", "state": "" }),
         "noise_suppress_filter" | "noise_suppress_filter_v2" => json!({ "method": "rnnoise", "suppress_level": -30 }),
         "ferrocast_remove_background" => json!({ "mode": 0, "soft": 10, "blur": 24 }),
+        "ferrocast_auto_frame" => crate::ffi::auto_frame::defaults(),
         "noise_gate_filter" => {
-            json!({ "close_threshold": -32.0, "open_threshold": -26.0, "attack_time": 25, "hold_time": 200, "release_time": 150 })
+            json!({ "close_threshold": -32.0, "open_threshold": -26.0, "voice_only": false, "attack_time": 25, "hold_time": 200, "release_time": 150 })
         }
         "compressor_filter" => {
             json!({
@@ -1211,7 +1217,8 @@ pub fn defaults(kind: &str) -> Option<Value> {
                 "attack_time": 6,
                 "release_time": 60,
                 "output_gain": 0.0,
-                "sidechain_source": "none"
+                "sidechain_source": "none",
+                "voice_only": false
             })
         }
         "limiter_filter" => json!({ "threshold": -6.0, "release_time": 60 }),

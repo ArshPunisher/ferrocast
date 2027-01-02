@@ -90,6 +90,13 @@ pub trait SoundPlugin: Send + std::fmt::Debug {
     fn vad_prob(&self) -> Option<f32> {
         None
     }
+
+    /// Computes per-sample smoothed speech-gate values (`0.0..=1.0`) for `ch` without modifying
+    /// audio, when the plugin is an internal neural VAD detector (`VoiceGate` / `SmartDuck`).
+    #[doc(hidden)]
+    fn feed_vad_block(&mut self, _ch: [&[f32]; 2], _out_gates: &mut [f32]) -> bool {
+        false
+    }
 }
 
 /// Makes the strong noise removal at a strength (1 to 100), when the app has one.
@@ -199,6 +206,17 @@ pub enum AudioEffect {
         hold_ms: f32,
         release_ms: f32,
     },
+    /// Neural VAD-gated noise gate (48 kHz): requires human speech (`VoiceDetector`) in addition
+    /// to `open_db`/`close_db` so keyboard/mouse clicks don't pop open the mic gate.
+    /// At non-48 kHz sample rates, degrades gracefully to a standard `NoiseGate`.
+    VoiceGate {
+        open_db: f32,
+        close_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+        vad_threshold: f32,
+    },
     /// "ratio" 10, "threshold" -18, "attack_time" 6, "release_time" 60, "output_gain" 0,
     /// "sidechain_source" (resolved mixer source ID, or `None` for self-keyed).
     Compressor {
@@ -208,6 +226,18 @@ pub enum AudioEffect {
         release_ms: f32,
         output_db: f32,
         sidechain: Option<u64>,
+    },
+    /// Voice-aware sidechain auto-ducker (48 kHz): scales the sidechain key envelope by a neural
+    /// `VoiceDetector` speech gate (`0.0..=1.0`) so game/music audio ducks only on human speech.
+    /// At non-48 kHz sample rates, degrades gracefully without crashing or muting.
+    SmartDuck {
+        ratio: f32,
+        threshold_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        output_db: f32,
+        sidechain: Option<u64>,
+        vad_threshold: f32,
     },
     /// "threshold" -6, "release_time" 60.
     Limiter {
@@ -379,6 +409,235 @@ pub struct AudioFilter {
     pub(crate) pending_build: Option<u64>,
 }
 
+/// Default neural VAD probability threshold (`0.0..=1.0`) for `VoiceDetector`.
+pub const DEFAULT_VAD_THRESHOLD: f32 = 0.55;
+
+const VAD_FRAME_SIZE: usize = nnnoiseless::FRAME_SIZE;
+const VAD_I16_SCALE: f32 = 32768.0;
+const VAD_ATTACK_S: f32 = 0.010;
+const VAD_HOLD_S: f32 = 0.150;
+const VAD_RELEASE_S: f32 = 0.100;
+/// Consecutive 10 ms frames above `threshold` required from idle to reject impulsive clicks.
+const VAD_ONSET_FRAMES: u8 = 3;
+
+fn sanitize_vad_threshold(threshold: f32) -> f32 {
+    if threshold.is_finite() { threshold.clamp(0.0, 1.0) } else { DEFAULT_VAD_THRESHOLD }
+}
+
+#[inline]
+fn soft_limit_vad(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    const CEILING: f32 = 0.99;
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    (KNEE + (CEILING - KNEE) * ((a - KNEE) / (CEILING - KNEE)).tanh()).copysign(x)
+}
+
+/// Zero-allocation neural voice-activity detector (48 kHz, 480-sample / 10 ms frames).
+///
+/// Wraps `Box<nnnoiseless::DenoiseState<'static>>` initialized on construction (never allocating
+/// during `process` or `process_sidechain`) with fixed-size `[f32; 480]` scratch frame buffers.
+/// Applies fast attack (~10 ms) and smooth hold/release (~250 ms) so continuous human speech stays
+/// active without pumping between syllables while impulsive keyboard/mouse clicks and steady fan
+/// noise remain gated out. Degrades gracefully to pass-through (`1.0`) at non-48 kHz rates.
+pub struct VoiceDetector {
+    state: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    in_frame: [f32; VAD_FRAME_SIZE],
+    out_frame: [f32; VAD_FRAME_SIZE],
+    pos: usize,
+    rate: f32,
+    threshold: f32,
+    last_prob: f32,
+    onset_frames: u8,
+    gate: f32,
+    hold_rem: f32,
+    attack_step: f32,
+    release_step: f32,
+    hold_secs: f32,
+}
+
+impl std::fmt::Debug for VoiceDetector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceDetector")
+            .field("active_48k", &self.state.is_some())
+            .field("threshold", &self.threshold)
+            .field("last_prob", &self.last_prob)
+            .field("gate", &self.gate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceDetector {
+    /// Builds a `VoiceDetector` for `rate` Hz with speech probability threshold `threshold`.
+    /// Allocates `DenoiseState` only when `rate == 48_000`; call off real-time audio threads.
+    #[must_use]
+    pub fn new(threshold: f32, rate: u32) -> Self {
+        let rate_f = (rate as f32).max(1.0);
+        let active = rate == 48_000;
+        let state = active.then(nnnoiseless::DenoiseState::new);
+        Self {
+            state,
+            in_frame: [0.0; VAD_FRAME_SIZE],
+            out_frame: [0.0; VAD_FRAME_SIZE],
+            pos: 0,
+            rate: rate_f,
+            threshold: sanitize_vad_threshold(threshold),
+            last_prob: 0.0,
+            onset_frames: 0,
+            gate: if active { 0.0 } else { 1.0 },
+            hold_rem: 0.0,
+            attack_step: 1.0 / (VAD_ATTACK_S * rate_f),
+            release_step: 1.0 / (VAD_RELEASE_S * rate_f),
+            hold_secs: VAD_HOLD_S,
+        }
+    }
+
+    /// Updates the neural speech probability threshold in place without resetting detector state.
+    pub fn set_threshold(&mut self, threshold: f32) {
+        self.threshold = sanitize_vad_threshold(threshold);
+    }
+
+    /// Current neural speech probability threshold (`0.0..=1.0`).
+    #[must_use]
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+
+    /// Latest raw neural VAD probability (`0.0..=1.0`); `1.0` when bypassed at non-48 kHz rates.
+    #[must_use]
+    pub fn prob(&self) -> f32 {
+        if self.state.is_some() { self.last_prob } else { 1.0 }
+    }
+
+    /// Current smoothed speech gate (`0.0..=1.0`); `1.0` at non-48 kHz rates.
+    #[must_use]
+    pub fn gate(&self) -> f32 {
+        if self.state.is_some() { self.gate } else { 1.0 }
+    }
+
+    /// Resets frame, envelope, and recurrent RNN state without allocating.
+    pub fn reset(&mut self) {
+        self.in_frame.fill(0.0);
+        self.out_frame.fill(0.0);
+        if let Some(st) = self.state.as_mut() {
+            // Flush nnnoiseless recurrent GRU history with silent frames (zero heap allocation).
+            for _ in 0..8 {
+                let _ = st.process_frame(&mut self.out_frame, &self.in_frame);
+            }
+            self.out_frame.fill(0.0);
+        }
+        self.pos = 0;
+        self.last_prob = 0.0;
+        self.onset_frames = 0;
+        self.hold_rem = 0.0;
+        self.gate = if self.state.is_some() { 0.0 } else { 1.0 };
+    }
+
+    /// Feeds one 480-sample (10 ms at 48 kHz) mono frame in `[-1.0, 1.0]` and returns the raw
+    /// neural VAD probability (`0.0..=1.0`). Zero heap allocation.
+    pub fn process_mono_frame(&mut self, frame: &[f32; VAD_FRAME_SIZE]) -> f32 {
+        let Some(st) = self.state.as_mut() else {
+            return 1.0;
+        };
+        for (dst, &s) in self.in_frame.iter_mut().zip(frame) {
+            let clean = if s.is_finite() { soft_limit_vad(s) } else { 0.0 };
+            *dst = clean * VAD_I16_SCALE;
+        }
+        let p = st.process_frame(&mut self.out_frame, &self.in_frame);
+        self.last_prob = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+        self.last_prob
+    }
+
+    /// Advances the detector by one stereo sample `(l, r)`, returning the smoothed gate (`0.0..=1.0`).
+    /// Zero heap allocation; block-size invariant.
+    #[inline]
+    pub fn process_sample(&mut self, l: f32, r: f32) -> f32 {
+        if self.state.is_none() {
+            return 1.0;
+        }
+        let sl = if l.is_finite() { l } else { 0.0 };
+        let sr = if r.is_finite() { r } else { 0.0 };
+        let mono = soft_limit_vad(0.5 * (sl + sr)) * VAD_I16_SCALE;
+        self.in_frame[self.pos] = mono;
+        self.pos += 1;
+        if self.pos == VAD_FRAME_SIZE {
+            self.pos = 0;
+            if let Some(st) = self.state.as_mut() {
+                let p = st.process_frame(&mut self.out_frame, &self.in_frame);
+                self.last_prob = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+            }
+            if self.last_prob >= self.threshold {
+                self.onset_frames = self.onset_frames.saturating_add(1).min(VAD_ONSET_FRAMES);
+            } else if self.hold_rem <= 0.0 && self.gate <= 0.0 {
+                self.onset_frames = 0;
+            }
+        }
+        let confirmed = self.last_prob >= self.threshold
+            && (self.onset_frames >= VAD_ONSET_FRAMES || self.hold_rem > 0.0 || self.gate > 0.0);
+        if confirmed {
+            self.hold_rem = self.hold_secs;
+            self.gate = (self.gate + self.attack_step).min(1.0);
+        } else if self.hold_rem > 0.0 {
+            self.hold_rem = (self.hold_rem - 1.0 / self.rate).max(0.0);
+        } else {
+            self.gate = flush_denormal((self.gate - self.release_step).max(0.0));
+            if self.gate == 0.0 && self.last_prob < self.threshold {
+                self.onset_frames = 0;
+            }
+        }
+        self.gate
+    }
+
+    /// Computes smoothed speech gates (`0.0..=1.0`) for a stereo block into `out_gates`.
+    /// Zero heap allocation.
+    pub fn process_block(&mut self, l: &[f32], r: &[f32], out_gates: &mut [f32]) {
+        let n = l.len().min(r.len()).min(out_gates.len());
+        for i in 0..n {
+            out_gates[i] = self.process_sample(l[i], r[i]);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct VoiceDetectorPlugin(VoiceDetector);
+
+impl VoiceDetectorPlugin {
+    fn new(threshold: f32, rate: u32) -> Self {
+        Self(VoiceDetector::new(threshold, rate))
+    }
+}
+
+impl SoundPlugin for VoiceDetectorPlugin {
+    fn process(&mut self, _ch: [&mut [f32]; 2]) -> bool {
+        false
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn retune(&mut self, effect: &AudioEffect) -> bool {
+        match *effect {
+            AudioEffect::VoiceGate { vad_threshold, .. } | AudioEffect::SmartDuck { vad_threshold, .. } => {
+                self.0.set_threshold(vad_threshold);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn vad_prob(&self) -> Option<f32> {
+        Some(self.0.prob())
+    }
+
+    fn feed_vad_block(&mut self, ch: [&[f32]; 2], out_gates: &mut [f32]) -> bool {
+        self.0.process_block(ch[0], ch[1], out_gates);
+        true
+    }
+}
+
 /// Samples (at 8 kHz) the voice detector looks at: 40 ms.
 const VOICE_WINDOW: usize = 320;
 
@@ -393,7 +652,8 @@ fn coefficient(rate: f32, secs: f32) -> f32 {
 
 fn comp_targets(effect: AudioEffect) -> (f32, f32, f32) {
     match effect {
-        AudioEffect::Compressor { ratio, threshold_db, output_db, .. } => {
+        AudioEffect::Compressor { ratio, threshold_db, output_db, .. }
+        | AudioEffect::SmartDuck { ratio, threshold_db, output_db, .. } => {
             let ratio = if ratio.is_finite() { ratio.max(1.0) } else { 1.0 };
             let thresh = if threshold_db.is_finite() { threshold_db } else { -18.0 };
             let out = if output_db.is_finite() { db_to_mul(output_db) } else { 1.0 };
@@ -491,6 +751,7 @@ impl AudioFilter {
                 self.smooth_gain.set_target(gain_target(self.effect), samples);
             }
             AudioEffect::Compressor { .. }
+            | AudioEffect::SmartDuck { .. }
             | AudioEffect::Limiter { .. }
             | AudioEffect::Expander { .. }
             | AudioEffect::UpwardCompressor { .. } => {
@@ -538,7 +799,7 @@ impl AudioFilter {
             return false;
         }
         match self.effect {
-            AudioEffect::NoiseGate { .. } => self.attenuation < 0.5,
+            AudioEffect::NoiseGate { .. } | AudioEffect::VoiceGate { .. } => self.attenuation < 0.5,
             AudioEffect::Expander { .. } => self.gain_db[0] < -6.0,
             _ => false,
         }
@@ -549,7 +810,9 @@ impl AudioFilter {
     /// expander can still detect quiet speech for mic-level supervision.
     #[must_use]
     pub fn hard_gate_closed(&self) -> bool {
-        self.enabled && matches!(self.effect, AudioEffect::NoiseGate { .. }) && self.attenuation < 0.5
+        self.enabled
+            && matches!(self.effect, AudioEffect::NoiseGate { .. } | AudioEffect::VoiceGate { .. })
+            && self.attenuation < 0.5
     }
 
     /// Voice-activity probability (`0.0..=1.0`) when this filter is an enabled speech-aware
@@ -576,7 +839,9 @@ impl AudioFilter {
     pub fn effect_needs_plugin(effect: AudioEffect, rate: u32) -> bool {
         match effect {
             AudioEffect::Denoise { .. } => rate == 48_000 && denoiser_available(),
-            AudioEffect::Rnnoise { .. } => rate == 48_000,
+            AudioEffect::Rnnoise { .. } | AudioEffect::VoiceGate { .. } | AudioEffect::SmartDuck { .. } => {
+                rate == 48_000
+            }
             AudioEffect::Plugin { .. } => plugins_available(),
             _ => false,
         }
@@ -591,6 +856,11 @@ impl AudioFilter {
                 DENOISER.get().and_then(|make| make(strength.clamp(1, 100)))
             }
             AudioEffect::Rnnoise { amount } if rate == 48_000 => Some(Box::new(crate::rnnoise::Rnnoise::new(amount))),
+            AudioEffect::VoiceGate { vad_threshold, .. } | AudioEffect::SmartDuck { vad_threshold, .. }
+                if rate == 48_000 =>
+            {
+                Some(Box::new(VoiceDetectorPlugin::new(vad_threshold, rate)))
+            }
             AudioEffect::Plugin { slot } => {
                 (!plugins_disabled()).then(|| PLUGIN_MAKER.get().and_then(|make| make(slot, rate))).flatten()
             }
@@ -732,7 +1002,9 @@ impl AudioFilter {
 
     fn process_active(&mut self, l: &mut [f32], r: &mut [f32], n: usize, key: Option<[&[f32]; 2]>) {
         let rate = self.rate;
-        if let Some(p) = self.plugin.as_mut() {
+        if !matches!(self.effect, AudioEffect::VoiceGate { .. } | AudioEffect::SmartDuck { .. })
+            && let Some(p) = self.plugin.as_mut()
+        {
             if p.process([&mut l[..n], &mut r[..n]]) {
                 self.plugin_ran = true;
                 return;
@@ -808,51 +1080,19 @@ impl AudioFilter {
                 }
             }
             AudioEffect::NoiseGate { open_db, close_db, attack_ms, hold_ms, release_ms } => {
-                let open_db = if open_db.is_finite() { open_db } else { -26.0 };
-                let close_db = if close_db.is_finite() { close_db } else { -32.0 };
-                let open = db_to_mul(open_db);
-                // Preserve exact OBS hysteresis whenever `close < open` (at least 0.01 dB apart so
-                // f32 `open - close` never underflows `decay_rate` to 0). When set equal or
-                // backwards (`close >= open - 0.01`, where OBS's gate stalls open), enforce a 3 dB
-                // floor under `open_db` so the gate still closes reliably.
-                let close_eff = if close_db < open_db - 0.01 { close_db } else { open_db - 3.0 };
-                let close = db_to_mul(close_eff);
-                let attack_rate =
-                    if attack_ms.is_finite() && attack_ms > 0.0 { 1.0 / (attack_ms / 1000.0 * rate) } else { 1.0 };
-                let release_rate =
-                    if release_ms.is_finite() && release_ms > 0.0 { 1.0 / (release_ms / 1000.0 * rate) } else { 1.0 };
-                let decay_rate = (open - close) / ((1.0 / 75.0) * rate);
-                let hold = if hold_ms.is_finite() { hold_ms.max(0.0) / 1000.0 } else { 0.0 };
-                let rate_i = 1.0 / rate;
-                for i in 0..n {
-                    let cur = l[i].abs().max(r[i].abs());
-                    if cur > open && !self.is_open {
-                        self.is_open = true;
-                    }
-                    if self.level < close && self.is_open {
-                        self.held = 0.0;
-                        self.is_open = false;
-                    }
-                    self.level = (self.level.max(cur) - decay_rate).max(0.0);
-                    if self.is_open {
-                        self.attenuation = (self.attenuation + attack_rate).min(1.0);
-                    } else {
-                        self.held = (self.held + rate_i).min(hold + 1.0);
-                        if self.held > hold {
-                            self.attenuation = (self.attenuation - release_rate).max(0.0);
-                        }
-                    }
-                    l[i] *= self.attenuation;
-                    r[i] *= self.attenuation;
-                }
-                self.level = flush_denormal(self.level);
-                self.attenuation = flush_denormal(self.attenuation);
+                self.noise_gate(l, r, n, open_db, close_db, attack_ms, hold_ms, release_ms, false);
+            }
+            AudioEffect::VoiceGate { open_db, close_db, attack_ms, hold_ms, release_ms, .. } => {
+                self.noise_gate(l, r, n, open_db, close_db, attack_ms, hold_ms, release_ms, true);
             }
             AudioEffect::Compressor { attack_ms, release_ms, .. } => {
-                self.compress(l, r, n, attack_ms, release_ms, key);
+                self.compress(l, r, n, attack_ms, release_ms, key, false);
+            }
+            AudioEffect::SmartDuck { attack_ms, release_ms, .. } => {
+                self.compress(l, r, n, attack_ms, release_ms, key, true);
             }
             AudioEffect::Limiter { release_ms, .. } => {
-                self.compress(l, r, n, 0.001, release_ms, key);
+                self.compress(l, r, n, 0.001, release_ms, key, false);
             }
             AudioEffect::Expander { attack_ms, release_ms, rms, .. } => {
                 self.expand(l, r, n, false, attack_ms, release_ms, 0.0, rms);
@@ -1061,9 +1301,84 @@ impl AudioFilter {
         self.nr_gain = flush_denormal(self.nr_gain);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn noise_gate(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        n: usize,
+        open_db: f32,
+        close_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+        voice_only: bool,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let rate = self.rate;
+        let open_db = if open_db.is_finite() { open_db } else { -26.0 };
+        let close_db = if close_db.is_finite() { close_db } else { -32.0 };
+        let open = db_to_mul(open_db);
+        // Preserve exact OBS hysteresis whenever `close < open` (at least 0.01 dB apart so
+        // f32 `open - close` never underflows `decay_rate` to 0). When set equal or
+        // backwards (`close >= open - 0.01`, where OBS's gate stalls open), enforce a 3 dB
+        // floor under `open_db` so the gate still closes reliably.
+        let close_eff = if close_db < open_db - 0.01 { close_db } else { open_db - 3.0 };
+        let close = db_to_mul(close_eff);
+        let attack_rate =
+            if attack_ms.is_finite() && attack_ms > 0.0 { 1.0 / (attack_ms / 1000.0 * rate) } else { 1.0 };
+        let release_rate =
+            if release_ms.is_finite() && release_ms > 0.0 { 1.0 / (release_ms / 1000.0 * rate) } else { 1.0 };
+        let decay_rate = (open - close) / ((1.0 / 75.0) * rate);
+        let hold = if hold_ms.is_finite() { hold_ms.max(0.0) / 1000.0 } else { 0.0 };
+        let rate_i = 1.0 / rate;
+        const VAD_CHUNK: usize = 256;
+        let mut gates = [1.0f32; VAD_CHUNK];
+        let mut pos = 0;
+        while pos < n {
+            let chunk = (n - pos).min(VAD_CHUNK);
+            if voice_only && let Some(p) = self.plugin.as_mut() {
+                if !p.feed_vad_block([&l[pos..pos + chunk], &r[pos..pos + chunk]], &mut gates[..chunk]) {
+                    gates[..chunk].fill(1.0);
+                }
+            } else {
+                gates[..chunk].fill(1.0);
+            }
+            for (i, &vad_gate) in gates[..chunk].iter().enumerate() {
+                let idx = pos + i;
+                let cur = l[idx].abs().max(r[idx].abs());
+                let voice_active = !voice_only || vad_gate > 0.05;
+                if cur > open && voice_active && !self.is_open {
+                    self.is_open = true;
+                }
+                if (self.level < close || !voice_active) && self.is_open {
+                    self.held = 0.0;
+                    self.is_open = false;
+                }
+                self.level = (self.level.max(cur) - decay_rate).max(0.0);
+                if self.is_open {
+                    self.attenuation = (self.attenuation + attack_rate).min(1.0);
+                } else {
+                    self.held = (self.held + rate_i).min(hold + 1.0);
+                    if self.held > hold {
+                        self.attenuation = (self.attenuation - release_rate).max(0.0);
+                    }
+                }
+                l[idx] *= self.attenuation;
+                r[idx] *= self.attenuation;
+            }
+            pos += chunk;
+        }
+        self.level = flush_denormal(self.level);
+        self.attenuation = flush_denormal(self.attenuation);
+    }
+
     /// libobs's compressor and limiter: stereo-linked peak envelope (`max(|L|, |R|)`) with
     /// optional external sidechain key (`compressor-filter.c:analyze_sidechain`), then gain.
     /// Block-size invariant, zero heap allocation, smoothed parameters, denormal-free (M2-06).
+    #[allow(clippy::too_many_arguments)]
     fn compress(
         &mut self,
         l: &mut [f32],
@@ -1072,6 +1387,7 @@ impl AudioFilter {
         attack_ms: f32,
         release_ms: f32,
         key: Option<[&[f32]; 2]>,
+        voice_only: bool,
     ) {
         if n == 0 {
             return;
@@ -1079,20 +1395,66 @@ impl AudioFilter {
         let ag = coefficient(self.rate, attack_ms / 1000.0);
         let rg = coefficient(self.rate, release_ms / 1000.0);
         let mut env = self.envelope;
-        for i in 0..n {
-            let raw_x = match key {
-                Some([kl, kr]) => kl.get(i).copied().unwrap_or(0.0).abs().max(kr.get(i).copied().unwrap_or(0.0).abs()),
-                None => l[i].abs().max(r[i].abs()),
-            };
-            let x = if raw_x.is_finite() { raw_x } else { 0.0 };
-            env = flush_denormal(if env < x { x + ag * (env - x) } else { x + rg * (env - x) });
-            let threshold = self.smooth_thresh.next();
-            let slope = self.smooth_slope.next();
-            let out = self.smooth_out.next();
-            let gain = if env > 0.0 { db_to_mul((slope * (threshold - mul_to_db(env))).min(0.0)) } else { 1.0 };
-            let g = gain * out;
-            l[i] *= g;
-            r[i] *= g;
+        const VAD_CHUNK: usize = 256;
+        let mut gates = [1.0f32; VAD_CHUNK];
+        let mut key_l_buf = [0.0f32; VAD_CHUNK];
+        let mut key_r_buf = [0.0f32; VAD_CHUNK];
+        let mut pos = 0;
+        while pos < n {
+            let chunk = (n - pos).min(VAD_CHUNK);
+            if voice_only && let Some(p) = self.plugin.as_mut() {
+                let vad_ok = match key {
+                    Some([kl, kr]) => {
+                        let end = pos + chunk;
+                        let sl = if kl.len() >= end {
+                            &kl[pos..end]
+                        } else {
+                            key_l_buf[..chunk].fill(0.0);
+                            if pos < kl.len() {
+                                let avail = kl.len() - pos;
+                                key_l_buf[..avail].copy_from_slice(&kl[pos..]);
+                            }
+                            &key_l_buf[..chunk]
+                        };
+                        let sr = if kr.len() >= end {
+                            &kr[pos..end]
+                        } else {
+                            key_r_buf[..chunk].fill(0.0);
+                            if pos < kr.len() {
+                                let avail = kr.len() - pos;
+                                key_r_buf[..avail].copy_from_slice(&kr[pos..]);
+                            }
+                            &key_r_buf[..chunk]
+                        };
+                        p.feed_vad_block([sl, sr], &mut gates[..chunk])
+                    }
+                    None => p.feed_vad_block([&l[pos..pos + chunk], &r[pos..pos + chunk]], &mut gates[..chunk]),
+                };
+                if !vad_ok {
+                    gates[..chunk].fill(1.0);
+                }
+            } else {
+                gates[..chunk].fill(1.0);
+            }
+            for (i, &vad_gate) in gates[..chunk].iter().enumerate() {
+                let idx = pos + i;
+                let raw_x = match key {
+                    Some([kl, kr]) => {
+                        kl.get(idx).copied().unwrap_or(0.0).abs().max(kr.get(idx).copied().unwrap_or(0.0).abs())
+                    }
+                    None => l[idx].abs().max(r[idx].abs()),
+                };
+                let x = (if raw_x.is_finite() { raw_x } else { 0.0 }) * if voice_only { vad_gate } else { 1.0 };
+                env = flush_denormal(if env < x { x + ag * (env - x) } else { x + rg * (env - x) });
+                let threshold = self.smooth_thresh.next();
+                let slope = self.smooth_slope.next();
+                let out = self.smooth_out.next();
+                let gain = if env > 0.0 { db_to_mul((slope * (threshold - mul_to_db(env))).min(0.0)) } else { 1.0 };
+                let g = gain * out;
+                l[idx] *= g;
+                r[idx] *= g;
+            }
+            pos += chunk;
         }
         self.envelope = flush_denormal(env);
     }
@@ -3031,5 +3393,168 @@ mod tests {
         assert_eq!(denoise.voice_prob(), Some(0.0));
         denoise.set_enabled(false);
         assert_eq!(denoise.voice_prob(), None);
+    }
+
+    fn keyboard_clicks(n: usize, rate: u32) -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        let mut seed = 99u32;
+        let interval = (rate as usize) / 4; // 4 clicks/sec
+        let click_len = (rate as usize) / 200; // 5 ms impulsive transient
+        for start in (interval / 2..n).step_by(interval) {
+            for k in 0..click_len.min(n - start) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = ((seed >> 8) as f32 / 8_388_608.0) - 1.0;
+                let decay = (-6.0 * k as f32 / click_len.max(1) as f32).exp();
+                out[start + k] = white * 0.4 * decay;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn voice_detector_rejects_clicks_and_noise_tracks_speech_and_degrades_non_48k() {
+        let r = RATE as usize;
+        let mut vd = VoiceDetector::new(DEFAULT_VAD_THRESHOLD, RATE);
+
+        // 1. Pink room noise + keyboard clicks stay gated out.
+        let mut seed = 7u32;
+        let noise = pink_noise(r, db_to_mul(-42.0), &mut seed);
+        let clicks = keyboard_clicks(r, RATE);
+        let non_speech: Vec<f32> = noise.iter().zip(&clicks).map(|(a, b)| a + b).collect();
+        let mut gates = vec![0.0f32; non_speech.len()];
+        vd.process_block(&non_speech, &non_speech, &mut gates);
+        let max_non_speech_gate = gates[r / 10..].iter().copied().fold(0.0f32, f32::max);
+        assert!(max_non_speech_gate < 0.05, "noise+clicks triggered VoiceDetector: {max_non_speech_gate}");
+
+        // 2. Continuous voiced speech opens smoothly (~10 ms) and holds across syllable dips without pumping.
+        let speech = voiced_speech(r, db_to_mul(-18.0));
+        let mut speech_gates = vec![0.0f32; speech.len()];
+        vd.process_block(&speech, &speech, &mut speech_gates);
+        let steady_min = speech_gates[r / 5..r * 9 / 10].iter().copied().fold(1.0f32, f32::min);
+        assert!(steady_min > 0.9, "speech pumped during syllables: min gate = {steady_min}");
+
+        // 3. Trailing silence holds briefly then releases cleanly back to 0.0.
+        let silence = vec![0.0f32; r];
+        let mut tail_gates = vec![0.0f32; r];
+        vd.process_block(&silence, &silence, &mut tail_gates);
+        assert!(tail_gates[r / 20] > 0.5, "hold kept gate open at 50 ms");
+        assert!(tail_gates[r - 1] < 1e-4, "release closed gate after 1 s silence: {}", tail_gates[r - 1]);
+
+        // 4. NaN/Inf input never poisons detector state.
+        let nan_buf = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0];
+        let mut nan_gates = [0.0f32; 4];
+        vd.process_block(&nan_buf, &nan_buf, &mut nan_gates);
+        assert!(nan_gates.iter().all(|g| g.is_finite()));
+
+        // 5. Block-size invariance: 1024 vs 137-sample chunks produce identical gates.
+        let mut vd_a = VoiceDetector::new(DEFAULT_VAD_THRESHOLD, RATE);
+        let mut vd_b = VoiceDetector::new(DEFAULT_VAD_THRESHOLD, RATE);
+        let mut out_a = vec![0.0f32; speech.len()];
+        let mut out_b = vec![0.0f32; speech.len()];
+        for (c, o) in speech.chunks(1024).zip(out_a.chunks_mut(1024)) {
+            vd_a.process_block(c, c, o);
+        }
+        for (c, o) in speech.chunks(137).zip(out_b.chunks_mut(137)) {
+            vd_b.process_block(c, c, o);
+        }
+        let max_diff = out_a.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "block-size invariance failed: {max_diff}");
+
+        // 6. Non-48 kHz degrades gracefully to pass-through (1.0).
+        let mut vd_44 = VoiceDetector::new(DEFAULT_VAD_THRESHOLD, 44_100);
+        let mut g_44 = [0.0f32; 256];
+        vd_44.process_block(&vec![0.0f32; 256], &vec![0.0f32; 256], &mut g_44);
+        assert!(g_44.iter().all(|&g| (g - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn smart_duck_ignores_keyboard_clicks_and_ducks_only_on_speech() {
+        let r = RATE as usize;
+        let music = sine(280.0, db_to_mul(-12.0), 3.0);
+        // Key: 1 s clicks + room noise, 1 s human speech, 1 s silence.
+        let mut seed = 11u32;
+        let mut key = pink_noise(r, db_to_mul(-42.0), &mut seed);
+        let clicks = keyboard_clicks(r, RATE);
+        for (k, c) in key.iter_mut().zip(&clicks) {
+            *k += *c;
+        }
+        key.extend(voiced_speech(r, db_to_mul(-16.0)));
+        key.extend(vec![0.0f32; r]);
+
+        let duck = |vad_threshold: f32, threshold_db: f32| AudioEffect::SmartDuck {
+            ratio: 10.0,
+            threshold_db,
+            attack_ms: 10.0,
+            release_ms: 120.0,
+            output_db: 0.0,
+            sidechain: Some(1),
+            vad_threshold,
+        };
+        let mut f = AudioFilter::new(duck(DEFAULT_VAD_THRESHOLD, -26.0), RATE);
+        let (mut l, mut rr) = (music.clone(), music.clone());
+        let mut retuned = false;
+        for i in (0..3 * r).step_by(512) {
+            let end = (i + 512).min(3 * r);
+            if !retuned && i >= r + r / 2 {
+                // Retune mid-speech: must keep VoiceDetector state and never click.
+                assert!(f.retune(duck(0.50, -28.0)));
+                retuned = true;
+            }
+            f.process_sidechain([&mut l[i..end], &mut rr[i..end]], [&key[i..end], &key[i..end]]);
+        }
+        assert!(retuned, "SmartDuck retune branch never executed");
+
+        let click_atten_db = mul_to_db(rms(&l[r / 5..r * 9 / 10]) / rms(&music[r / 5..r * 9 / 10]));
+        let speech_atten_db = mul_to_db(rms(&l[r + r / 5..2 * r]) / rms(&music[r + r / 5..2 * r]));
+        let tail_atten_db = mul_to_db(rms(&l[2 * r + r / 2..3 * r]) / rms(&music[2 * r + r / 2..3 * r]));
+        assert!(click_atten_db > -0.2, "music ducked on keyboard clicks: {click_atten_db:+.2} dB");
+        assert!(speech_atten_db < -6.0, "music did not duck on speech: {speech_atten_db:+.2} dB");
+        assert!(tail_atten_db > -0.5, "music did not recover after speech: {tail_atten_db:+.2} dB");
+        assert!(f.voice_prob().is_some());
+
+        // Non-48 kHz degrades gracefully without crashing or muting.
+        let mut f44 = AudioFilter::new(duck(DEFAULT_VAD_THRESHOLD, -26.0), 44_100);
+        let mut l44 = vec![0.2f32; 512];
+        let mut r44 = vec![0.2f32; 512];
+        let k44 = vec![0.0f32; 512];
+        f44.process_sidechain([&mut l44, &mut r44], [&k44, &k44]);
+        assert!((rms(&l44) - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn voice_gate_blocks_keyboard_clicks_and_opens_on_speech() {
+        let r = RATE as usize;
+        // 1 s loud keyboard clicks (-8 dBFS peak > -26 dB open_db) + 1 s speech (-16 dBFS).
+        let mut input = keyboard_clicks(r, RATE);
+        input.extend(voiced_speech(r, db_to_mul(-16.0)));
+
+        let vgate = |open_db: f32| AudioEffect::VoiceGate {
+            open_db,
+            close_db: open_db - 6.0,
+            attack_ms: 10.0,
+            hold_ms: 200.0,
+            release_ms: 120.0,
+            vad_threshold: DEFAULT_VAD_THRESHOLD,
+        };
+        let mut f = AudioFilter::new(vgate(-26.0), RATE);
+        let (mut l, mut rr) = (input.clone(), input.clone());
+        for (i, (a, b)) in l.chunks_mut(480).zip(rr.chunks_mut(480)).enumerate() {
+            if i == 150 {
+                assert!(f.retune(vgate(-28.0)));
+            }
+            f.process([a, b]);
+        }
+
+        let click_peak = peak(&l[r / 10..r]);
+        let speech_ratio = rms(&l[r + r / 5..2 * r]) / rms(&input[r + r / 5..2 * r]);
+        assert!(click_peak < 1e-4, "keyboard click opened VoiceGate: peak={click_peak}");
+        assert!(speech_ratio > 0.9, "speech attenuated by VoiceGate: ratio={speech_ratio}");
+
+        // Non-48 kHz degrades gracefully to standard NoiseGate without muting speech.
+        let mut f44 = AudioFilter::new(vgate(-26.0), 44_100);
+        let mut l44 = vec![0.4f32; 4096];
+        let mut r44 = vec![0.4f32; 4096];
+        f44.process([&mut l44, &mut r44]);
+        assert!(l44[3500..].iter().all(|&v| v > 0.35), "non-48k VoiceGate muted loud signal");
     }
 }

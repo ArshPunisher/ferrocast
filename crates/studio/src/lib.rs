@@ -23,6 +23,8 @@ pub use own::matching_camera_holds_session;
 // Remove background: Vision through objc2 on a Mac (the same unsafe calls as ffi's), RVM on Windows.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod cutout;
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+pub mod face_track;
 pub mod projector;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

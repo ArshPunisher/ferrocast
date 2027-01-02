@@ -32,6 +32,9 @@ pub(crate) mod tap;
 #[cfg(target_os = "macos")]
 pub(crate) mod vision;
 
+/// Auto-frame ("Center Stage") background face-tracking worker.
+pub(crate) mod auto_frame;
+
 /// Robust Video Matting through tract: the person mask where Vision isn't (Remove background on
 /// Windows).
 #[cfg(any(windows, feature = "onnx-matte"))]

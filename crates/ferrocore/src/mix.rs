@@ -1164,7 +1164,9 @@ impl Mixer {
         for (&id, src) in &self.sources {
             scratch.nodes.push(id);
             for f in &src.filters {
-                if let AudioEffect::Compressor { sidechain: Some(key_id), .. } = f.effect {
+                if let AudioEffect::Compressor { sidechain: Some(key_id), .. }
+                | AudioEffect::SmartDuck { sidechain: Some(key_id), .. } = f.effect
+                {
                     scratch.deps.push((id, key_id));
                 }
             }
@@ -1191,7 +1193,8 @@ impl Mixer {
         let mut next_slot = 0usize;
         for (&id, src) in &self.sources {
             for f in &src.filters {
-                if let AudioEffect::Compressor { sidechain: Some(key_id), .. } = f.effect
+                if let AudioEffect::Compressor { sidechain: Some(key_id), .. }
+                | AudioEffect::SmartDuck { sidechain: Some(key_id), .. } = f.effect
                     && !self.broken_cycles.contains(&(id, key_id))
                     && let Ok(ki) = scratch.nodes.binary_search(&key_id)
                     && scratch.slot_by_node[ki].is_none()
@@ -1211,7 +1214,8 @@ impl Mixer {
             src.key_routes.reserve(src.filters.len());
             for f in &src.filters {
                 let route = match f.effect {
-                    AudioEffect::Compressor { sidechain: Some(key_id), .. } => {
+                    AudioEffect::Compressor { sidechain: Some(key_id), .. }
+                    | AudioEffect::SmartDuck { sidechain: Some(key_id), .. } => {
                         if self.broken_cycles.contains(&(id, key_id)) {
                             KeyRoute::Silence
                         } else if let Ok(ki) = scratch.nodes.binary_search(&key_id)

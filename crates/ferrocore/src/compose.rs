@@ -80,7 +80,7 @@ const TRANSITION_PIPELINES: [(&str, bool); 5] =
     [("fs_fade", false), ("fs_fade_to_color", false), ("fs_slide", true), ("fs_swipe", true), ("fs_luma", true)];
 
 /// Every filter's fragment entry in `effects.wgsl`.
-const EFFECT_ENTRIES: [&str; 22] = [
+const EFFECT_ENTRIES: [&str; 23] = [
     "fs_rounded",
     "fs_border",
     "fs_shadow",
@@ -100,6 +100,7 @@ const EFFECT_ENTRIES: [&str; 22] = [
     "fs_crop",
     "fs_mask",
     "fs_cutout",
+    "fs_auto_frame",
     "fs_lut",
     "fs_scroll",
     "fs_adjust",
@@ -1856,6 +1857,10 @@ impl Compositor {
                     second = Some(self.uploaded(*mask)?);
                     ("fs_cutout", [if *blur { 1.0 } else { 0.0 }, *soft, *blur_px, 0.0, 0.0, 0.0], [0.0; 4])
                 }
+                Effect::AutoFrame { rect } => {
+                    q = sanitize_auto_frame_rect(*rect);
+                    ("fs_auto_frame", [0.0; 6], [0.0; 4])
+                }
                 Effect::Mask { kind, image, rgba, stretch } => {
                     let t = self.uploaded(*image)?;
                     q = mask_mapping((cur.width, cur.height), (t.width(), t.height()), *stretch);
@@ -3393,6 +3398,18 @@ fn scroll_offset(per_sec_x: f32, per_sec_y: f32, ms: u64, looping: bool) -> (f32
     (one(per_sec_x), one(per_sec_y))
 }
 
+/// Sanitizes a normalized Auto-frame crop rect `[x, y, w, h]` into `[0.0, 1.0]`.
+fn sanitize_auto_frame_rect(rect: [f32; 4]) -> [f32; 4] {
+    if rect.iter().any(|v| !v.is_finite()) {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let w = rect[2].clamp(0.0001, 1.0);
+    let h = rect[3].clamp(0.0001, 1.0);
+    let x = rect[0].clamp(0.0, (1.0 - w).max(0.0));
+    let y = rect[1].clamp(0.0, (1.0 - h).max(0.0));
+    [x, y, w, h]
+}
+
 /// Where Image Mask/Blend reads its picture (mask-filter.c): a multiplier and an offset on the
 /// filtered picture's coordinates; kept in shape and centred unless stretched.
 fn mask_mapping(source: (u32, u32), mask: (u32, u32), stretch: bool) -> [f32; 4] {
@@ -3573,6 +3590,7 @@ mod mask_tests {
                 ),
                 ("blur area here", Effect::BlurArea { pixelate: false, strength: 4.0, area: [0.0, 0.0, 100.0, 100.0] }),
                 ("look at 0%", Effect::Look { look: 0, strength: 0.0 }),
+                ("auto-frame identity", Effect::AutoFrame { rect: [0.0, 0.0, 1.0, 1.0] }),
             ] {
                 let got = draw(vec![e]);
                 let close = got.iter().zip(&plain).all(|(a, b)| a.abs_diff(*b) <= 2);
@@ -4294,6 +4312,130 @@ mod shared_drawing_tests {
         assert!(c.unpin_surface_async(999_999).is_none());
         c.upload(77, &Picture::solid(4, 4, [10, 20, 30, 255])).unwrap();
         assert!(c.unpin_surface_async(77).is_none());
+    }
+
+    #[test]
+    fn auto_frame_crops_and_zooms_and_identity_is_noop() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        // Four coloured quadrants (top-left red, top-right green, bottom-left blue, bottom-right yellow).
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let px = match (x >= w / 2, y >= h / 2) {
+                    (false, false) => [220, 30, 30, 255],
+                    (true, false) => [30, 220, 30, 255],
+                    (false, true) => [30, 30, 220, 255],
+                    (true, true) => [220, 220, 30, 255],
+                };
+                rgba[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let render = |rect: [f32; 4], linear: bool| {
+            let item = Item {
+                content: Content::Picture(Picture { width: w, height: h, rgba: rgba.clone(), premultiplied: false }),
+                effects: vec![Effect::AutoFrame { rect }],
+                placement: Placement::default(),
+                filter: Filter::Disable,
+                blend: Blend::Normal,
+                srgb_off: false,
+                linear,
+                opacity: 1.0,
+            };
+            c.render(&Scene { width: w, height: h, items: vec![item] }).unwrap()
+        };
+        let sample = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let at = ((y * w + x) * 4) as usize;
+            [px[at], px[at + 1], px[at + 2], px[at + 3]]
+        };
+
+        // 1. Identity rect [0, 0, 1, 1] is a no-op across quadrants.
+        let id = render([0.0, 0.0, 1.0, 1.0], true);
+        assert_eq!(sample(&id, 4, 4), [220, 30, 30, 255]);
+        assert_eq!(sample(&id, 28, 4), [30, 220, 30, 255]);
+        assert_eq!(sample(&id, 4, 28), [30, 30, 220, 255]);
+        assert_eq!(sample(&id, 28, 28), [220, 220, 30, 255]);
+
+        // 2. Zoomed rect inside top-right green quadrant fills the whole output with green.
+        let zoomed = render([0.5625, 0.0625, 0.375, 0.375], true);
+        for (px_x, px_y) in [(2, 2), (16, 16), (29, 29)] {
+            let got = sample(&zoomed, px_x, px_y);
+            assert!(got[1] > 200 && got[0] < 40 && got[2] < 40 && got[3] == 255, "({px_x},{px_y}): {got:?}");
+        }
+
+        // 3. Negative: NaN / degenerate rects sanitize cleanly to full frame instead of blank/corrupting.
+        let nan_rect = render([f32::NAN, -1.0, 0.0, f32::INFINITY], false);
+        assert_eq!(sample(&nan_rect, 4, 4), [220, 30, 30, 255]);
+        assert_eq!(sample(&nan_rect, 28, 28), [220, 220, 30, 255]);
+    }
+
+    #[test]
+    fn cutout_bokeh_keeps_flat_midtones_and_softens_highlights_without_person_halo() {
+        use crate::{Blend, Content, Effect, Filter, Item, Picture, Placement, Scene};
+        let Ok(c) = Compositor::new() else { return };
+        let (w, h) = (32u32, 32u32);
+        // Flat mid-tone background everywhere: bokeh weighting must leave it unchanged.
+        c.upload(501, &Picture::solid(w, h, [110, 120, 130, 255])).unwrap();
+        // Mask: left half person (255), right half background (0).
+        let mut mask_px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if x < w / 2 { 255 } else { 0 };
+                mask_px[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        c.upload(502, &Picture { width: w, height: h, rgba: mask_px.clone(), premultiplied: false }).unwrap();
+        let flat_item = Item {
+            content: Content::Uploaded { id: 501, width: w, height: h, premultiplied: false },
+            effects: vec![Effect::Cutout { mask: 502, blur: true, blur_px: 12.0, soft: 0.1 }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let flat_out = c.render(&Scene { width: w, height: h, items: vec![flat_item] }).unwrap();
+        let bg_at = ((16 * w + 26) * 4) as usize;
+        for (ch, expected) in flat_out[bg_at..bg_at + 4].iter().zip([110u8, 120, 130, 255]) {
+            assert!(ch.abs_diff(expected) <= 2, "flat midtone shifted: {:?}", &flat_out[bg_at..bg_at + 4]);
+        }
+
+        // Bright foreground person (white) next to dark background: background near person stays
+        // dark (no person bleed/halo), while a bright bokeh dot on the far right spreads softly.
+        let mut bg_dot = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let px = if x < w / 2 {
+                    [255, 255, 255, 255]
+                } else if (28..31).contains(&x) && (14..18).contains(&y) {
+                    [255, 240, 200, 255]
+                } else {
+                    [20, 20, 25, 255]
+                };
+                bg_dot[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        c.upload(503, &Picture { width: w, height: h, rgba: bg_dot, premultiplied: false }).unwrap();
+        let bokeh_item = Item {
+            content: Content::Uploaded { id: 503, width: w, height: h, premultiplied: false },
+            effects: vec![Effect::Cutout { mask: 502, blur: true, blur_px: 6.0, soft: 0.05 }],
+            placement: Placement::default(),
+            filter: Filter::Disable,
+            blend: Blend::Normal,
+            srgb_off: false,
+            linear: true,
+            opacity: 1.0,
+        };
+        let out = c.render(&Scene { width: w, height: h, items: vec![bokeh_item] }).unwrap();
+        let near_person = ((16 * w + 18) * 4) as usize;
+        assert!(out[near_person] < 40, "person bled into background: {:?}", &out[near_person..near_person + 4]);
+        let near_dot = ((16 * w + 26) * 4) as usize;
+        assert!(out[near_dot] > 40, "bokeh highlight spread softly: {:?}", &out[near_dot..near_dot + 4]);
     }
 
     fn f32_to_f16(v: f32) -> u16 {

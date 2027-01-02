@@ -620,6 +620,12 @@ pub enum Effect {
         blur_px: f32,
         soft: f32,
     },
+    /// Ferrocast's Auto-frame ("Center Stage"): crops and zooms the picture to the normalized
+    /// rectangle `[x, y, w, h]` inside `[0.0, 1.0]` (top-left origin), clamped safely on the GPU.
+    /// `[0.0, 0.0, 1.0, 1.0]` leaves the picture as it is.
+    AutoFrame {
+        rect: [f32; 4],
+    },
 }
 
 /// What OBS's Image Mask/Blend does with its picture.

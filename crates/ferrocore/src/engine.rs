@@ -3289,6 +3289,7 @@ impl Engine {
                 (!ours.contains(name) || lingering.contains(name)) && !imported.groups.contains(name)
             });
             st.lingering = lingering;
+            Self::preserve_auto_frame_rects(&st.scenes, &mut imported.scenes);
             for (name, items) in imported.scenes {
                 st.scenes.insert(name, items);
             }
@@ -3416,6 +3417,7 @@ impl Engine {
             }
             // Unchanged scenes are left as they are (cheap to compare, and nothing is redrawn
             // for them).
+            Self::preserve_auto_frame_scene(&st.scenes, &name, &mut items);
             if st.scenes.get(&name) != Some(&items) {
                 st.scenes.insert(name, items);
             }
@@ -3452,6 +3454,45 @@ impl Engine {
         }
         self.load_audio_care(doc, sidechain_ducking);
         Some(skipped)
+    }
+
+    /// Carries live `Effect::AutoFrame` crop rectangles across scene reloads so an unrelated
+    /// edit or slider tweak never snaps the camera back to default for one frame.
+    fn preserve_auto_frame_rects(
+        prev_scenes: &std::collections::BTreeMap<String, Vec<SceneItem>>,
+        next_scenes: &mut [(String, Vec<SceneItem>)],
+    ) {
+        for (scene, items) in next_scenes {
+            Self::preserve_auto_frame_scene(prev_scenes, scene, items);
+        }
+    }
+
+    fn preserve_auto_frame_scene(
+        prev_scenes: &std::collections::BTreeMap<String, Vec<SceneItem>>,
+        scene: &str,
+        items: &mut [SceneItem],
+    ) {
+        for it in items {
+            let prev_item = if it.own_effects {
+                prev_scenes.get(scene).and_then(|list| {
+                    list.iter().find(|p| p.item_id == it.item_id && p.source == it.source && p.own_effects)
+                })
+            } else {
+                prev_scenes.values().flatten().find(|p| p.source == it.source && !p.own_effects)
+            };
+            let Some(prev) = prev_item else { continue };
+            let mut prev_rects = prev.effects.iter().filter_map(|e| match e {
+                Effect::AutoFrame { rect } => Some(*rect),
+                _ => None,
+            });
+            for e in &mut it.effects {
+                if let Effect::AutoFrame { rect } = e
+                    && let Some(prev_rect) = prev_rects.next()
+                {
+                    *rect = prev_rect;
+                }
+            }
+        }
     }
 
     /// Ferrocast's own sound care in the document (`ferrocast.audio`): ducking (`ducking`:
@@ -3615,6 +3656,49 @@ impl Engine {
             }
             None => false,
         }
+    }
+
+    /// Updates the live crop rectangle of the `filter_index`-th `Effect::AutoFrame` filter for
+    /// `source_id` without reloading the scene graph. When `scene_item` is `Some((scene, item_id))`,
+    /// updates only that item's own override filters; when `None`, updates every shared item
+    /// (including clones) referencing `source_id` without `own_effects`.
+    pub fn set_auto_frame(
+        &self,
+        source_id: u64,
+        scene_item: Option<(&str, i64)>,
+        filter_index: usize,
+        rect: [f32; 4],
+    ) -> bool {
+        let mut st = self.lock();
+        let mut changed = false;
+        let apply = |effects: &mut [Effect], changed: &mut bool| {
+            if let Some(Effect::AutoFrame { rect: r }) =
+                effects.iter_mut().filter(|e| matches!(e, Effect::AutoFrame { .. })).nth(filter_index)
+                && *r != rect
+            {
+                *r = rect;
+                *changed = true;
+            }
+        };
+        match scene_item {
+            Some((scene, item_id)) => {
+                if let Some(items) = st.scenes.get_mut(scene) {
+                    for it in
+                        items.iter_mut().filter(|i| i.item_id == item_id && i.source == source_id && i.own_effects)
+                    {
+                        apply(&mut it.effects, &mut changed);
+                    }
+                }
+            }
+            None => {
+                for items in st.scenes.values_mut() {
+                    for it in items.iter_mut().filter(|i| i.source == source_id && !i.own_effects) {
+                        apply(&mut it.effects, &mut changed);
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// A group's box (its own size, its sources placed inside it), when `name` is a group

@@ -136,6 +136,13 @@ pub fn effect_from(kind: &str, s: &Value) -> Option<Effect> {
             area: [n("area_x", 25.0), n("area_y", 25.0), n("area_w", 50.0), n("area_h", 50.0)],
         },
         "ferrocast_look" => Effect::Look { look: n("look", 0.0) as u32, strength: n("strength", 100.0) },
+        "ferrocast_auto_frame" => {
+            let zoom = n("zoom", 1.35);
+            let zoom = if zoom.is_finite() { zoom.clamp(1.0, 2.0) } else { 1.35 };
+            let span = 1.0 / zoom;
+            let off = (1.0 - span) * 0.5;
+            Effect::AutoFrame { rect: [off, off, span, span] }
+        }
         "ferrocast_adjust" => Effect::Adjust {
             exposure: n("exposure", 0.0),
             contrast: n("contrast", 0.0),
@@ -339,13 +346,23 @@ fn sidechain_source(s: &Value) -> Option<&str> {
 
 fn compressor_from(s: &Value, sidechain: Option<u64>) -> AudioEffect {
     let n = |k: &str, d: f64| f(s, k, d);
-    AudioEffect::Compressor {
-        ratio: n("ratio", 10.0).clamp(1.0, 32.0),
-        threshold_db: n("threshold", -18.0).clamp(-60.0, 0.0),
-        attack_ms: n("attack_time", 6.0).clamp(0.0, 500.0),
-        release_ms: n("release_time", 60.0).clamp(0.0, 1_000.0),
-        output_db: n("output_gain", 0.0).clamp(-32.0, 32.0),
-        sidechain,
+    let ratio = n("ratio", 10.0).clamp(1.0, 32.0);
+    let threshold_db = n("threshold", -18.0).clamp(-60.0, 0.0);
+    let attack_ms = n("attack_time", 6.0).clamp(0.0, 500.0);
+    let release_ms = n("release_time", 60.0).clamp(0.0, 1_000.0);
+    let output_db = n("output_gain", 0.0).clamp(-32.0, 32.0);
+    if s.get("voice_only").and_then(Value::as_bool).unwrap_or(false) {
+        AudioEffect::SmartDuck {
+            ratio,
+            threshold_db,
+            attack_ms,
+            release_ms,
+            output_db,
+            sidechain,
+            vad_threshold: crate::afx::DEFAULT_VAD_THRESHOLD,
+        }
+    } else {
+        AudioEffect::Compressor { ratio, threshold_db, attack_ms, release_ms, output_db, sidechain }
     }
 }
 
@@ -354,13 +371,25 @@ pub fn audio_effect_from(kind: &str, s: &Value) -> Option<AudioEffect> {
     Some(match kind {
         "gain_filter" => AudioEffect::Gain { db: n("db", 0.0).clamp(-30.0, 30.0) },
         "invert_polarity_filter" => AudioEffect::InvertPolarity,
-        "noise_gate_filter" => AudioEffect::NoiseGate {
-            open_db: n("open_threshold", -26.0).clamp(-96.0, 0.0),
-            close_db: n("close_threshold", -32.0).clamp(-96.0, 0.0),
-            attack_ms: n("attack_time", 25.0).clamp(0.0, 10_000.0),
-            hold_ms: n("hold_time", 200.0).clamp(0.0, 10_000.0),
-            release_ms: n("release_time", 150.0).clamp(0.0, 10_000.0),
-        },
+        "noise_gate_filter" => {
+            let open_db = n("open_threshold", -26.0).clamp(-96.0, 0.0);
+            let close_db = n("close_threshold", -32.0).clamp(-96.0, 0.0);
+            let attack_ms = n("attack_time", 25.0).clamp(0.0, 10_000.0);
+            let hold_ms = n("hold_time", 200.0).clamp(0.0, 10_000.0);
+            let release_ms = n("release_time", 150.0).clamp(0.0, 10_000.0);
+            if s.get("voice_only").and_then(Value::as_bool).unwrap_or(false) {
+                AudioEffect::VoiceGate {
+                    open_db,
+                    close_db,
+                    attack_ms,
+                    hold_ms,
+                    release_ms,
+                    vad_threshold: crate::afx::DEFAULT_VAD_THRESHOLD,
+                }
+            } else {
+                AudioEffect::NoiseGate { open_db, close_db, attack_ms, hold_ms, release_ms }
+            }
+        }
         "compressor_filter" => {
             // A sidechained compressor ducks under another source; never turn it into a
             // self-compressor (`import_with` resolves `sidechain_source` to a source ID).
@@ -1444,8 +1473,10 @@ pub fn import_with(doc: &Value, canvas: (u32, u32), before: &dyn Fn(&str) -> Opt
             let src_name = src.name.clone();
             let has_sound = src.sound.is_some();
             src.sound_effects.retain_mut(|eff| {
-                let AudioEffect::Compressor { sidechain: Some(sc), .. } = eff else {
-                    return true;
+                let sc = match eff {
+                    AudioEffect::Compressor { sidechain: Some(sc), .. }
+                    | AudioEffect::SmartDuck { sidechain: Some(sc), .. } => sc,
+                    _ => return true,
                 };
                 let Some((_, sc_ref)) = pending_sidechains.iter().find(|(tok, _)| tok == sc) else {
                     return true;
@@ -1489,10 +1520,14 @@ pub fn import_with(doc: &Value, canvas: (u32, u32), before: &dyn Fn(&str) -> Opt
                 // source ID, so `Mixer` routes `KeyRoute::Silence` regardless of live ID order).
                 if let Some(src) = out.sources.iter_mut().find(|s| s.id == src_id) {
                     for eff in &mut src.sound_effects {
-                        if let AudioEffect::Compressor { sidechain: Some(sc), .. } = eff
-                            && *sc == key_id
-                        {
-                            *sc = 0;
+                        match eff {
+                            AudioEffect::Compressor { sidechain: Some(sc), .. }
+                            | AudioEffect::SmartDuck { sidechain: Some(sc), .. }
+                                if *sc == key_id =>
+                            {
+                                *sc = 0;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -3100,6 +3135,25 @@ mod tests {
             effect_from("sharpness_filter", &json!({ "sharpness": 0.25 })),
             Some(Effect::Sharpen { sharpness: 0.25 })
         );
+        assert!(!is_audio_filter_kind("ferrocast_auto_frame"));
+        assert_eq!(
+            effect_from("ferrocast_auto_frame", &json!({})),
+            Some(Effect::AutoFrame {
+                rect: [(1.0 - 1.0 / 1.35) * 0.5, (1.0 - 1.0 / 1.35) * 0.5, 1.0 / 1.35, 1.0 / 1.35]
+            })
+        );
+        assert_eq!(
+            effect_from("ferrocast_auto_frame", &json!({ "zoom": 2.0 })),
+            Some(Effect::AutoFrame { rect: [0.25, 0.25, 0.5, 0.5] })
+        );
+        assert_eq!(
+            effect_from("ferrocast_auto_frame", &json!({ "zoom": 99.0 })),
+            Some(Effect::AutoFrame { rect: [0.25, 0.25, 0.5, 0.5] })
+        );
+        assert_eq!(
+            effect_from("ferrocast_auto_frame", &json!({ "zoom": 0.2 })),
+            Some(Effect::AutoFrame { rect: [0.0, 0.0, 1.0, 1.0] })
+        );
     }
 
     // The fixture is a Mac microphone with a camera; the override logic isn't per OS.
@@ -3244,5 +3298,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn voice_only_flag_maps_gate_and_compressor_to_neural_vad_variants() {
+        let plain_gate = audio_effect_from("noise_gate_filter", &serde_json::json!({ "open_threshold": -30.0 }));
+        assert!(matches!(plain_gate, Some(AudioEffect::NoiseGate { .. })), "plain gate: {plain_gate:?}");
+
+        let vad_gate =
+            audio_effect_from("noise_gate_filter", &serde_json::json!({ "open_threshold": -30.0, "voice_only": true }));
+        assert!(matches!(vad_gate, Some(AudioEffect::VoiceGate { .. })), "voice gate: {vad_gate:?}");
+
+        let plain_comp = compressor_from(&serde_json::json!({ "ratio": 8.0 }), Some(42));
+        assert!(matches!(plain_comp, AudioEffect::Compressor { sidechain: Some(42), .. }));
+
+        let smart_duck = compressor_from(&serde_json::json!({ "ratio": 8.0, "voice_only": true }), Some(42));
+        assert!(matches!(smart_duck, AudioEffect::SmartDuck { sidechain: Some(42), .. }));
+    }
+
+    #[test]
+    fn smart_duck_resolves_name_uuid_and_breaks_cycles() {
+        let mic_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let doc = json!({
+            "sources": [
+                {
+                    "id": "ffmpeg_source",
+                    "name": "Mic/Aux",
+                    "uuid": mic_uuid,
+                    "settings": { "local_file": "/mic.mp4" }
+                },
+                {
+                    "id": "ffmpeg_source",
+                    "name": "Music By Name",
+                    "settings": { "local_file": "/name.mp4" },
+                    "filters": [{
+                        "id": "compressor_filter",
+                        "name": "Smart Duck Name",
+                        "settings": { "ratio": 10.0, "threshold": -24.0, "voice_only": true, "sidechain_source": "Mic/Aux" }
+                    }]
+                },
+                {
+                    "id": "ffmpeg_source",
+                    "name": "Music By UUID",
+                    "settings": { "local_file": "/uuid.mp4" },
+                    "filters": [{
+                        "id": "compressor_filter",
+                        "name": "Smart Duck UUID",
+                        "settings": { "ratio": 10.0, "threshold": -24.0, "voice_only": true, "sidechain_source": mic_uuid }
+                    }]
+                },
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "settings": {
+                        "items": [
+                            { "name": "Mic/Aux" },
+                            { "name": "Music By Name" },
+                            { "name": "Music By UUID" }
+                        ]
+                    }
+                }
+            ]
+        });
+        let got = import(&doc, (1920, 1080));
+        let mic = got.sources.iter().find(|s| s.name == "Mic/Aux").unwrap();
+        let by_name = got.sources.iter().find(|s| s.name == "Music By Name").unwrap();
+        let by_uuid = got.sources.iter().find(|s| s.name == "Music By UUID").unwrap();
+        assert!(
+            matches!(by_name.sound_effects.as_slice(), [AudioEffect::SmartDuck { sidechain: Some(id), .. }] if *id == mic.id),
+            "name sidechain must resolve SmartDuck token: {:?}",
+            by_name.sound_effects
+        );
+        assert!(
+            matches!(by_uuid.sound_effects.as_slice(), [AudioEffect::SmartDuck { sidechain: Some(id), .. }] if *id == mic.id),
+            "UUID sidechain must resolve SmartDuck token: {:?}",
+            by_uuid.sound_effects
+        );
+
+        let cycle_doc = json!({
+            "sources": [
+                {
+                    "id": "ffmpeg_source",
+                    "name": "Music",
+                    "settings": { "local_file": "/m.mp4" },
+                    "filters": [{
+                        "id": "compressor_filter",
+                        "name": "Duck A",
+                        "settings": { "ratio": 10.0, "threshold": -24.0, "voice_only": true, "sidechain_source": "Voice" }
+                    }]
+                },
+                {
+                    "id": "ffmpeg_source",
+                    "name": "Voice",
+                    "settings": { "local_file": "/v.mp4" },
+                    "filters": [{
+                        "id": "compressor_filter",
+                        "name": "Duck B",
+                        "settings": { "ratio": 10.0, "threshold": -24.0, "voice_only": true, "sidechain_source": "Music" }
+                    }]
+                },
+                { "id": "scene", "name": "Main", "settings": { "items": [{ "name": "Music" }, { "name": "Voice" }] } }
+            ]
+        });
+        let cyc = import(&cycle_doc, (1920, 1080));
+        assert_eq!(cyc.sidechain_cycles, vec![("Voice".into(), "Music".into())]);
+        let voice = cyc.sources.iter().find(|s| s.name == "Voice").unwrap();
+        assert!(
+            matches!(voice.sound_effects.as_slice(), [AudioEffect::SmartDuck { sidechain: Some(0), .. }]),
+            "broken SmartDuck cycle edge must be silenced to ID 0: {:?}",
+            voice.sound_effects
+        );
     }
 }
