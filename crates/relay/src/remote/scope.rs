@@ -107,6 +107,7 @@ pub const OWNER_DENIED: &[Rule] = &[
     // there or start and stop it.
     ("*", "/studio/engine"),
     ("*", "/studio/engine/**"),
+    ("*", "/studio/audio/**"),
     // Accounts and sign-ins, and pairing more browsers or managing local API keys.
     ("*", "/accounts"),
     ("*", "/accounts/**"),
@@ -245,6 +246,8 @@ const FIXED: &[&str] = &[
     "/tts/pending",
     "/tts/voices",
     "/tts/cloud",
+    "/tts/local-model",
+    "/tts/local-model/install",
     "/tts/preview",
     "/mod/bans",
     "/mod/panic",
@@ -660,5 +663,13 @@ mod tests {
         for role in [Role::Owner, Role::Mod, Role::Producer] {
             assert!(!live_frame_allowed(role, frame));
         }
+    }
+
+    #[test]
+    fn studio_audio_and_local_tts_model_routes_are_scoped_and_audited() {
+        assert!(!allowed(Role::Owner, "GET", "/studio/audio/loudness"));
+        assert!(!allowed(Role::Owner, "PUT", "/studio/audio/loudness"));
+        assert_eq!(action("GET", "/tts/local-model", true), "GET /tts/local-model");
+        assert_eq!(action("POST", "/tts/local-model/install", true), "POST /tts/local-model/install");
     }
 }

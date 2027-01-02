@@ -472,3 +472,35 @@ async fn three_tier_fallback_shifts_cloud_to_matching_local_pro_then_system() {
         assert!(!s4.cloud && !s4.local && s4.notice.is_some());
     }
 }
+
+#[tokio::test]
+async fn set_tts_cloud_clears_both_fallback_and_fallback_tier() {
+    let w = world().await;
+    crate::tts_model::fake_tts_model_for_test(&w.e);
+    let backend = FakeLocalBackend::new();
+    w.e.set_local_neural_backend_for_test(backend);
+
+    w.e.set_tts_cloud(Some(HINDI.into())).await.unwrap();
+    w.relay_db.try_take("sub_1", "tts_chars", ferrocast_relay::quota::Period::Month, 20_000, 20_000).unwrap();
+    let spoken = w.e.speak_line("quota fallback check", None).await.unwrap();
+    assert!(spoken.local);
+
+    let before = w.e.tts_cloud().await;
+    assert!(before.fallback.is_some());
+    assert_eq!(before.fallback_tier, Some("local"));
+
+    let after = w.e.set_tts_cloud(Some("local:kokoro:hf_alpha".into())).await.unwrap();
+    assert!(after.fallback.is_none());
+    assert!(after.fallback_tier.is_none());
+
+    // Also verify clearing back to system voice (`None`) clears both fields after a fallback.
+    w.e.set_tts_cloud(Some(HINDI.into())).await.unwrap();
+    let _ = w.e.speak_line("second quota fallback", None).await.unwrap();
+    let before_reset = w.e.tts_cloud().await;
+    assert!(before_reset.fallback.is_some());
+    assert_eq!(before_reset.fallback_tier, Some("local"));
+
+    let reset = w.e.set_tts_cloud(None).await.unwrap();
+    assert!(reset.fallback.is_none());
+    assert!(reset.fallback_tier.is_none());
+}

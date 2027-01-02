@@ -302,6 +302,7 @@ impl Engine {
         self.db(move |s| repo::settings::set(s, SETTINGS_KEY, &saved)).await?;
         self.cloud_tts().noticed.store(false, Ordering::Relaxed);
         *lock(&self.cloud_tts().last_fallback) = None;
+        *lock(&self.cloud_tts().last_fallback_tier) = None;
         Ok(self.tts_cloud().await)
     }
 

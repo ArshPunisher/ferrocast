@@ -680,6 +680,8 @@ impl Engine {
     /// Flushes persistent engine state (SQLite WAL) cleanly during application quit, before
     /// deleting clean-exit markers.
     pub fn shutdown(&self) {
+        self.cancel_tts_local_model_download();
+        self.local_neural().unload_now();
         self.stream_report_shutdown();
         self.restore_pending_auto_config_on_shutdown();
         if let Err(err) = self.inner.store.checkpoint() {

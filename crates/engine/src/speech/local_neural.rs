@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -33,6 +33,12 @@ const KOKORO_SAMPLE_RATE: u32 = 24_000;
 
 /// Kokoro speaker style embedding dimension (`shape = (510, 1, 256)`).
 const KOKORO_STYLE_DIM: usize = 256;
+
+/// Hard upper bound for a single `.npy` voice style table inside `voices-v1.0.bin` (2 MiB).
+const MAX_VOICE_NPY_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum local neural synthesis requests permitted to wait or run at once (matches `speech.rs`).
+const MAX_QUEUED: usize = 16;
 
 /// Process-wide dynamically loaded ONNX Runtime environment (`ort::init_from` binds once).
 static ORT_ENV: Mutex<Option<Arc<ort::environment::Environment>>> = Mutex::new(None);
@@ -71,16 +77,24 @@ pub trait LocalNeuralBackend: Send + Sync + std::fmt::Debug {
     }
 }
 
+type CancelRegistry = Arc<Mutex<Vec<(u64, Arc<AtomicBool>)>>>;
+
 /// Per-engine runtime state for local neural synthesis:
 /// - `gate`: `Semaphore(1)` so synthesis never spawns concurrent CPU spikes while gaming.
+/// - `queued`: bounded waiter counter (`MAX_QUEUED`) so alert floods don't build unbounded queues.
 /// - `last_used` / `loaded_model_dir`: lazy-load + 15-min idle unload tracking.
+/// - `active_cancels`: live synthesis cancel tokens signalled immediately by `unload_now()`.
 /// - `backend`: replaceable backend (default in-process ONNX runner or test fake).
 #[derive(Debug)]
 pub(crate) struct LocalNeuralRuntime {
     gate: Arc<tokio::sync::Semaphore>,
+    queued: AtomicUsize,
     loaded_model_dir: Mutex<Option<PathBuf>>,
     last_used: Mutex<Option<Instant>>,
     idle_timer: Mutex<Option<tokio::task::AbortHandle>>,
+    active_cancels: CancelRegistry,
+    next_synth_id: AtomicU64,
+    unloaded_generation: AtomicU64,
     backend: Mutex<Arc<dyn LocalNeuralBackend>>,
 }
 
@@ -88,17 +102,20 @@ impl Default for LocalNeuralRuntime {
     fn default() -> Self {
         Self {
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            queued: AtomicUsize::new(0),
             loaded_model_dir: Mutex::new(None),
             last_used: Mutex::new(None),
             idle_timer: Mutex::new(None),
+            active_cancels: Arc::new(Mutex::new(Vec::new())),
+            next_synth_id: AtomicU64::new(1),
+            unloaded_generation: AtomicU64::new(0),
             backend: Mutex::new(Arc::new(DefaultLocalNeuralBackend::default())),
         }
     }
 }
 
 impl LocalNeuralRuntime {
-    /// Checks if the idle threshold has elapsed and unloads cached session state if so.
-    pub(crate) fn maybe_unload_if_idle(&self, now: Instant) -> bool {
+    fn take_idle_backend(&self, now: Instant) -> Option<Arc<dyn LocalNeuralBackend>> {
         let should_unload = {
             let mut last = self.last_used.lock().unwrap_or_else(|p| p.into_inner());
             let mut loaded = self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,20 +129,39 @@ impl LocalNeuralRuntime {
                 false
             }
         };
-        if should_unload {
+        should_unload.then(|| self.backend.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    /// Checks if the idle threshold has elapsed and unloads cached session state if so.
+    /// Returns `false` if a synthesis currently holds the concurrency gate.
+    #[cfg(test)]
+    pub(crate) fn maybe_unload_if_idle(&self, now: Instant) -> bool {
+        let Ok(_permit) = self.gate.try_acquire() else {
+            return false;
+        };
+        if let Some(backend) = self.take_idle_backend(now) {
             if let Some(handle) = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 handle.abort();
             }
-            let backend = self.backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
             backend.unload_idle();
+            true
+        } else {
+            false
         }
-        should_unload
     }
 
-    /// Immediately unloads any cached session (called when the user removes the local model pack).
+    /// Immediately cancels any active synthesis and unloads any cached session (called when the
+    /// user removes the local model pack or during engine shutdown).
     pub(crate) fn unload_now(&self) {
+        self.unloaded_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(handle) = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
             handle.abort();
+        }
+        {
+            let cancels = self.active_cancels.lock().unwrap_or_else(|p| p.into_inner());
+            for (_, token) in cancels.iter() {
+                token.store(true, Ordering::Release);
+            }
         }
         *self.loaded_model_dir.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -138,7 +174,7 @@ impl LocalNeuralRuntime {
         *self.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
     }
 
-    pub(crate) fn schedule_idle_unload(&self, engine: Engine) {
+    pub(crate) fn schedule_idle_unload(&self, inner: Weak<crate::Inner>) {
         let mut slot = self.idle_timer.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(prev) = slot.take() {
             prev.abort();
@@ -146,7 +182,16 @@ impl LocalNeuralRuntime {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let task = handle.spawn(async move {
                 tokio::time::sleep(IDLE_UNLOAD).await;
-                engine.local_neural().maybe_unload_if_idle(Instant::now());
+                let Some(inner) = inner.upgrade() else { return };
+                let rt = &inner.local_neural;
+                let Ok(permit) = rt.gate.clone().try_acquire_owned() else { return };
+                if let Some(backend) = rt.take_idle_backend(Instant::now()) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        backend.unload_idle();
+                    })
+                    .await;
+                }
             });
             *slot = Some(task.abort_handle());
         }
@@ -183,23 +228,23 @@ pub struct DefaultLocalNeuralBackend {
     loaded: Mutex<Option<LoadedKokoroSession>>,
 }
 
-fn find_ort_dylib(model_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_ort_dylib(model_dir: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
         let pb = PathBuf::from(p.trim());
-        if pb.is_file() {
+        if std::fs::metadata(&pb).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(pb);
         }
     }
     if let Some(rt) = ORT_RUNTIME_FILE {
         let in_model = model_dir.join(rt.name);
-        if in_model.is_file() {
+        if std::fs::metadata(&in_model).is_ok_and(|m| m.is_file() && m.len() == rt.bytes) {
             return Some(in_model);
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
         {
             let beside = parent.join(rt.name);
-            if beside.is_file() {
+            if std::fs::metadata(&beside).is_ok_and(|m| m.is_file() && m.len() > 0) {
                 return Some(beside);
             }
         }
@@ -207,23 +252,23 @@ fn find_ort_dylib(model_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_runner_binary(model_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_runner_binary(model_dir: &Path) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FERROCAST_TTS_RUNNER") {
         let pb = PathBuf::from(p.trim());
-        if pb.is_file() {
+        if std::fs::metadata(&pb).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(pb);
         }
     }
     let bin_name = if cfg!(windows) { "ferrocast-tts-runner.exe" } else { "ferrocast-tts-runner" };
     let in_model = model_dir.join(bin_name);
-    if in_model.is_file() {
+    if std::fs::metadata(&in_model).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Some(in_model);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
         let beside = parent.join(bin_name);
-        if beside.is_file() {
+        if std::fs::metadata(&beside).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(beside);
         }
     }
@@ -248,8 +293,43 @@ fn ensure_ort_environment(dylib_path: &Path) -> Result<Arc<ort::environment::Env
     Ok(env)
 }
 
+/// Extracts the raw value slice following `'key':` or `"key":` in a NumPy `.npy` header dict.
+fn npy_header_field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    for quote in ['\'', '"'] {
+        let needle = format!("{quote}{key}{quote}");
+        let mut search_from = 0;
+        while let Some(rel) = header[search_from..].find(&needle) {
+            let idx = search_from + rel;
+            let boundary_ok =
+                idx == 0 || matches!(header.as_bytes()[idx - 1], b'{' | b',' | b' ' | b'\t' | b'\n' | b'\r');
+            let after = idx + needle.len();
+            if boundary_ok && let Some(colon_rel) = header[after..].find(':') {
+                let between = &header[after..after + colon_rel];
+                if between.chars().all(|c| c.is_ascii_whitespace()) {
+                    return Some(header[after + colon_rel + 1..].trim_start());
+                }
+            }
+            search_from = after;
+        }
+    }
+    None
+}
+
+fn parse_npy_shape(header: &str) -> Result<Vec<usize>, String> {
+    let rest = npy_header_field(header, "shape").ok_or("missing shape in NPY voice embedding")?;
+    let inner = rest.strip_prefix('(').ok_or("invalid shape tuple in NPY voice embedding")?;
+    let close = inner.find(')').ok_or("unterminated shape tuple in NPY voice embedding")?;
+    let dims: Result<Vec<usize>, _> = inner[..close]
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<usize>().map_err(|_| format!("invalid shape dimension '{part}' in NPY header")))
+        .collect();
+    dims
+}
+
 /// Parses a NumPy `.npy` v1.0 / v2.0 little-endian `<f4` C-order style tensor of shape
-/// `(N, 1, 256)` or `(N, 256)` into a flat `Vec<f32>` of `N * 256` floats.
+/// `(N, 1, 256)` or `(N, 256)` into a flat `Vec<f32>` of `N * 256` finite floats.
 fn parse_npy_f32_style_table(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         return Err("invalid NPY magic in voice embedding".into());
@@ -270,19 +350,38 @@ fn parse_npy_f32_style_table(bytes: &[u8]) -> Result<Vec<f32>, String> {
         return Err("truncated NPY header".into());
     }
     let header = std::str::from_utf8(&bytes[hdr_start..data_start]).map_err(|_| "non-UTF8 NPY header")?;
-    if !header.contains("'<f4'") && !header.contains("\"<f4\"") && !header.contains("'f4'") {
+    let descr = npy_header_field(header, "descr").ok_or("missing descr in NPY voice embedding")?;
+    if !(descr.starts_with("'<f4'")
+        || descr.starts_with("\"<f4\"")
+        || descr.starts_with("'f4'")
+        || descr.starts_with("\"f4\""))
+    {
         return Err(format!("unsupported NPY dtype in voice embedding: {}", header.trim()));
     }
-    if header.contains("fortran_order': True") || header.contains("fortran_order\": True") {
+    let fortran = npy_header_field(header, "fortran_order").ok_or("missing fortran_order in NPY voice embedding")?;
+    let is_c_order = fortran.strip_prefix("False").is_some_and(|rest| {
+        rest.is_empty() || matches!(rest.as_bytes()[0], b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+    });
+    if !is_c_order {
         return Err("Fortran-order NPY voice embeddings are not supported".into());
     }
+    let shape = parse_npy_shape(header)?;
+    let n_rows = match shape.as_slice() {
+        [n, KOKORO_STYLE_DIM] | [n, 1, KOKORO_STYLE_DIM] if *n >= 1 => *n,
+        _ => return Err(format!("unexpected voice embedding shape: {shape:?}")),
+    };
+    let expected_floats = n_rows.checked_mul(KOKORO_STYLE_DIM).ok_or("voice embedding shape overflow")?;
+
     let data = &bytes[data_start..];
     if !data.len().is_multiple_of(4) {
         return Err("voice embedding data is not 4-byte aligned".into());
     }
     let floats: Vec<f32> = data.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
-    if floats.len() < KOKORO_STYLE_DIM || !floats.len().is_multiple_of(KOKORO_STYLE_DIM) {
-        return Err(format!("unexpected voice embedding float count: {}", floats.len()));
+    if floats.len() != expected_floats {
+        return Err(format!("voice embedding float count {} does not match shape {shape:?}", floats.len()));
+    }
+    if !floats.iter().all(|x| x.is_finite()) {
+        return Err("voice embedding contains non-finite values".into());
     }
     Ok(floats)
 }
@@ -299,29 +398,73 @@ fn load_voices_npz(voices_path: &Path) -> Result<HashMap<String, Vec<f32>>, Stri
         let mut entry = archive
             .by_name(&entry_name)
             .map_err(|e| format!("voice '{}' missing from voice pack: {e}", v.speaker_id))?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|e| format!("couldn't read voice '{}': {e}", v.speaker_id))?;
+        let declared = entry.size();
+        if declared > MAX_VOICE_NPY_BYTES {
+            return Err(format!(
+                "voice '{}' entry exceeds maximum size ({declared} > {MAX_VOICE_NPY_BYTES} bytes)",
+                v.speaker_id
+            ));
+        }
+        let cap = (declared as usize).min(MAX_VOICE_NPY_BYTES as usize);
+        let mut buf = Vec::with_capacity(cap);
+        (&mut entry)
+            .take(MAX_VOICE_NPY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("couldn't read voice '{}': {e}", v.speaker_id))?;
+        if buf.len() > MAX_VOICE_NPY_BYTES as usize {
+            return Err(format!("voice '{}' entry exceeded {MAX_VOICE_NPY_BYTES} bytes while reading", v.speaker_id));
+        }
         let table = parse_npy_f32_style_table(&buf)?;
         voices.insert(v.speaker_id.to_string(), table);
     }
     Ok(voices)
 }
 
+fn trim_space_tokens(slice: &[i64]) -> &[i64] {
+    let Some(start) = slice.iter().position(|&t| t != 16) else {
+        return &[];
+    };
+    let end = slice.iter().rposition(|&t| t != 16).map_or(start, |p| p + 1);
+    &slice[start..end]
+}
+
+fn push_clean_chunk(chunks: &mut Vec<Vec<i64>>, slice: &[i64]) {
+    let trimmed = trim_space_tokens(slice);
+    if trimmed.is_empty() {
+        return;
+    }
+    // Punctuation/space-only tails (e.g. a trailing `.` or `!`) must never be synthesized as
+    // standalone chunks; merge into the previous chunk if it fits, otherwise drop.
+    let only_punct_or_space = trimmed.iter().all(|&t| (1..=16).contains(&t));
+    if only_punct_or_space {
+        if let Some(prev) = chunks.last_mut()
+            && prev.len() + trimmed.len() <= MAX_KOKORO_TOKENS
+        {
+            prev.extend_from_slice(trimmed);
+        }
+        return;
+    }
+    chunks.push(trimmed.to_vec());
+}
+
 /// Splits raw IPA token IDs (without BOS/EOS 0 pads) into sentence/clause-aware chunks of at most
 /// `MAX_KOKORO_TOKENS` tokens so long alerts speak completely without hitting Kokoro's 512 limit.
 fn split_token_chunks(raw_tokens: &[i64]) -> Vec<Vec<i64>> {
+    let raw_tokens = trim_space_tokens(raw_tokens);
     if raw_tokens.is_empty() {
         return Vec::new();
     }
     if raw_tokens.len() <= MAX_KOKORO_TOKENS {
-        return vec![raw_tokens.to_vec()];
+        let mut chunks = Vec::new();
+        push_clean_chunk(&mut chunks, raw_tokens);
+        return chunks;
     }
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < raw_tokens.len() {
         let remaining = raw_tokens.len() - start;
         if remaining <= MAX_KOKORO_TOKENS {
-            chunks.push(raw_tokens[start..].to_vec());
+            push_clean_chunk(&mut chunks, &raw_tokens[start..]);
             break;
         }
         let window = &raw_tokens[start..start + MAX_KOKORO_TOKENS];
@@ -336,10 +479,7 @@ fn split_token_chunks(raw_tokens: &[i64]) -> Vec<Vec<i64>> {
             })
             .or_else(|| window.iter().rposition(|&t| t == 16).map(|p| p + 1).filter(|&p| p > 0))
             .unwrap_or(MAX_KOKORO_TOKENS);
-        let chunk = raw_tokens[start..start + split_at].to_vec();
-        if !chunk.is_empty() {
-            chunks.push(chunk);
-        }
+        push_clean_chunk(&mut chunks, &raw_tokens[start..start + split_at]);
         start += split_at;
         while start < raw_tokens.len() && raw_tokens[start] == 16 {
             start += 1;
@@ -349,17 +489,24 @@ fn split_token_chunks(raw_tokens: &[i64]) -> Vec<Vec<i64>> {
 }
 
 /// Encodes mono 24 kHz float samples (`[-1.0, 1.0]`) into a standard 44-byte RIFF/WAVE 16-bit
-/// signed PCM WAV buffer, sanitizing non-finite values and applying a 5 ms edge de-click fade.
+/// signed PCM WAV buffer, rejecting all-non-finite or >1% non-finite model outputs and applying a
+/// 5 ms edge de-click fade.
 fn encode_pcm16_wav_24k(samples: &[f32]) -> Result<Vec<u8>, String> {
     if samples.is_empty() {
         return Err("local neural TTS produced empty audio".into());
     }
-    let data_bytes = u32::try_from(samples.len().saturating_mul(2))
-        .map_err(|_| "local neural TTS output too large for WAV".to_string())?;
+    let non_finite = samples.iter().filter(|s| !s.is_finite()).count();
+    if non_finite == samples.len() || non_finite.saturating_mul(100) > samples.len() {
+        return Err("local neural TTS produced corrupt non-finite audio".into());
+    }
+    let data_len = samples.len().checked_mul(2).ok_or("local neural TTS output too large for WAV")?;
+    let data_bytes = u32::try_from(data_len).map_err(|_| "local neural TTS output too large for WAV".to_string())?;
+    let riff_size = 36u32.checked_add(data_bytes).ok_or("local neural TTS output too large for WAV")?;
+    let total_bytes = 44usize.checked_add(data_len).ok_or("local neural TTS output too large for WAV")?;
     let fade_len = (KOKORO_SAMPLE_RATE as usize / 200).min(samples.len() / 4); // 5 ms
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
@@ -510,12 +657,20 @@ impl DefaultLocalNeuralBackend {
                     format!("Kokoro inference failed: {e}")
                 }
             })?;
+            if outputs.len() == 0 {
+                return Err("Kokoro inference produced no outputs".into());
+            }
             let (_shape, audio_slice) = outputs[0]
                 .try_extract_tensor::<f32>()
                 .map_err(|e| format!("couldn't extract Kokoro audio output: {e}"))?;
 
-            if chunk_idx > 0 && !all_samples.is_empty() {
-                all_samples.resize(all_samples.len() + pause_samples, 0.0);
+            let max_samples = (KOKORO_SAMPLE_RATE as usize) * (super::MAX_WAV_DURATION_MS as usize) / 1000;
+            let pause = if chunk_idx > 0 && !all_samples.is_empty() { pause_samples } else { 0 };
+            if all_samples.len().saturating_add(pause).saturating_add(audio_slice.len()) > max_samples {
+                return Err("the local neural voice output exceeded the duration limit".into());
+            }
+            if pause > 0 {
+                all_samples.resize(all_samples.len() + pause, 0.0);
             }
             all_samples.extend_from_slice(audio_slice);
         }
@@ -676,11 +831,38 @@ impl LocalNeuralBackend for DefaultLocalNeuralBackend {
     }
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct SynthCancelGuard {
+    id: u64,
+    token: Arc<AtomicBool>,
+    registry: CancelRegistry,
+}
 
-impl Drop for CancelOnDrop {
+impl Drop for SynthCancelGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.token.store(true, Ordering::Release);
+        let mut reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = reg.iter().position(|(id, _)| *id == self.id) {
+            reg.swap_remove(pos);
+        }
+    }
+}
+
+struct NeuralQueueSlot<'a>(&'a AtomicUsize);
+
+impl<'a> NeuralQueueSlot<'a> {
+    fn take(counter: &'a AtomicUsize) -> Option<Self> {
+        let before = counter.fetch_add(1, Ordering::AcqRel);
+        if before >= MAX_QUEUED {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(counter))
+    }
+}
+
+impl Drop for NeuralQueueSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -706,7 +888,8 @@ impl Engine {
     }
 
     /// Synthesizes `text` using the installed local neural voice (`local:kokoro:*`), respecting
-    /// the single-slot CPU concurrency gate, lazy-load / idle-unload state, and WAV bounds.
+    /// the single-slot CPU concurrency gate, bounded waiter queue, lazy-load / idle-unload state,
+    /// and WAV bounds.
     pub(crate) async fn synthesize_local_neural(
         &self,
         voice_id: &str,
@@ -718,15 +901,28 @@ impl Engine {
             return Err("nothing to speak".into());
         }
         let rt = self.local_neural();
-        rt.maybe_unload_if_idle(Instant::now());
+        let Some(_queue_slot) = NeuralQueueSlot::take(&rt.queued) else {
+            return Err("too many local neural voice lines are waiting".into());
+        };
 
         let permit =
             rt.gate.clone().acquire_owned().await.map_err(|_| "local neural voice queue closed".to_string())?;
+        // Abort any pending idle timer right after taking the concurrency gate so it cannot wake
+        // and race against this synthesis.
+        if let Some(handle) = rt.idle_timer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            handle.abort();
+        }
+        let synth_unload_gen = rt.unloaded_generation.load(Ordering::Acquire);
         let backend = rt.backend.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let voice_owned = voice_id.to_string();
         let dir_owned = model_dir.to_path_buf();
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_guard = CancelOnDrop(cancel.clone());
+        let synth_id = rt.next_synth_id.fetch_add(1, Ordering::Relaxed);
+        {
+            rt.active_cancels.lock().unwrap_or_else(|p| p.into_inner()).push((synth_id, cancel.clone()));
+        }
+        let cancel_guard =
+            SynthCancelGuard { id: synth_id, token: cancel.clone(), registry: rt.active_cancels.clone() };
         let deadline = Instant::now() + super::SYNTH_TIMEOUT;
 
         // Keep `permit` inside the blocking task so the single-slot concurrency guarantee holds
@@ -741,17 +937,21 @@ impl Engine {
             Ok(Err(e)) => Err(format!("local TTS task failed: {e}")),
             Err(_) => {
                 drop(cancel_guard);
-                // Track activity even on timeout so any session loaded before the timeout still
-                // gets unloaded automatically after `IDLE_UNLOAD`.
-                rt.mark_loaded(model_dir, Instant::now());
-                rt.schedule_idle_unload(self.clone());
+                if rt.unloaded_generation.load(Ordering::Acquire) == synth_unload_gen {
+                    // Track activity even on timeout so any session loaded before the timeout still
+                    // gets unloaded automatically after `IDLE_UNLOAD`.
+                    rt.mark_loaded(model_dir, Instant::now());
+                    rt.schedule_idle_unload(Arc::downgrade(&self.inner));
+                }
                 return Err("local neural TTS timed out".into());
             }
         };
         drop(cancel_guard);
-        // Track session residency on both success and failure paths and arm the 15-min idle timer.
-        rt.mark_loaded(model_dir, Instant::now());
-        rt.schedule_idle_unload(self.clone());
+        if rt.unloaded_generation.load(Ordering::Acquire) == synth_unload_gen {
+            // Track session residency on both success and failure paths and arm the 15-min idle timer.
+            rt.mark_loaded(model_dir, Instant::now());
+            rt.schedule_idle_unload(Arc::downgrade(&self.inner));
+        }
 
         let wav = wav_res?;
         if wav.len() as u64 > super::MAX_WAV_BYTES {
@@ -1956,11 +2156,251 @@ mod tests {
         assert_eq!(chunks[0].len(), 301);
         assert_eq!(chunks[1].len(), 300);
 
-        // WAV encoder produces a valid 24 kHz PCM16 RIFF header and sanitizes NaN/Inf.
-        let wav = encode_pcm16_wav_24k(&[0.0, f32::NAN, f32::INFINITY, -2.5, 0.5, 0.25]).unwrap();
+        // WAV encoder produces a valid 24 kHz PCM16 RIFF header, clamps values, and sanitizes <=1% NaN.
+        let mut mostly_finite = vec![0.25f32; 200];
+        mostly_finite[0] = 0.0;
+        mostly_finite[1] = f32::NAN;
+        mostly_finite[2] = -2.5;
+        mostly_finite[3] = 0.5;
+        let wav = encode_pcm16_wav_24k(&mostly_finite).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(wav.len(), 44 + 6 * 2);
+        assert_eq!(wav.len(), 44 + 200 * 2);
+    }
+
+    fn make_npy_bytes(header: &str, floats: &[f32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x93NUMPY\x01\x00");
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        for &f in floats {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn idle_timer_never_evicts_or_desyncs_in_flight_synthesis() {
+        #[derive(Debug)]
+        struct BlockingFlagBackend {
+            entered: Arc<AtomicBool>,
+            allow_finish: Arc<AtomicBool>,
+            unloaded_calls: Arc<AtomicUsize>,
+        }
+        impl LocalNeuralBackend for BlockingFlagBackend {
+            fn synthesize(&self, _voice_id: &str, _text: &str, _model_dir: &Path) -> Result<Vec<u8>, String> {
+                Ok(valid_wav_bytes(24_000))
+            }
+
+            fn synthesize_with_cancel(
+                &self,
+                _voice_id: &str,
+                _text: &str,
+                _model_dir: &Path,
+                cancel: &AtomicBool,
+                deadline: Instant,
+            ) -> Result<Vec<u8>, String> {
+                self.entered.store(true, Ordering::Release);
+                while !self.allow_finish.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return Err("cancelled".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(valid_wav_bytes(24_000))
+            }
+
+            fn unload_idle(&self) {
+                self.unloaded_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+        fake_tts_model_for_test(&e);
+        let model_dir = e.tts_local_model_dir().unwrap();
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let allow_finish = Arc::new(AtomicBool::new(false));
+        let unloaded_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(BlockingFlagBackend {
+            entered: entered.clone(),
+            allow_finish: allow_finish.clone(),
+            unloaded_calls: unloaded_calls.clone(),
+        });
+        e.set_local_neural_backend_for_test(backend);
+
+        // Pre-seed a stale `last_used` older than IDLE_UNLOAD before starting synthesis.
+        e.local_neural().mark_loaded(&model_dir, Instant::now() - IDLE_UNLOAD - Duration::from_secs(5));
+        let strong_before = Arc::strong_count(&e.inner);
+
+        let eng = e.clone();
+        let md = model_dir.clone();
+        let synth_task =
+            tokio::spawn(
+                async move { eng.synthesize_local_neural("local:kokoro:af_heart", "hello stream", &md).await },
+            );
+
+        while !entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Synthesis did NOT pre-evict before acquiring the gate, and attempting idle unload
+        // while synthesis holds the gate must return false and never call `unload_idle`.
+        assert_eq!(unloaded_calls.load(Ordering::SeqCst), 0);
+        assert!(!e.local_neural().maybe_unload_if_idle(Instant::now() + IDLE_UNLOAD + Duration::from_secs(60)));
+        assert_eq!(unloaded_calls.load(Ordering::SeqCst), 0);
+        assert!(e.local_neural().is_loaded());
+
+        allow_finish.store(true, Ordering::Release);
+        let wav = synth_task.await.unwrap().unwrap();
+        assert!(wav.starts_with(b"RIFF"));
+        assert!(e.local_neural().is_loaded());
+
+        // `schedule_idle_unload` must hold a `Weak<Inner>`, never a strong `Engine` clone.
+        assert_eq!(Arc::strong_count(&e.inner), strong_before);
+
+        // `Engine::shutdown()` cancels the idle timer and triggers `unload_now()`.
+        e.shutdown();
+        assert!(!e.local_neural().is_loaded());
+        assert_eq!(unloaded_calls.load(Ordering::SeqCst), 1);
+
+        // Waiter cap (`MAX_QUEUED = 16`): saturate gate + 15 queued waiters, 17th fails immediately.
+        let entered2 = Arc::new(AtomicBool::new(false));
+        let allow2 = Arc::new(AtomicBool::new(false));
+        e.set_local_neural_backend_for_test(Arc::new(BlockingFlagBackend {
+            entered: entered2.clone(),
+            allow_finish: allow2.clone(),
+            unloaded_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let mut flood = Vec::new();
+        for _ in 0..MAX_QUEUED {
+            let eng = e.clone();
+            let md = model_dir.clone();
+            flood.push(tokio::spawn(async move {
+                eng.synthesize_local_neural("local:kokoro:af_heart", "flood", &md).await
+            }));
+        }
+        while !entered2.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Wait briefly so all queued tasks reach `gate.acquire_owned().await`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let overflow = e.synthesize_local_neural("local:kokoro:af_heart", "overflow", &model_dir).await;
+        assert!(overflow.unwrap_err().contains("waiting"));
+        allow2.store(true, Ordering::Release);
+        for t in flood {
+            assert!(t.await.unwrap().is_ok());
+        }
+    }
+
+    #[test]
+    fn npz_loader_rejects_zip_bomb_bad_shape_compact_fortran_order_and_nan_styles() {
+        // Compact fortran_order:True (no space after ':') must be rejected.
+        let compact_true = "{'descr':'<f4','fortran_order':True,'shape':(1,256)}";
+        assert!(parse_npy_f32_style_table(&make_npy_bytes(compact_true, &vec![0.1; KOKORO_STYLE_DIM])).is_err());
+
+        // Compact fortran_order:False with valid shape (1,256) succeeds.
+        let compact_false = "{'descr':'<f4','fortran_order':False,'shape':(1,256)}";
+        assert!(parse_npy_f32_style_table(&make_npy_bytes(compact_false, &vec![0.1; KOKORO_STYLE_DIM])).is_ok());
+
+        // Bad shapes: wrong inner dim, 3D with middle != 1, zero rows, 1D, or count mismatch.
+        for bad_shape in ["(1, 128)", "(2, 2, 256)", "(0, 256)", "(256,)", "(2, 256)"] {
+            let hdr = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {bad_shape}}}");
+            assert!(
+                parse_npy_f32_style_table(&make_npy_bytes(&hdr, &vec![0.1; KOKORO_STYLE_DIM])).is_err(),
+                "expected shape {bad_shape} to be rejected"
+            );
+        }
+
+        // NaN and Inf style embedding values must be rejected.
+        let valid_hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (1, 256)}";
+        let mut with_nan = vec![0.1f32; KOKORO_STYLE_DIM];
+        with_nan[42] = f32::NAN;
+        assert!(parse_npy_f32_style_table(&make_npy_bytes(valid_hdr, &with_nan)).is_err());
+        let mut with_inf = vec![0.1f32; KOKORO_STYLE_DIM];
+        with_inf[0] = f32::INFINITY;
+        assert!(parse_npy_f32_style_table(&make_npy_bytes(valid_hdr, &with_inf)).is_err());
+
+        // NPZ zip-bomb (> MAX_VOICE_NPY_BYTES) rejected before full decompression.
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bomb.bin");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("hf_alpha.npy", opts).unwrap();
+            let zeros = vec![0u8; 64 * 1024];
+            let mut written = 0u64;
+            while written <= MAX_VOICE_NPY_BYTES {
+                use std::io::Write;
+                zw.write_all(&zeros).unwrap();
+                written += zeros.len() as u64;
+            }
+            zw.finish().unwrap();
+        }
+        let err = load_voices_npz(&zip_path).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wav_encoder_handles_1_to_4_samples_and_rejects_all_nan_audio() {
+        for n in 1..=4 {
+            let samples = vec![0.25f32; n];
+            let wav = encode_pcm16_wav_24k(&samples).unwrap();
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(wav.len(), 44 + n * 2);
+        }
+
+        assert!(encode_pcm16_wav_24k(&[f32::NAN]).is_err());
+        assert!(encode_pcm16_wav_24k(&[f32::NAN; 32]).is_err());
+        assert!(encode_pcm16_wav_24k(&[f32::INFINITY, f32::NEG_INFINITY]).is_err());
+
+        // >1% non-finite (2 out of 100 = 2%) must be rejected so corrupted runs fall back cleanly.
+        let mut two_pct_nan = vec![0.1f32; 100];
+        two_pct_nan[0] = f32::NAN;
+        two_pct_nan[50] = f32::INFINITY;
+        assert!(encode_pcm16_wav_24k(&two_pct_nan).is_err());
+    }
+
+    #[test]
+    fn split_token_chunks_handles_510_511_2000_no_spaces_all_spaces_and_trailing_punct() {
+        assert_eq!(split_token_chunks(&vec![50i64; 510]), vec![vec![50i64; 510]]);
+
+        let chunks_511 = split_token_chunks(&vec![50i64; 511]);
+        assert_eq!(chunks_511.len(), 2);
+        assert_eq!(chunks_511[0].len(), 510);
+        assert_eq!(chunks_511[1].len(), 1);
+
+        let chunks_2000 = split_token_chunks(&vec![50i64; 2000]);
+        assert_eq!(chunks_2000.iter().map(Vec::len).collect::<Vec<_>>(), vec![510, 510, 510, 470]);
+        assert!(chunks_2000.iter().all(|c| c.len() <= MAX_KOKORO_TOKENS));
+
+        // All spaces and punctuation-only inputs yield zero chunks.
+        assert!(split_token_chunks(&vec![16i64; 600]).is_empty());
+        assert!(split_token_chunks(&[16, 4, 5, 16, 6]).is_empty());
+
+        // Leading/trailing space tokens (16) are trimmed; trailing punct-only chunks merge when room
+        // or drop when full.
+        assert_eq!(split_token_chunks(&[16, 16, 50, 51, 16, 16]), vec![vec![50, 51]]);
+
+        let mut full_then_punct = vec![50i64; 510];
+        full_then_punct.extend([4, 5, 6]);
+        let res_full = split_token_chunks(&full_then_punct);
+        assert_eq!(res_full.len(), 1);
+        assert_eq!(res_full[0].len(), 510);
+
+        let mut mergeable_punct = vec![50i64; 509];
+        mergeable_punct.extend([16, 4]);
+        let res_merged = split_token_chunks(&mergeable_punct);
+        assert_eq!(res_merged.len(), 1);
+        assert_eq!(res_merged[0].len(), 510);
+        assert_eq!(&res_merged[0][509..], &[4]);
+
+        let mut split_punct_tail = vec![50i64; 508];
+        split_punct_tail.extend([16, 4, 5]);
+        let res_tail = split_token_chunks(&split_punct_tail);
+        assert_eq!(res_tail.len(), 1);
+        assert_eq!(res_tail[0].len(), 510);
     }
 
     /// Real end-to-end Kokoro-82M synthesis smoke test (runs when `FERROCAST_TEST_KOKORO_DIR`

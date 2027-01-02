@@ -3,7 +3,6 @@
 //! atomic rename, and removable anytime to reclaim disk space.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -173,11 +172,24 @@ const KOKORO_FILES: &[TtsModelFile] = &[
     },
 ];
 
-/// Default quantized Kokoro-82M pack (weights + platform ONNX Runtime CPU library, ~130–150 MB).
+const fn kokoro_pack_mb() -> u64 {
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < KOKORO_FILES.len() {
+        total += KOKORO_FILES[i].bytes;
+        i += 1;
+    }
+    if let Some(rt) = ORT_RUNTIME_FILE {
+        total += rt.bytes;
+    }
+    total.div_ceil(1_000_000)
+}
+
+/// Default quantized Kokoro-82M pack (weights + platform ONNX Runtime CPU library).
 pub const KOKORO_SPEC: TtsModelSpec = TtsModelSpec {
     id: "kokoro-v1-q8",
     label: "Ferrocast Local Voices (Kokoro)",
-    mb: if cfg!(target_os = "macos") { 148 } else { 135 },
+    mb: kokoro_pack_mb(),
     from: "https://github.com/ArshPunisher/ferrocast-store/releases/download/tts-kokoro-v1/kokoro-v1.0.int8.onnx",
     sha256: "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
     files: KOKORO_FILES,
@@ -218,15 +230,22 @@ pub(crate) struct TestDownloadFile {
     pub sha256: String,
 }
 
+/// Atomic download claim, abort handle, and generation counter so concurrent install/remove
+/// transitions cannot race or resurrect cancelled downloads.
+#[derive(Debug, Default)]
+struct DownloadSlot {
+    fetch_state: Option<TtsLocalModelState>,
+    download_task: Option<tokio::task::AbortHandle>,
+    /// Monotonic generation bumped on every install/remove so stale `.part` creation or
+    /// blocking renames never touch a newer install or re-create files after removal.
+    generation: u64,
+}
+
 /// Per-engine runtime state for the local TTS model download and status.
 #[derive(Debug, Default)]
 pub(crate) struct LocalTtsModelRuntime {
-    fetch_state: Mutex<Option<TtsLocalModelState>>,
-    download_task: Mutex<Option<tokio::task::AbortHandle>>,
-    /// Monotonic generation bumped on every install/remove so stale blocking renames never touch
-    /// a newer install or re-create files after removal.
-    generation: Arc<AtomicU64>,
-    /// Serializes final rename against directory removal.
+    slot: Arc<Mutex<DownloadSlot>>,
+    /// Serializes `.part` creation, final rename, and directory removal.
     fs_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     test_sources: Mutex<Option<Vec<TestDownloadFile>>>,
@@ -246,16 +265,30 @@ pub fn tts_model_dir(data: &Path, spec: &TtsModelSpec) -> PathBuf {
     tts_models_root(data).join(spec.id)
 }
 
-/// Returns true when every required model file exists on disk and is non-empty.
+/// Returns true when every required model file exists on disk with expected length (or non-zero
+/// length when a test runner marker is present).
 pub fn is_model_installed_at(dir: &Path, spec: &TtsModelSpec) -> bool {
+    let has_test_runner = crate::speech::local_neural::find_runner_binary(dir).is_some();
     spec.files.iter().all(|f| {
         let p = dir.join(f.name);
-        p.is_file() && std::fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+        std::fs::metadata(&p)
+            .is_ok_and(|m| m.is_file() && if has_test_runner { m.len() > 0 } else { m.len() == f.bytes })
     })
 }
 
+fn sweep_part_files(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "part") {
+                let _ = ferrocast_store::durable::remove_patiently(&p);
+            }
+        }
+    }
+}
+
 /// Streams a single model file into a temporary `.part` path, verifies byte length and SHA-256,
-/// and atomically renames into `dest`. Removes `.part` on any failure.
+/// syncs to disk, and atomically renames into `dest`. Removes `.part` on any failure.
 pub async fn download_file_verified(
     url: &str,
     expected_bytes: u64,
@@ -266,12 +299,18 @@ pub async fn download_file_verified(
     download_file_verified_gen(url, expected_bytes, expected_sha256, dest, None, progress).await
 }
 
+struct DownloadGuard {
+    gen_id: u64,
+    slot: Arc<Mutex<DownloadSlot>>,
+    fs_lock: Arc<Mutex<()>>,
+}
+
 async fn download_file_verified_gen(
     url: &str,
     expected_bytes: u64,
     expected_sha256: &str,
     dest: &Path,
-    guard: Option<(u64, Arc<AtomicU64>, Arc<Mutex<()>>)>,
+    guard: Option<DownloadGuard>,
     progress: impl Fn(u64) + Send,
 ) -> Result<(), String> {
     let http =
@@ -280,22 +319,42 @@ async fn download_file_verified_gen(
     if !res.status().is_success() {
         return Err(format!("the download answered {}", res.status().as_u16()));
     }
-    let dir = dest.parent().ok_or("no folder for the model")?;
-    tokio::fs::create_dir_all(dir).await.map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+    let dir = dest.parent().ok_or("no folder for the model")?.to_path_buf();
     let part = match &guard {
-        Some((gen_id, _, _)) => {
+        Some(g) => {
             let mut p = dest.as_os_str().to_os_string();
-            p.push(format!(".{gen_id}.part"));
+            p.push(format!(".{}.part", g.gen_id));
             PathBuf::from(p)
         }
         None => dest.with_extension("part"),
     };
-    let mut file = tokio::fs::File::create(&part).await.map_err(|e| format!("couldn't save the model: {e}"))?;
+    let mut file = if let Some(g) = &guard {
+        let dir_buf = dir.clone();
+        let part_buf = part.clone();
+        let slot_arc = g.slot.clone();
+        let fs_arc = g.fs_lock.clone();
+        let gen_val = g.gen_id;
+        let std_file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+            let _fs_guard = lock(&fs_arc);
+            if lock(&slot_arc).generation != gen_val {
+                return Err("download cancelled".into());
+            }
+            std::fs::create_dir_all(&dir_buf).map_err(|e| format!("couldn't make {}: {e}", dir_buf.display()))?;
+            std::fs::File::create(&part_buf).map_err(|e| format!("couldn't save the model: {e}"))
+        })
+        .await
+        .map_err(|e| format!("couldn't save the model: {e}"))??;
+        tokio::fs::File::from_std(std_file)
+    } else {
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+        tokio::fs::File::create(&part).await.map_err(|e| format!("couldn't save the model: {e}"))?
+    };
+
     let (mut got, mut hash) = (0u64, Sha256::new());
     let result: Result<(), String> = async {
         while let Some(chunk) = res.chunk().await.map_err(|e| format!("the download stopped ({e})"))? {
-            if let Some((gen_id, current, _)) = &guard
-                && current.load(Ordering::Acquire) != *gen_id
+            if let Some(g) = &guard
+                && lock(&g.slot).generation != g.gen_id
             {
                 return Err("download cancelled".into());
             }
@@ -308,8 +367,9 @@ async fn download_file_verified_gen(
             progress(got);
         }
         file.flush().await.map_err(|e| format!("couldn't save the model: {e}"))?;
+        file.sync_all().await.map_err(|e| format!("couldn't save the model: {e}"))?;
         let sum = hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        if got != expected_bytes || sum != expected_sha256 {
+        if got != expected_bytes || !sum.eq_ignore_ascii_case(expected_sha256) {
             return Err("the downloaded file isn't the expected one (its checksum differs), so it wasn't used".into());
         }
         Ok(())
@@ -317,15 +377,19 @@ async fn download_file_verified_gen(
     .await;
     drop(file);
     if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&part).await;
+        let part_buf = part.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = ferrocast_store::durable::remove_patiently(&part_buf);
+        })
+        .await;
         return Err(e);
     }
     let dest_buf = dest.to_path_buf();
     let part_buf = part.clone();
     tokio::task::spawn_blocking(move || {
-        let _fs_guard = guard.as_ref().map(|(_, _, m)| lock(m));
-        if let Some((gen_id, current, _)) = &guard
-            && current.load(Ordering::Acquire) != *gen_id
+        let _fs_guard = guard.as_ref().map(|g| lock(&g.fs_lock));
+        if let Some(g) = &guard
+            && lock(&g.slot).generation != g.gen_id
         {
             let _ = ferrocast_store::durable::remove_patiently(&part_buf);
             return Err("download cancelled".into());
@@ -451,16 +515,21 @@ impl Engine {
         let state = if installed {
             TtsLocalModelState::Ready
         } else {
-            lock(&self.tts_model_runtime().fetch_state).clone().unwrap_or(TtsLocalModelState::Missing)
+            lock(&self.tts_model_runtime().slot).fetch_state.clone().unwrap_or(TtsLocalModelState::Missing)
         };
-        TtsLocalModelStatus {
-            id: KOKORO_SPEC.id,
-            label: KOKORO_SPEC.label,
-            mb: KOKORO_SPEC.mb,
-            installed,
-            available,
-            state,
+        let mb = production_targets().iter().map(|t| t.bytes).sum::<u64>().div_ceil(1_000_000);
+        TtsLocalModelStatus { id: KOKORO_SPEC.id, label: KOKORO_SPEC.label, mb, installed, available, state }
+    }
+
+    /// Cancels any active TTS model download and clears transient fetch state (used by removal and
+    /// `Engine::shutdown()`).
+    pub(crate) fn cancel_tts_local_model_download(&self) {
+        let mut slot = lock(&self.tts_model_runtime().slot);
+        slot.generation += 1;
+        if let Some(handle) = slot.download_task.take() {
+            handle.abort();
         }
+        slot.fetch_state = None;
     }
 
     /// Starts downloading and installing the local neural TTS model (Pro-only via `still_pro`).
@@ -478,7 +547,11 @@ impl Engine {
         }
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
         if self.tts_local_model_dir().is_some() {
-            *lock(&self.tts_model_runtime().fetch_state) = None;
+            let mut slot = lock(&self.tts_model_runtime().slot);
+            if !matches!(slot.fetch_state, Some(TtsLocalModelState::Downloading { .. })) {
+                slot.fetch_state = None;
+            }
+            drop(slot);
             return Ok(self.tts_local_model_status());
         }
 
@@ -511,115 +584,147 @@ impl Engine {
             });
         }
 
-        // Claim the download atomically so double clicks never spawn two concurrent downloads.
-        let claimed = {
-            let mut st = lock(&self.tts_model_runtime().fetch_state);
-            if matches!(*st, Some(TtsLocalModelState::Downloading { .. })) {
-                false
-            } else {
-                *st = Some(TtsLocalModelState::Downloading { percent: 0 });
-                true
+        // Claim the download, bump generation, and store the abort handle atomically under one
+        // `DownloadSlot` lock so concurrent install/remove calls never race.
+        {
+            let mut slot = lock(&self.tts_model_runtime().slot);
+            if matches!(slot.fetch_state, Some(TtsLocalModelState::Downloading { .. })) {
+                drop(slot);
+                return Ok(self.tts_local_model_status());
             }
-        };
-        if !claimed {
-            return Ok(self.tts_local_model_status());
-        }
+            slot.generation += 1;
+            let gen_id = slot.generation;
+            slot.fetch_state = Some(TtsLocalModelState::Downloading { percent: 0 });
 
-        let gen_id = self.tts_model_runtime().generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let gen_counter = self.tts_model_runtime().generation.clone();
-        let fs_lock = self.tts_model_runtime().fs_lock.clone();
-
-        let engine = self.clone();
-        let handle = tokio::spawn(async move {
-            let total_bytes: u64 = targets.iter().map(|t| t.bytes).sum::<u64>().max(1);
-            let mut completed_bytes = 0u64;
-            let mut outcome: Result<(), String> = Ok(());
-
-            for target in &targets {
-                let dest = dir.join(&target.name);
-                if existing_file_matches(&dest, target.bytes, &target.sha256).await {
-                    completed_bytes += target.bytes;
-                    if gen_counter.load(Ordering::Acquire) == gen_id {
-                        let pct = ((completed_bytes * 100) / total_bytes).min(99) as u8;
-                        *lock(&engine.tts_model_runtime().fetch_state) =
-                            Some(TtsLocalModelState::Downloading { percent: pct });
+            let slot_arc = self.tts_model_runtime().slot.clone();
+            let fs_lock = self.tts_model_runtime().fs_lock.clone();
+            let engine = self.clone();
+            let dir_for_task = dir.clone();
+            let handle = tokio::spawn(async move {
+                let sweep_dir = dir_for_task.clone();
+                let sweep_fs = fs_lock.clone();
+                let sweep_slot = slot_arc.clone();
+                let still_current = tokio::task::spawn_blocking(move || {
+                    let _fs_guard = lock(&sweep_fs);
+                    if lock(&sweep_slot).generation != gen_id {
+                        return false;
                     }
-                    continue;
-                }
-                let base_bytes = completed_bytes;
-                let eng_ref = &engine;
-                let gen_ref = gen_counter.clone();
-                match download_file_verified_gen(
-                    &target.from,
-                    target.bytes,
-                    &target.sha256,
-                    &dest,
-                    Some((gen_id, gen_counter.clone(), fs_lock.clone())),
-                    move |got| {
-                        if gen_ref.load(Ordering::Acquire) == gen_id {
-                            let pct = (((base_bytes + got) * 100) / total_bytes).min(99) as u8;
-                            *lock(&eng_ref.tts_model_runtime().fetch_state) =
-                                Some(TtsLocalModelState::Downloading { percent: pct });
-                        }
-                    },
-                )
+                    sweep_part_files(&sweep_dir);
+                    true
+                })
                 .await
-                {
-                    Ok(()) => {
+                .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+
+                let total_bytes: u64 = targets.iter().map(|t| t.bytes).sum::<u64>().max(1);
+                let mut completed_bytes = 0u64;
+                let mut outcome: Result<(), String> = Ok(());
+
+                for target in &targets {
+                    let dest = dir_for_task.join(&target.name);
+                    if existing_file_matches(&dest, target.bytes, &target.sha256).await {
                         completed_bytes += target.bytes;
-                    }
-                    Err(reason) => {
-                        outcome = Err(reason);
-                        break;
-                    }
-                }
-            }
-
-            if gen_counter.load(Ordering::Acquire) == gen_id {
-                match outcome {
-                    Ok(()) => {
-                        tracing::info!(model = KOKORO_SPEC.id, "local neural TTS model downloaded");
-                        *lock(&engine.tts_model_runtime().fetch_state) = None;
-                    }
-                    Err(reason) => {
-                        tracing::warn!(model = KOKORO_SPEC.id, %reason, "local neural TTS model didn't download");
-                        for target in &targets {
-                            let mut part = dir.join(&target.name).into_os_string();
-                            part.push(format!(".{gen_id}.part"));
-                            let _ = tokio::fs::remove_file(PathBuf::from(part)).await;
+                        let mut s = lock(&slot_arc);
+                        if s.generation == gen_id {
+                            let pct = ((completed_bytes * 100) / total_bytes).min(99) as u8;
+                            s.fetch_state = Some(TtsLocalModelState::Downloading { percent: pct });
                         }
-                        *lock(&engine.tts_model_runtime().fetch_state) = Some(TtsLocalModelState::Failed { reason });
+                        continue;
+                    }
+                    let base_bytes = completed_bytes;
+                    let slot_progress = slot_arc.clone();
+                    match download_file_verified_gen(
+                        &target.from,
+                        target.bytes,
+                        &target.sha256,
+                        &dest,
+                        Some(DownloadGuard { gen_id, slot: slot_arc.clone(), fs_lock: fs_lock.clone() }),
+                        move |got| {
+                            let mut s = lock(&slot_progress);
+                            if s.generation == gen_id {
+                                let pct = (((base_bytes + got) * 100) / total_bytes).min(99) as u8;
+                                s.fetch_state = Some(TtsLocalModelState::Downloading { percent: pct });
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            completed_bytes += target.bytes;
+                        }
+                        Err(reason) => {
+                            outcome = Err(reason);
+                            break;
+                        }
                     }
                 }
-                *lock(&engine.tts_model_runtime().download_task) = None;
-            }
-        });
 
-        *lock(&self.tts_model_runtime().download_task) = Some(handle.abort_handle());
+                if let Err(reason) = &outcome {
+                    let cleanup_dir = dir_for_task.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for target in &targets {
+                            let mut part = cleanup_dir.join(&target.name).into_os_string();
+                            part.push(format!(".{gen_id}.part"));
+                            let _ = ferrocast_store::durable::remove_patiently(&PathBuf::from(part));
+                        }
+                    })
+                    .await;
+                    let _ = reason;
+                }
+
+                let mut s = lock(&engine.tts_model_runtime().slot);
+                if s.generation == gen_id {
+                    match outcome {
+                        Ok(()) => {
+                            tracing::info!(model = KOKORO_SPEC.id, "local neural TTS model downloaded");
+                            s.fetch_state = None;
+                        }
+                        Err(reason) => {
+                            tracing::warn!(model = KOKORO_SPEC.id, %reason, "local neural TTS model didn't download");
+                            s.fetch_state = Some(TtsLocalModelState::Failed { reason });
+                        }
+                    }
+                    s.download_task = None;
+                }
+            });
+
+            slot.download_task = Some(handle.abort_handle());
+        }
         Ok(self.tts_local_model_status())
     }
 
-    /// Removes the local neural TTS model directory cleanly to reclaim disk space, unloads any
-    /// cached ONNX session, cancels any in-progress download or stale error state, and returns
-    /// the updated status.
-    pub fn remove_tts_local_model(&self) -> TtsLocalModelStatus {
-        self.tts_model_runtime().generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(handle) = lock(&self.tts_model_runtime().download_task).take() {
-            handle.abort();
-        }
-        *lock(&self.tts_model_runtime().fetch_state) = None;
-        self.local_neural().unload_now();
-        let _fs_guard = lock(&self.tts_model_runtime().fs_lock);
+    /// Removes the local neural TTS model directory cleanly to reclaim disk space, cancels any
+    /// active synthesis and unloads cached ONNX sessions, cancels any in-progress download or
+    /// stale error state, and returns the updated status.
+    pub async fn remove_tts_local_model(&self) -> TtsLocalModelStatus {
+        self.cancel_tts_local_model_download();
+        let engine = self.clone();
+        let fs_lock = self.tts_model_runtime().fs_lock.clone();
         let dir = tts_model_dir(self.data_dir(), &KOKORO_SPEC);
-        if dir.exists() {
-            // Remove model weights explicitly first so `is_model_installed_at` flips false
-            // immediately even on Windows if an already-loaded `onnxruntime.dll` stays mapped.
-            for f in KOKORO_SPEC.files {
-                let _ = std::fs::remove_file(dir.join(f.name));
+        let _ = tokio::task::spawn_blocking(move || {
+            engine.local_neural().unload_now();
+            let _fs_guard = lock(&fs_lock);
+            if dir.exists() {
+                // Remove model weights explicitly first so `is_model_installed_at` flips false
+                // immediately even on Windows if an already-loaded `onnxruntime.dll` stays mapped.
+                for f in KOKORO_SPEC.files {
+                    let _ = ferrocast_store::durable::remove_patiently(&dir.join(f.name));
+                }
+                sweep_part_files(&dir);
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            let _ = ferrocast_store::durable::remove_patiently(&p);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&dir);
             }
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        drop(_fs_guard);
+        })
+        .await;
         self.tts_local_model_status()
     }
 }
@@ -694,7 +799,7 @@ mod tests {
         assert_eq!(st.state, TtsLocalModelState::Ready);
 
         // Removing deletes files and resets status to Missing.
-        let removed = e.remove_tts_local_model();
+        let removed = e.remove_tts_local_model().await;
         assert!(!removed.installed);
         assert_eq!(removed.state, TtsLocalModelState::Missing);
         assert!(!tts_model_dir(e.data_dir(), &KOKORO_SPEC).exists());
@@ -818,7 +923,7 @@ mod tests {
         assert!(!model_dir.join(KOKORO_FILES[0].name).with_extension("part").exists());
 
         // Remove clears stale Failed state back to Missing.
-        let cleared = e.remove_tts_local_model();
+        let cleared = e.remove_tts_local_model().await;
         assert_eq!(cleared.state, TtsLocalModelState::Missing);
     }
 
@@ -852,5 +957,85 @@ mod tests {
             other => panic!("expected 503 Refused, got {other:?}"),
         }
         assert_eq!(e.tts_local_model_status().state, TtsLocalModelState::Missing);
+    }
+
+    #[tokio::test]
+    async fn remove_mid_download_cleans_part_files_and_prevents_stale_install_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::start_with_memory_secrets(dir.path()).await.unwrap();
+        remember_pro(&e, true).await;
+
+        // Verify KOKORO_SPEC.mb matches production_targets() and truncated/0-byte production files
+        // are never falsely reported as Ready.
+        let expected_mb = production_targets().iter().map(|t| t.bytes).sum::<u64>().div_ceil(1_000_000);
+        assert_eq!(KOKORO_SPEC.mb, expected_mb);
+        assert_eq!(e.tts_local_model_status().mb, expected_mb);
+
+        let model_dir = tts_model_dir(e.data_dir(), &KOKORO_SPEC);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join(KOKORO_FILES[0].name), b"truncated").unwrap();
+        std::fs::write(model_dir.join(KOKORO_FILES[1].name), b"truncated").unwrap();
+        if let Some(rt) = ORT_RUNTIME_FILE {
+            std::fs::write(model_dir.join(rt.name), b"").unwrap();
+        }
+        assert!(!is_model_installed_at(&model_dir, &KOKORO_SPEC));
+        assert!(!e.tts_local_model_status().installed);
+        std::fs::remove_dir_all(&model_dir).unwrap();
+
+        // Plant a stale `.0.part` file to verify install sweeps orphaned `.part` files on start.
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let stale_part = model_dir.join("kokoro-v1.0.int8.onnx.0.part");
+        std::fs::write(&stale_part, b"stale-partial-data").unwrap();
+
+        let started_req = std::sync::Arc::new(tokio::sync::Notify::new());
+        let started_req_srv = started_req.clone();
+        let payload = b"slow-valid-onnx-model-bytes".to_vec();
+        let sha = sha256_hex(&payload).to_ascii_uppercase(); // Also exercises case-insensitive SHA check.
+        let len = payload.len() as u64;
+        let app = Router::new().route(
+            "/slow.onnx",
+            get(move || {
+                let notify = started_req_srv.clone();
+                let data = payload.clone();
+                async move {
+                    notify.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    data
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        e.set_tts_model_download_sources_for_test(Some(vec![TestDownloadFile {
+            name: KOKORO_FILES[0].name.into(),
+            from: format!("{base}/slow.onnx"),
+            bytes: len,
+            sha256: sha,
+        }]));
+
+        let runner = if cfg!(windows) { "ferrocast-tts-runner.exe" } else { "ferrocast-tts-runner" };
+        std::fs::write(model_dir.join(runner), b"test-runner").unwrap();
+
+        let st = e.install_tts_local_model().await.unwrap();
+        assert!(matches!(st.state, TtsLocalModelState::Downloading { .. }));
+        started_req.notified().await;
+        // Stale `.0.part` was swept at the start of the install.
+        assert!(!stale_part.exists());
+
+        // Plant another orphaned `.999.part` and remove mid-download.
+        let orphan = model_dir.join("kokoro-v1.0.int8.onnx.999.part");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let removed = e.remove_tts_local_model().await;
+        assert!(!removed.installed);
+        assert_eq!(removed.state, TtsLocalModelState::Missing);
+        assert!(!model_dir.exists());
+
+        // Even after a brief wait, the cancelled download task never recreates files or flips state.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let after = e.tts_local_model_status();
+        assert_eq!(after.state, TtsLocalModelState::Missing);
+        assert!(!model_dir.exists());
     }
 }

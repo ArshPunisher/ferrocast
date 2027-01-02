@@ -62,7 +62,7 @@ pub async fn install_local_model(State(app): State<AppState>) -> ApiResult<impl 
 
 /// `DELETE /api/v1/tts/local-model`.
 pub async fn remove_local_model(State(app): State<AppState>) -> Json<Value> {
-    Json(json!(app.engine.remove_tts_local_model()))
+    Json(json!(app.engine.remove_tts_local_model().await))
 }
 
 #[cfg(test)]
