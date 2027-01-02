@@ -351,7 +351,7 @@ fn compressor_from(s: &Value, sidechain: Option<u64>) -> AudioEffect {
     let attack_ms = n("attack_time", 6.0).clamp(0.0, 500.0);
     let release_ms = n("release_time", 60.0).clamp(0.0, 1_000.0);
     let output_db = n("output_gain", 0.0).clamp(-32.0, 32.0);
-    if s.get("voice_only").and_then(Value::as_bool).unwrap_or(false) {
+    if sidechain.is_some() && s.get("voice_only").and_then(Value::as_bool).unwrap_or(false) {
         AudioEffect::SmartDuck {
             ratio,
             threshold_db,
@@ -3314,6 +3314,11 @@ mod tests {
 
         let smart_duck = compressor_from(&serde_json::json!({ "ratio": 8.0, "voice_only": true }), Some(42));
         assert!(matches!(smart_duck, AudioEffect::SmartDuck { sidechain: Some(42), .. }));
+
+        // Self-compressor (`sidechain: None`) must NEVER become SmartDuck even if stale settings
+        // carry `voice_only: true`, otherwise loud desk slams/coughs bypass compression.
+        let self_comp_with_flag = compressor_from(&serde_json::json!({ "ratio": 8.0, "voice_only": true }), None);
+        assert!(matches!(self_comp_with_flag, AudioEffect::Compressor { sidechain: None, .. }));
     }
 
     #[test]

@@ -92,9 +92,16 @@ pub trait SoundPlugin: Send + std::fmt::Debug {
     }
 
     /// Computes per-sample smoothed speech-gate values (`0.0..=1.0`) for `ch` without modifying
-    /// audio, when the plugin is an internal neural VAD detector (`VoiceGate` / `SmartDuck`).
+    /// audio, when the plugin is an internal neural VAD detector (`SmartDuck`).
     #[doc(hidden)]
     fn feed_vad_block(&mut self, _ch: [&[f32]; 2], _out_gates: &mut [f32]) -> bool {
+        false
+    }
+
+    /// Runs neural VAD on raw stereo input `ch`, pushes raw samples into the pre-allocated
+    /// lookahead ring buffer, and replaces `ch` with time-aligned delayed samples (`VoiceGate`).
+    #[doc(hidden)]
+    fn feed_vad_lookahead(&mut self, _ch: [&mut [f32]; 2], _out_gates: &mut [f32]) -> bool {
         false
     }
 }
@@ -419,6 +426,12 @@ const VAD_HOLD_S: f32 = 0.150;
 const VAD_RELEASE_S: f32 = 0.100;
 /// Consecutive 10 ms frames above `threshold` required from idle to reject impulsive clicks.
 const VAD_ONSET_FRAMES: u8 = 3;
+/// 30 ms stereo lookahead (3 × 480 samples at 48 kHz) so `VoiceGate` opens on leading consonants
+/// instead of chopping the first 30–65 ms of every spoken phrase.
+const VOICE_GATE_LOOKAHEAD: usize = VAD_FRAME_SIZE * (VAD_ONSET_FRAMES as usize);
+/// Short VAD release (10 ms) when wrapped by `VoiceGate` so `NoiseGate.hold_ms` owns hold time
+/// accurately without double-stacking 245 ms of extra internal hold/release.
+const VAD_GATE_RELEASE_S: f32 = 0.010;
 
 fn sanitize_vad_threshold(threshold: f32) -> f32 {
     if threshold.is_finite() { threshold.clamp(0.0, 1.0) } else { DEFAULT_VAD_THRESHOLD }
@@ -492,6 +505,17 @@ impl VoiceDetector {
             release_step: 1.0 / (VAD_RELEASE_S * rate_f),
             hold_secs: VAD_HOLD_S,
         }
+    }
+
+    /// Builds a `VoiceDetector` tuned for `VoiceGate` (30 ms hold matching the stereo lookahead
+    /// buffer so delayed speech tails never clip even at `hold_ms = 0`, plus 10 ms release so the
+    /// enclosing `NoiseGate`'s `hold_ms` and `release_ms` govern closing cleanly without stacking).
+    #[must_use]
+    pub fn new_for_gate(threshold: f32, rate: u32) -> Self {
+        let mut d = Self::new(threshold, rate);
+        d.hold_secs = VOICE_GATE_LOOKAHEAD as f32 / d.rate;
+        d.release_step = 1.0 / (VAD_GATE_RELEASE_S * d.rate);
+        d
     }
 
     /// Updates the neural speech probability threshold in place without resetting detector state.
@@ -601,11 +625,28 @@ impl VoiceDetector {
 }
 
 #[derive(Debug)]
-struct VoiceDetectorPlugin(VoiceDetector);
+struct VoiceDetectorPlugin {
+    vad: VoiceDetector,
+    /// Fixed stereo lookahead ring buffer (1,440 frames at 48 kHz for `VoiceGate`, empty for
+    /// `SmartDuck` or non-48 kHz). Allocated once off the audio thread.
+    delay_l: Vec<f32>,
+    delay_r: Vec<f32>,
+    delay_pos: usize,
+}
 
 impl VoiceDetectorPlugin {
-    fn new(threshold: f32, rate: u32) -> Self {
-        Self(VoiceDetector::new(threshold, rate))
+    fn new_duck(threshold: f32, rate: u32) -> Self {
+        Self { vad: VoiceDetector::new(threshold, rate), delay_l: Vec::new(), delay_r: Vec::new(), delay_pos: 0 }
+    }
+
+    fn new_gate(threshold: f32, rate: u32) -> Self {
+        let delay_len = if rate == 48_000 { VOICE_GATE_LOOKAHEAD } else { 0 };
+        Self {
+            vad: VoiceDetector::new_for_gate(threshold, rate),
+            delay_l: vec![0.0; delay_len],
+            delay_r: vec![0.0; delay_len],
+            delay_pos: 0,
+        }
     }
 }
 
@@ -614,26 +655,76 @@ impl SoundPlugin for VoiceDetectorPlugin {
         false
     }
 
+    fn latency_frames(&self) -> usize {
+        self.delay_l.len()
+    }
+
     fn reset(&mut self) {
-        self.0.reset();
+        self.vad.reset();
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.delay_pos = 0;
     }
 
     fn retune(&mut self, effect: &AudioEffect) -> bool {
         match *effect {
             AudioEffect::VoiceGate { vad_threshold, .. } | AudioEffect::SmartDuck { vad_threshold, .. } => {
-                self.0.set_threshold(vad_threshold);
+                self.vad.set_threshold(vad_threshold);
                 true
             }
             _ => false,
         }
     }
 
+    fn hand_over(&mut self) -> Option<[Vec<f32>; 2]> {
+        let len = self.delay_l.len();
+        if len == 0 {
+            return None;
+        }
+        let mut out_l = Vec::with_capacity(len);
+        let mut out_r = Vec::with_capacity(len);
+        out_l.extend_from_slice(&self.delay_l[self.delay_pos..]);
+        out_l.extend_from_slice(&self.delay_l[..self.delay_pos]);
+        out_r.extend_from_slice(&self.delay_r[self.delay_pos..]);
+        out_r.extend_from_slice(&self.delay_r[..self.delay_pos]);
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.delay_pos = 0;
+        Some([out_l, out_r])
+    }
+
     fn vad_prob(&self) -> Option<f32> {
-        Some(self.0.prob())
+        Some(self.vad.prob())
     }
 
     fn feed_vad_block(&mut self, ch: [&[f32]; 2], out_gates: &mut [f32]) -> bool {
-        self.0.process_block(ch[0], ch[1], out_gates);
+        self.vad.process_block(ch[0], ch[1], out_gates);
+        true
+    }
+
+    fn feed_vad_lookahead(&mut self, ch: [&mut [f32]; 2], out_gates: &mut [f32]) -> bool {
+        let [l, r] = ch;
+        let n = l.len().min(r.len()).min(out_gates.len());
+        let dlen = self.delay_l.len();
+        if dlen == 0 {
+            self.vad.process_block(l, r, out_gates);
+            return true;
+        }
+        for i in 0..n {
+            let raw_l = l[i];
+            let raw_r = r[i];
+            out_gates[i] = self.vad.process_sample(raw_l, raw_r);
+            let del_l = self.delay_l[self.delay_pos];
+            let del_r = self.delay_r[self.delay_pos];
+            self.delay_l[self.delay_pos] = raw_l;
+            self.delay_r[self.delay_pos] = raw_r;
+            self.delay_pos += 1;
+            if self.delay_pos == dlen {
+                self.delay_pos = 0;
+            }
+            l[i] = del_l;
+            r[i] = del_r;
+        }
         true
     }
 }
@@ -856,10 +947,11 @@ impl AudioFilter {
                 DENOISER.get().and_then(|make| make(strength.clamp(1, 100)))
             }
             AudioEffect::Rnnoise { amount } if rate == 48_000 => Some(Box::new(crate::rnnoise::Rnnoise::new(amount))),
-            AudioEffect::VoiceGate { vad_threshold, .. } | AudioEffect::SmartDuck { vad_threshold, .. }
-                if rate == 48_000 =>
-            {
-                Some(Box::new(VoiceDetectorPlugin::new(vad_threshold, rate)))
+            AudioEffect::VoiceGate { vad_threshold, .. } if rate == 48_000 => {
+                Some(Box::new(VoiceDetectorPlugin::new_gate(vad_threshold, rate)))
+            }
+            AudioEffect::SmartDuck { vad_threshold, .. } if rate == 48_000 => {
+                Some(Box::new(VoiceDetectorPlugin::new_duck(vad_threshold, rate)))
             }
             AudioEffect::Plugin { slot } => {
                 (!plugins_disabled()).then(|| PLUGIN_MAKER.get().and_then(|make| make(slot, rate))).flatten()
@@ -1340,7 +1432,9 @@ impl AudioFilter {
         while pos < n {
             let chunk = (n - pos).min(VAD_CHUNK);
             if voice_only && let Some(p) = self.plugin.as_mut() {
-                if !p.feed_vad_block([&l[pos..pos + chunk], &r[pos..pos + chunk]], &mut gates[..chunk]) {
+                if p.feed_vad_lookahead([&mut l[pos..pos + chunk], &mut r[pos..pos + chunk]], &mut gates[..chunk]) {
+                    self.plugin_ran = true;
+                } else {
                     gates[..chunk].fill(1.0);
                 }
             } else {
@@ -3552,9 +3646,83 @@ mod tests {
 
         // Non-48 kHz degrades gracefully to standard NoiseGate without muting speech.
         let mut f44 = AudioFilter::new(vgate(-26.0), 44_100);
+        assert_eq!(f44.latency_frames(), 0);
         let mut l44 = vec![0.4f32; 4096];
         let mut r44 = vec![0.4f32; 4096];
         f44.process([&mut l44, &mut r44]);
         assert!(l44[3500..].iter().all(|&v| v > 0.35), "non-48k VoiceGate muted loud signal");
+    }
+
+    #[test]
+    fn voice_gate_lookahead_preserves_onset_respects_hold_and_hands_over_tail() {
+        let r = RATE as usize;
+        // 0.5 s silence + 0.5 s speech + 0.5 s silence.
+        let mut input = vec![0.0f32; r / 2];
+        let speech = voiced_speech(r / 2, db_to_mul(-16.0));
+        input.extend(&speech);
+        input.extend(vec![0.0f32; r / 2]);
+
+        let mut f = AudioFilter::new(
+            AudioEffect::VoiceGate {
+                open_db: -30.0,
+                close_db: -36.0,
+                attack_ms: 5.0,
+                hold_ms: 50.0,
+                release_ms: 40.0,
+                vad_threshold: DEFAULT_VAD_THRESHOLD,
+            },
+            RATE,
+        );
+        assert_eq!(f.latency_frames(), VOICE_GATE_LOOKAHEAD);
+
+        // SmartDuck must stay zero-latency so sidechain ducking never delays music.
+        let duck = AudioFilter::new(
+            AudioEffect::SmartDuck {
+                ratio: 8.0,
+                threshold_db: -24.0,
+                attack_ms: 10.0,
+                release_ms: 100.0,
+                output_db: 0.0,
+                sidechain: Some(1),
+                vad_threshold: DEFAULT_VAD_THRESHOLD,
+            },
+            RATE,
+        );
+        assert_eq!(duck.latency_frames(), 0);
+
+        let (mut l, mut rr) = (input.clone(), input.clone());
+        let onset = r / 2 + VOICE_GATE_LOOKAHEAD;
+        let speech_end = onset + speech.len();
+        let deadline_sample = speech_end + (r * 220) / 1000;
+        let mut closed_at_deadline = false;
+        let mut checked_deadline = false;
+        for (block_idx, (a, b)) in l.chunks_mut(480).zip(rr.chunks_mut(480)).enumerate() {
+            f.process([a, b]);
+            let end_sample = (block_idx + 1) * 480;
+            if !checked_deadline && end_sample >= deadline_sample {
+                closed_at_deadline = f.gate_closed();
+                checked_deadline = true;
+            }
+        }
+
+        // With 30 ms lookahead, delayed speech starts at `r/2 + VOICE_GATE_LOOKAHEAD`.
+        // The first 40 ms of delayed speech (after 5 ms attack) must be preserved, not chopped.
+        let onset_win = (r * 40) / 1000;
+        let onset_ratio = rms(&l[onset + 240..onset + onset_win]) / rms(&speech[240..onset_win]);
+        assert!(onset_ratio > 0.65, "VoiceGate chopped leading speech onset: ratio={onset_ratio:.3}");
+
+        // Hold = 50 ms, release = 40 ms, lookahead-aligned VAD hold = 30 ms -> gate must be closed
+        // right at the 220 ms deadline (previously took ~445 ms due to double-stacked hold).
+        assert!(checked_deadline && closed_at_deadline, "VoiceGate did not close by 220 ms deadline");
+
+        // Feed distinct nonzero stereo samples and verify `take_tail()` hands them over in exact
+        // chronological order without swapping L/R or dropping frames.
+        let expected_l: Vec<f32> = (0..VOICE_GATE_LOOKAHEAD).map(|k| 0.1 + k as f32 * 1e-4).collect();
+        let expected_r: Vec<f32> = (0..VOICE_GATE_LOOKAHEAD).map(|k| -0.1 - k as f32 * 1e-4).collect();
+        let (mut tail_in_l, mut tail_in_r) = (expected_l.clone(), expected_r.clone());
+        f.process([&mut tail_in_l, &mut tail_in_r]);
+        let tail = f.take_tail().expect("VoiceGate must hand over buffered lookahead samples");
+        assert_eq!(tail[0], expected_l, "VoiceGate left handover samples mismatch");
+        assert_eq!(tail[1], expected_r, "VoiceGate right handover samples mismatch");
     }
 }
