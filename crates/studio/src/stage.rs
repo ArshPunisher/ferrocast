@@ -417,7 +417,7 @@ fn silent_share(kind: &str) -> bool {
 }
 
 fn source_has_audio(src: &Value) -> bool {
-    src.get("mixers").and_then(Value::as_u64).is_some_and(|m| m > 0) && is_audio_kind(kind_of(src))
+    src.get("mixers").is_some() && is_audio_kind(kind_of(src))
 }
 
 /// Updates any compressor filter on `source` whose `sidechain_source` names `from` to `to`.
@@ -2998,7 +2998,7 @@ impl Stage {
         if tracks.iter().any(|t| !(1..=6).contains(t)) {
             return Err(fail("tracks: numbers 1 to 6."));
         }
-        let mixers: u64 = tracks.iter().map(|t| 1u64 << (t - 1)).sum();
+        let mixers: u64 = tracks.iter().fold(0u64, |m, &t| m | (1u64 << (t - 1)));
         self.with_source(name, |s| s["mixers"] = json!(mixers))
     }
 
@@ -4816,7 +4816,21 @@ impl Stage {
             missed_reason,
             missed_detail,
             missed_recent,
+            loudness: Some(self.loudness()),
         }
+    }
+
+    /// Live Track 1 broadcast loudness and true-peak reading (falls back to the collection's
+    /// configured target when the engine has not started yet).
+    pub fn loudness(&self) -> crate::LoudnessInfo {
+        if let Some(eng) = self.engine.borrow().as_ref() {
+            return eng.engine.loudness().into();
+        }
+        let target_lufs = self.doc.borrow()["ferrocast"]["audio"]["loudness_lufs"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32);
+        crate::LoudnessInfo { short_term_lufs: None, true_peak_db: None, target_lufs, gain_db: 0.0 }
     }
 
     /// The frame rate now, as OBS shows it: over the last second or so (at least a second
@@ -4931,6 +4945,25 @@ impl Stage {
         })
     }
 
+    /// Atomically updates only `ferrocast.audio.loudness_lufs` without touching `ducking`.
+    pub fn set_audio_loudness(&self, target_lufs: Option<f64>) -> Result<(), StudioError> {
+        let loudness = match target_lufs {
+            Some(l) if l.is_finite() && (-30.0..=-8.0).contains(&l) => json!(l),
+            Some(_) => return Err(fail("target_lufs: -30 to -8 LUFS (-14 for most platforms), or null to turn off.")),
+            None => Value::Null,
+        };
+        self.edit(|d| {
+            if !d.get("ferrocast").is_some_and(Value::is_object) {
+                d["ferrocast"] = json!({});
+            }
+            if !d["ferrocast"].get("audio").is_some_and(Value::is_object) {
+                d["ferrocast"]["audio"] = json!({ "ducking": Value::Null, "loudness_lufs": Value::Null });
+            }
+            d["ferrocast"]["audio"]["loudness_lufs"] = loudness;
+        });
+        Ok(())
+    }
+
     /// Sets the sound care (as `audio_care` gives it); an undo step like any edit.
     pub fn set_audio_care(&self, care: &Value) -> Result<(), StudioError> {
         let names = |k: &str| -> Result<Vec<String>, StudioError> {
@@ -4942,23 +4975,39 @@ impl Stage {
                 .map(|n| n.as_str().map(String::from).ok_or_else(|| fail(format!("ducking.{k}: source names."))))
                 .collect()
         };
-        let ducking = if care["ducking"].is_object() {
-            let (voices, music) = (names("voices")?, names("music")?);
-            if voices.iter().any(|v| music.contains(v)) {
-                return Err(fail("ducking: a source can't duck itself."));
+        let ducking = match care.get("ducking") {
+            None | Some(Value::Null) => Value::Null,
+            Some(obj) if obj.is_object() => {
+                let (voices, music) = (names("voices")?, names("music")?);
+                if voices.iter().any(|v| music.contains(v)) {
+                    return Err(fail("ducking: a source can't duck itself."));
+                }
+                let depth = match obj.get("depth_db") {
+                    None | Some(Value::Null) => -12.0,
+                    Some(v) => {
+                        v.as_f64().filter(|d| d.is_finite()).ok_or_else(|| fail("ducking.depth_db: -40 to -3 dB."))?
+                    }
+                };
+                if !(-40.0..=-3.0).contains(&depth) {
+                    return Err(fail("ducking.depth_db: -40 to -3 dB."));
+                }
+                json!({ "voices": voices, "music": music, "depth_db": depth })
             }
-            let depth = care["ducking"]["depth_db"].as_f64().unwrap_or(-12.0);
-            if !(-40.0..=-3.0).contains(&depth) {
-                return Err(fail("ducking.depth_db: -40 to -3 dB."));
-            }
-            json!({ "voices": voices, "music": music, "depth_db": depth })
-        } else {
-            Value::Null
+            Some(_) => return Err(fail("ducking: an object { voices, music, depth_db } or null.")),
         };
-        let loudness = match care["loudness_lufs"].as_f64() {
-            Some(l) if (-30.0..=-8.0).contains(&l) => json!(l),
-            Some(_) => return Err(fail("loudness_lufs: -30 to -8 LUFS (-14 for most platforms).")),
-            None => Value::Null,
+        let loudness = match care.get("loudness_lufs") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::Number(n)) => {
+                let l = n
+                    .as_f64()
+                    .filter(|l| l.is_finite())
+                    .ok_or_else(|| fail("loudness_lufs: -30 to -8 LUFS (-14 for most platforms)."))?;
+                if !(-30.0..=-8.0).contains(&l) {
+                    return Err(fail("loudness_lufs: -30 to -8 LUFS (-14 for most platforms)."));
+                }
+                json!(l)
+            }
+            Some(_) => return Err(fail("loudness_lufs: -30 to -8 LUFS (-14 for most platforms), or null.")),
         };
         self.edit(|d| {
             if !d.get("ferrocast").is_some_and(Value::is_object) {
@@ -13222,5 +13271,59 @@ mod tests {
             s.sponsor_overlay.borrow().is_none(),
             "failed set_sponsor_layer must never leave a cached sponsor overlay"
         );
+    }
+
+    #[test]
+    fn stats_include_loudness_and_tracks_support_vod_safe_assignment() {
+        let s = stage();
+        assert_eq!(s.stats().loudness.and_then(|l| l.target_lufs), None);
+        ok(s.set_audio_care(&json!({
+            "ducking": { "voices": ["Mic"], "music": ["Music"], "depth_db": -12.0 },
+            "loudness_lufs": -14.0
+        })));
+        let l = s.stats().loudness.expect("loudness reading present in engine stats");
+        assert_eq!(l.target_lufs, Some(-14.0));
+
+        // A-09: set_audio_loudness atomically preserves ducking.
+        ok(s.set_audio_loudness(None));
+        let care = s.audio_care();
+        assert_eq!(care["loudness_lufs"], Value::Null);
+        assert_eq!(care["ducking"]["voices"], json!(["Mic"]));
+        ok(s.set_audio_loudness(Some(-16.0)));
+        assert_eq!(s.audio_care()["loudness_lufs"], json!(-16.0));
+        assert_eq!(s.audio_care()["ducking"]["music"], json!(["Music"]));
+        assert!(s.set_audio_loudness(Some(f64::NAN)).is_err());
+        assert!(s.set_audio_loudness(Some(-35.0)).is_err());
+
+        // A-10: set_audio_care rejects wrong JSON types instead of wiping loudness_lufs to null.
+        assert!(s.set_audio_care(&json!({ "ducking": null, "loudness_lufs": "-14" })).is_err());
+        assert!(s.set_audio_care(&json!({ "ducking": null, "loudness_lufs": true })).is_err());
+        assert!(s.set_audio_care(&json!({ "ducking": "bad", "loudness_lufs": -14.0 })).is_err());
+        assert!(
+            s.set_audio_care(&json!({
+                "ducking": { "voices": [], "music": [], "depth_db": "-12" },
+                "loudness_lufs": null
+            }))
+            .is_err()
+        );
+        assert_eq!(s.audio_care()["loudness_lufs"], json!(-16.0));
+
+        ok(s.add_source("Main", "color_source_v3", "Music", &json!({}), false));
+        ok(s.set_tracks("Music", &[1, 3, 4, 5, 6]));
+        assert_eq!(ok(s.source("Music"))["mixers"], json!(0b111101));
+
+        // A-03: duplicate track numbers OR cleanly instead of carrying via sum.
+        ok(s.set_tracks("Music", &[1, 1]));
+        assert_eq!(ok(s.source("Music"))["mixers"], json!(1));
+        ok(s.set_tracks("Music", &[6, 6]));
+        assert_eq!(ok(s.source("Music"))["mixers"], json!(32));
+
+        // A-03: clearing all tracks (mixers = 0) must keep an audio source listed in audio().
+        ok(s.add_source("Main", "coreaudio_input_capture", "Mic", &json!({}), false));
+        ok(s.set_tracks("Mic", &[]));
+        assert_eq!(ok(s.source("Mic"))["mixers"], json!(0));
+        let mic_row = ok(s.audio("Main")).into_iter().find(|a| a.name == "Mic");
+        assert!(mic_row.is_some(), "audio source with tracks=[] must stay listed for recovery");
+        assert_eq!(mic_row.map(|a| a.tracks), Some(Vec::new()));
     }
 }

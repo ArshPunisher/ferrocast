@@ -1541,6 +1541,22 @@ const STUDIO_ENGINE_ROUTES: &[RouteDoc] = &[
     doc("PUT", "/studio/engine/audio-care", "Studio Engine", "Save audio care configuration.", None, None),
     doc(
         "GET",
+        "/studio/audio/loudness",
+        "Studio Engine",
+        "Live Track 1 short-term LUFS, 4x true-peak dBTP, and Auto-Master target.",
+        None,
+        Some("StudioLoudnessReading"),
+    ),
+    doc(
+        "PUT",
+        "/studio/audio/loudness",
+        "Studio Engine",
+        "Enable, update, or disable Auto-Master target loudness (-30 to -8 LUFS, or null).",
+        Some("StudioLoudnessUpdate"),
+        Some("StudioLoudnessReading"),
+    ),
+    doc(
+        "GET",
         "/studio/engine/privacy",
         "Studio Engine",
         "Studio privacy guard settings (hide apps/titles).",
@@ -5142,6 +5158,31 @@ fn studio_stats_schemas() -> Map<String, Value> {
         }),
     );
     m.insert(
+        "StudioLoudnessReading".into(),
+        json!({
+            "type": "object",
+            "description": "Live passive ITU-R BS.1770 short-term LUFS and 4x oversampled true-peak reading on Track 1, paired with Auto-Master state.",
+            "required": ["short_term_lufs", "true_peak_db", "target_lufs", "gain_db"],
+            "properties": {
+                "short_term_lufs": { "type": ["number", "null"], "description": "3-second short-term LUFS on Track 1, or null during extended silence." },
+                "true_peak_db": { "type": ["number", "null"], "description": "4x oversampled true-peak in dBTP on Track 1, or null during extended silence." },
+                "target_lufs": { "type": ["number", "null"], "description": "Active Auto-Master target loudness in LUFS (-14.0 typical), or null when passive only." },
+                "gain_db": { "type": "number", "description": "Applied Auto-Master gain adjustment in dB (0.0 when passive)." }
+            }
+        }),
+    );
+    m.insert(
+        "StudioLoudnessUpdate".into(),
+        json!({
+            "type": "object",
+            "description": "Enable Auto-Master at target_lufs (-30 to -8 LUFS) or disable with null.",
+            "required": ["target_lufs"],
+            "properties": {
+                "target_lufs": { "type": ["number", "null"], "minimum": -30.0, "maximum": -8.0 }
+            }
+        }),
+    );
+    m.insert(
         "StudioEngineStats".into(),
         json!({
             "type": "object",
@@ -5187,7 +5228,8 @@ fn studio_stats_schemas() -> Map<String, Value> {
                                 },
                                 "upload_trouble": { "type": "boolean", "description": "The upload struggled at some point in the last 60 s (platforms behind, the Studio's sender behind, or a platform paused)." }
                             }
-                        }
+                        },
+                        "loudness": { "$ref": "#/components/schemas/StudioLoudnessReading" }
                     }
                 },
                 "scene": { "type": ["string", "null"] },

@@ -108,6 +108,7 @@ pub const OWNER_DENIED: &[Rule] = &[
     // there or start and stop it.
     ("*", "/studio/engine"),
     ("*", "/studio/engine/**"),
+    ("*", "/studio/audio/**"),
     // Accounts and sign-ins, and pairing more browsers or managing local API keys.
     ("*", "/accounts"),
     ("*", "/accounts/**"),
@@ -439,6 +440,7 @@ pub const READ_ONLY_ALLOWED: &[Rule] = &[
     ("GET", "/studio/engine/sources"),
     ("GET", "/studio/engine/stats"),
     ("GET", "/studio/engine/stream"),
+    ("GET", "/studio/audio/loudness"),
     ("GET", "/transcript"),
     ("GET", "/counters"),
     ("GET", "/quotes"),
@@ -589,6 +591,8 @@ pub const STUDIO_CONTROL_ALLOWED: &[Rule] = &[
     ("GET", "/studio/engine/scenes"),
     ("GET", "/studio/engine/sources"),
     ("GET", "/studio/engine/stats"),
+    ("GET", "/studio/audio/loudness"),
+    ("PUT", "/studio/audio/loudness"),
     ("GET", "/studio/engine/scenes/*/items"),
     ("GET", "/studio/engine/scenes/*/audio"),
     ("GET", "/studio/engine/sources/*/status"),
@@ -1073,5 +1077,17 @@ mod tests {
         for role in [Role::Owner, Role::Mod, Role::Producer] {
             assert!(!live_frame_allowed(role, frame));
         }
+    }
+
+    #[test]
+    fn studio_audio_loudness_scopes_are_enforced() {
+        use ferrocast_core::api_keys::ApiKeyScope;
+
+        assert!(!allowed(Role::Owner, "GET", "/studio/audio/loudness"));
+        assert!(!allowed(Role::Owner, "PUT", "/studio/audio/loudness"));
+        assert!(api_key_allowed(&[ApiKeyScope::ReadOnly], "GET", "/studio/audio/loudness"));
+        assert!(!api_key_allowed(&[ApiKeyScope::ReadOnly], "PUT", "/studio/audio/loudness"));
+        assert!(api_key_allowed(&[ApiKeyScope::StudioControl], "GET", "/studio/audio/loudness"));
+        assert!(api_key_allowed(&[ApiKeyScope::StudioControl], "PUT", "/studio/audio/loudness"));
     }
 }

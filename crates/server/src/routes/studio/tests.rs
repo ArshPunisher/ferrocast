@@ -2375,3 +2375,20 @@ async fn http_shelf_mutations_complete_when_request_dropped_and_panic_maps_to_50
     let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
     assert_eq!(err_json["error"]["code"], "internal");
 }
+
+#[test]
+fn loudness_body_rejects_missing_unknown_and_wrong_typed_fields() {
+    use super::LoudnessBody;
+
+    let missing: LoudnessBody = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(missing.target_lufs, None);
+
+    assert!(serde_json::from_value::<LoudnessBody>(json!({ "target_lufs": -14, "extra": 1 })).is_err());
+    assert!(serde_json::from_value::<LoudnessBody>(json!({ "target_lufs": "loud" })).is_err());
+
+    let set: LoudnessBody = serde_json::from_value(json!({ "target_lufs": -14 })).unwrap();
+    assert_eq!(set.target_lufs, Some(Some(-14.0)));
+
+    let off: LoudnessBody = serde_json::from_value(json!({ "target_lufs": null })).unwrap();
+    assert_eq!(off.target_lufs, Some(None));
+}

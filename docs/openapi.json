@@ -4766,6 +4766,9 @@
               "lagged": {
                 "type": "integer"
               },
+              "loudness": {
+                "$ref": "#/components/schemas/StudioLoudnessReading"
+              },
               "memory_mb": {
                 "type": "integer"
               },
@@ -4991,6 +4994,60 @@
           "y",
           "w",
           "h"
+        ],
+        "type": "object"
+      },
+      "StudioLoudnessReading": {
+        "description": "Live passive ITU-R BS.1770 short-term LUFS and 4x oversampled true-peak reading on Track 1, paired with Auto-Master state.",
+        "properties": {
+          "gain_db": {
+            "description": "Applied Auto-Master gain adjustment in dB (0.0 when passive).",
+            "type": "number"
+          },
+          "short_term_lufs": {
+            "description": "3-second short-term LUFS on Track 1, or null during extended silence.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "target_lufs": {
+            "description": "Active Auto-Master target loudness in LUFS (-14.0 typical), or null when passive only.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "true_peak_db": {
+            "description": "4x oversampled true-peak in dBTP on Track 1, or null during extended silence.",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "short_term_lufs",
+          "true_peak_db",
+          "target_lufs",
+          "gain_db"
+        ],
+        "type": "object"
+      },
+      "StudioLoudnessUpdate": {
+        "description": "Enable Auto-Master at target_lufs (-30 to -8 LUFS) or disable with null.",
+        "properties": {
+          "target_lufs": {
+            "maximum": -8.0,
+            "minimum": -30.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "target_lufs"
         ],
         "type": "object"
       },
@@ -32532,6 +32589,133 @@
         ],
         "x-ferrocast-scopes": [],
         "x-pc-only": true
+      }
+    },
+    "/api/v1/studio/audio/loudness": {
+      "get": {
+        "operationId": "get_studio_audio_loudness",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioLoudnessReading"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Live Track 1 short-term LUFS, 4x true-peak dBTP, and Auto-Master target.",
+        "tags": [
+          "Studio Engine"
+        ],
+        "x-ferrocast-scopes": [
+          "read_only",
+          "studio_control"
+        ]
+      },
+      "put": {
+        "operationId": "put_studio_audio_loudness",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StudioLoudnessUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StudioLoudnessReading"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Missing, invalid, revoked, or expired credentials."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Insufficient API key scope, forbidden origin, or PC-only endpoint."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Per-key rate limit exceeded (see Retry-After header)."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Enable, update, or disable Auto-Master target loudness (-30 to -8 LUFS, or null).",
+        "tags": [
+          "Studio Engine"
+        ],
+        "x-ferrocast-scopes": [
+          "studio_control"
+        ]
       }
     },
     "/api/v1/studio/engine": {

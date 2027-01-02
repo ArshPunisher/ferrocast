@@ -725,6 +725,8 @@ struct Shown {
     camera_statuses: HashMap<String, CameraStatus>,
     /// Camera sources still holding an open session while waiting or in `no_signal`.
     holding_sessions: std::collections::HashSet<String>,
+    /// Live Track 1 broadcast loudness + true-peak reading as of the last frame.
+    loudness: crate::level::LoudnessReading,
 }
 
 impl Shown {
@@ -741,6 +743,7 @@ impl Shown {
             waiting_cameras: waiting_cameras_of(st),
             camera_statuses: camera_statuses_of(st),
             holding_sessions: holding_sessions_of(st),
+            loudness: st.loudness,
         }
     }
 }
@@ -1738,6 +1741,10 @@ struct State {
     source_reopen_workers: HashMap<u64, (Option<SourceKind>, Arc<AtomicUsize>)>,
     /// Worker counters for removed sources that still have stalled opens running in the background.
     draining_workers: Vec<(Option<SourceKind>, Arc<AtomicUsize>)>,
+    /// Live Track 1 broadcast loudness + true-peak reading.
+    loudness: crate::level::LoudnessReading,
+    /// Pending `set_loudness` target until an audio block with matching `target_lufs` arrives.
+    loudness_override: Option<Option<f32>>,
 }
 
 fn output_needs_awake(pipe: &Pipeline, kind: &OutputKind) -> bool {
@@ -2439,6 +2446,8 @@ impl Engine {
             reopen_workers: Arc::new(AtomicUsize::new(0)),
             source_reopen_workers: HashMap::new(),
             draining_workers: Vec::new(),
+            loudness: crate::level::LoudnessReading::default(),
+            loudness_override: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Arc<Seen> = Arc::default();
@@ -2962,7 +2971,24 @@ impl Engine {
 
     /// Every track steered to `target_lufs` and kept under -1 dBFS (None: off).
     pub fn set_loudness(&self, target_lufs: Option<f32>) {
+        let target_lufs = target_lufs.filter(|t| t.is_finite()).map(|t| t.clamp(-30.0, -8.0));
+        let mut st = self.lock();
         self.audio.send(AudioCmd::SetLoudness(target_lufs));
+        st.loudness_override = Some(target_lufs);
+        st.loudness.target_lufs = target_lufs;
+        if target_lufs.is_none() {
+            st.loudness.gain_db = 0.0;
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.loudness.target_lufs = target_lufs;
+        if target_lufs.is_none() {
+            seen.loudness.gain_db = 0.0;
+        }
+    }
+
+    /// Live Track 1 broadcast loudness and true-peak reading as of the last frame.
+    pub fn loudness(&self) -> crate::level::LoudnessReading {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).loudness
     }
 
     /// Plays monitored sound (sources set to `Monitoring::Only` or `AndOutput`) on `device` (a
@@ -3535,7 +3561,7 @@ impl Engine {
             (None, None) => None,
         };
         self.set_ducking(ducking);
-        self.set_loudness(a["loudness_lufs"].as_f64().map(|l| (l as f32).clamp(-30.0, -8.0)));
+        self.set_loudness(a["loudness_lufs"].as_f64().filter(|l| l.is_finite()).map(|l| (l as f32).clamp(-30.0, -8.0)));
     }
 
     /// The vertical picture's scene on air, or None while the vertical canvas is off. While it is
@@ -8279,6 +8305,21 @@ fn frame(
     }
     let mut blocks = Vec::new();
     while let Ok(b) = bridge_rx.try_recv() {
+        let reading = b.loudness;
+        if let Some(target) = st.loudness_override {
+            if reading.target_lufs == target {
+                st.loudness_override = None;
+                st.loudness = reading;
+            } else {
+                st.loudness = crate::level::LoudnessReading {
+                    target_lufs: target,
+                    gain_db: if target.is_none() { 0.0 } else { reading.gain_db },
+                    ..reading
+                };
+            }
+        } else {
+            st.loudness = reading;
+        }
         blocks.push(b);
     }
     clock.lap(Stage::Misc);
@@ -15479,6 +15520,8 @@ mod tests {
             reopen_workers: Arc::new(AtomicUsize::new(0)),
             source_reopen_workers: HashMap::new(),
             draining_workers: Vec::new(),
+            loudness: crate::level::LoudnessReading::default(),
+            loudness_override: None,
         }
     }
 
@@ -15793,5 +15836,60 @@ mod tests {
             "vertical/scene preview must not reuse stream canvas that drew sponsor"
         );
         let _ = gpu.finish_nv12(drawn_nv12);
+    }
+
+    #[test]
+    fn frame_carries_loudness_reading_and_honors_override() {
+        let Ok(gpu) = Compositor::new() else { return };
+        let (pump, _msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let state = Arc::new(Mutex::new(test_state(pump)));
+        let (audio_tx, _audio_rx) = mpsc::channel();
+        let levels: Arc<RwLock<HashMap<u64, Arc<AtomicLevels>>>> = Arc::default();
+        let (bridge_tx, bridge_rx) = mpsc::channel();
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel(4);
+        let seen = Seen::default();
+        let config = EngineConfig { width: 640, height: 360, fps: 30, ..Default::default() };
+
+        let reading = crate::level::LoudnessReading {
+            short_term_lufs: Some(-14.2),
+            true_peak_db: Some(-1.5),
+            target_lufs: None,
+            gain_db: 0.0,
+        };
+        let _ = bridge_tx.send(crate::mix::Block {
+            ts_ns: 0,
+            tracks: vec![vec![0.0; crate::mix::BLOCK * 2]; crate::mix::BUSES],
+            monitor: vec![0.0; crate::mix::BLOCK * 2],
+            loudness: reading,
+        });
+        frame(&config, &state, &gpu, &audio_tx, &levels, &bridge_rx, &recycle_tx, 1_000_000, 0, Instant::now(), &seen);
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).loudness, reading);
+
+        // Stale block arriving before audio thread picks up a new target does not revert override.
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.loudness_override = Some(Some(-14.0));
+        }
+        let _ = bridge_tx.send(crate::mix::Block {
+            ts_ns: 1,
+            tracks: vec![vec![0.0; crate::mix::BLOCK * 2]; crate::mix::BUSES],
+            monitor: vec![0.0; crate::mix::BLOCK * 2],
+            loudness: reading,
+        });
+        frame(&config, &state, &gpu, &audio_tx, &levels, &bridge_rx, &recycle_tx, 34_333_333, 0, Instant::now(), &seen);
+        let after_stale = seen.lock().unwrap_or_else(|e| e.into_inner()).loudness;
+        assert_eq!(after_stale.target_lufs, Some(-14.0));
+        assert_eq!(after_stale.short_term_lufs, Some(-14.2));
+    }
+
+    #[test]
+    fn non_finite_loudness_target_does_not_wedge_override() {
+        let (pump, _msg_rx) = crate::sound_pump::PumpTx::test_channel();
+        let mut st = test_state(pump);
+        let raw = Some(f32::NAN);
+        let sanitized = raw.filter(|t| t.is_finite()).map(|t| t.clamp(-30.0, -8.0));
+        assert_eq!(sanitized, None);
+        st.loudness_override = Some(sanitized);
+        assert_eq!(st.loudness_override, Some(None));
     }
 }

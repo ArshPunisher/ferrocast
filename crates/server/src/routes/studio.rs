@@ -171,6 +171,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/studio/engine/channels/{channel}", put(engine_set_channel).delete(engine_clear_channel))
         .route("/studio/engine/levels", post(engine_levels))
         .route("/studio/engine/audio-care", get(audio_care).put(set_audio_care))
+        .route("/studio/audio/loudness", get(audio_loudness).put(set_audio_loudness))
         .route("/studio/engine/privacy", get(privacy).put(set_privacy))
         .route("/studio/engine/settings", get(engine_settings).put(engine_set_settings))
         .route("/studio/engine/auto-config", get(engine_auto_config))
@@ -2179,6 +2180,58 @@ async fn audio_care(State(app): State<AppState>) -> ApiResult<Json<Value>> {
 async fn set_audio_care(State(app): State<AppState>, Body(care): Body<Value>) -> ApiResult<Json<Value>> {
     let _ = act(&app, StudioAct::SetAudioCare { care }).await?;
     act(&app, StudioAct::AudioCare).await
+}
+
+fn deserialize_present_opt_f64<'de, D>(deserializer: D) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoudnessBody {
+    #[serde(default, deserialize_with = "deserialize_present_opt_f64")]
+    target_lufs: Option<Option<f64>>,
+}
+
+/// Live Track 1 broadcast loudness + true-peak reading and Auto-Master target.
+async fn audio_loudness(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+    if let Ok(stats) = app.engine.studio_stats().await
+        && let Some(loudness) = stats.get("engine").and_then(|e| e.get("loudness")).filter(|v| v.is_object())
+    {
+        return Ok(Json(loudness.clone()));
+    }
+    let care = act(&app, StudioAct::AudioCare).await?;
+    Ok(Json(json!({
+        "short_term_lufs": Value::Null,
+        "true_peak_db": Value::Null,
+        "target_lufs": care.get("loudness_lufs").cloned().unwrap_or(Value::Null),
+        "gain_db": 0.0,
+    })))
+}
+
+async fn set_audio_loudness(State(app): State<AppState>, Body(body): Body<LoudnessBody>) -> ApiResult<Json<Value>> {
+    let target_lufs = match body.target_lufs {
+        None => {
+            return Err(ApiError::invalid("target_lufs is required (-30 to -8 LUFS, or null to turn off)."));
+        }
+        Some(Some(t)) if t.is_finite() && (-30.0..=-8.0).contains(&t) => Some(t),
+        Some(Some(_)) => {
+            return Err(ApiError::invalid(
+                "target_lufs: -30 to -8 LUFS (-14 for most platforms), or null to turn off.",
+            ));
+        }
+        Some(None) => None,
+    };
+    let _ = act(&app, StudioAct::SetAudioLoudness { target_lufs }).await?;
+    let mut reading = audio_loudness(State(app)).await?.0;
+    if let Some(obj) = reading.as_object_mut() {
+        // Ensure a 1-frame stale studio_stats snapshot cannot report the previous target right after toggling.
+        obj.insert("target_lufs".to_string(), json!(target_lufs));
+    }
+    Ok(Json(reading))
 }
 
 async fn privacy(State(app): State<AppState>) -> ApiResult<Json<Value>> {

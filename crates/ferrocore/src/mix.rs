@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 
 use crate::afx::{AudioEffect, AudioFilter};
+use crate::level::TP_TAPS;
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 
 /// Frames per block (libobs's `AUDIO_OUTPUT_FRAMES`).
@@ -204,6 +205,8 @@ pub struct Block {
     pub tracks: Vec<Vec<f32>>,
     /// What's heard here: the monitored sources mixed (interleaved stereo).
     pub monitor: Vec<f32>,
+    /// Live passive + auto-master loudness reading on Track 1 as of this block.
+    pub loudness: crate::level::LoudnessReading,
 }
 
 /// Marks a source capturing an audio output device (e.g. Desktop Audio / Screen loopback) so
@@ -613,12 +616,9 @@ const MAX_BYPASS_FRAMES: usize = 8192;
 /// The ease from dry to the filter's own sound, in seconds.
 const BYPASS_EASE_S: f64 = 0.0045;
 
-/// Taps of each phase of the true-peak oversampler.
-const TP_TAPS: usize = 12;
-
 /// The 4x oversampler's phases (a windowed sinc, as ITU-R BS.1770's true peak asks): phase k
 /// gives the point k/4 of the way past the newest-but-five sample.
-fn tp_phases() -> &'static [[f32; TP_TAPS]; 4] {
+pub(crate) fn tp_phases() -> &'static [[f32; TP_TAPS]; 4] {
     static P: std::sync::OnceLock<[[f32; TP_TAPS]; 4]> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let mut p = [[0f32; TP_TAPS]; 4];
@@ -705,8 +705,10 @@ pub struct Mixer {
     taps: Vec<(u64, std::sync::Weak<std::sync::Mutex<std::collections::VecDeque<f32>>>)>,
     /// Music quieter while the voices talk, and each track steered to a loudness.
     ducker: Option<crate::level::Ducker>,
-    loudness: Option<Vec<crate::level::Loudness>>,
+    loudness: [crate::level::Loudness; BUSES],
     loudness_target: Option<f32>,
+    /// Passive ITU-R BS.1770 short-term LUFS + 4x true-peak meter on Track 1.
+    master_meter: crate::level::LoudnessMeter,
     /// Meters read true peak (between samples) instead of sample peak (OBS's Peak Meter Type).
     true_peak: bool,
     /// Low latency sound (Settings): the wait starts at 20 ms and never goes past 60 ms plus
@@ -1115,8 +1117,9 @@ impl Mixer {
             vertical_meter: std::sync::Arc::from([]),
             taps: Vec::new(),
             ducker: None,
-            loudness: None,
+            loudness: std::array::from_fn(|_| crate::level::Loudness::new_off(rate)),
             loudness_target: None,
+            master_meter: crate::level::LoudnessMeter::new(rate),
             true_peak: false,
             low_latency: false,
             usual_floor_ns: latency_ns,
@@ -1260,6 +1263,7 @@ impl Mixer {
                     t.fill(0.0);
                 }
                 b.monitor.fill(0.0);
+                b.loudness = crate::level::LoudnessReading::default();
                 b
             }
             None => {
@@ -1276,7 +1280,12 @@ impl Mixer {
     }
 
     fn new_block(ts_ns: u64) -> Block {
-        Block { ts_ns, tracks: vec![vec![0f32; BLOCK * 2]; BUSES], monitor: vec![0f32; BLOCK * 2] }
+        Block {
+            ts_ns,
+            tracks: vec![vec![0f32; BLOCK * 2]; BUSES],
+            monitor: vec![0f32; BLOCK * 2],
+            loudness: crate::level::LoudnessReading::default(),
+        }
     }
 
     /// Tells the mixer which output device monitoring currently plays on (`None` when off or
@@ -2092,12 +2101,27 @@ impl Mixer {
     /// Each track steered to `target_lufs` (-14 for most platforms) and kept under -1 dBFS
     /// (None: off).
     pub fn set_loudness(&mut self, target_lufs: Option<f32>) {
+        let target_lufs = target_lufs.filter(|t| t.is_finite()).map(|t| t.clamp(-30.0, -8.0));
         // The same target again (a scene edit reloads it): kept going, its gain where it is.
         if target_lufs == self.loudness_target {
             return;
         }
         self.loudness_target = target_lufs;
-        self.loudness = target_lufs.map(|t| (0..BUSES).map(|_| crate::level::Loudness::new(t, self.rate)).collect());
+        for l in &mut self.loudness {
+            l.set_target(target_lufs);
+        }
+    }
+
+    /// Passive master-bus short-term LUFS + 4x oversampled true-peak reading on Track 1, paired
+    /// with the active auto-master target and applied gain. Zero-allocation.
+    #[must_use]
+    pub fn loudness_reading(&self) -> crate::level::LoudnessReading {
+        crate::level::LoudnessReading {
+            short_term_lufs: self.master_meter.lufs(),
+            true_peak_db: self.master_meter.true_peak_db(),
+            target_lufs: self.loudness_target,
+            gain_db: self.loudness[0].gain_db() as f32,
+        }
     }
 
     /// A source's levels for a meter: the highest peak and the RMS over the last
@@ -3055,15 +3079,16 @@ impl Mixer {
             }
         }
         let vertical_on = !self.vertical.is_empty();
-        if let Some(loud) = self.loudness.as_mut() {
-            for (t, (track, l)) in tracks.iter_mut().zip(loud.iter_mut()).enumerate() {
-                if t == VERTICAL_BUS && !vertical_on {
-                    continue;
-                }
-                // A sum that overflowed (huge gains) mustn't reach the loudness filters' state.
-                finite(track);
-                l.process(track);
+        for (t, (track, l)) in tracks.iter_mut().zip(self.loudness.iter_mut()).enumerate() {
+            if t == VERTICAL_BUS && !vertical_on {
+                continue;
             }
+            if !l.is_active() {
+                continue;
+            }
+            // A sum that overflowed (huge gains) mustn't reach the loudness filters' state.
+            finite(track);
+            l.process(track);
         }
         for track in &mut tracks {
             for v in track.iter_mut() {
@@ -3073,12 +3098,14 @@ impl Mixer {
         for v in &mut monitor {
             *v = clip(*v);
         }
+        self.master_meter.process(&tracks[0], tp_phases());
+        let loudness = self.loudness_reading();
         self.scratch.buf = buf;
         self.scratch.bbuf = bbuf;
         self.scratch.vbuf = vbuf;
         self.scratch.fl = fl;
         self.scratch.fr = fr;
-        Block { ts_ns: start, tracks, monitor }
+        Block { ts_ns: start, tracks, monitor, loudness }
     }
 }
 
@@ -4719,7 +4746,7 @@ mod steady_state_tests {
         assert_eq!(m.blocks_allocated() - before, blocks.len());
         assert!(blocks[1].tracks[0].iter().any(|v| *v > 0.4));
         // A block of another shape isn't kept.
-        m.recycle(Block { ts_ns: 0, tracks: vec![vec![0.0; 4]], monitor: vec![] });
+        m.recycle(Block { ts_ns: 0, tracks: vec![vec![0.0; 4]], monitor: vec![], loudness: Default::default() });
         assert_eq!(m.pool.len(), 0);
         // A recycled one comes back silent, not with the old sound in it.
         let b = blocks.into_iter().nth(1).unwrap();
@@ -6082,5 +6109,57 @@ mod vertical_tests {
         m.push(1, &vec![0.3; 16 * BLOCK * 2], 2, RATE, T0 + 16 * block_ns(RATE));
         let _ = m.mix_until(T0 + 30 * block_ns(RATE));
         assert_eq!(tall(&m, 1).0, f32::NEG_INFINITY, "unlisted: silent again");
+    }
+
+    #[test]
+    fn master_meter_reports_track_one_loudness_passively_and_with_auto_master() {
+        let mut m = Mixer::new(RATE, 0);
+        m.set(1, SourceSettings::default());
+        let step = block_ns(RATE);
+        let _ = m.mix_until(T0);
+        // Generate ~3.2 s of stereo 997 Hz tone at 0.05 (~-26 LUFS).
+        let n_blocks = 160usize;
+        let frames = n_blocks * BLOCK;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (i as f32 * 997.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.05;
+            pcm.push(v);
+            pcm.push(v);
+        }
+        m.push(1, &pcm, 2, RATE, T0);
+        let blocks = m.mix_until(T0 + (n_blocks as u64 + 1) * step);
+        let last = blocks.last().unwrap().loudness;
+        let passive = last.short_term_lufs.expect("passive LUFS populated");
+        assert!((passive + 26.0).abs() < 0.6, "expected ~-26 LUFS passively, got {passive}");
+        assert!(last.target_lufs.is_none());
+        assert_eq!(last.gain_db, 0.0);
+
+        // Enabling Auto-Master (-14 LUFS) steers gain up over ~10 s and reflects target_lufs in blocks.
+        m.set_loudness(Some(-14.0));
+        let mut cursor = T0 + n_blocks as u64 * step;
+        let mut steered_last = last;
+        for _ in 0..3 {
+            m.push(1, &pcm, 2, RATE, cursor);
+            cursor += n_blocks as u64 * step;
+            let steered = m.mix_until(cursor + step);
+            steered_last = steered.last().unwrap().loudness;
+        }
+        assert_eq!(steered_last.target_lufs, Some(-14.0));
+        assert!(steered_last.gain_db > 9.0, "expected positive auto-master gain, got {}", steered_last.gain_db);
+        let lufs = steered_last.short_term_lufs.expect("steered LUFS populated");
+        assert!((lufs + 14.0).abs() < 1.5, "expected Track 1 steered near -14 LUFS, got {lufs}");
+        assert!(
+            steered_last.true_peak_db.unwrap() <= -0.9,
+            "true peak held near -1 dBFS: {:?}",
+            steered_last.true_peak_db
+        );
+
+        // Changing target preserves gain_db, NaN target is ignored, and turning off ramps smoothly.
+        let prev_gain = steered_last.gain_db;
+        m.set_loudness(Some(f32::NAN));
+        assert_eq!(m.loudness_reading().target_lufs, None);
+        m.set_loudness(Some(-14.0));
+        m.set_loudness(Some(-16.0));
+        assert!((m.loudness_reading().gain_db - prev_gain).abs() < 1e-6);
     }
 }

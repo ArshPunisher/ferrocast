@@ -1997,6 +1997,10 @@ pub enum StudioAct {
     SetAudioCare {
         care: Value,
     },
+    /// Atomically updates only `ferrocast.audio.loudness_lufs` without touching `ducking`.
+    SetAudioLoudness {
+        target_lufs: Option<f64>,
+    },
     /// The privacy guard: `{ hide_notifications, hide_apps }`, what a display capture leaves out.
     Privacy,
     /// Sets it (as `Privacy` gives it).
@@ -2370,6 +2374,13 @@ impl StudioAct {
                 }
                 Ok(())
             }
+            A::SetAudioLoudness { target_lufs } => match target_lufs {
+                Some(l) if l.is_finite() && (-30.0..=-8.0).contains(l) => Ok(()),
+                Some(_) => Err(EngineError::Invalid(
+                    "target_lufs: -30 to -8 LUFS (-14 for most platforms), or null to turn off.".into(),
+                )),
+                None => Ok(()),
+            },
             A::AddScene { name, .. } | A::StartVertical { scene: name } => check_source_name(name),
             A::RemoveScene { scene }
             | A::MoveScene { scene, .. }
